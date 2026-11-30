@@ -328,6 +328,11 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
         signal_term(&table, target);
     }
 
+    // The exit status of a child that ended on its own, and whether the root
+    // is over. The two are kept apart: the root leaving first does not
+    // shorten the grace period its helpers are given.
+    let mut ended: Option<ExitStatus> = None;
+    let mut root_gone = false;
     let grace_end = Instant::now() + TERM_GRACE;
     let mut next_scan = Instant::now() + RESCAN;
     while Instant::now() < grace_end {
@@ -335,7 +340,13 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
         // waiting would reap it, and a reaped pid is a pid that can be
         // handed to somebody else while this call is still looking for
         // processes by that number.
-        if child_is_gone(child, &table, pid) {
+        if !root_gone && child_is_gone(child, &table, pid) {
+            root_gone = true;
+            ended = ended_status(child);
+        }
+        // The helpers get the same grace period as the root: the root going
+        // away first does not shorten the time they have to stop on their own.
+        if root_gone && owned.iter().all(|target| !target_alive(&table, target)) {
             break;
         }
         if Instant::now() >= next_scan {
@@ -352,8 +363,12 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
     }
     // The root goes first: while it lives it can still spawn, and whatever it
     // spawns would outlive the call. The `kill` binary may be missing, so
-    // `Child::kill` is the one that has to work.
-    let _ = child.kill();
+    // `Child::kill` is the one that has to work. A child that is already
+    // over is not killed: the kill would replace the exit code of a process
+    // that ended on its own with the code of the signal.
+    if !root_gone {
+        let _ = child.kill();
+    }
     // The child is not reaped yet, so its pid is still its own: the group is
     // still ours and can be collected one last time.
     table = snapshot();
@@ -376,7 +391,44 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
     for target in owned.iter().rev() {
         signal_kill(&table, target);
     }
-    child.wait().ok()
+    // The status of a child that ended on its own is the one it ended with: a
+    // child that is killed afterwards would report the signal instead of the
+    // code it had already left with. Where the status was not read in time
+    // (a unix child cannot be read without reaping it, and reaping it early
+    // would give its pid away), the wait at the end is the only source.
+    ended.or_else(|| child.wait().ok())
+}
+
+/// The status of a child that has ended.
+///
+/// Windows keeps the status in the handle it holds, so it can be read at any
+/// time. On unix the status only exists once the child is reaped, and it is
+/// not reaped before the last sweep: a reaped pid is a pid the kernel may
+/// hand to somebody else while this call is still looking for processes by
+/// that number.
+#[cfg(windows)]
+fn ended_status(child: &mut Child) -> Option<ExitStatus> {
+    child.try_wait().ok().flatten()
+}
+
+#[cfg(unix)]
+fn ended_status(_child: &mut Child) -> Option<ExitStatus> {
+    None
+}
+
+/// Whether the process behind the target is still running.
+///
+/// Where the OS keeps the process table this is the same question
+/// `still_alive` answers; where it does not (Windows) there is no tree to
+/// look at, and there is nothing behind the target either.
+#[cfg(unix)]
+fn target_alive(table: &Snapshot, target: &Target) -> bool {
+    still_alive(table, target)
+}
+
+#[cfg(windows)]
+fn target_alive(_table: &Snapshot, _target: &Target) -> bool {
+    false
 }
 
 /// Add the processes that are not in the list yet, and ask them to stop.
@@ -469,8 +521,23 @@ fn child_is_gone(child: &mut Child, _table: &Snapshot, _pid: u32) -> bool {
 /// keeps its pid and the identity is looked at before every signal instead.
 #[cfg(target_os = "linux")]
 fn attach(target: &mut Target) {
-    let Ok(handle) = pidfd::PidFd::open(target.pid) else {
-        return;
+    let handle = match pidfd::PidFd::open(target.pid) {
+        Ok(handle) => handle,
+        // The kernel is too old for pidfds: the pid is the only handle there
+        // is, and the identity is looked at before every signal instead.
+        Err(error) if error.is_unsupported() => return,
+        // The process is gone: there is nobody left to signal.
+        Err(error) if error.is_gone() => return,
+        // The handle could not be taken for any other reason. The signal
+        // still goes out by pid, but the guarantee is weaker, and that is
+        // worth saying out loud instead of failing quietly.
+        Err(error) => {
+            warn_by_pid(&format!(
+                "no handle for a process of this call ({error}); it is signalled by pid, \
+                 after its identity was checked"
+            ));
+            return;
+        }
     };
     // The pid may have been recycled between the listing and the open, so
     // the identity is looked at once more: the handle is only kept when it
@@ -479,6 +546,23 @@ fn attach(target: &mut Target) {
         Some(proc) if proc.start == target.start => target.pidfd = Some(handle),
         _ => {}
     }
+}
+
+/// Say once that a signal could not travel by handle.
+///
+/// The same thing is worth saying once, not once per process: the point is
+/// that the guarantee is weaker, not which process it happened to.
+#[cfg(target_os = "linux")]
+fn warn_by_pid(reason: &str) {
+    static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if warned.iter().any(|seen| seen == reason) {
+        return;
+    }
+    warned.push(reason.to_string());
+    eprintln!("warning: {reason}");
 }
 
 /// No handle to give: the identity is looked at before every signal instead.
@@ -877,11 +961,16 @@ fn signal_term(table: &Snapshot, target: &Target) {
     #[cfg(target_os = "linux")]
     {
         if let Some(handle) = &target.pidfd {
-            match handle.signal(nix::libc::SIGTERM) {
+            match handle.signal(libc::SIGTERM) {
                 Ok(()) => return,
                 // The process is gone: there is nobody left to ask.
-                Err(e) if e.raw_os_error() == Some(nix::libc::ESRCH) => return,
-                Err(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return,
+                // The handle did not take the signal: the pid is used
+                // instead, which is weaker, and that is worth saying.
+                Err(e) => warn_by_pid(&format!(
+                    "the handle of a process of this call did not take the signal ({e}); \
+                     it is signalled by pid, after its identity was checked"
+                )),
             }
         }
     }
@@ -899,11 +988,14 @@ fn signal_kill(table: &Snapshot, target: &Target) {
     #[cfg(target_os = "linux")]
     {
         if let Some(handle) = &target.pidfd {
-            match handle.signal(nix::libc::SIGKILL) {
+            match handle.signal(libc::SIGKILL) {
                 Ok(()) => return,
                 // The process is gone: there is nobody left to stop.
-                Err(e) if e.raw_os_error() == Some(nix::libc::ESRCH) => return,
-                Err(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return,
+                Err(e) => warn_by_pid(&format!(
+                    "the handle of a process of this call did not take the signal ({e}); \
+                     it is signalled by pid, after its identity was checked"
+                )),
             }
         }
     }
@@ -1111,6 +1203,33 @@ mod tests {
                 .args(["-KILL", &pid.to_string()])
                 .status();
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The helpers of a call get their grace period even when the child they
+    /// belong to is already gone: the child leaving first must not take the
+    /// time the helpers need away from them.
+    #[test]
+    fn a_helper_is_given_its_grace_when_the_child_is_already_gone() {
+        let dir = temp_dir("grace");
+        let pid_file = dir.join("helper.pid");
+        // The child ignores SIGTERM and dies of it; the helper ignores it as
+        // well and has to be stopped by SIGKILL — after its grace period.
+        let script = format!(
+            "sh -c 'trap \"\" TERM; sleep 30' & echo $! > {pid_file}; sleep 30",
+            pid_file = pid_file.display()
+        );
+        let mut cmd = sh(&script);
+        let started = Instant::now();
+        let spawned = || pid_file.exists();
+        let error = run(&mut cmd, Duration::from_secs(15), &spawned).unwrap_err();
+        assert!(matches!(error, RunError::Cancelled { .. }), "{error:?}");
+        assert!(
+            started.elapsed() >= TERM_GRACE,
+            "the helper was stopped without the grace period it was owed"
+        );
+        let helper = read_pid(&pid_file);
+        assert!(!alive(helper), "the helper is still running");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

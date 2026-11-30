@@ -160,7 +160,9 @@ others hostage. Three rules keep that true:
 
 - **Every `chrome-use` call has a real deadline.** When it passes, the CLI is asked to stop
   (SIGTERM), gets a short grace period, and is then killed; the turn fails with the error kind
-  `timeout`, which is distinct from an ordinary chrome-use failure. A wedged chrome-use can no
+  `timeout`, which is distinct from an ordinary chrome-use failure. A child that ended on its own
+  keeps the exit code it ended with — it is not killed afterwards, which would report the signal
+  instead. A wedged chrome-use can no
   longer hold the turn open indefinitely. The cleanup itself is bounded too: listing the processes
   runs under a deadline of its own, so a stuck listing cannot keep the call from ever reaching the
   kill.
@@ -169,7 +171,7 @@ others hostage. Three rules keep that true:
   process group, with browsers and detached daemons excluded — and what is excluded takes its own
   helpers with it, because the daemon's helpers belong to the daemon. The list is looked at again
   while the child is given its grace period, so a child that keeps spawning does not leave helpers
-  behind. Before a signal goes out, the process behind the pid is checked again — a pid that was
+  behind; the helpers keep that grace period even when the child they belong to is already gone. Before a signal goes out, the process behind the pid is checked again — a pid that was
   recycled in the meantime belongs to somebody else and is left alone. On Linux the signal itself
   goes through a handle to that exact process (a pidfd), so a pid that was recycled cannot be hit
   even in the moment between the check and the signal. On Windows only the process that was started
