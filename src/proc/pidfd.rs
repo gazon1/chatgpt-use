@@ -108,7 +108,20 @@ impl PidFd {
 
     /// Whether the process is still there: signal 0 asks without sending.
     pub fn is_alive(&self) -> bool {
-        !matches!(self.signal(0), Err(e) if e.raw_os_error() == Some(libc::ESRCH))
+        !matches!(self.probe(), Some(false))
+    }
+
+    /// What the kernel says about the process.
+    ///
+    /// `Some(true)` — it is running. `Some(false)` — it is gone: the kernel
+    /// says so, and that is the only answer that counts as proof. `None` —
+    /// the kernel did not answer, and that is not evidence of anything.
+    pub fn probe(&self) -> Option<bool> {
+        match self.signal(0) {
+            Ok(()) => Some(true),
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Some(false),
+            Err(_) => None,
+        }
     }
 }
 

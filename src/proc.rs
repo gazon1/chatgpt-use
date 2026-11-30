@@ -18,6 +18,11 @@
 //! meantime cannot be hit. Everywhere else the identity of the process (when
 //! it started) is looked at right before the signal.
 //!
+//! The signal is sent by the kernel itself: no `kill` program is started, so
+//! the cleanup cannot be held hostage by a helper that never answers. Every
+//! wait is bounded too — a child that survives the kill does not turn the
+//! cleanup into the hang it was meant to prevent.
+//!
 //! Windows is the exception: it cannot give us the tree without a dependency
 //! this project does not have, so only the process we started is stopped
 //! there.
@@ -363,7 +368,14 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
         }
         // The helpers get the same grace period as the root: the root going
         // away first does not shorten the time they have to stop on their own.
-        if root_gone && owned.iter().all(|target| !target_alive(&table, target)) {
+        // Only proof that a helper is gone ends the wait: a helper whose
+        // state nobody can vouch for is given the whole grace period and a
+        // final attempt at the end.
+        if root_gone
+            && owned
+                .iter()
+                .all(|target| target_life(&table, target) == Life::Gone)
+        {
             break;
         }
         if Instant::now() >= next_scan {
@@ -461,19 +473,106 @@ fn ended_status(_child: &mut Child) -> Option<ExitStatus> {
     None
 }
 
-/// Whether the process behind the target is still running.
+/// What is known about the life of a process.
 ///
-/// Where the OS keeps the process table this is the same question
-/// `still_alive` answers; where it does not (Windows) there is no tree to
-/// look at, and there is nothing behind the target either.
-#[cfg(unix)]
-fn target_alive(table: &Snapshot, target: &Target) -> bool {
-    still_alive(table, target)
+/// The difference between "gone" and "not known" is the whole point: a
+/// process that a listing did not show is not a process that ended, and
+/// treating it as one leaves it running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Windows cannot tell the states apart and only ever says "not known".
+#[cfg_attr(windows, allow(dead_code))]
+enum Life {
+    /// It is running.
+    Alive,
+    /// It is gone: the kernel said so, and that is the only proof of death.
+    Gone,
+    /// Nobody said: this is not evidence of anything.
+    Unknown,
 }
 
+/// What the kernel says about the process behind the target.
+///
+/// Where the kernel gives a handle to the exact process, the handle is the
+/// answer: it refers to that process and to nobody else, alive or gone.
+/// Elsewhere the kernel is asked about the pid directly — "no such process"
+/// is a proof of death, and any other answer is not.
+#[cfg(unix)]
+fn target_life(table: &Snapshot, target: &Target) -> Life {
+    // A zombie is over: it only waits to be reaped, and it still holds its
+    // pid.
+    if is_zombie(table, target) {
+        return Life::Gone;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(handle) = &target.pidfd {
+        match handle.probe() {
+            Some(true) => return Life::Alive,
+            Some(false) => return Life::Gone,
+            // The kernel did not answer: that is not evidence of anything.
+            None => {}
+        }
+    }
+    match pid_exists(target.pid) {
+        Some(true) => Life::Alive,
+        Some(false) => Life::Gone,
+        None => Life::Unknown,
+    }
+}
+
+/// Windows cannot read the process table, and the only process it addresses
+/// is the one we started — whose end is seen by waiting for it. So there is
+/// nothing to look up here.
 #[cfg(windows)]
-fn target_alive(_table: &Snapshot, _target: &Target) -> bool {
-    false
+fn target_life(_table: &Snapshot, _target: &Target) -> Life {
+    Life::Unknown
+}
+
+/// What the kernel says about a pid.
+///
+/// `Some(true)` — the pid names a process. `Some(false)` — there is no such
+/// process: the kernel said so, and that is the only proof of death.
+/// `None` — the kernel did not answer, and that is not evidence of anything.
+#[cfg(unix)]
+fn pid_exists(pid: u32) -> Option<bool> {
+    // Signal 0 asks the kernel without sending anything.
+    let rc = unsafe { libc::kill(pid as libc::c_int, 0) };
+    if rc == 0 {
+        return Some(true);
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        // There is no such process.
+        Some(libc::ESRCH) => Some(false),
+        // It is there, and we are not allowed to signal it.
+        Some(libc::EPERM) => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether the pid still names the process we listed.
+///
+/// The start time tells two processes apart where the OS gives it. Elsewhere
+/// the group and the command name are what we have to go by, and a listing
+/// that does not show the pid says nothing either way — so the answer there
+/// is "not known", not "no".
+#[cfg(unix)]
+fn identity_matches(_table: &Snapshot, target: &Target) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        // /proc knows a single process exactly, and asking it costs nothing.
+        match read_proc(target.pid) {
+            Some(proc) => Some(same_process(&proc, target)),
+            // /proc has nothing for this pid: the process is gone.
+            None => Some(false),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match _table.iter().find(|proc| proc.pid == target.pid) {
+            Some(proc) => Some(same_process(proc, target)),
+            // The listing does not show it: nothing is known.
+            None => None,
+        }
+    }
 }
 
 /// Add the processes that are not in the list yet, and ask them to stop.
@@ -605,7 +704,7 @@ fn attach(target: &mut Target) {
 ///
 /// The same thing is worth saying once, not once per process: the point is
 /// that the guarantee is weaker, not which process it happened to.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn warn_by_pid(reason: &str) {
     static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let mut warned = WARNED
@@ -640,25 +739,18 @@ fn snapshot() -> Snapshot {
 #[cfg(windows)]
 fn snapshot() -> Snapshot {}
 
-/// Whether the process behind the target is still the one we listed.
+/// Whether the process behind the target is a zombie: it is over and only
+/// waits to be reaped.
 ///
-/// A pid is reused as soon as the process it named is gone, and the process
-/// that gets the pid is not ours to kill. The identity of the process is
-/// therefore looked at again right before the signal.
+/// A pid is reused as soon as the process it named is gone, so the identity
+/// is looked at as well: a zombie of somebody else is not our zombie.
 #[cfg(unix)]
-fn still_alive(table: &Snapshot, target: &Target) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        // /proc knows a single process exactly, and asking it costs nothing.
-        if let Some(proc) = read_proc(target.pid) {
-            return same_process(&proc, target) && !matches!(proc.state, Some('Z'));
-        }
-    }
-    // Everywhere else the table is what we have.
-    match table.iter().find(|proc| proc.pid == target.pid) {
-        Some(proc) => same_process(proc, target) && !matches!(proc.state, Some('Z')),
-        None => false,
-    }
+fn is_zombie(table: &Snapshot, target: &Target) -> bool {
+    table
+        .iter()
+        .find(|proc| proc.pid == target.pid)
+        .map(|proc| matches!(proc.state, Some('Z')) && same_process(proc, target))
+        .unwrap_or(false)
 }
 
 /// Whether the process behind the target is the one we listed.
@@ -912,7 +1004,9 @@ fn bounded_output(cmd: &mut Command, limit: Duration) -> String {
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            let _ = child.wait();
+            // The reap is bounded too: a command that survives the kill
+            // must not turn the deadline of the call into a hang.
+            let _ = wait_bounded(&mut child);
             break;
         }
         std::thread::sleep(POLL);
@@ -1009,12 +1103,35 @@ fn alive(pid: u32) -> bool {
 /// gives one: a pid is a name that gets reused, and a reused pid that is
 /// still signalled kills a stranger. Without a handle the identity is looked
 /// at first, and then the pid is signalled.
+///
+/// The kernel does the signalling: no `kill` program is started, so nothing
+/// here can wait for a program to come and go.
 #[cfg(unix)]
 fn signal_term(table: &Snapshot, target: &Target) {
+    signal(table, target, libc::SIGTERM);
+}
+
+/// Stop a process that did not.
+#[cfg(unix)]
+fn signal_kill(table: &Snapshot, target: &Target) {
+    signal(table, target, libc::SIGKILL);
+}
+
+/// Send a signal to the target.
+///
+/// The handle is where the signal goes, wherever the kernel gives one: it
+/// refers to the exact process, so the signal cannot land on a stranger even
+/// if the pid was handed to somebody else in the meantime.
+///
+/// Without a handle the identity is looked at first, and a pid whose
+/// identity cannot be confirmed is not signalled at all: a stranger that
+/// happens to hold the number is not ours to kill.
+#[cfg(unix)]
+fn signal(table: &Snapshot, target: &Target, sig: libc::c_int) {
     #[cfg(target_os = "linux")]
     {
         if let Some(handle) = &target.pidfd {
-            match handle.signal(libc::SIGTERM) {
+            match handle.signal(sig) {
                 Ok(()) => return,
                 // The process is gone: there is nobody left to ask.
                 Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return,
@@ -1027,37 +1144,35 @@ fn signal_term(table: &Snapshot, target: &Target) {
             }
         }
     }
-    if !still_alive(table, target) {
-        return;
-    }
-    let _ = Command::new("kill")
-        .args(["-TERM", &target.pid.to_string()])
-        .status();
-}
-
-/// Stop a process that did not.
-#[cfg(unix)]
-fn signal_kill(table: &Snapshot, target: &Target) {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(handle) = &target.pidfd {
-            match handle.signal(libc::SIGKILL) {
-                Ok(()) => return,
-                // The process is gone: there is nobody left to stop.
-                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return,
-                Err(e) => warn_by_pid(&format!(
-                    "the handle of a process of this call did not take the signal ({e}); \
-                     it is signalled by pid, after its identity was checked"
-                )),
-            }
+    match identity_matches(table, target) {
+        Some(true) => {}
+        // The pid names another process now, or nothing at all: either way
+        // there is nobody of ours to signal.
+        Some(false) => return,
+        // The identity could not be confirmed. A pid that may belong to a
+        // stranger is not ours to signal, so the signal is not sent — but
+        // that is worth saying out loud rather than passing for a clean
+        // sweep.
+        None => {
+            warn_by_pid(&format!(
+                "the identity of process {} of this call could not be confirmed; \
+                 it is not signalled, so it may have outlived the call",
+                target.pid
+            ));
+            return;
         }
     }
-    if !still_alive(table, target) {
-        return;
+    let rc = unsafe { libc::kill(target.pid as libc::c_int, sig) };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        // The process ended between the check and the signal: that is the
+        // outcome the signal was after anyway.
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            warn_by_pid(&format!(
+                "a signal to a process of this call did not get through ({error})"
+            ));
+        }
     }
-    let _ = Command::new("kill")
-        .args(["-KILL", &target.pid.to_string()])
-        .status();
 }
 
 /// Windows has no signals: ask for the process to stop.
@@ -1067,19 +1182,56 @@ fn signal_kill(table: &Snapshot, target: &Target) {
 /// and a whole-tree kill would take the shared browser with it: a browser
 /// that happens to be a descendant of our call is still not ours to kill.
 /// The price is that the call's own helpers may survive the timeout.
+///
+/// The helper runs under a deadline of its own: a `taskkill` that never
+/// answers must not hold the cleanup hostage.
 #[cfg(windows)]
 fn signal_term(_table: &Snapshot, target: &Target) {
-    let _ = Command::new("taskkill.exe")
-        .args(["/PID", &target.pid.to_string()])
-        .status();
+    run_bounded(
+        "taskkill.exe",
+        &["/PID", &target.pid.to_string()],
+        TASKKILL_LIMIT,
+    );
 }
 
 /// Stop a process that did not.
 #[cfg(windows)]
 fn signal_kill(_table: &Snapshot, target: &Target) {
-    let _ = Command::new("taskkill.exe")
-        .args(["/PID", &target.pid.to_string(), "/F"])
-        .status();
+    run_bounded(
+        "taskkill.exe",
+        &["/PID", &target.pid.to_string(), "/F"],
+        TASKKILL_LIMIT,
+    );
+}
+
+/// How long a helper program may take before it is given up on.
+#[cfg(windows)]
+const TASKKILL_LIMIT: Duration = Duration::from_secs(1);
+
+/// Run a helper program with a deadline.
+///
+/// The wait for the helper is bounded, and a helper that misses the deadline
+/// is killed and reaped with a bound of its own: a cleanup that cannot
+/// finish must not become the hang it was meant to prevent.
+#[cfg(windows)]
+fn run_bounded(program: &str, args: &[&str], limit: Duration) {
+    let Ok(mut child) = Command::new(program).args(args).spawn() else {
+        return;
+    };
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(_) => return,
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = wait_bounded(&mut child);
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// Windows can only address the process we started, and the caller keeps it
@@ -1305,6 +1457,70 @@ mod tests {
         let _ = child.wait();
     }
 
+    /// The kernel is asked about a pid directly, and its answer does not
+    /// depend on any listing: "no such process" is the only proof of death.
+    #[test]
+    fn the_kernel_proves_whether_a_process_is_gone() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep is there");
+        let pid = child.id();
+        assert_eq!(pid_exists(pid), Some(true), "the process is running");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(pid_exists(pid), Some(false), "the kernel says it is gone");
+    }
+
+    /// A helper the listing did not show is not taken for one that ended:
+    /// the kernel is asked, and only its answer counts.
+    #[test]
+    fn a_process_the_listing_did_not_show_is_asked_about() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep is there");
+        let pid = child.id();
+        let empty: Snapshot = Vec::new();
+        let target = Target::new(pid, pid, "sleep".to_string(), None);
+        assert_eq!(
+            target_life(&empty, &target),
+            Life::Alive,
+            "the kernel says it is running"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            target_life(&empty, &target),
+            Life::Gone,
+            "the kernel says it is gone"
+        );
+    }
+
+    /// A helper whose state nobody can vouch for is still stopped: the
+    /// signal goes through the handle to the exact process, so an unknown
+    /// state is not a reason to leave it running.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_helper_the_listing_did_not_show_is_still_stopped() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep is there");
+        let pid = child.id();
+        let table = snapshot();
+        let proc = table
+            .iter()
+            .find(|proc| proc.pid == pid)
+            .expect("the helper is in the table");
+        let mut target = Target::new(pid, proc.pgid, proc.comm.clone(), proc.start);
+        attach(&mut target);
+        let empty: Snapshot = Vec::new();
+        signal_kill(&empty, &target);
+        let _ = child.wait();
+        assert!(!alive(pid), "the helper is still running");
+    }
+
     /// A pid that was recycled belongs to somebody else: the start time tells
     /// the two apart, and the stranger must not be signalled.
     #[test]
@@ -1320,7 +1536,11 @@ mod tests {
             return;
         };
         let target = Target::new(me.pid, me.pgid, me.comm.clone(), Some(start));
-        assert!(still_alive(&table, &target), "the process is alive");
+        assert_eq!(
+            identity_matches(&table, &target),
+            Some(true),
+            "the process is the one we listed"
+        );
 
         // Same process, same name, same group — only the start time tells
         // that the pid was recycled and somebody else holds it now.
@@ -1330,8 +1550,9 @@ mod tests {
             me.comm.clone(),
             Some(start.wrapping_add(1)),
         );
-        assert!(
-            !still_alive(&table, &stranger),
+        assert_eq!(
+            identity_matches(&table, &stranger),
+            Some(false),
             "a pid that was recycled must not be signalled"
         );
     }
