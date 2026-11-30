@@ -50,9 +50,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+      - name: read the uv version mise.toml pins
+        id: uv-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^uv = "\(.*\)"$/\1/p' mise.toml)"
+          test -n "$version" # mise.toml must keep the pin
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
-          version: "0.13.10" # the version mise.toml pins
+          version: ${{ steps.uv-version.outputs.version }} # the version mise.toml pins
           enable-cache: true
           cache-dependency-glob: "uv.lock"
       - run: uv sync --locked
@@ -62,8 +70,13 @@ jobs:
         run: |
           set -euo pipefail
           uv build --out-dir dist
-          uv run --no-project --with "$(ls dist/*.whl)" chatgpt-use --version
-          uv run --no-project --with "$(ls dist/*.whl)" chatgpt-use --help
+          wheel="$(ls dist/*.whl)"
+          uv run --no-project --with "$wheel" chatgpt-use --version
+          uv run --no-project --with "$wheel" chatgpt-use --help
+          # the CLI and the distribution metadata must report the same version
+          cli_version="$(uv run --no-project --with "$wheel" chatgpt-use --version)"
+          dist_version="$(uv run --no-project --with "$wheel" python -c 'import importlib.metadata as m; print(m.version("chatgpt-use"))')"
+          test "$cli_version" = "chatgpt-use $dist_version"
 
   test:
     runs-on: ubuntu-latest

@@ -1,6 +1,6 @@
 [project]
 name = "chatgpt-use"
-version = "0.1.0"
+dynamic = ["version"] # the version lives in src/chatgpt_use/__init__.py
 description = "Drive your ChatGPT web subscription as a coding-agent backend (no API key)."
 readme = "README.md"
 requires-python = ">=3.12,<4"
@@ -23,6 +23,9 @@ dev = [
 [build-system]
 requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/chatgpt_use/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/chatgpt_use"]

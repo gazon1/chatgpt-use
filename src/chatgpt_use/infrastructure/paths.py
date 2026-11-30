@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..domain.models import valid_request_id
+
 __all__ = ["Paths"]
 
 
@@ -32,6 +34,10 @@ class Paths:
         return self.state_dir / "requests"
 
     def receipt(self, request_id: str) -> Path:
+        """The receipt of one request. The id becomes a file name, so it has to
+        obey `contract.json` → `receipts.id_rules`."""
+        if not valid_request_id(request_id):
+            raise ValueError(f"invalid request id: {request_id!r}")
         return self.requests_dir / f"{request_id}.json"
 
     @property

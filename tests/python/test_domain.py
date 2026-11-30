@@ -18,12 +18,17 @@ from chatgpt_use.application.requests import (
 )
 from chatgpt_use.domain.defaults import (
     CONNECTORS_SETTINGS_URL,
+    DEFAULT_BUSY,
+    DEFAULT_PROFILE,
+    DEFAULT_PROJECT,
     DEFAULT_SESSION,
+    DEFAULT_TIMEOUT,
     WORK_MODEL,
     WORK_TIMEOUT_FLOOR,
 )
 from chatgpt_use.domain.enums import Executor
 from chatgpt_use.domain.errors import EXIT_CODES, AppError, ErrorKind, RequestStatus
+from chatgpt_use.domain.models import Receipt, ReceiptState, valid_request_id
 
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "docs" / "contract" / "contract.json"
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
@@ -104,3 +109,47 @@ def test_ask_carries_the_parsed_values() -> None:
     assert request.command == "ask"
     assert request.files == ("a.txt",)
     assert request.channel.session == DEFAULT_SESSION
+
+
+def test_the_request_id_rules_are_the_contract_rules() -> None:
+    rules = CONTRACT["receipts"]["id_rules"]
+    assert rules["max_length"] == 128
+    assert valid_request_id("abc-123_x.y")
+    assert not valid_request_id("")  # no id at all
+    assert not valid_request_id("a" * 129)  # too long
+    assert not valid_request_id(".hidden")  # must not start with a dot
+    assert not valid_request_id("../escape")  # the id becomes a file name
+    assert not valid_request_id("a b")  # outside the alphabet
+
+
+def test_a_receipt_keeps_its_own_fields() -> None:
+    """The extension fields must not overwrite the typed ones."""
+    receipt = Receipt(
+        request_id="req-1",
+        state=ReceiptState.accepted,
+        extra={"owner": "mcp", "state": "failed"},
+    )
+    payload = receipt.to_json()
+    assert payload["state"] == "accepted"
+    assert payload["request_id"] == "req-1"
+    assert payload["owner"] == "mcp"
+
+
+def test_the_channel_defaults_are_shared_with_the_cli() -> None:
+    """The parser and the request dataclass must not drift apart."""
+    defaults = {
+        "profile": DEFAULT_PROFILE,
+        "project": DEFAULT_PROJECT,
+        "timeout": DEFAULT_TIMEOUT,
+        "busy": DEFAULT_BUSY,
+    }
+    channel = ChannelOptions()
+    for name, value in defaults.items():
+        assert getattr(channel, name) == value, name
+    for command in CONTRACT["cli"]["commands"]:
+        ids = {arg["id"] for arg in command["args"]}
+        if "session" not in ids:
+            continue  # not a channel command
+        for arg in command["args"]:
+            if arg["id"] in defaults:
+                assert arg["default"] == str(defaults[arg["id"]]), f"{command['name']} {arg['id']}"

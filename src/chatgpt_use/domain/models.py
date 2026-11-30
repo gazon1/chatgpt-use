@@ -19,7 +19,22 @@ __all__ = [
     "ErrorInfo",
     "Receipt",
     "ReceiptState",
+    "valid_request_id",
 ]
+
+
+def valid_request_id(request_id: str) -> bool:
+    """`contract.json` → `receipts.id_rules`: letters, digits, `.`, `_` and `-`,
+    at most 128 characters, and it must not start with a dot.
+
+    The id becomes a file name, so this is also what keeps a receipt inside
+    the requests directory.
+    """
+    return (
+        0 < len(request_id) <= 128
+        and not request_id.startswith(".")
+        and all(char.isascii() and (char.isalnum() or char in "._-") for char in request_id)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +107,10 @@ class Receipt:
     extra: Mapping[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
+        # The typed fields are the receipt; `extra` only adds what they do not
+        # cover, it never overwrites them.
         payload: dict[str, Any] = {
+            **self.extra,
             "request_id": self.request_id,
             "state": str(self.state),
             "submitted": str(self.submitted),
@@ -103,5 +121,4 @@ class Receipt:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
-        payload.update(self.extra)
         return payload

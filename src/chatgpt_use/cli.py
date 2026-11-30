@@ -38,6 +38,12 @@ from .application.requests import (
 )
 from .application.use_cases import PendingPortError
 from .composition import Runtime, build_runtime
+from .domain.defaults import (
+    DEFAULT_BUSY,
+    DEFAULT_PROFILE,
+    DEFAULT_PROJECT,
+    DEFAULT_TIMEOUT,
+)
 from .domain.enums import (
     AuthMode,
     BusyPolicy,
@@ -46,6 +52,7 @@ from .domain.enums import (
     McpProfile,
     PermissionMode,
 )
+from .domain.models import valid_request_id
 
 __all__ = ["app", "main"]
 
@@ -141,6 +148,22 @@ def _skills_dir(raw: str | None) -> SkillsDir:
     return SkillsDir(path=Path(raw))
 
 
+def _check_request_id(value: str) -> str:
+    """`contract.json` → `receipts.id_rules`: the id becomes a file name."""
+    if valid_request_id(value):
+        return value
+    typer.echo(
+        f"error: invalid request id {value!r}: use letters, digits, '.', '_' or '-' (up to 128)",
+        err=True,
+    )
+    raise typer.Exit(code=1)
+
+
+def _request_id(value: str | None) -> str | None:
+    """The optional form: `--request-id` may be left out."""
+    return None if value is None else _check_request_id(value)
+
+
 @app.command("ask")
 def ask(
     prompt: str = typer.Argument(..., help="The question / instruction to send to ChatGPT"),
@@ -216,12 +239,12 @@ def ask(
         ),
         metavar="ID",
     ),
-    profile: str = typer.Option("auto", "--profile", help=PROFILE_HELP, metavar="PROFILE"),
+    profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
-    project: str = typer.Option("chatgpt-use", "--project", help=PROJECT_HELP, metavar="PROJECT"),
-    timeout: int = typer.Option(300, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
+    project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
+    timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
-    busy: BusyPolicy = typer.Option(BusyPolicy.wait, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
 ) -> None:
     """Mode 1 · sidekick — one-shot question with optional file context, no tools"""
     _dispatch(
@@ -235,7 +258,7 @@ def ask(
             stdin=stdin,
             no_stdin=no_stdin,
             output_schema=output_schema,
-            request_id=request_id,
+            request_id=_request_id(request_id),
             channel=_channel(profile, session, project, timeout, model, busy),
         ),
     )
@@ -267,12 +290,12 @@ def run(
         ),
         metavar="PERMISSION_MODE",
     ),
-    profile: str = typer.Option("auto", "--profile", help=PROFILE_HELP, metavar="PROFILE"),
+    profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
-    project: str = typer.Option("chatgpt-use", "--project", help=PROJECT_HELP, metavar="PROJECT"),
-    timeout: int = typer.Option(300, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
+    project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
+    timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
-    busy: BusyPolicy = typer.Option(BusyPolicy.wait, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
 ) -> None:
     """Mode 2 · brain — ChatGPT drives local tools in an agent loop until done"""
     _dispatch(
@@ -314,12 +337,12 @@ def review(
         help="Leave the review worktree in place afterwards (its path is printed)",
         metavar="KEEP",
     ),
-    profile: str = typer.Option("auto", "--profile", help=PROFILE_HELP, metavar="PROFILE"),
+    profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
-    project: str = typer.Option("chatgpt-use", "--project", help=PROJECT_HELP, metavar="PROJECT"),
-    timeout: int = typer.Option(300, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
+    project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
+    timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
-    busy: BusyPolicy = typer.Option(BusyPolicy.wait, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
 ) -> None:
     """Code review by ChatGPT that explores the repository itself: starting from the
     change against --base, it reads whatever code it needs (read-only tools, in a
@@ -342,12 +365,12 @@ def serve(
         8787, "--port", help="Port for the local Anthropic-compatible endpoint", metavar="PORT"
     ),
     host: str = typer.Option("127.0.0.1", "--host", help="Bind host", metavar="HOST"),
-    profile: str = typer.Option("auto", "--profile", help=PROFILE_HELP, metavar="PROFILE"),
+    profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
-    project: str = typer.Option("chatgpt-use", "--project", help=PROJECT_HELP, metavar="PROJECT"),
-    timeout: int = typer.Option(300, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
+    project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
+    timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
-    busy: BusyPolicy = typer.Option(BusyPolicy.wait, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
 ) -> None:
     """Mode 3 · drop-in — Anthropic-compatible /v1/messages shim for Claude Code"""
     _dispatch(
@@ -520,12 +543,12 @@ def work(
         ),
         metavar="CONNECTOR",
     ),
-    profile: str = typer.Option("auto", "--profile", help=PROFILE_HELP, metavar="PROFILE"),
+    profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
-    project: str = typer.Option("chatgpt-use", "--project", help=PROJECT_HELP, metavar="PROJECT"),
-    timeout: int = typer.Option(300, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
+    project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
+    timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
-    busy: BusyPolicy = typer.Option(BusyPolicy.wait, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
 ) -> None:
     """Closed loop — dispatch a task to ChatGPT which DOES it on the local project via
     its chatgpt-use MCP connector (read/build/test/logs), then reports back. Requires
@@ -557,12 +580,12 @@ def refresh(
         help="Override the settings URL to open (default: the Connectors settings page)",
         metavar="URL",
     ),
-    profile: str = typer.Option("auto", "--profile", help=PROFILE_HELP, metavar="PROFILE"),
+    profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
-    project: str = typer.Option("chatgpt-use", "--project", help=PROJECT_HELP, metavar="PROJECT"),
-    timeout: int = typer.Option(300, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
+    project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
+    timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
-    busy: BusyPolicy = typer.Option(BusyPolicy.wait, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
 ) -> None:
     """Refresh the chatgpt-use connector in ChatGPT settings (re-runs tools/list). Run
     this after restarting the `mcp` server so ChatGPT re-discovers the tools"""
@@ -578,12 +601,12 @@ def refresh(
 
 @app.command("agent-mcp")
 def agent_mcp(
-    profile: str = typer.Option("auto", "--profile", help=PROFILE_HELP, metavar="PROFILE"),
+    profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
-    project: str = typer.Option("chatgpt-use", "--project", help=PROJECT_HELP, metavar="PROJECT"),
-    timeout: int = typer.Option(300, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
+    project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
+    timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
-    busy: BusyPolicy = typer.Option(BusyPolicy.wait, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
 ) -> None:
     """Caller-facing MCP server on stdio: ask / status / resume / cancel as tools for
     any MCP-capable agent (Codex, Claude Code, …). Unlike `mcp`, which ChatGPT calls
@@ -601,7 +624,7 @@ def status(
 ) -> None:
     """Report what happened to an `ask --request-id` request, from its receipt. Never
     touches the browser"""
-    _dispatch(build_runtime(), StatusRequest(request_id=request_id))
+    _dispatch(build_runtime(), StatusRequest(request_id=_check_request_id(request_id)))
 
 
 @app.command("resume")
@@ -613,19 +636,19 @@ def resume(
         help="Validate the reply against this JSON Schema, as `ask --output-schema` does",
         metavar="FILE",
     ),
-    profile: str = typer.Option("auto", "--profile", help=PROFILE_HELP, metavar="PROFILE"),
+    profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
-    project: str = typer.Option("chatgpt-use", "--project", help=PROJECT_HELP, metavar="PROJECT"),
-    timeout: int = typer.Option(300, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
+    project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
+    timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
-    busy: BusyPolicy = typer.Option(BusyPolicy.wait, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
 ) -> None:
     """Pick up an `ask --request-id` request whose caller lost it: wait for its reply on
     the server without sending anything. Prints one JSON envelope"""
     _dispatch(
         build_runtime(),
         ResumeRequest(
-            request_id=request_id,
+            request_id=_check_request_id(request_id),
             output_schema=output_schema,
             channel=_channel(profile, session, project, timeout, model, busy),
         ),
@@ -635,19 +658,19 @@ def resume(
 @app.command("cancel")
 def cancel(
     request_id: str = typer.Argument(..., help="The id given to `ask --request-id`"),
-    profile: str = typer.Option("auto", "--profile", help=PROFILE_HELP, metavar="PROFILE"),
+    profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
-    project: str = typer.Option("chatgpt-use", "--project", help=PROJECT_HELP, metavar="PROJECT"),
-    timeout: int = typer.Option(300, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
+    project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
+    timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
-    busy: BusyPolicy = typer.Option(BusyPolicy.wait, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
 ) -> None:
     """Stop the generation behind an `ask --request-id` request; reports `cancelled` only
     when the conversation record confirms it"""
     _dispatch(
         build_runtime(),
         CancelRequest(
-            request_id=request_id,
+            request_id=_check_request_id(request_id),
             channel=_channel(profile, session, project, timeout, model, busy),
         ),
     )

@@ -291,3 +291,17 @@ def test_the_channel_options_are_shared_by_every_command(monkeypatch: pytest.Mon
         model=None,
         busy=BusyPolicy.fail,
     )
+
+
+@pytest.mark.parametrize("request_id", ["../escape", ".hidden", "a b"])
+def test_an_invalid_request_id_is_refused(request_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`contract.json` → `receipts.id_rules`: the id becomes a file name."""
+    result = runner.invoke(cli.app, ["ask", "hello", "--request-id", request_id])
+    assert result.exit_code == 1
+    assert "invalid request id" in result.output
+
+
+def test_a_valid_request_id_reaches_the_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    request = run_command("ask", "hello", "--request-id", "req-1.2_x", monkeypatch=monkeypatch)
+    assert isinstance(request, AskRequest)
+    assert request.request_id == "req-1.2_x"

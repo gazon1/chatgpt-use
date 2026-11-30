@@ -57,6 +57,18 @@ def test_the_state_dir_follows_the_home_directory(env: pytest.MonkeyPatch) -> No
     assert paths.auth_file == Path("/home/dev/.chatgpt-use/auth.json")
 
 
+def test_a_receipt_stays_inside_the_requests_directory() -> None:
+    paths = Paths(home=Path("/home/dev"))
+    assert paths.receipt("req-1") == Path("/home/dev/.chatgpt-use/requests/req-1.json")
+
+
+@pytest.mark.parametrize("request_id", ["../escape", "..", "a/b", ".hidden", "", "a" * 129])
+def test_an_invalid_request_id_never_becomes_a_path(request_id: str) -> None:
+    paths = Paths(home=Path("/home/dev"))
+    with pytest.raises(ValueError):
+        paths.receipt(request_id)
+
+
 def test_the_home_directory_comes_from_the_environment(env: pytest.MonkeyPatch) -> None:
     env.setenv("HOME", "/home/dev")
     env.setenv("USERPROFILE", r"C:\Users\dev")

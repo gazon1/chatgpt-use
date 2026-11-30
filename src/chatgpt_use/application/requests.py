@@ -12,7 +12,11 @@ from typing import ClassVar
 
 from ..domain.defaults import (
     CONNECTORS_SETTINGS_URL,
+    DEFAULT_BUSY,
+    DEFAULT_PROFILE,
+    DEFAULT_PROJECT,
     DEFAULT_SESSION,
+    DEFAULT_TIMEOUT,
     WORK_MODEL,
     WORK_TIMEOUT_FLOOR,
 )
@@ -63,12 +67,12 @@ class SkillsDir:
 class ChannelOptions:
     """The options every command that drives the ChatGPT window accepts."""
 
-    profile: str = "auto"
+    profile: str = DEFAULT_PROFILE
     session: str | None = None
-    project: str = "chatgpt-use"
-    timeout: int = 300
+    project: str = DEFAULT_PROJECT
+    timeout: int = DEFAULT_TIMEOUT
     model: str | None = None
-    busy: BusyPolicy = BusyPolicy.wait
+    busy: BusyPolicy = DEFAULT_BUSY
 
     def __post_init__(self) -> None:
         # `--session` with no value is not "no session": every run reuses ONE
