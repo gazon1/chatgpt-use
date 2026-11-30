@@ -40,9 +40,19 @@ from .application.use_cases import PendingPortError
 from .composition import Runtime, build_runtime
 from .domain.defaults import (
     DEFAULT_BUSY,
+    DEFAULT_CONNECTOR,
+    DEFAULT_HOST,
     DEFAULT_PROFILE,
     DEFAULT_PROJECT,
     DEFAULT_TIMEOUT,
+    MCP_BASH_TIMEOUT,
+    MCP_PORT,
+    REVIEW_BASE,
+    REVIEW_MAX_STEPS,
+    RUN_MAX_STEPS,
+    SERVE_PORT,
+    WORK_MAX_TURNS,
+    WORK_RETRIES,
 )
 from .domain.enums import (
     AuthMode,
@@ -279,7 +289,7 @@ def run(
         metavar="APPROVE",
     ),
     max_steps: int = typer.Option(
-        40, "--max-steps", help="Hard cap on agent-loop iterations", metavar="MAX_STEPS"
+        RUN_MAX_STEPS, "--max-steps", help="Hard cap on agent-loop iterations", metavar="MAX_STEPS"
     ),
     permission_mode: PermissionMode = typer.Option(
         PermissionMode.trusted,
@@ -314,7 +324,7 @@ def run(
 @app.command("review")
 def review(
     base: str = typer.Option(
-        "main",
+        REVIEW_BASE,
         "--base",
         help=(
             "Review the change since this ref's merge-base with HEAD. Uncommitted and "
@@ -326,7 +336,7 @@ def review(
         None, "--focus", help="Extra direction for the reviewer (what to focus on)"
     ),
     max_steps: int = typer.Option(
-        20,
+        REVIEW_MAX_STEPS,
         "--max-steps",
         help="Hard cap on tool rounds (each is one ChatGPT message)",
         metavar="MAX_STEPS",
@@ -362,9 +372,12 @@ def review(
 @app.command("serve")
 def serve(
     port: int = typer.Option(
-        8787, "--port", help="Port for the local Anthropic-compatible endpoint", metavar="PORT"
+        SERVE_PORT,
+        "--port",
+        help="Port for the local Anthropic-compatible endpoint",
+        metavar="PORT",
     ),
-    host: str = typer.Option("127.0.0.1", "--host", help="Bind host", metavar="HOST"),
+    host: str = typer.Option(DEFAULT_HOST, "--host", help="Bind host", metavar="HOST"),
     profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
     project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
@@ -386,12 +399,12 @@ def serve(
 @app.command("mcp")
 def mcp(
     port: int = typer.Option(
-        8788,
+        MCP_PORT,
         "--port",
         help="Port for the local MCP server (expose via a public tunnel for ChatGPT)",
         metavar="PORT",
     ),
-    host: str = typer.Option("127.0.0.1", "--host", help="Bind host", metavar="HOST"),
+    host: str = typer.Option(DEFAULT_HOST, "--host", help="Bind host", metavar="HOST"),
     cwd: Path | None = typer.Option(
         None,
         "--cwd",
@@ -428,7 +441,7 @@ def mcp(
         metavar="AUTH_MODE",
     ),
     bash_timeout: int = typer.Option(
-        300,
+        MCP_BASH_TIMEOUT,
         "--bash-timeout",
         help=(
             "Per-command timeout (seconds) for the persistent `bash` terminal under --profile "
@@ -510,7 +523,7 @@ def work(
         help="The task for ChatGPT to carry out on the local project via its connector tools",
     ),
     retries: int = typer.Option(
-        1,
+        WORK_RETRIES,
         "--retries",
         help=(
             "If ChatGPT replies without evidence it actually ran the tools (a thin or hedging "
@@ -529,13 +542,13 @@ def work(
         metavar="LOOP",
     ),
     max_turns: int = typer.Option(
-        8,
+        WORK_MAX_TURNS,
         "--max-turns",
         help="Hard cap on turns when --loop is set (each turn is one model reply)",
         metavar="MAX_TURNS",
     ),
     connector: str = typer.Option(
-        "chatgpt-use",
+        DEFAULT_CONNECTOR,
         "--connector",
         help=(
             "The ChatGPT app (MCP connector) to @-mention into each message so the turn can "
@@ -569,7 +582,7 @@ def work(
 @app.command("refresh")
 def refresh(
     connector: str = typer.Option(
-        "chatgpt-use",
+        DEFAULT_CONNECTOR,
         "--connector",
         help="Display name of the connector to refresh in ChatGPT settings",
         metavar="CONNECTOR",

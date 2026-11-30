@@ -13,11 +13,21 @@ from typing import ClassVar
 from ..domain.defaults import (
     CONNECTORS_SETTINGS_URL,
     DEFAULT_BUSY,
+    DEFAULT_CONNECTOR,
+    DEFAULT_HOST,
     DEFAULT_PROFILE,
     DEFAULT_PROJECT,
     DEFAULT_SESSION,
     DEFAULT_TIMEOUT,
+    MCP_BASH_TIMEOUT,
+    MCP_PORT,
+    REVIEW_BASE,
+    REVIEW_MAX_STEPS,
+    RUN_MAX_STEPS,
+    SERVE_PORT,
+    WORK_MAX_TURNS,
     WORK_MODEL,
+    WORK_RETRIES,
     WORK_TIMEOUT_FLOOR,
 )
 from ..domain.enums import (
@@ -111,7 +121,7 @@ class RunRequest(CommandRequest):
     task: str
     cwd: Path | None = None
     approve: bool = False
-    max_steps: int = 40
+    max_steps: int = RUN_MAX_STEPS
     permission_mode: PermissionMode = PermissionMode.trusted
     channel: ChannelOptions = field(default_factory=ChannelOptions)
 
@@ -120,9 +130,9 @@ class RunRequest(CommandRequest):
 class ReviewRequest(CommandRequest):
     command: ClassVar[str] = "review"
 
-    base: str = "main"
+    base: str = REVIEW_BASE
     focus: str | None = None
-    max_steps: int = 20
+    max_steps: int = REVIEW_MAX_STEPS
     keep: bool = False
     channel: ChannelOptions = field(default_factory=ChannelOptions)
 
@@ -131,8 +141,8 @@ class ReviewRequest(CommandRequest):
 class ServeRequest(CommandRequest):
     command: ClassVar[str] = "serve"
 
-    port: int = 8787
-    host: str = "127.0.0.1"
+    port: int = SERVE_PORT
+    host: str = DEFAULT_HOST
     channel: ChannelOptions = field(default_factory=ChannelOptions)
 
 
@@ -140,14 +150,14 @@ class ServeRequest(CommandRequest):
 class McpRequest(CommandRequest):
     command: ClassVar[str] = "mcp"
 
-    port: int = 8788
-    host: str = "127.0.0.1"
+    port: int = MCP_PORT
+    host: str = DEFAULT_HOST
     cwd: Path | None = None
     token: str | None = None
     profile: McpProfile = McpProfile.read_only
     permission_mode: PermissionMode = PermissionMode.safe
     auth_mode: AuthMode = AuthMode.token
-    bash_timeout: int = 300
+    bash_timeout: int = MCP_BASH_TIMEOUT
     skills_dir: SkillsDir = SkillsDir()
 
 
@@ -173,10 +183,10 @@ class WorkRequest(CommandRequest):
     command: ClassVar[str] = "work"
 
     task: str
-    retries: int = 1
+    retries: int = WORK_RETRIES
     loop: bool = False
-    max_turns: int = 8
-    connector: str = "chatgpt-use"
+    max_turns: int = WORK_MAX_TURNS
+    connector: str = DEFAULT_CONNECTOR
     channel: ChannelOptions = field(default_factory=ChannelOptions)
 
     def __post_init__(self) -> None:
@@ -197,7 +207,7 @@ class WorkRequest(CommandRequest):
 class RefreshRequest(CommandRequest):
     command: ClassVar[str] = "refresh"
 
-    connector: str = "chatgpt-use"
+    connector: str = DEFAULT_CONNECTOR
     url: str | None = None
     channel: ChannelOptions = field(default_factory=ChannelOptions)
 

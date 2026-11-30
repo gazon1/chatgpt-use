@@ -13,11 +13,21 @@ from .enums import BusyPolicy
 __all__ = [
     "CONNECTORS_SETTINGS_URL",
     "DEFAULT_BUSY",
+    "DEFAULT_CONNECTOR",
+    "DEFAULT_HOST",
     "DEFAULT_PROFILE",
     "DEFAULT_PROJECT",
     "DEFAULT_SESSION",
     "DEFAULT_TIMEOUT",
+    "MCP_BASH_TIMEOUT",
+    "MCP_PORT",
+    "REVIEW_BASE",
+    "REVIEW_MAX_STEPS",
+    "RUN_MAX_STEPS",
+    "SERVE_PORT",
+    "WORK_MAX_TURNS",
     "WORK_MODEL",
+    "WORK_RETRIES",
     "WORK_TIMEOUT_FLOOR",
 ]
 
@@ -44,3 +54,33 @@ WORK_MODEL = "instant"
 
 #: `refresh` opens the Connectors settings page unless it is told otherwise.
 CONNECTORS_SETTINGS_URL = "https://chatgpt.com/#settings/Connectors"
+
+#: The host the local servers bind to.
+DEFAULT_HOST = "127.0.0.1"
+
+#: The connector the commands @-mention into a message.
+DEFAULT_CONNECTOR = "chatgpt-use"
+
+#: `run` stops after this many agent-loop iterations.
+RUN_MAX_STEPS = 40
+
+#: `review` compares against this ref unless it is told otherwise.
+REVIEW_BASE = "main"
+
+#: `review` stops after this many tool rounds.
+REVIEW_MAX_STEPS = 20
+
+#: The port of the Anthropic-compatible endpoint.
+SERVE_PORT = 8787
+
+#: The port of the local MCP server.
+MCP_PORT = 8788
+
+#: The per-command timeout of the persistent `bash` terminal.
+MCP_BASH_TIMEOUT = 300
+
+#: `work` re-nudges ChatGPT this many extra times when the report is thin.
+WORK_RETRIES = 1
+
+#: `work` stops after this many turns when `--loop` is set.
+WORK_MAX_TURNS = 8

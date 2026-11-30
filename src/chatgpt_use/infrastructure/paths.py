@@ -35,7 +35,16 @@ class Paths:
 
     def receipt(self, request_id: str) -> Path:
         """The receipt of one request. The id becomes a file name, so it has to
-        obey `contract.json` → `receipts.id_rules`."""
+        obey `contract.json` → `receipts.id_rules`.
+
+        The name is the id verbatim, exactly as the Rust `receipt::path_for`
+        builds it: the contract fixes the path template
+        (`requests/<id>.json`), and both implementations have to read the same
+        file. Windows reserves some names (`CON`, `NUL`, ...) whatever the
+        extension, so such an id fails when the receipt is WRITTEN — a
+        platform limit, not a contract one, and it belongs to the receipts
+        work (issue #16), not to this path mapping.
+        """
         if not valid_request_id(request_id):
             raise ValueError(f"invalid request id: {request_id!r}")
         return self.requests_dir / f"{request_id}.json"
