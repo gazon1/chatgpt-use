@@ -55,10 +55,15 @@ persisted; *pinned* = the implementation has recorded that id for the session.
 
 ## 6. Out of scope for chatgpt-use (kept so the corpus is honest)
 
+`ask --image` does upload images (png/jpg/jpeg/gif/webp) into the composer, and
+that path is part of the contract. The cases below are about capabilities the
+tool does not have: no generic file upload, no download, no attachment
+bookkeeping across transports.
+
 | # | Case | chatgpt-use |
 |---|---|---|
-| 6.1 | Attachment ordering across a multi-file upload | n/a — no attachment path exists |
-| 6.2 | Byte integrity of uploaded/downloaded files | n/a |
+| 6.1 | Attachment ordering across a multi-file upload | n/a — images upload one by one; there is no general multi-file upload |
+| 6.2 | Byte integrity of uploaded/downloaded files | n/a — image bytes are the browser's to move; nothing is downloaded |
 | 6.3 | Persistent message identity across transports | n/a — text in, text out; no envelope |
 
 ## Running it
@@ -69,3 +74,15 @@ hand (close the tab, click the sidebar, delete the conversation, press Enter
 twice), trigger the action, and check the outcome against the two columns.
 Cases 3.x and 4.x are the ones worth automating first — their failure modes
 are silent and return plausible wrong output.
+
+## The executable copy
+
+`docs/contract/failure-corpus.json` is this file, machine-readable: every case
+with its `required`/`forbidden` outcome, plus whether it is decided by a test
+and which test. It is GENERATED from this file by `src/contract/corpus.rs`, so
+the two cannot disagree; only the "is it automated" column is hand-written.
+
+The cases that can be decided without a browser are tests today: 1.1, 1.3, 2.3,
+3.1, 4.1 and 5.1. The rest say why they cannot be decided offline. A case
+marked `"automated": false` is NOT verified — it is listed so the corpus stays
+honest about what nobody has checked.

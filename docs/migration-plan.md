@@ -1,0 +1,199 @@
+# The Python migration plan
+
+How `chatgpt-use` becomes a Python implementation without losing behavior, and
+without a period where the two disagree about what the tool does.
+
+The authority for *what* the tool does is the contract in
+[`contract/`](contract/). This plan is the authority for *when* things are
+built and *how* parity is proven. [`MIGRATION.md`](MIGRATION.md) is the
+authority for *which feature is owed at what parity class* — a feature does not
+leave the port because it is unimportant.
+
+## Rules that hold throughout
+
+1. **The contract is the arbiter.** Any disagreement between the Rust and the
+   Python implementation is settled by `docs/contract/contract.json`, not by
+   whichever implementation is newer. That file describes one pinned commit;
+   [`contract/BASELINE.md`](contract/BASELINE.md) names it and records every
+   deviation from the last release.
+2. **Nothing is deleted before its replacement is proven.** The Rust source
+   stays until every parity gate below passes. #20 is the only issue that
+   removes Rust, and it is last.
+3. **Offline.** No test in this plan opens chatgpt.com, touches the user's
+   Chrome profile, or spends the user's quota. The browser-facing behavior is
+   proven against fixtures and the pure decision functions.
+4. **Concurrency stays exactly 1.** Across processes, across named sessions,
+   across implementations. A named session selects a tab; it does not authorize
+   a parallel turn.
+5. **Only our own process dies.** A timeout or a cancellation may terminate the
+   `chrome-use` CLI process this invocation spawned. Never shared Chrome, never
+   the daemon, never another tab.
+6. **Ambiguity is never resolved by retrying.** If a submit might have landed,
+   the request is reported as `submission_unknown` and is never sent again.
+
+## Phases
+
+### Phase 1 — Specify behavior and architecture
+
+| Issue | What it delivers | Parity gate |
+|---|---|---|
+| **#13** | The frozen contract: the inventory, the golden fixtures, the failure corpus, this plan and the ADR. | `cargo test contract::` passes; the contract files are regenerated and reviewed. |
+| **#6** | The browser-ownership and lock-scope invariants, written down. | The document matches `contract.json` → `paths` and the lock behavior in the code. |
+| **#11** | The Python module boundaries and the enforced import direction. | `import-linter` passes with the agreed contracts. |
+| **#12** | The offline pytest suite: contract tests, property tests, targeted mutation tests. | The suite runs offline on every platform in CI. |
+
+**Gate to leave Phase 1:** the contract is accepted, the ADR is accepted, and
+the boundary map is agreed. No broad porting starts before this.
+
+### Phase 2 — Developer environment and package foundation
+
+| Issue | What it delivers | Parity gate |
+|---|---|---|
+| **#8** | `mise` with a pinned Python, `hk` with the canonical tasks, the lockfile committed. | `hk run` and `mise` reproduce the environment from a clean clone. |
+| **#14** | The package, the typed domain contracts, the composition root, the Typer CLI. | The CLI tree matches `contract.json` → `cli`: same commands, flags, defaults and accepted values. Help wording may differ. |
+
+**Gate to leave Phase 2:** `chatgpt-use --help` lists the same commands with
+the same flags and defaults as the Rust binary, and `chatgpt-use --version`
+prints the same version string.
+
+### Phase 3 — Browser/process correctness and core request lifecycle
+
+| Issue | What it delivers | Parity gate |
+|---|---|---|
+| **#2** | Every `chrome-use` subprocess has a real deadline. | An offline test with a hanging child proves the deadline kills it. |
+| **#3** | Cleanup touches only the invocation-owned process. | An offline test proves the daemon, shared Chrome and unrelated pids survive. |
+| **#4** | The bounded cross-process lock, with busy and cancelled outcomes. | The lock behaves as `contract.json` → `errors` describes (`busy`, `cancelled`), and is interoperable with the Rust lock on the same file. |
+| **#5** | The offline OS integration tests for the process and lock behavior. | The tests pass on every declared supported platform. |
+| **#15** | The browser channel: small asyncio adapters and a tested turn state machine. | The state machine's transitions match the failure corpus cases 1.1, 1.3, 2.3, 3.1 and 4.1. |
+| **#16** | `ask`, the receipts, `status`, `resume`, `cancel`, the structured output. | The envelopes, statuses and exit codes match `contract.json`; the receipt lifecycle matches `contract.json` → `receipts`. |
+
+**Gate to leave Phase 3:** the request lifecycle is parity-proven offline —
+the same inputs produce the same envelopes, the same exit codes and the same
+receipts as the Rust binary.
+
+### Phase 4 — Product interfaces and workflows
+
+| Issue | What it delivers | Parity gate |
+|---|---|---|
+| **#17** | The local tools and the agent workflows, without a custom agent framework. | The tool catalog, the schemas, the permission modes and the result shape match `contract.json` → `tools`. |
+| **#18** | Both MCP servers on the official SDK. | The routes, the JSON-RPC error codes, the notification and progress behavior and the cancellation match `contract.json` → `mcp`. |
+| **#19** | The Anthropic-compatible endpoint on Litestar. | The routes, the status codes, the payload shapes and the SSE event order match `contract.json` → `serve`. |
+
+**Gate to leave Phase 4:** every machine-readable interface matches the
+contract, checked against fixtures rather than against a live service.
+
+### Phase 5 — CI, supply chain and distribution
+
+| Issue | What it delivers | Parity gate |
+|---|---|---|
+| **#9** | CI runs the same `hk` gates as the developer. | A local `hk run` and the CI job run the same tasks. |
+| **#10** | The dependency, security, license and workflow checks. | The checks are green and are not bypassable. |
+| **#7** | The Rust release packaging is replaced by the Python distribution. | A clean install and an upgrade work on every declared platform. |
+
+**Gate to leave Phase 5:** the Python build installs and upgrades the way the
+Rust release did, with the same user-visible contract.
+
+### Phase 6 — Final cutover
+
+| Issue | What it delivers | Parity gate |
+|---|---|---|
+| **#20** | Parity is verified, the release and install flows are switched, the user state is migrated if needed, and the Rust sources and Cargo files are removed. | Every gate above passes; the contract suite passes in the Python tree; the README, `AGENTS.md`, `SKILL.md`, the architecture docs and the release instructions describe the actual Python implementation. |
+
+## Dependencies
+
+```
+#13 ──┬─► #6
+      ├─► #11 ──► #14
+      └─► #12 ──┐
+#8  ─────────────┴─► #9, #10
+#2, #3, #4, #5 ──► #15 ──► #16 ──┬─► #17
+                                   └─► #18
+#16 ───────────────────────────────► #19
+#7, #9, #10 ──────────────────────► #20
+```
+
+- **#13 is the specification gate.** Nothing ports broadly before it is
+  accepted.
+- **#8 precedes #14 and #9.** The environment and the task runner come first.
+- **#2–#6 define the safety behavior #15 depends on.** The turn state machine
+  cannot be written before it is known what a deadline and a cancellation may
+  kill.
+- **#15 precedes #16 and #19.** The request layer and the HTTP adapter both
+  sit on the channel.
+- **#16 precedes #17 and #18.** The tool executor and the MCP servers consume
+  the application request layer.
+- **#7, #9 and #10** can be built once the package exists, but the release
+  cutover waits for parity.
+- **#20 is last.** No Rust source or Cargo file is deleted before every gate
+  above passes.
+
+## Parity gates, in one place
+
+A gate is a check, not a feeling. Each one is executable and offline.
+
+| # | Gate | How it is checked |
+|---|---|---|
+| P1 | The CLI surface | A test reads `contract.json` → `cli` and asserts the Python CLI has the same commands, flags, defaults and accepted values. |
+| P2 | Help and version | `chatgpt-use --version` matches; the help *content* is compared command by command, not byte for byte. |
+| P3 | The envelopes | The same outcome produces the same envelope shape, the same `status` and the same `error.kind` strings. |
+| P4 | The exit codes | The same status produces the same code, per `contract.json` → `exit_codes.by_status`; `cancel` forces 0 for `cancelled` and `already_finished` in both. |
+| P5 | The receipts | The same request id produces the same receipt fields, the same state names and the same "may this id be sent again" rule. |
+| P6 | The failure corpus | Every case marked `automated: true` in `failure-corpus.json` is decided by a passing test in the Python tree. |
+| P7 | The delegation packets | The packet schema, the prompts and the verdicts match `contract.json` → `delegation`. |
+| P8 | The tools | The catalog, the input schemas, the permission policy and the result shape match `contract.json` → `tools`. |
+| P9 | The MCP servers | The routes, the JSON-RPC codes, the notifications, the progress and the cancellation match `contract.json` → `mcp`. |
+| P10 | The Anthropic endpoint | The routes, the status codes, the payloads and the SSE event order match `contract.json` → `serve`. |
+| P11 | OAuth | The discovery, registration, authorization, token and bearer behavior match `contract.json` → `oauth`. |
+| P12 | The paths and the environment | The state directory, the receipt paths, the lock path, the update-check cache and the environment variables match `contract.json` → `paths` and `environment`. |
+| P13 | The process and lock behavior | The offline OS integration tests from #5 pass on every supported platform, including interoperability with the Rust lock. |
+| P14 | Install and upgrade | A clean install and an upgrade work on every declared platform, with the same user-visible contract. |
+
+The Rust binary is the reference implementation, and it stays alive until P1–P14
+pass in the Python tree. After #20 removes it, the Python tree becomes the
+reference and the contract files become the history.
+
+## Explicit exclusions
+
+Things this migration deliberately does **not** do. Each one is also classified
+in [`MIGRATION.md`](MIGRATION.md), together with the features that are
+*experimental* rather than excluded — an experimental feature still ships.
+
+| Excluded | Why |
+|---|---|
+| **Porting `channel.rs` or `tools.rs` module for module.** | The epic forbids it, and the monoliths are why the boundaries in ADR 0001 exist. The split is by responsibility: process adapter, page adapter, conversation adapter, turn state machine; catalog, filesystem, shell, git, skills, policy. |
+| **Any live-ChatGPT test.** | The contract and the corpus are decided offline. A live test would spend the user's quota and depend on the user's browser; neither belongs in CI. |
+| **A DI container, a service locator, an event bus, a plugin framework.** | No generic framework without at least two concrete uses. The composition root wires concrete implementations explicitly. |
+| **A custom MCP, JSON-RPC, HTTP server, CLI parser or lock primitive.** | The official SDKs and the OS primitives cover them; the contract, not the implementation, is what we own. |
+| **Changing the observable contract to make the port easier.** | If the port is harder because the Rust behavior was odd, that is what the contract is for: document it, and propose a breaking change separately. |
+| **A new attachment, upload or download path.** | `ask --image` already uploads images and the port keeps that. What is out of scope is *growing* the product: generic file attachments, artifact downloads, a new transport. Corpus cases 6.1–6.3 describe the paths that do not exist. |
+| **Changing the concurrency model.** | Global concurrency stays 1. Named sessions select tabs; they do not authorize parallel turns. |
+| **Removing the Rust implementation before parity.** | #20 only, and only after P1–P14 pass. |
+
+## The contract as the handoff
+
+Every implementation issue links to the contract inventory and names the gates
+it has to pass:
+
+| Issue | Gates it owns |
+|---|---|
+| #2, #3, #4, #5, #6 | P13 |
+| #8, #9, #10 | — (the gates that run the other gates) |
+| #11 | — (the boundary contracts) |
+| #12 | P1–P12 as tests exist |
+| #14 | P1, P2 |
+| #15 | P6 (the decidable corpus cases) |
+| #16 | P3, P4, P5, P12 |
+| #17 | P8 |
+| #18 | P9, P11 |
+| #19 | P10 |
+| #7 | P14 |
+| #20 | P1–P14, all of them |
+
+## Links
+
+- Contract: [`contract/`](contract/)
+- Baseline and dispositions: [`contract/BASELINE.md`](contract/BASELINE.md)
+- Feature register: [`MIGRATION.md`](MIGRATION.md)
+- ADR: [`adr/0001-python-migration.md`](adr/0001-python-migration.md)
+- Failure corpus: [`failure-semantics-corpus.md`](failure-semantics-corpus.md)
+- Parent epic: #21

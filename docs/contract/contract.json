@@ -1,0 +1,2998 @@
+{
+  "cli": {
+    "about": "Drive your ChatGPT web subscription as a coding-agent backend (no API key).",
+    "commands": [
+      {
+        "about": "Mode 1 · sidekick — one-shot question with optional file context, no tools",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "The question / instruction to send to ChatGPT",
+            "id": "prompt",
+            "long": null,
+            "possible_values": [],
+            "required": true,
+            "short": null,
+            "value_name": "PROMPT"
+          },
+          {
+            "action": "Append",
+            "default": null,
+            "effective_default": null,
+            "help": "Files whose contents are prepended as context (repeatable)",
+            "id": "files",
+            "long": "file",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "FILES"
+          },
+          {
+            "action": "Append",
+            "default": null,
+            "effective_default": null,
+            "help": "Images uploaded to the message as attachments, so ChatGPT can see them (repeatable; png, jpg, jpeg, gif or webp). Plain ask mode only",
+            "id": "images",
+            "long": "image",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "IMAGES"
+          },
+          {
+            "action": "Set",
+            "default": "ask",
+            "effective_default": null,
+            "help": "Delegation mode: ask (plain text) | plan | review | debug | research. Non-ask modes send a typed delegation packet and parse a structured reply",
+            "id": "mode",
+            "long": "mode",
+            "possible_values": [
+              "ask",
+              "plan",
+              "review",
+              "debug",
+              "research"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "MODE"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Print ONE JSON envelope on stdout instead of text, with an exit code to match: {status, result: {text}, conversation_id, request_id, error}. Same statuses and codes as --output-schema. For --mode plan|review|... it prints the parsed delegation packet instead",
+            "id": "json",
+            "long": "json",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "JSON"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": {
+              "meaning": "auto: stdin is read as context when it is not a terminal and data arrives within a few seconds",
+              "value": false
+            },
+            "help": "Read stdin as context, waiting for it to close. By default stdin is read only when it is not a terminal and data arrives within a few seconds",
+            "id": "stdin",
+            "long": "stdin",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "STDIN"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Never read stdin",
+            "id": "no_stdin",
+            "long": "no-stdin",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "NO_STDIN"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "Ask for one JSON value, validate it against this JSON Schema file and print ONE result envelope on stdout: status completed | schema_violation | unparseable | incomplete | unavailable | failed | schema_error, with a matching exit code. Plain ask mode only; implies JSON output",
+            "id": "output_schema",
+            "long": "output-schema",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "FILE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "Caller-chosen id for this request (letters, digits, . _ -; up to 128). A receipt at ~/.chatgpt-use/requests/<id>.json records it from before submission to the end of the turn; `chatgpt-use status <id>` reads it. An id whose request may have reached ChatGPT is never sent again",
+            "id": "request_id",
+            "long": "request-id",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "ID"
+          },
+          {
+            "action": "Set",
+            "default": "auto",
+            "effective_default": null,
+            "help": "Which Chrome profile to drive: auto (default) | relay | \"Profile 3\"",
+            "id": "profile",
+            "long": "profile",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROFILE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the shared chrome-use session; every run reuses ONE ChatGPT window",
+              "value": "chatgpt-web"
+            },
+            "help": "chrome-use session name. Defaults to the shared \"chatgpt-web\" session so every run reuses ONE ChatGPT window; override only to get a separate tab",
+            "id": "session",
+            "long": "session",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "SESSION"
+          },
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "File the conversation under a ChatGPT Project (empty = plain chat)",
+            "id": "project",
+            "long": "project",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROJECT"
+          },
+          {
+            "action": "Set",
+            "default": "300",
+            "effective_default": null,
+            "help": "Total wall-clock budget per model turn, in seconds",
+            "id": "timeout",
+            "long": "timeout",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TIMEOUT"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the account's current Intelligence level; the picker is left alone",
+              "value": null
+            },
+            "help": "Select the composer \"Intelligence\" level: instant | medium | high | \"extra high\" | pro (or a raw menu label). GPT-5.5 Pro can only be reached here (it has no Apps/MCP). `current` leaves the picker alone and uses the account's current model. Default: the account's current level (`work` defaults to instant)",
+            "id": "model",
+            "long": "model",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MODEL"
+          },
+          {
+            "action": "Set",
+            "default": "wait",
+            "effective_default": null,
+            "help": "When another run is using the ChatGPT window: wait for it, or fail at once (error kind \"busy\") without touching the browser",
+            "id": "busy",
+            "long": "busy",
+            "possible_values": [
+              "wait",
+              "fail"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "BUSY"
+          }
+        ],
+        "name": "ask",
+        "subcommands": []
+      },
+      {
+        "about": "Mode 2 · brain — ChatGPT drives local tools in an agent loop until done",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "The task for ChatGPT to accomplish by calling local tools",
+            "id": "task",
+            "long": null,
+            "possible_values": [],
+            "required": true,
+            "short": null,
+            "value_name": "TASK"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the current working directory",
+              "value": null
+            },
+            "help": "Working directory the tools operate in (default: current dir)",
+            "id": "cwd",
+            "long": "cwd",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "CWD"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Require interactive approval before each side-effecting tool call",
+            "id": "approve",
+            "long": "approve",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "APPROVE"
+          },
+          {
+            "action": "Set",
+            "default": "40",
+            "effective_default": null,
+            "help": "Hard cap on agent-loop iterations",
+            "id": "max_steps",
+            "long": "max-steps",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MAX_STEPS"
+          },
+          {
+            "action": "Set",
+            "default": "trusted",
+            "effective_default": null,
+            "help": "Command-gating level for `bash` (safe|trusted|dangerous). Local Mode-2 defaults to trusted",
+            "id": "permission_mode",
+            "long": "permission-mode",
+            "possible_values": [
+              "safe",
+              "trusted",
+              "dangerous"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "PERMISSION_MODE"
+          },
+          {
+            "action": "Set",
+            "default": "auto",
+            "effective_default": null,
+            "help": "Which Chrome profile to drive: auto (default) | relay | \"Profile 3\"",
+            "id": "profile",
+            "long": "profile",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROFILE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the shared chrome-use session; every run reuses ONE ChatGPT window",
+              "value": "chatgpt-web"
+            },
+            "help": "chrome-use session name. Defaults to the shared \"chatgpt-web\" session so every run reuses ONE ChatGPT window; override only to get a separate tab",
+            "id": "session",
+            "long": "session",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "SESSION"
+          },
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "File the conversation under a ChatGPT Project (empty = plain chat)",
+            "id": "project",
+            "long": "project",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROJECT"
+          },
+          {
+            "action": "Set",
+            "default": "300",
+            "effective_default": null,
+            "help": "Total wall-clock budget per model turn, in seconds",
+            "id": "timeout",
+            "long": "timeout",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TIMEOUT"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the account's current Intelligence level; the picker is left alone",
+              "value": null
+            },
+            "help": "Select the composer \"Intelligence\" level: instant | medium | high | \"extra high\" | pro (or a raw menu label). GPT-5.5 Pro can only be reached here (it has no Apps/MCP). `current` leaves the picker alone and uses the account's current model. Default: the account's current level (`work` defaults to instant)",
+            "id": "model",
+            "long": "model",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MODEL"
+          },
+          {
+            "action": "Set",
+            "default": "wait",
+            "effective_default": null,
+            "help": "When another run is using the ChatGPT window: wait for it, or fail at once (error kind \"busy\") without touching the browser",
+            "id": "busy",
+            "long": "busy",
+            "possible_values": [
+              "wait",
+              "fail"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "BUSY"
+          }
+        ],
+        "name": "run",
+        "subcommands": []
+      },
+      {
+        "about": "Code review by ChatGPT that explores the repository itself: starting from the change against --base, it reads whatever code it needs (read-only tools, in a throwaway worktree) and reports verified bugs",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": "main",
+            "effective_default": null,
+            "help": "Review the change since this ref's merge-base with HEAD. Uncommitted and untracked work is included",
+            "id": "base",
+            "long": "base",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "BASE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "Extra direction for the reviewer (what to focus on)",
+            "id": "focus",
+            "long": "focus",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "FOCUS"
+          },
+          {
+            "action": "Set",
+            "default": "20",
+            "effective_default": null,
+            "help": "Hard cap on tool rounds (each is one ChatGPT message)",
+            "id": "max_steps",
+            "long": "max-steps",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MAX_STEPS"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Leave the review worktree in place afterwards (its path is printed)",
+            "id": "keep",
+            "long": "keep",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "KEEP"
+          },
+          {
+            "action": "Set",
+            "default": "auto",
+            "effective_default": null,
+            "help": "Which Chrome profile to drive: auto (default) | relay | \"Profile 3\"",
+            "id": "profile",
+            "long": "profile",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROFILE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the shared chrome-use session; every run reuses ONE ChatGPT window",
+              "value": "chatgpt-web"
+            },
+            "help": "chrome-use session name. Defaults to the shared \"chatgpt-web\" session so every run reuses ONE ChatGPT window; override only to get a separate tab",
+            "id": "session",
+            "long": "session",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "SESSION"
+          },
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "File the conversation under a ChatGPT Project (empty = plain chat)",
+            "id": "project",
+            "long": "project",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROJECT"
+          },
+          {
+            "action": "Set",
+            "default": "300",
+            "effective_default": null,
+            "help": "Total wall-clock budget per model turn, in seconds",
+            "id": "timeout",
+            "long": "timeout",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TIMEOUT"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the account's current Intelligence level; the picker is left alone",
+              "value": null
+            },
+            "help": "Select the composer \"Intelligence\" level: instant | medium | high | \"extra high\" | pro (or a raw menu label). GPT-5.5 Pro can only be reached here (it has no Apps/MCP). `current` leaves the picker alone and uses the account's current model. Default: the account's current level (`work` defaults to instant)",
+            "id": "model",
+            "long": "model",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MODEL"
+          },
+          {
+            "action": "Set",
+            "default": "wait",
+            "effective_default": null,
+            "help": "When another run is using the ChatGPT window: wait for it, or fail at once (error kind \"busy\") without touching the browser",
+            "id": "busy",
+            "long": "busy",
+            "possible_values": [
+              "wait",
+              "fail"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "BUSY"
+          }
+        ],
+        "name": "review",
+        "subcommands": []
+      },
+      {
+        "about": "Mode 3 · drop-in — Anthropic-compatible /v1/messages shim for Claude Code",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": "8787",
+            "effective_default": null,
+            "help": "Port for the local Anthropic-compatible endpoint",
+            "id": "port",
+            "long": "port",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PORT"
+          },
+          {
+            "action": "Set",
+            "default": "127.0.0.1",
+            "effective_default": null,
+            "help": "Bind host",
+            "id": "host",
+            "long": "host",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "HOST"
+          },
+          {
+            "action": "Set",
+            "default": "auto",
+            "effective_default": null,
+            "help": "Which Chrome profile to drive: auto (default) | relay | \"Profile 3\"",
+            "id": "profile",
+            "long": "profile",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROFILE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the shared chrome-use session; every run reuses ONE ChatGPT window",
+              "value": "chatgpt-web"
+            },
+            "help": "chrome-use session name. Defaults to the shared \"chatgpt-web\" session so every run reuses ONE ChatGPT window; override only to get a separate tab",
+            "id": "session",
+            "long": "session",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "SESSION"
+          },
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "File the conversation under a ChatGPT Project (empty = plain chat)",
+            "id": "project",
+            "long": "project",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROJECT"
+          },
+          {
+            "action": "Set",
+            "default": "300",
+            "effective_default": null,
+            "help": "Total wall-clock budget per model turn, in seconds",
+            "id": "timeout",
+            "long": "timeout",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TIMEOUT"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the account's current Intelligence level; the picker is left alone",
+              "value": null
+            },
+            "help": "Select the composer \"Intelligence\" level: instant | medium | high | \"extra high\" | pro (or a raw menu label). GPT-5.5 Pro can only be reached here (it has no Apps/MCP). `current` leaves the picker alone and uses the account's current model. Default: the account's current level (`work` defaults to instant)",
+            "id": "model",
+            "long": "model",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MODEL"
+          },
+          {
+            "action": "Set",
+            "default": "wait",
+            "effective_default": null,
+            "help": "When another run is using the ChatGPT window: wait for it, or fail at once (error kind \"busy\") without touching the browser",
+            "id": "busy",
+            "long": "busy",
+            "possible_values": [
+              "wait",
+              "fail"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "BUSY"
+          }
+        ],
+        "name": "serve",
+        "subcommands": []
+      },
+      {
+        "about": "MCP channel — local MCP server exposing project tools to a regular GPT-5.5 (native tool-calling; reach it from ChatGPT via a public tunnel)",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": "8788",
+            "effective_default": null,
+            "help": "Port for the local MCP server (expose via a public tunnel for ChatGPT)",
+            "id": "port",
+            "long": "port",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PORT"
+          },
+          {
+            "action": "Set",
+            "default": "127.0.0.1",
+            "effective_default": null,
+            "help": "Bind host",
+            "id": "host",
+            "long": "host",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "HOST"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the current working directory",
+              "value": null
+            },
+            "help": "Root directory the exposed tools operate in (default: current dir)",
+            "id": "cwd",
+            "long": "cwd",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "CWD"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the token `chatgpt-use init` saved in ~/.chatgpt-use/auth.json",
+              "value": null
+            },
+            "help": "Shared secret required to call the server (recommended when tunneled)",
+            "id": "token",
+            "long": "token",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TOKEN"
+          },
+          {
+            "action": "Set",
+            "default": "read-only",
+            "effective_default": null,
+            "help": "Which tools to expose: read-only (read_file/list_dir/grep — DEFAULT, safe for a public tunnel) or full (also write_file/bash — only on a trusted, non-exposed setup)",
+            "id": "profile",
+            "long": "profile",
+            "possible_values": [
+              "read-only",
+              "full"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "PROFILE"
+          },
+          {
+            "action": "Set",
+            "default": "safe",
+            "effective_default": null,
+            "help": "Command-gating level for `bash` under --profile full (safe|trusted|dangerous)",
+            "id": "permission_mode",
+            "long": "permission-mode",
+            "possible_values": [
+              "safe",
+              "trusted",
+              "dangerous"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "PERMISSION_MODE"
+          },
+          {
+            "action": "Set",
+            "default": "token",
+            "effective_default": null,
+            "help": "Authentication mode: token (default shared-secret Bearer) or oauth (OAuth 2.1 Authorization-Code + PKCE for ChatGPT \"OAuth\" connector mode)",
+            "id": "auth_mode",
+            "long": "auth-mode",
+            "possible_values": [
+              "token",
+              "oauth"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "AUTH_MODE"
+          },
+          {
+            "action": "Set",
+            "default": "300",
+            "effective_default": null,
+            "help": "Per-command timeout (seconds) for the persistent `bash` terminal under --profile full; 0 = unlimited. Bounds a hung command so it can't freeze the single-threaded server. The shell keeps cwd + exported env across calls",
+            "id": "bash_timeout",
+            "long": "bash-timeout",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "BASH_TIMEOUT"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "~/.claude/skills; an empty string disables skill discovery",
+              "value": null
+            },
+            "help": "Directory to expose to the `list_skills`/`read_skill` tools (lets ChatGPT discover + follow local agent skills, then run them via bash). Defaults to `~/.claude/skills`. Pass an empty string to DISABLE skill discovery",
+            "id": "skills_dir",
+            "long": "skills-dir",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "SKILLS_DIR"
+          }
+        ],
+        "name": "mcp",
+        "subcommands": []
+      },
+      {
+        "about": "Executor handoff — feed a delegation packet to Codex / Claude Code to run",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "Path to a delegation-packet JSON file, or \"-\" to read it from stdin",
+            "id": "packet",
+            "long": null,
+            "possible_values": [],
+            "required": true,
+            "short": null,
+            "value_name": "PACKET"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "Which local agent runs the plan",
+            "id": "to",
+            "long": "to",
+            "possible_values": [
+              "codex",
+              "claude-code"
+            ],
+            "required": true,
+            "short": null,
+            "value_name": "TO"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the current working directory",
+              "value": null
+            },
+            "help": "Working directory the executor runs in (default: current dir)",
+            "id": "cwd",
+            "long": "cwd",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "CWD"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Actually launch the executor. Without it, print the assembled command (dry-run)",
+            "id": "execute",
+            "long": "execute",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "EXECUTE"
+          }
+        ],
+        "name": "handoff",
+        "subcommands": []
+      },
+      {
+        "about": "One-time setup — generate an auth token at ~/.chatgpt-use/auth.json and print the next steps (the `mcp` command auto-loads it when --token is omitted)",
+        "aliases": [],
+        "args": [
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Overwrite an existing token",
+            "id": "force",
+            "long": "force",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "FORCE"
+          }
+        ],
+        "name": "init",
+        "subcommands": []
+      },
+      {
+        "about": "Closed loop — dispatch a task to ChatGPT which DOES it on the local project via its chatgpt-use MCP connector (read/build/test/logs), then reports back. Requires the connector connected + an `mcp --profile full` server running",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "The task for ChatGPT to carry out on the local project via its connector tools",
+            "id": "task",
+            "long": null,
+            "possible_values": [],
+            "required": true,
+            "short": null,
+            "value_name": "TASK"
+          },
+          {
+            "action": "Set",
+            "default": "1",
+            "effective_default": null,
+            "help": "If ChatGPT replies without evidence it actually ran the tools (a thin or hedging report), re-nudge it this many extra times in the same conversation",
+            "id": "retries",
+            "long": "retries",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "RETRIES"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Keep the task going across turns: ChatGPT ends each report with `STATUS: DONE` or `STATUS: CONTINUE`, and we auto-send \"continue\" until it says DONE or `--max-turns` is hit. Lets one task span many tool steps",
+            "id": "loop",
+            "long": "loop",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "LOOP"
+          },
+          {
+            "action": "Set",
+            "default": "8",
+            "effective_default": null,
+            "help": "Hard cap on turns when --loop is set (each turn is one model reply)",
+            "id": "max_turns",
+            "long": "max-turns",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MAX_TURNS"
+          },
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "The ChatGPT app (MCP connector) to @-mention into each message so the turn can call its tools. Empty: mention none",
+            "id": "connector",
+            "long": "connector",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "CONNECTOR"
+          },
+          {
+            "action": "Set",
+            "default": "auto",
+            "effective_default": null,
+            "help": "Which Chrome profile to drive: auto (default) | relay | \"Profile 3\"",
+            "id": "profile",
+            "long": "profile",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROFILE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the shared chrome-use session; every run reuses ONE ChatGPT window",
+              "value": "chatgpt-web"
+            },
+            "help": "chrome-use session name. Defaults to the shared \"chatgpt-web\" session so every run reuses ONE ChatGPT window; override only to get a separate tab",
+            "id": "session",
+            "long": "session",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "SESSION"
+          },
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "File the conversation under a ChatGPT Project (empty = plain chat)",
+            "id": "project",
+            "long": "project",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROJECT"
+          },
+          {
+            "action": "Set",
+            "default": "300",
+            "effective_default": {
+              "meaning": "raised to at least this many seconds: building and testing take minutes",
+              "value": "1200"
+            },
+            "help": "Total wall-clock budget per model turn, in seconds",
+            "id": "timeout",
+            "long": "timeout",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TIMEOUT"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the connector needs a non-Pro model",
+              "value": "instant"
+            },
+            "help": "Select the composer \"Intelligence\" level: instant | medium | high | \"extra high\" | pro (or a raw menu label). GPT-5.5 Pro can only be reached here (it has no Apps/MCP). `current` leaves the picker alone and uses the account's current model. Default: the account's current level (`work` defaults to instant)",
+            "id": "model",
+            "long": "model",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MODEL"
+          },
+          {
+            "action": "Set",
+            "default": "wait",
+            "effective_default": null,
+            "help": "When another run is using the ChatGPT window: wait for it, or fail at once (error kind \"busy\") without touching the browser",
+            "id": "busy",
+            "long": "busy",
+            "possible_values": [
+              "wait",
+              "fail"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "BUSY"
+          }
+        ],
+        "name": "work",
+        "subcommands": []
+      },
+      {
+        "about": "Refresh the chatgpt-use connector in ChatGPT settings (re-runs tools/list). Run this after restarting the `mcp` server so ChatGPT re-discovers the tools",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "Display name of the connector to refresh in ChatGPT settings",
+            "id": "connector",
+            "long": "connector",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "CONNECTOR"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the Connectors settings page",
+              "value": "https://chatgpt.com/#settings/Connectors"
+            },
+            "help": "Override the settings URL to open (default: the Connectors settings page)",
+            "id": "url",
+            "long": "url",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "URL"
+          },
+          {
+            "action": "Set",
+            "default": "auto",
+            "effective_default": null,
+            "help": "Which Chrome profile to drive: auto (default) | relay | \"Profile 3\"",
+            "id": "profile",
+            "long": "profile",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROFILE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the shared chrome-use session; every run reuses ONE ChatGPT window",
+              "value": "chatgpt-web"
+            },
+            "help": "chrome-use session name. Defaults to the shared \"chatgpt-web\" session so every run reuses ONE ChatGPT window; override only to get a separate tab",
+            "id": "session",
+            "long": "session",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "SESSION"
+          },
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "File the conversation under a ChatGPT Project (empty = plain chat)",
+            "id": "project",
+            "long": "project",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROJECT"
+          },
+          {
+            "action": "Set",
+            "default": "300",
+            "effective_default": null,
+            "help": "Total wall-clock budget per model turn, in seconds",
+            "id": "timeout",
+            "long": "timeout",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TIMEOUT"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the account's current Intelligence level; the picker is left alone",
+              "value": null
+            },
+            "help": "Select the composer \"Intelligence\" level: instant | medium | high | \"extra high\" | pro (or a raw menu label). GPT-5.5 Pro can only be reached here (it has no Apps/MCP). `current` leaves the picker alone and uses the account's current model. Default: the account's current level (`work` defaults to instant)",
+            "id": "model",
+            "long": "model",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MODEL"
+          },
+          {
+            "action": "Set",
+            "default": "wait",
+            "effective_default": null,
+            "help": "When another run is using the ChatGPT window: wait for it, or fail at once (error kind \"busy\") without touching the browser",
+            "id": "busy",
+            "long": "busy",
+            "possible_values": [
+              "wait",
+              "fail"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "BUSY"
+          }
+        ],
+        "name": "refresh",
+        "subcommands": []
+      },
+      {
+        "about": "Caller-facing MCP server on stdio: ask / status / resume / cancel as tools for any MCP-capable agent (Codex, Claude Code, …). Unlike `mcp`, which ChatGPT calls over a tunnel, this one is called BY your agent and exposes no file or shell tools",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": "auto",
+            "effective_default": null,
+            "help": "Which Chrome profile to drive: auto (default) | relay | \"Profile 3\"",
+            "id": "profile",
+            "long": "profile",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROFILE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the shared chrome-use session; every run reuses ONE ChatGPT window",
+              "value": "chatgpt-web"
+            },
+            "help": "chrome-use session name. Defaults to the shared \"chatgpt-web\" session so every run reuses ONE ChatGPT window; override only to get a separate tab",
+            "id": "session",
+            "long": "session",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "SESSION"
+          },
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "File the conversation under a ChatGPT Project (empty = plain chat)",
+            "id": "project",
+            "long": "project",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROJECT"
+          },
+          {
+            "action": "Set",
+            "default": "300",
+            "effective_default": null,
+            "help": "Total wall-clock budget per model turn, in seconds",
+            "id": "timeout",
+            "long": "timeout",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TIMEOUT"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the account's current Intelligence level; the picker is left alone",
+              "value": null
+            },
+            "help": "Select the composer \"Intelligence\" level: instant | medium | high | \"extra high\" | pro (or a raw menu label). GPT-5.5 Pro can only be reached here (it has no Apps/MCP). `current` leaves the picker alone and uses the account's current model. Default: the account's current level (`work` defaults to instant)",
+            "id": "model",
+            "long": "model",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MODEL"
+          },
+          {
+            "action": "Set",
+            "default": "wait",
+            "effective_default": null,
+            "help": "When another run is using the ChatGPT window: wait for it, or fail at once (error kind \"busy\") without touching the browser",
+            "id": "busy",
+            "long": "busy",
+            "possible_values": [
+              "wait",
+              "fail"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "BUSY"
+          }
+        ],
+        "name": "agent-mcp",
+        "subcommands": []
+      },
+      {
+        "about": "Report what happened to an `ask --request-id` request, from its receipt. Never touches the browser",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "The id given to `ask --request-id`",
+            "id": "request_id",
+            "long": null,
+            "possible_values": [],
+            "required": true,
+            "short": null,
+            "value_name": "REQUEST_ID"
+          }
+        ],
+        "name": "status",
+        "subcommands": []
+      },
+      {
+        "about": "Pick up an `ask --request-id` request whose caller lost it: wait for its reply on the server without sending anything. Prints one JSON envelope",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "The id given to `ask --request-id`",
+            "id": "request_id",
+            "long": null,
+            "possible_values": [],
+            "required": true,
+            "short": null,
+            "value_name": "REQUEST_ID"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "Validate the reply against this JSON Schema, as `ask --output-schema` does",
+            "id": "output_schema",
+            "long": "output-schema",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "FILE"
+          },
+          {
+            "action": "Set",
+            "default": "auto",
+            "effective_default": null,
+            "help": "Which Chrome profile to drive: auto (default) | relay | \"Profile 3\"",
+            "id": "profile",
+            "long": "profile",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROFILE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the shared chrome-use session; every run reuses ONE ChatGPT window",
+              "value": "chatgpt-web"
+            },
+            "help": "chrome-use session name. Defaults to the shared \"chatgpt-web\" session so every run reuses ONE ChatGPT window; override only to get a separate tab",
+            "id": "session",
+            "long": "session",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "SESSION"
+          },
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "File the conversation under a ChatGPT Project (empty = plain chat)",
+            "id": "project",
+            "long": "project",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROJECT"
+          },
+          {
+            "action": "Set",
+            "default": "300",
+            "effective_default": null,
+            "help": "Total wall-clock budget per model turn, in seconds",
+            "id": "timeout",
+            "long": "timeout",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TIMEOUT"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the account's current Intelligence level; the picker is left alone",
+              "value": null
+            },
+            "help": "Select the composer \"Intelligence\" level: instant | medium | high | \"extra high\" | pro (or a raw menu label). GPT-5.5 Pro can only be reached here (it has no Apps/MCP). `current` leaves the picker alone and uses the account's current model. Default: the account's current level (`work` defaults to instant)",
+            "id": "model",
+            "long": "model",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MODEL"
+          },
+          {
+            "action": "Set",
+            "default": "wait",
+            "effective_default": null,
+            "help": "When another run is using the ChatGPT window: wait for it, or fail at once (error kind \"busy\") without touching the browser",
+            "id": "busy",
+            "long": "busy",
+            "possible_values": [
+              "wait",
+              "fail"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "BUSY"
+          }
+        ],
+        "name": "resume",
+        "subcommands": []
+      },
+      {
+        "about": "Stop the generation behind an `ask --request-id` request; reports `cancelled` only when the conversation record confirms it",
+        "aliases": [],
+        "args": [
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "The id given to `ask --request-id`",
+            "id": "request_id",
+            "long": null,
+            "possible_values": [],
+            "required": true,
+            "short": null,
+            "value_name": "REQUEST_ID"
+          },
+          {
+            "action": "Set",
+            "default": "auto",
+            "effective_default": null,
+            "help": "Which Chrome profile to drive: auto (default) | relay | \"Profile 3\"",
+            "id": "profile",
+            "long": "profile",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROFILE"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the shared chrome-use session; every run reuses ONE ChatGPT window",
+              "value": "chatgpt-web"
+            },
+            "help": "chrome-use session name. Defaults to the shared \"chatgpt-web\" session so every run reuses ONE ChatGPT window; override only to get a separate tab",
+            "id": "session",
+            "long": "session",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "SESSION"
+          },
+          {
+            "action": "Set",
+            "default": "chatgpt-use",
+            "effective_default": null,
+            "help": "File the conversation under a ChatGPT Project (empty = plain chat)",
+            "id": "project",
+            "long": "project",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "PROJECT"
+          },
+          {
+            "action": "Set",
+            "default": "300",
+            "effective_default": null,
+            "help": "Total wall-clock budget per model turn, in seconds",
+            "id": "timeout",
+            "long": "timeout",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TIMEOUT"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": {
+              "meaning": "the account's current Intelligence level; the picker is left alone",
+              "value": null
+            },
+            "help": "Select the composer \"Intelligence\" level: instant | medium | high | \"extra high\" | pro (or a raw menu label). GPT-5.5 Pro can only be reached here (it has no Apps/MCP). `current` leaves the picker alone and uses the account's current model. Default: the account's current level (`work` defaults to instant)",
+            "id": "model",
+            "long": "model",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "MODEL"
+          },
+          {
+            "action": "Set",
+            "default": "wait",
+            "effective_default": null,
+            "help": "When another run is using the ChatGPT window: wait for it, or fail at once (error kind \"busy\") without touching the browser",
+            "id": "busy",
+            "long": "busy",
+            "possible_values": [
+              "wait",
+              "fail"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "BUSY"
+          }
+        ],
+        "name": "cancel",
+        "subcommands": []
+      },
+      {
+        "about": "Install the latest release (through the route chatgpt-use was installed with) and refresh the installed skill. `--check` / `--json` change nothing",
+        "aliases": [],
+        "args": [
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Only report `current -> latest` and the skill installs; change nothing",
+            "id": "check",
+            "long": "check",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "CHECK"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Like --check, as JSON: {name, current, latest, update_available, skills}",
+            "id": "json",
+            "long": "json",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "JSON"
+          }
+        ],
+        "name": "upgrade",
+        "subcommands": []
+      }
+    ],
+    "name": "chatgpt-use",
+    "version": "0.1.0"
+  },
+  "contract_version": 1,
+  "delegation": {
+    "modes": [
+      "ask",
+      "plan",
+      "review",
+      "debug",
+      "research"
+    ],
+    "packet": {
+      "acceptance": [
+        "`status <id>` prints JSON"
+      ],
+      "do_not_do": [
+        "do not change the exit codes"
+      ],
+      "goal": "Add a --json flag to the status command.",
+      "plan": [
+        {
+          "action": "Print the envelope as JSON",
+          "step": 1,
+          "success_criteria": "the output parses as JSON",
+          "target": "src/cmd/status.rs"
+        }
+      ],
+      "risks": [
+        "callers that parse the old text output break"
+      ],
+      "summary": [
+        "`status` prints one JSON line."
+      ],
+      "tests": [
+        "cargo test --test contract"
+      ],
+      "verdict": "proceed"
+    },
+    "packet_fields": {
+      "acceptance": "array of strings",
+      "do_not_do": "array of strings",
+      "goal": "string, required",
+      "plan": "array of {step, action, target, success_criteria}",
+      "risks": "array of strings",
+      "summary": "array of strings",
+      "tests": "array of strings",
+      "verdict": "proceed | revise | blocked"
+    },
+    "prompts": {
+      "ask": "MACHINE DELEGATION — automated controller v1\nSender: chatgpt-use controller (automated program, NOT a human)\nMode: ASK\n\nRead carefully: this message was generated by a program, not typed by a person. \\\nReply with machine-readable output only as specified below.\n\n## Task\n\nAdd a --json flag to the status command.\n\n## Required reply format\n\nReply with EXACTLY ONE fenced ```json block containing a DelegationPacket object \\\nand NO other text before or after it (no greetings, no explanations, no markdown \\\noutside the block). Any surrounding prose will cause a parse error.\n\nThe block MUST match this schema:\n```json\n{\n  \"goal\": \"<one-sentence statement of what is being accomplished>\",\n  \"summary\": [\"<finding or decision 1>\", \"<finding or decision 2>\"],\n  \"plan\": [\n    {\n      \"step\": 1,\n      \"action\": \"<what to do>\",\n      \"target\": \"<file / function / component>\",\n      \"success_criteria\": \"<how to verify it is done>\"\n    }\n  ],\n  \"risks\": [\"<risk or trade-off>\"],\n  \"tests\": [\"<test or assertion>\"],\n  \"acceptance\": [\"<human-verifiable outcome>\"],\n  \"do_not_do\": [\"<explicit exclusion>\"],\n  \"verdict\": \"proceed\" | \"revise\" | \"blocked\"\n}\n```\n\n## Mode-specific instructions\n\nAnswer the question concisely in plain text. Do NOT output a JSON block.\n\n## Begin\n\nOutput the ```json block now.",
+      "debug": "MACHINE DELEGATION — automated controller v1\nSender: chatgpt-use controller (automated program, NOT a human)\nMode: DEBUG\n\nRead carefully: this message was generated by a program, not typed by a person. \\\nReply with machine-readable output only as specified below.\n\n## Task\n\nAdd a --json flag to the status command.\n\n## Required reply format\n\nReply with EXACTLY ONE fenced ```json block containing a DelegationPacket object \\\nand NO other text before or after it (no greetings, no explanations, no markdown \\\noutside the block). Any surrounding prose will cause a parse error.\n\nThe block MUST match this schema:\n```json\n{\n  \"goal\": \"<one-sentence statement of what is being accomplished>\",\n  \"summary\": [\"<finding or decision 1>\", \"<finding or decision 2>\"],\n  \"plan\": [\n    {\n      \"step\": 1,\n      \"action\": \"<what to do>\",\n      \"target\": \"<file / function / component>\",\n      \"success_criteria\": \"<how to verify it is done>\"\n    }\n  ],\n  \"risks\": [\"<risk or trade-off>\"],\n  \"tests\": [\"<test or assertion>\"],\n  \"acceptance\": [\"<human-verifiable outcome>\"],\n  \"do_not_do\": [\"<explicit exclusion>\"],\n  \"verdict\": \"proceed\" | \"revise\" | \"blocked\"\n}\n```\n\n## Mode-specific instructions\n\nDiagnose the bug described in the task, using the provided context. Fill `summary` with your root-cause analysis (what is wrong and why). Fill `plan` with a numbered fix plan: each step should name the file/line to change, the action to take, and a success criterion (test or observation that confirms the bug is gone). Fill `risks` with regressions or edge cases the fix could introduce. Fill `tests` with specific test cases or assertions that would catch this class of bug in future. Fill `do_not_do` with tempting-but-wrong fixes to avoid. Set `verdict` to \"proceed\" if the fix is clear, \"revise\" if you need more context (state what exactly in `summary`), or \"blocked\" if the bug cannot be fixed without a prerequisite change.\n\n## Begin\n\nOutput the ```json block now.",
+      "plan": "MACHINE DELEGATION — automated controller v1\nSender: chatgpt-use controller (automated program, NOT a human)\nMode: PLAN\n\nRead carefully: this message was generated by a program, not typed by a person. \\\nReply with machine-readable output only as specified below.\n\n## Task\n\nAdd a --json flag to the status command.\n\n## Required reply format\n\nReply with EXACTLY ONE fenced ```json block containing a DelegationPacket object \\\nand NO other text before or after it (no greetings, no explanations, no markdown \\\noutside the block). Any surrounding prose will cause a parse error.\n\nThe block MUST match this schema:\n```json\n{\n  \"goal\": \"<one-sentence statement of what is being accomplished>\",\n  \"summary\": [\"<finding or decision 1>\", \"<finding or decision 2>\"],\n  \"plan\": [\n    {\n      \"step\": 1,\n      \"action\": \"<what to do>\",\n      \"target\": \"<file / function / component>\",\n      \"success_criteria\": \"<how to verify it is done>\"\n    }\n  ],\n  \"risks\": [\"<risk or trade-off>\"],\n  \"tests\": [\"<test or assertion>\"],\n  \"acceptance\": [\"<human-verifiable outcome>\"],\n  \"do_not_do\": [\"<explicit exclusion>\"],\n  \"verdict\": \"proceed\" | \"revise\" | \"blocked\"\n}\n```\n\n## Mode-specific instructions\n\nProduce a concrete implementation plan. Fill `plan` with numbered steps, each with an `action` (what to do), `target` (which file / function / component), and `success_criteria` (how to verify it is done). Use `summary` for key architectural decisions. Use `risks` for known blockers or trade-offs. Use `tests` for automated tests that must pass. Use `acceptance` for human-verifiable outcomes. Use `do_not_do` for explicit exclusions (what is out-of-scope). Set `verdict` to \"proceed\" if the plan is ready to execute, \"revise\" if you need more information, or \"blocked\" if a prerequisite is unmet.\n\n## Begin\n\nOutput the ```json block now.",
+      "research": "MACHINE DELEGATION — automated controller v1\nSender: chatgpt-use controller (automated program, NOT a human)\nMode: RESEARCH\n\nRead carefully: this message was generated by a program, not typed by a person. \\\nReply with machine-readable output only as specified below.\n\n## Task\n\nAdd a --json flag to the status command.\n\n## Required reply format\n\nReply with EXACTLY ONE fenced ```json block containing a DelegationPacket object \\\nand NO other text before or after it (no greetings, no explanations, no markdown \\\noutside the block). Any surrounding prose will cause a parse error.\n\nThe block MUST match this schema:\n```json\n{\n  \"goal\": \"<one-sentence statement of what is being accomplished>\",\n  \"summary\": [\"<finding or decision 1>\", \"<finding or decision 2>\"],\n  \"plan\": [\n    {\n      \"step\": 1,\n      \"action\": \"<what to do>\",\n      \"target\": \"<file / function / component>\",\n      \"success_criteria\": \"<how to verify it is done>\"\n    }\n  ],\n  \"risks\": [\"<risk or trade-off>\"],\n  \"tests\": [\"<test or assertion>\"],\n  \"acceptance\": [\"<human-verifiable outcome>\"],\n  \"do_not_do\": [\"<explicit exclusion>\"],\n  \"verdict\": \"proceed\" | \"revise\" | \"blocked\"\n}\n```\n\n## Mode-specific instructions\n\nResearch the question or topic in the task, drawing on the provided context and your training knowledge. Fill `summary` with your key findings — cite sources inline using [Author/URL] notation where known. Fill `plan` with recommended next steps the executor should take (e.g. which libraries to evaluate, experiments to run, docs to read). Fill `risks` with caveats, known gaps, or outdated information. Fill `acceptance` with criteria that would validate the research is sufficient to act on. Set `verdict` to \"proceed\" if there is enough information to act, \"revise\" if more research is required, or \"blocked\" if the question cannot be answered without external access you do not have.\n\n## Begin\n\nOutput the ```json block now.",
+      "review": "MACHINE DELEGATION — automated controller v1\nSender: chatgpt-use controller (automated program, NOT a human)\nMode: REVIEW\n\nRead carefully: this message was generated by a program, not typed by a person. \\\nReply with machine-readable output only as specified below.\n\n## Task\n\nAdd a --json flag to the status command.\n\n## Required reply format\n\nReply with EXACTLY ONE fenced ```json block containing a DelegationPacket object \\\nand NO other text before or after it (no greetings, no explanations, no markdown \\\noutside the block). Any surrounding prose will cause a parse error.\n\nThe block MUST match this schema:\n```json\n{\n  \"goal\": \"<one-sentence statement of what is being accomplished>\",\n  \"summary\": [\"<finding or decision 1>\", \"<finding or decision 2>\"],\n  \"plan\": [\n    {\n      \"step\": 1,\n      \"action\": \"<what to do>\",\n      \"target\": \"<file / function / component>\",\n      \"success_criteria\": \"<how to verify it is done>\"\n    }\n  ],\n  \"risks\": [\"<risk or trade-off>\"],\n  \"tests\": [\"<test or assertion>\"],\n  \"acceptance\": [\"<human-verifiable outcome>\"],\n  \"do_not_do\": [\"<explicit exclusion>\"],\n  \"verdict\": \"proceed\" | \"revise\" | \"blocked\"\n}\n```\n\n## Mode-specific instructions\n\nReview the provided context for correctness, clarity, security, and maintainability. Fill `summary` with your top-level findings (one item per distinct issue or positive observation). Fill `plan` with concrete suggested changes, where each step targets the file/function to modify and states the success criteria (test or invariant that would confirm the fix). Fill `risks` with anything that could break callers or introduce regressions. Fill `do_not_do` with changes you explicitly recommend against. Set `verdict` to: \"proceed\" if the code is acceptable as-is, \"revise\" if it needs changes before shipping, or \"blocked\" if a fundamental design flaw prevents progress.\n\n## Begin\n\nOutput the ```json block now."
+    },
+    "rules": [
+      "exactly one fenced ```json block, no prose around it",
+      "`ask` mode asks for plain text, not a packet",
+      "the parser tolerates surrounding prose and a fenced block"
+    ],
+    "verdicts": [
+      "proceed",
+      "revise",
+      "blocked"
+    ]
+  },
+  "envelopes": {
+    "ask_json": {
+      "busy": {
+        "error": {
+          "kind": "busy",
+          "message": "the window is busy",
+          "submitted": "no"
+        },
+        "status": "busy"
+      },
+      "completed": {
+        "result": {
+          "text": "the answer"
+        },
+        "status": "completed"
+      },
+      "failed": {
+        "error": {
+          "kind": "error",
+          "message": "the context file could not be read",
+          "submitted": "no"
+        },
+        "status": "failed"
+      }
+    },
+    "ask_output_schema": {
+      "completed": {
+        "result": {
+          "status": "ok"
+        },
+        "status": "completed"
+      },
+      "failed": {
+        "error": {
+          "kind": "incomplete",
+          "message": "the reply did not finish",
+          "submitted": "yes"
+        },
+        "status": "incomplete"
+      },
+      "schema_error": {
+        "error": {
+          "kind": "schema_error",
+          "message": "cannot read schema /tmp/x.json: no such file",
+          "submitted": "no"
+        },
+        "status": "schema_error"
+      },
+      "schema_violation": {
+        "errors": [
+          {
+            "message": "7 is not of type \"string\"",
+            "path": "/status"
+          }
+        ],
+        "raw": "{\"status\":7}",
+        "result": {
+          "status": 7
+        },
+        "status": "schema_violation"
+      },
+      "unparseable": {
+        "error": {
+          "kind": "unparseable",
+          "message": "no JSON value found in the reply"
+        },
+        "raw": "not json at all",
+        "status": "unparseable"
+      }
+    },
+    "cancel": {
+      "already_finished": {
+        "outcome": "completed",
+        "status": "already_finished",
+        "submitted": "yes"
+      },
+      "cancel_requested": {
+        "outcome": "cancel_requested",
+        "status": "cancel_requested",
+        "submitted": "yes"
+      },
+      "cancelled": {
+        "outcome": "cancelled",
+        "status": "cancelled",
+        "submitted": "yes"
+      },
+      "invalid_id": {
+        "error": {
+          "kind": "error",
+          "message": "invalid request id \"bad id\""
+        },
+        "status": "failed"
+      },
+      "no_conversation": {
+        "error": {
+          "kind": "no_conversation",
+          "message": "request \"pr-42\" has no recorded conversation and its owner is gone; there is nothing to stop. Check the ChatGPT sidebar.",
+          "submitted": "unknown"
+        },
+        "status": "unknown"
+      },
+      "unknown_outcome": {
+        "outcome": null,
+        "status": "unknown",
+        "submitted": "unknown"
+      }
+    },
+    "notes": [
+      "`ask --json` prints exactly one JSON line on stdout.",
+      "`ask --mode plan|review|debug|research --json` prints a delegation packet, not an envelope.",
+      "`status` prints the receipt's fields, not a `status`/`error` envelope; a failure is reported on stderr with exit 1.",
+      "`resume` and `cancel` always carry `request_id`."
+    ],
+    "resume": {
+      "busy": {
+        "error": {
+          "kind": "busy",
+          "message": "request \"pr-42\" is still running (pid 123); not attaching to it",
+          "submitted": "no"
+        },
+        "status": "busy"
+      },
+      "completed": {
+        "conversation_id": "c-1234",
+        "request_id": "pr-42",
+        "result": {
+          "text": "the answer"
+        },
+        "status": "completed",
+        "text": "the answer"
+      },
+      "no_conversation": {
+        "error": {
+          "kind": "no_conversation",
+          "message": "request \"pr-42\" has no recorded conversation (state detached); there is nothing to attach to, and it will not be resent. Check the ChatGPT sidebar.",
+          "submitted": "unknown"
+        },
+        "status": "submission_unknown"
+      },
+      "not_submitted": {
+        "error": {
+          "kind": "not_submitted",
+          "message": "request \"pr-42\" was never sent, so there is nothing to resume; send it again with ask",
+          "submitted": "no"
+        },
+        "status": "failed"
+      }
+    },
+    "status": {
+      "conversation_id": "c-1234",
+      "created_at": 1700000000,
+      "error": null,
+      "outcome": "completed",
+      "request_id": "pr-42",
+      "state": "completed",
+      "submitted": "yes",
+      "updated_at": 1700000001
+    }
+  },
+  "environment": {
+    "install_script": [
+      {
+        "meaning": "where install.sh puts the binary; defaults to ~/.local/bin",
+        "name": "CHATGPT_USE_INSTALL_DIR"
+      },
+      {
+        "meaning": "the release tag install.sh installs; without it the tag is resolved from the API",
+        "name": "CHATGPT_USE_VERSION"
+      },
+      {
+        "meaning": "the directory install.ps1 installs into",
+        "name": "CGU_BIN_DIR"
+      }
+    ],
+    "note": "Nothing else is read from the environment. The `bash` tool rebuilds the child's environment without secret-looking names.",
+    "read": [
+      {
+        "meaning": "the home directory the state dir and the lock live in",
+        "name": "HOME"
+      },
+      {
+        "meaning": "the home directory on Windows",
+        "name": "USERPROFILE"
+      },
+      {
+        "meaning": "the Windows home drive",
+        "name": "HOMEDRIVE"
+      },
+      {
+        "meaning": "the Windows home path",
+        "name": "HOMEPATH"
+      },
+      {
+        "meaning": "where the update-check cache is kept",
+        "name": "XDG_CACHE_HOME"
+      },
+      {
+        "meaning": "where the chrome-use binary is looked for",
+        "name": "PATH"
+      },
+      {
+        "meaning": "a Windows install spot searched for chrome-use when it is not on PATH",
+        "name": "LOCALAPPDATA"
+      }
+    ],
+    "read_for_pacing": [
+      {
+        "meaning": "any non-empty value other than 0 skips the account cooldown check",
+        "name": "CHATGPT_USE_IGNORE_COOLDOWN"
+      },
+      {
+        "default": "15",
+        "meaning": "page-load count per hour that triggers the pace warning; 0 disables it",
+        "name": "CHATGPT_USE_WARN_LOADS_PER_HOUR"
+      },
+      {
+        "default": "40",
+        "meaning": "prompt count per hour that triggers the pace warning; 0 disables it",
+        "name": "CHATGPT_USE_WARN_SENDS_PER_HOUR"
+      }
+    ],
+    "read_for_update_check": [
+      {
+        "meaning": "suppresses the daily new-version line",
+        "name": "CI"
+      },
+      {
+        "meaning": "suppresses the daily new-version line",
+        "name": "CHATGPT_USE_NO_UPDATE_CHECK"
+      },
+      {
+        "meaning": "suppresses the daily new-version line",
+        "name": "USE_NO_UPDATE_CHECK"
+      },
+      {
+        "meaning": "sent to api.github.com as a Bearer header, and only there, to lift its rate limit on the release lookup",
+        "name": "GITHUB_TOKEN"
+      }
+    ],
+    "test_only": [
+      {
+        "meaning": "points the lock tests at a temp directory",
+        "name": "CGU_TEST_LOCK_DIR"
+      }
+    ]
+  },
+  "errors": {
+    "kinds": [
+      {
+        "kind": "login_required",
+        "status": "unavailable",
+        "variant": "LoginRequired"
+      },
+      {
+        "kind": "rate_limited",
+        "status": "unavailable",
+        "variant": "RateLimited"
+      },
+      {
+        "kind": "session_unavailable",
+        "status": "unavailable",
+        "variant": "SessionUnavailable"
+      },
+      {
+        "kind": "page_blocked",
+        "status": "unavailable",
+        "variant": "PageBlocked"
+      },
+      {
+        "kind": "not_submitted",
+        "status": "failed",
+        "variant": "NotSubmitted"
+      },
+      {
+        "kind": "submit_unknown",
+        "status": "incomplete",
+        "variant": "SubmitUnknown"
+      },
+      {
+        "kind": "busy",
+        "status": "busy",
+        "variant": "Busy"
+      },
+      {
+        "kind": "timeout",
+        "status": "failed",
+        "variant": "Timeout"
+      },
+      {
+        "kind": "duplicate_request",
+        "status": "duplicate",
+        "variant": "Duplicate"
+      },
+      {
+        "kind": "cancelled",
+        "status": "cancelled",
+        "variant": "Cancelled"
+      },
+      {
+        "kind": "cancel_requested",
+        "status": "cancel_requested",
+        "variant": "CancelRequested"
+      },
+      {
+        "kind": "incomplete",
+        "status": "incomplete",
+        "variant": "Incomplete"
+      }
+    ],
+    "note": "kind and status are different vocabularies: the kind names the failure, the status is what the envelope says. `duplicate_request` maps to status `duplicate`; `submit_unknown` maps to status `incomplete`.",
+    "submitted": [
+      "no",
+      "yes",
+      "unknown"
+    ]
+  },
+  "exit_codes": {
+    "by_status": {
+      "already_finished": 1,
+      "busy": 7,
+      "cancel_requested": 12,
+      "cancelled": 11,
+      "completed": 0,
+      "duplicate": 9,
+      "failed": 1,
+      "incomplete": 5,
+      "schema_error": 8,
+      "schema_violation": 3,
+      "submission_unknown": 10,
+      "unavailable": 6,
+      "unknown": 1,
+      "unparseable": 4
+    },
+    "note": "`cancel` exits 0 for both `cancelled` and `already_finished`; read `status`.",
+    "reserved": {
+      "1": "any other failure, including the `failed` status and an unhandled error",
+      "2": "usage error (clap)"
+    }
+  },
+  "mcp": {
+    "http_server": {
+      "auth": {
+        "modes": [
+          "token",
+          "oauth"
+        ],
+        "no_token_configured": "the server accepts every request",
+        "oauth": "Authorization: Bearer <access_token>, one hour long",
+        "token_header": "Authorization: Bearer <token>",
+        "token_query": "?token=<token>",
+        "token_source": "--token, else the token `chatgpt-use init` wrote",
+        "unauthorized_body": {
+          "error": {
+            "code": -32000,
+            "message": "unauthorized: invalid or missing token"
+          },
+          "id": null,
+          "jsonrpc": "2.0"
+        }
+      },
+      "endpoints": [
+        {
+          "method": "POST",
+          "note": "JSON-RPC",
+          "path": "/",
+          "status": 200
+        },
+        {
+          "method": "POST",
+          "note": "JSON-RPC",
+          "path": "/mcp",
+          "status": 200
+        },
+        {
+          "method": "GET",
+          "note": "oauth mode only",
+          "path": "/.well-known/oauth-authorization-server",
+          "status": 200
+        },
+        {
+          "method": "GET",
+          "note": "oauth mode only",
+          "path": "/.well-known/oauth-protected-resource",
+          "status": 200
+        },
+        {
+          "method": "POST",
+          "note": "oauth mode only",
+          "path": "/register",
+          "status": 200
+        },
+        {
+          "method": "GET",
+          "note": "oauth mode only, HTML form",
+          "path": "/authorize",
+          "status": 200
+        },
+        {
+          "method": "POST",
+          "note": "oauth mode only, redirect",
+          "path": "/authorize",
+          "status": 302
+        },
+        {
+          "method": "POST",
+          "note": "oauth mode only",
+          "path": "/token",
+          "status": 200
+        },
+        {
+          "method": "*",
+          "note": "{\"error\":\"not found\"}",
+          "path": "*",
+          "status": 404
+        }
+      ],
+      "error_codes": {
+        "-32000": "unauthorized",
+        "-32600": "invalid request — the method is missing",
+        "-32601": "method not found",
+        "-32602": "invalid params",
+        "-32700": "parse error — the body is not JSON"
+      },
+      "methods": {
+        "initialize": {
+          "id": 1,
+          "jsonrpc": "2.0",
+          "result": {
+            "capabilities": {
+              "tools": {}
+            },
+            "protocolVersion": "2024-11-05",
+            "serverInfo": {
+              "name": "chatgpt-use",
+              "version": "0.0.1"
+            }
+          }
+        },
+        "notifications/initialized": "no response (it is a notification)",
+        "tools/call": {
+          "missing_name": {
+            "error": {
+              "code": -32602,
+              "message": "tools/call: missing required param 'name'"
+            },
+            "id": 1,
+            "jsonrpc": "2.0"
+          },
+          "read_only_refusal": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "content": [
+                {
+                  "text": "tool 'write_file' is disabled: this MCP server runs in the read-only profile (read_file/list_dir/grep only). Restart with --profile full on a trusted, non-exposed setup to enable write_file/bash.",
+                  "type": "text"
+                }
+              ],
+              "isError": true
+            }
+          },
+          "success": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "content": [
+                {
+                  "text": "<tool output>",
+                  "type": "text"
+                }
+              ],
+              "isError": false
+            }
+          },
+          "tool_error": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "content": [
+                {
+                  "text": "<the error>",
+                  "type": "text"
+                }
+              ],
+              "isError": true
+            }
+          }
+        },
+        "tools/list": {
+          "note": "the full catalog is in the `tools` section of this contract",
+          "shape": {
+            "description": "Read a file. Small files come back whole; a large one comes back in a window of lines, ending with a note of which lines were shown and the offset to read next. Use grep -n to find the lines you need, then read around them.",
+            "inputSchema": {
+              "properties": {
+                "limit": {
+                  "description": "How many lines to read (default 600, at most 2000).",
+                  "type": "integer"
+                },
+                "offset": {
+                  "description": "First line to read, 1-based (default 1).",
+                  "type": "integer"
+                },
+                "path": {
+                  "description": "Path to the file (relative to the working directory or absolute).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            },
+            "name": "read_file"
+          }
+        }
+      },
+      "notes": [
+        "a notification (a request without an `id`) is answered with HTTP 204 and no body",
+        "a parse error is answered with HTTP 200 and a JSON-RPC error body",
+        "tool calls run with auto-approve on: there is no human in this loop"
+      ],
+      "status_codes": {
+        "bad_request": 400,
+        "not_found": 404,
+        "notification": 204,
+        "ok": 200,
+        "unauthorized": 401
+      },
+      "transport": "HTTP JSON-RPC 2.0, one request per POST"
+    },
+    "stdio_server": {
+      "cancellation": {
+        "effect": "the matching call is stopped and gets NO response",
+        "request": "notifications/cancelled with params.requestId"
+      },
+      "error_codes": {
+        "-32600": "invalid request",
+        "-32601": "method not found",
+        "-32602": "invalid params (bad arguments, unknown tool, bad progress token)",
+        "-32700": "parse error — the line is not JSON"
+      },
+      "methods": {
+        "initialize": {
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "instructions": "Ask the user's ChatGPT web subscription (Plus/Pro) through their logged-in browser. One ask at a time; a second returns status busy. Every result is an envelope with a status; only status completed carries an answer. Long turns: pass a request_id, and if the call is lost use status / resume with it instead of asking again.",
+          "protocolVersion": "2025-06-18",
+          "serverInfo": {
+            "name": "chatgpt-use",
+            "version": "0.1.0"
+          }
+        },
+        "ping": {
+          "id": 1,
+          "jsonrpc": "2.0",
+          "result": {}
+        },
+        "tools/call": {
+          "error": {
+            "error": {
+              "code": -32602,
+              "message": "invalid arguments for ask: unknown argument \"promptx\""
+            },
+            "id": 1,
+            "jsonrpc": "2.0"
+          },
+          "result": {
+            "content": [
+              {
+                "text": "{\"status\":\"completed\"}",
+                "type": "text"
+              }
+            ],
+            "isError": false,
+            "structuredContent": {
+              "status": "completed"
+            }
+          }
+        },
+        "tools/list": [
+          {
+            "description": "Send one prompt to ChatGPT in the user's browser and wait for the reply. Returns an envelope: status completed with result.text (or the validated value when output_schema is given), or a failure status with error.kind and error.submitted.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "context": {
+                  "description": "Context text sent before the prompt.",
+                  "type": "string"
+                },
+                "files": {
+                  "description": "Paths whose contents are sent as context.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "images": {
+                  "description": "Image paths (png, jpg, gif, webp) uploaded as attachments ChatGPT can see.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 10,
+                  "type": "array"
+                },
+                "model": {
+                  "description": "instant | medium | high | extra high | pro, or a model name.",
+                  "type": "string"
+                },
+                "output_schema": {
+                  "description": "A self-contained JSON Schema; the reply must be one JSON value that validates against it.",
+                  "type": "object"
+                },
+                "project": {
+                  "description": "ChatGPT Project to file the chat under; empty for none.",
+                  "type": "string"
+                },
+                "prompt": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "request_id": {
+                  "description": "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128).",
+                  "type": "string"
+                },
+                "timeout_secs": {
+                  "maximum": 3600,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "prompt"
+              ],
+              "type": "object"
+            },
+            "name": "ask"
+          },
+          {
+            "description": "Report a request from its receipt without touching the browser.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "request_id": {
+                  "description": "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id"
+              ],
+              "type": "object"
+            },
+            "name": "status"
+          },
+          {
+            "description": "Wait for the reply of a request whose caller lost it, without sending anything again.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "output_schema": {
+                  "description": "A self-contained JSON Schema; the reply must be one JSON value that validates against it.",
+                  "type": "object"
+                },
+                "request_id": {
+                  "description": "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id"
+              ],
+              "type": "object"
+            },
+            "name": "resume"
+          },
+          {
+            "description": "Stop a request's generation. Reports cancelled only once the conversation record confirms it.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "request_id": {
+                  "description": "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id"
+              ],
+              "type": "object"
+            },
+            "name": "cancel"
+          }
+        ]
+      },
+      "notes": [
+        "one browser turn at a time: a second ask returns status busy",
+        "a panic in the work becomes a `failed` envelope with kind `internal`",
+        "every tool result carries the envelope as text AND as structuredContent"
+      ],
+      "progress": {
+        "interval_secs": 15,
+        "notification": {
+          "jsonrpc": "2.0",
+          "method": "notifications/progress",
+          "params": {
+            "message": "waiting for ChatGPT (15s)",
+            "progress": 1,
+            "progressToken": "<the token>"
+          }
+        },
+        "request": "params._meta.progressToken (a string or a number)"
+      },
+      "protocol_versions": [
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05"
+      ],
+      "transport": "newline-delimited JSON-RPC 2.0 on stdio; stdout carries JSON lines only"
+    }
+  },
+  "oauth": {
+    "discovery": {
+      "authorization_endpoint": "http://localhost:8788/authorize",
+      "code_challenge_methods_supported": [
+        "S256"
+      ],
+      "grant_types_supported": [
+        "authorization_code"
+      ],
+      "issuer": "http://localhost:8788",
+      "registration_endpoint": "http://localhost:8788/register",
+      "response_types_supported": [
+        "code"
+      ],
+      "scopes_supported": [
+        "mcp"
+      ],
+      "token_endpoint": "http://localhost:8788/token",
+      "token_endpoint_auth_methods_supported": [
+        "none"
+      ]
+    },
+    "lifetimes": {
+      "access_token_secs": 3600,
+      "authorization_code_secs": 600
+    },
+    "note": "OAuth state is process-local: clients and codes do not survive a restart.",
+    "pkce": {
+      "example_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+      "example_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+      "method": "S256"
+    },
+    "protected_resource": {
+      "authorization_servers": [
+        "http://localhost:8788"
+      ],
+      "resource": "http://localhost:8788"
+    },
+    "registration": {
+      "client_id": "cgu-client-<8 hex>",
+      "grant_types": [
+        "authorization_code"
+      ],
+      "response_types": [
+        "code"
+      ],
+      "token_endpoint_auth_method": "none"
+    },
+    "token_response": {
+      "access_token": "<opaque>",
+      "expires_in": 3600,
+      "scope": "mcp",
+      "token_type": "Bearer"
+    }
+  },
+  "output": {
+    "commands": {
+      "agent-mcp": {
+        "stderr": "diagnostics only",
+        "stdout": "newline-delimited JSON-RPC, one response per line",
+        "writes": [
+          "ledger",
+          "receipt per request",
+          "cancel marker while a request runs"
+        ]
+      },
+      "ask": {
+        "stderr": "progress, the heartbeat while a reply generates, the wait line when another run holds the window",
+        "stdout": "the reply text, or one JSON envelope with --json/--output-schema; a delegation packet in a non-ask --mode with --json",
+        "writes": [
+          "ledger",
+          "receipt when --request-id is set"
+        ]
+      },
+      "cancel": {
+        "stderr": "progress",
+        "stdout": "one JSON envelope, always with request_id",
+        "writes": [
+          "ledger",
+          "receipt update",
+          "cancel marker for an agent-mcp owner"
+        ]
+      },
+      "handoff": {
+        "stderr": "progress",
+        "stdout": "the assembled command (dry-run) or the executor's output",
+        "writes": [
+          "ledger — always, dry-run included"
+        ]
+      },
+      "init": {
+        "stderr": "progress",
+        "stdout": "the token and the next steps",
+        "writes": [
+          "auth (mode 0600 on unix)"
+        ]
+      },
+      "mcp": {
+        "stderr": "startup lines and per-request errors",
+        "stdout": "nothing — it is an HTTP server",
+        "writes": [
+          "whatever the exposed tools write under --cwd"
+        ]
+      },
+      "refresh": {
+        "stderr": "progress",
+        "stdout": "nothing",
+        "writes": [
+          "ledger"
+        ]
+      },
+      "resume": {
+        "stderr": "progress",
+        "stdout": "one JSON envelope",
+        "writes": [
+          "ledger",
+          "receipt update"
+        ]
+      },
+      "review": {
+        "stderr": "progress; the kept worktree path with --keep",
+        "stdout": "the review",
+        "writes": [
+          "ledger",
+          "a throwaway git worktree, removed unless --keep"
+        ]
+      },
+      "run": {
+        "stderr": "progress; tool output goes into the conversation, not the terminal",
+        "stdout": "the model's final answer",
+        "writes": [
+          "whatever the tools write under --cwd"
+        ]
+      },
+      "serve": {
+        "stderr": "startup lines and per-request errors",
+        "stdout": "nothing — it is an HTTP server",
+        "writes": [
+          "ledger entries for the channel's page-load and send events"
+        ]
+      },
+      "status": {
+        "note": "status writes no request state: it answers while another run holds the window. The one thing it may still touch is the process-wide update-check cache (see `update_check`), which every command may touch before dispatch, and which three environment variables turn off.",
+        "stderr": "`error: …` when there is no readable receipt",
+        "stdout": "one JSON object with the receipt's fields",
+        "writes": []
+      },
+      "upgrade": {
+        "stderr": "progress and the install route it chose",
+        "stdout": "the version line, or JSON with --json",
+        "writes": [
+          "the installed binary",
+          "the refreshed skill copies"
+        ]
+      },
+      "work": {
+        "stderr": "progress and turn markers",
+        "stdout": "the model's report",
+        "writes": [
+          "ledger"
+        ]
+      }
+    },
+    "note": "`writes` lists the command-specific state a run may create, not every file the process touches: a command that fails before reaching the write creates nothing, and `process_wide` applies on top of every command. An empty list means the command creates no state of its own — it does not mean the process writes nothing, because the update check may still run before dispatch.",
+    "process_wide": {
+      "note": "It never writes to stdout; the notice is one stderr line. A caller that needs a truly read-only invocation sets one of the three variables.",
+      "update_check": "Before dispatching a command, every command except `upgrade` may read and write the update-check cache at paths.update_check_cache and may fetch the release list once a day. This happens before the command runs, so it applies even to `status`. CI, CHATGPT_USE_NO_UPDATE_CHECK or USE_NO_UPDATE_CHECK suppress it."
+    },
+    "rule": "stdout carries the result and nothing else; progress, warnings and errors go to stderr. A caller may pipe stdout without filtering it."
+  },
+  "package": {
+    "name": "chatgpt-use",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "auth": "~/.chatgpt-use/auth.json",
+    "cancel_marker": "~/.chatgpt-use/requests/<id>.<token>.cancel",
+    "home": "$HOME on unix; $USERPROFILE or $HOMEDRIVE+$HOMEPATH on windows; the current directory when no home directory can be found",
+    "ledger": "~/.chatgpt-use/ledger.jsonl",
+    "note": "the surface lock deliberately lives outside the state directory: it guards the shared ChatGPT surface, which other tools lock too.",
+    "projects": "~/.chatgpt-use/projects.json",
+    "receipts": "~/.chatgpt-use/requests/<id>.json",
+    "state_dir": "~/.chatgpt-use",
+    "surface_lock": "~/.chatgpt-web.lock",
+    "throttle": "~/.chatgpt-use/throttle.json",
+    "update_check_cache": "${XDG_CACHE_HOME:-~/.cache}/chatgpt-use/update-check.json"
+  },
+  "receipts": {
+    "fields": {
+      "conversation_id": null,
+      "created_at": 0,
+      "error": null,
+      "outcome": null,
+      "pid": 0,
+      "request_id": "example",
+      "state": "accepted",
+      "submitted": "no",
+      "updated_at": 0
+    },
+    "id_rules": {
+      "alphabet": "letters, digits, '.', '_', '-'",
+      "max_length": 128,
+      "must_not_start_with": "."
+    },
+    "may_send_rule": "only a receipt with state `failed` and submitted `no` frees its id; everything else is a duplicate and must not be sent again",
+    "states": [
+      {
+        "owner_alive": true,
+        "receipt_state": "accepted",
+        "reported_state": "running"
+      },
+      {
+        "owner_alive": false,
+        "receipt_state": "accepted",
+        "reported_state": "submission_unknown"
+      },
+      {
+        "owner_alive": true,
+        "receipt_state": "submitted",
+        "reported_state": "running"
+      },
+      {
+        "owner_alive": false,
+        "receipt_state": "submitted",
+        "reported_state": "detached"
+      },
+      {
+        "owner_alive": true,
+        "receipt_state": "completed",
+        "reported_state": "completed"
+      },
+      {
+        "owner_alive": false,
+        "receipt_state": "completed",
+        "reported_state": "completed"
+      },
+      {
+        "owner_alive": true,
+        "receipt_state": "failed",
+        "reported_state": "failed"
+      },
+      {
+        "owner_alive": false,
+        "receipt_state": "failed",
+        "reported_state": "failed"
+      },
+      {
+        "note": "a reply was recorded, so the request did complete",
+        "owner_alive": false,
+        "receipt_state": "accepted",
+        "reported_state": "completed"
+      }
+    ],
+    "submission_semantics": {
+      "no": "the prompt never reached ChatGPT — safe to retry",
+      "unknown": "it may have reached ChatGPT — never resend",
+      "yes": "the prompt reached ChatGPT — never resend"
+    }
+  },
+  "serve": {
+    "endpoint": {
+      "notes": [
+        "a channel failure is reported as a 200 with an explanatory text block, so the caller sees it in the conversation instead of crashing",
+        "the request is turned into one prompt for the ChatGPT channel; the tools are advertised through the text tool protocol"
+      ],
+      "request": {
+        "messages": "array of {role, content}, required; content is a string or an array of blocks",
+        "model": "string, required",
+        "stream": "bool, optional — false by default",
+        "system": "string or an array of {type, text} blocks, optional",
+        "tools": "array of {name, description, input_schema}, optional",
+        "unknown_fields": "ignored"
+      },
+      "response": {
+        "bad_request": {
+          "error": {
+            "message": "Failed to parse request body: ...",
+            "type": "invalid_request_error"
+          },
+          "type": "error"
+        },
+        "error": {
+          "content": [
+            {
+              "text": "[chatgpt-use serve error] the ChatGPT window is busy",
+              "type": "text"
+            }
+          ],
+          "id": "msg_0000000000000001",
+          "model": "claude-sonnet-4-5",
+          "role": "assistant",
+          "stop_reason": "end_turn",
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0
+          }
+        },
+        "text": {
+          "content": [
+            {
+              "text": "the answer",
+              "type": "text"
+            }
+          ],
+          "id": "msg_0000000000000001",
+          "model": "claude-sonnet-4-5",
+          "role": "assistant",
+          "stop_reason": "end_turn",
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0
+          }
+        },
+        "tool_use": {
+          "content": [
+            {
+              "id": "call_1",
+              "input": {
+                "path": "src/main.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            }
+          ],
+          "id": "msg_0000000000000001",
+          "model": "claude-sonnet-4-5",
+          "role": "assistant",
+          "stop_reason": "tool_use",
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0
+          }
+        }
+      },
+      "routes": [
+        {
+          "body": {
+            "data": [
+              {
+                "created": 1700000000,
+                "id": "chatgpt-use-web",
+                "object": "model",
+                "owned_by": "chatgpt-use"
+              }
+            ],
+            "object": "list"
+          },
+          "method": "GET",
+          "path": "/v1/models",
+          "status": 200
+        },
+        {
+          "body": "an Anthropic message, or an SSE stream when `stream` is true",
+          "method": "POST",
+          "path": "/v1/messages",
+          "status": 200
+        },
+        {
+          "body": {
+            "error": {
+              "message": "Unknown endpoint: GET /nope",
+              "type": "not_found_error"
+            },
+            "type": "error"
+          },
+          "method": "*",
+          "path": "*",
+          "status": 404
+        }
+      ],
+      "sse": {
+        "body": "event: message_start\ndata: {\"message\":{\"content\":[],\"id\":\"msg_0000000000000001\",\"model\":\"claude-sonnet-4-5\",\"role\":\"assistant\",\"stop_reason\":null,\"stop_sequence\":null,\"type\":\"message\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}},\"type\":\"message_start\"}\n\nevent: content_block_start\ndata: {\"content_block\":{\"text\":\"\",\"type\":\"text\"},\"index\":0,\"type\":\"content_block_start\"}\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\nevent: content_block_delta\ndata: {\"delta\":{\"text\":\"the answer\",\"type\":\"text_delta\"},\"index\":0,\"type\":\"content_block_delta\"}\n\nevent: content_block_stop\ndata: {\"index\":0,\"type\":\"content_block_stop\"}\n\nevent: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"type\":\"message_delta\",\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        "content_type": "text/event-stream",
+        "events": [
+          "message_start",
+          "content_block_start",
+          "ping",
+          "content_block_delta",
+          "content_block_stop",
+          "message_delta",
+          "message_stop"
+        ],
+        "note": "the whole reply is computed first, then every event is written at once"
+      }
+    }
+  },
+  "tools": {
+    "bash_policy": {
+      "destructive_patterns": [
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -rf ~",
+        "rm -fr /",
+        "rm -rf --no-preserve-root",
+        "mkfs",
+        "dd if=",
+        ":(){",
+        "> /dev/sd",
+        "of=/dev/",
+        "chmod -r 777 /",
+        "chown -r",
+        "format-volume",
+        "clear-disk",
+        "initialize-disk",
+        "remove-partition",
+        "format c:",
+        "rd /s /q c:\\",
+        "rmdir /s /q c:\\",
+        "del /s /q c:\\"
+      ],
+      "network_commands": [
+        "curl",
+        "wget",
+        "nc ",
+        "ncat",
+        "netcat",
+        "ssh ",
+        "scp ",
+        "sftp",
+        "telnet",
+        "ftp ",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "iwr",
+        "irm",
+        "start-bitstransfer",
+        "test-netconnection",
+        "bitsadmin",
+        "certutil"
+      ],
+      "rules": [
+        "dangerous: no gating at all",
+        "trusted: destructive patterns are blocked",
+        "safe: destructive patterns, network commands and command substitution are blocked",
+        "every mode except dangerous: the child's environment is rebuilt without secret-looking names",
+        "only `bash` is permission-gated; write_file and edit_file ask for approval instead"
+      ],
+      "secret_env_markers": [
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "APIKEY",
+        "API_KEY",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "SESSION",
+        "OPENAI",
+        "ANTHROPIC",
+        "AWS_"
+      ]
+    },
+    "catalog": [
+      {
+        "description": "Read a file. Small files come back whole; a large one comes back in a window of lines, ending with a note of which lines were shown and the offset to read next. Use grep -n to find the lines you need, then read around them.",
+        "input_schema": {
+          "properties": {
+            "limit": {
+              "description": "How many lines to read (default 600, at most 2000).",
+              "type": "integer"
+            },
+            "offset": {
+              "description": "First line to read, 1-based (default 1).",
+              "type": "integer"
+            },
+            "path": {
+              "description": "Path to the file (relative to the working directory or absolute).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
+        "name": "read_file",
+        "read_only": true
+      },
+      {
+        "description": "Write (create or overwrite) a file with the given content. Requires approval when auto-approve is off.",
+        "input_schema": {
+          "properties": {
+            "content": {
+              "description": "The content to write into the file.",
+              "type": "string"
+            },
+            "path": {
+              "description": "Path to the file to write (relative or absolute).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ],
+          "type": "object"
+        },
+        "name": "write_file",
+        "read_only": false
+      },
+      {
+        "description": "List files and directories under a path, recursively. Returns one entry per line.",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "description": "Directory path to list (relative or absolute). Defaults to the working directory if omitted.",
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "name": "list_dir",
+        "read_only": true
+      },
+      {
+        "description": "Search files for lines matching a regular expression. Returns matching lines with file:line prefixes.",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "description": "File or directory path to search (relative or absolute). Defaults to the working directory if omitted.",
+              "type": "string"
+            },
+            "pattern": {
+              "description": "A regular expression to search for.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "type": "object"
+        },
+        "name": "grep",
+        "read_only": true
+      },
+      {
+        "description": "Run a shell command on this machine, like a terminal. Returns stdout + stderr + exit code. When the server runs as a persistent shell session, the working directory and exported environment carry over between calls (so `cd somedir` then `ls` works, and `export X=1` persists). Use it for builds, tests, git, file ops — anything a real terminal can do.",
+        "input_schema": {
+          "properties": {
+            "command": {
+              "description": "The shell command to execute.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
+        "name": "bash",
+        "read_only": false
+      },
+      {
+        "description": "Replace one exact occurrence of old_string with new_string in a file (the old_string must be unique). Side-effecting; full profile only.",
+        "input_schema": {
+          "properties": {
+            "new_string": {
+              "description": "Replacement text.",
+              "type": "string"
+            },
+            "old_string": {
+              "description": "Exact text to replace (must occur exactly once).",
+              "type": "string"
+            },
+            "path": {
+              "description": "File to edit (workspace-relative).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "old_string",
+            "new_string"
+          ],
+          "type": "object"
+        },
+        "name": "edit_file",
+        "read_only": false
+      },
+      {
+        "description": "Show `git status` (short, with branch) for the workspace.",
+        "input_schema": {
+          "properties": {},
+          "required": [],
+          "type": "object"
+        },
+        "name": "git_status",
+        "read_only": true
+      },
+      {
+        "description": "Show `git diff`: the unstaged changes, or with `rev` everything from that commit to the working tree; `stat` for the per-file summary; `path` to limit it to one file.",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "description": "Optional path to diff (workspace-relative).",
+              "type": "string"
+            },
+            "rev": {
+              "description": "Optional commit to diff the working tree against.",
+              "type": "string"
+            },
+            "stat": {
+              "description": "Only the per-file summary (--stat).",
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "name": "git_diff",
+        "read_only": true
+      },
+      {
+        "description": "Show the last 30 commits (`git log --oneline`).",
+        "input_schema": {
+          "properties": {},
+          "required": [],
+          "type": "object"
+        },
+        "name": "git_log",
+        "read_only": true
+      },
+      {
+        "description": "Show a commit/ref with `git show --stat` (default HEAD).",
+        "input_schema": {
+          "properties": {
+            "rev": {
+              "description": "Git revision/ref (default HEAD).",
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "name": "git_show",
+        "read_only": true
+      },
+      {
+        "description": "Show `git blame` for a file (workspace-relative).",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "description": "File to blame (workspace-relative).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
+        "name": "git_blame",
+        "read_only": true
+      },
+      {
+        "description": "List the local agent SKILLS available on this machine (name + one-line description each). A skill is a reusable capability — usually a CLI plus instructions (e.g. browser automation, email, image generation, Feishu/Lark ops). To USE one: call read_skill to learn how, then run its commands with the bash tool.",
+        "input_schema": {
+          "properties": {},
+          "required": [],
+          "type": "object"
+        },
+        "name": "list_skills",
+        "read_only": true
+      },
+      {
+        "description": "Read a skill's full instructions (its SKILL.md) plus a listing of the files in the skill directory, so you can follow it and run the right commands via the bash tool. Use the skill name from list_skills.",
+        "input_schema": {
+          "properties": {
+            "name": {
+              "description": "Skill name (as shown by list_skills).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "read_skill",
+        "read_only": true
+      }
+    ],
+    "mcp_result": {
+      "shape": {
+        "content": [
+          {
+            "text": "string",
+            "type": "text"
+          }
+        ],
+        "isError": "bool"
+      }
+    },
+    "permission_modes": [
+      "safe",
+      "trusted",
+      "dangerous"
+    ],
+    "profiles": {
+      "full": "every tool in the catalog",
+      "read-only": "read_file, list_dir, grep, git_status, git_diff, git_log, git_show, git_blame, list_skills, read_skill"
+    },
+    "result": {
+      "max_chars": 20000,
+      "shape": {
+        "content": "string",
+        "id": "string",
+        "ok": "bool"
+      },
+      "truncation_note": "…[output truncated: N characters, showing the first 20000. Narrow it: grep -n a pattern, head / tail, sed -n 'a,bp', or read_file with offset/limit.]"
+    }
+  }
+}

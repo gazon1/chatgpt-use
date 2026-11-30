@@ -522,31 +522,33 @@ fn tool_grep(input: &Value, cwd: &Path) -> Result<String, String> {
 }
 
 /// Catastrophic, irreversible patterns blocked even in `trusted` mode.
+pub const DESTRUCTIVE_PATTERNS: &[&str] = &[
+    "rm -rf /",
+    "rm -rf /*",
+    "rm -rf ~",
+    "rm -fr /",
+    "rm -rf --no-preserve-root",
+    "mkfs",
+    "dd if=",
+    ":(){",
+    "> /dev/sd",
+    "of=/dev/",
+    "chmod -r 777 /",
+    "chown -r",
+    // PowerShell / cmd.exe equivalents (Windows runs commands in PowerShell).
+    "format-volume",
+    "clear-disk",
+    "initialize-disk",
+    "remove-partition",
+    "format c:",
+    "rd /s /q c:\\",
+    "rmdir /s /q c:\\",
+    "del /s /q c:\\",
+];
+
 fn destructive_reason(cmd: &str) -> Option<String> {
     let c = cmd.to_lowercase();
-    let pats = [
-        "rm -rf /",
-        "rm -rf /*",
-        "rm -rf ~",
-        "rm -fr /",
-        "rm -rf --no-preserve-root",
-        "mkfs",
-        "dd if=",
-        ":(){",
-        "> /dev/sd",
-        "of=/dev/",
-        "chmod -r 777 /",
-        "chown -r",
-        // PowerShell / cmd.exe equivalents (Windows runs commands in PowerShell).
-        "format-volume",
-        "clear-disk",
-        "initialize-disk",
-        "remove-partition",
-        "format c:",
-        "rd /s /q c:\\",
-        "rmdir /s /q c:\\",
-        "del /s /q c:\\",
-    ];
+    let pats = DESTRUCTIVE_PATTERNS;
     if let Some(p) = pats.iter().find(|p| c.contains(**p)) {
         return Some(format!("destructive pattern {p:?}"));
     }
@@ -580,28 +582,30 @@ fn destructive_reason(cmd: &str) -> Option<String> {
 }
 
 /// Network-reaching commands, blocked in `safe` mode.
+pub const NETWORK_COMMANDS: &[&str] = &[
+    "curl",
+    "wget",
+    "nc ",
+    "ncat",
+    "netcat",
+    "ssh ",
+    "scp ",
+    "sftp",
+    "telnet",
+    "ftp ",
+    // PowerShell cmdlets and aliases, plus Windows-native downloaders.
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "iwr",
+    "irm",
+    "start-bitstransfer",
+    "test-netconnection",
+    "bitsadmin",
+    "certutil",
+];
+
 fn network_reason(cmd: &str) -> Option<String> {
-    let tools = [
-        "curl",
-        "wget",
-        "nc ",
-        "ncat",
-        "netcat",
-        "ssh ",
-        "scp ",
-        "sftp",
-        "telnet",
-        "ftp ",
-        // PowerShell cmdlets and aliases, plus Windows-native downloaders.
-        "invoke-webrequest",
-        "invoke-restmethod",
-        "iwr",
-        "irm",
-        "start-bitstransfer",
-        "test-netconnection",
-        "bitsadmin",
-        "certutil",
-    ];
+    let tools = NETWORK_COMMANDS;
     let cmd = &cmd.to_lowercase();
     if cmd.contains("net.webclient")
         || cmd.contains("net.http.httpclient")
@@ -643,25 +647,25 @@ fn gate_command(command: &str, perm: PermissionMode) -> Option<String> {
 }
 
 /// Env var names that look secret — filtered out (except in `dangerous` mode).
+pub const SECRET_ENV_MARKERS: &[&str] = &[
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "APIKEY",
+    "API_KEY",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "ACCESS_KEY",
+    "SESSION",
+    "OPENAI",
+    "ANTHROPIC",
+    "AWS_",
+];
+
 fn is_secret_env(name: &str) -> bool {
     let n = name.to_uppercase();
-    [
-        "SECRET",
-        "TOKEN",
-        "PASSWORD",
-        "PASSWD",
-        "APIKEY",
-        "API_KEY",
-        "CREDENTIAL",
-        "PRIVATE_KEY",
-        "ACCESS_KEY",
-        "SESSION",
-        "OPENAI",
-        "ANTHROPIC",
-        "AWS_",
-    ]
-    .iter()
-    .any(|p| n.contains(p))
+    SECRET_ENV_MARKERS.iter().any(|p| n.contains(p))
 }
 
 fn tool_bash(
