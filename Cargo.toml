@@ -30,6 +30,11 @@ jsonschema = { version = "0.55", default-features = false }
 # confirm it). Only the flag API is used, so no default features.
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "0.4", default-features = false }
+# The pidfd of a process: a handle to the exact process, so a signal cannot
+# land on a pid that was recycled in the meantime. Only `libc` (re-exported by
+# `nix`) is used — the syscall numbers and the raw syscall interface — so no
+# features are needed.
+nix = { version = "0.31", default-features = false }
 
 [profile.release]
 strip = true

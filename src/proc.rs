@@ -13,6 +13,11 @@
 //! process is excluded by name even if it turns up in the tree, and so is
 //! everything below it: the daemon's own helpers belong to the daemon.
 //!
+//! A signal never travels by pid alone: where the kernel gives a pidfd, the
+//! signal goes through that handle, so a pid that was recycled in the
+//! meantime cannot be hit. Everywhere else the identity of the process (when
+//! it started) is looked at right before the signal.
+//!
 //! Windows is the exception: it cannot give us the tree without a dependency
 //! this project does not have, so only the process we started is stopped
 //! there.
@@ -23,6 +28,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+mod pidfd;
 
 /// How long a signalled child may take to exit before it is SIGKILLed.
 pub const TERM_GRACE: Duration = Duration::from_secs(2);
@@ -284,32 +292,61 @@ static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
 /// Kill the child and the processes it spawned, then reap it.
 ///
 /// The list of processes is taken BEFORE the first signal, while the tree is
-/// still intact; children are signalled before the parent, so a helper is not
-/// orphaned by its parent dying first.
+/// still intact; the child is signalled before its helpers, so that it cannot
+/// spawn any more of them.
 ///
 /// The list is looked at again while the child is given its grace period: a
 /// child that ignores SIGTERM keeps spawning, and the processes it spawns in
-/// the meantime are as much ours as the ones it had already spawned. The root
-/// is stopped before the last round, so that nothing can be spawned behind
-/// our back once the list is complete.
+/// the meantime are as much ours as the ones it had already spawned. The
+/// child is stopped before the last round, so that nothing can be spawned
+/// behind our back once the list is complete.
+///
+/// The child is not reaped before the last sweep: a reaped pid is a pid the
+/// kernel may hand to somebody else, and this call looks for processes by
+/// that number.
 fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
     let mut table = snapshot();
+    // The processes that are ours: the tree of the child and the rest of its
+    // own process group. The child itself is kept apart — its identity is
+    // what says that the pid still belongs to us.
     let mut owned = owned_processes(&table, pid);
-    // The children are signalled before their parent, so a helper is not
-    // orphaned by its parent dying first.
+    let mut root = root_target(&table, pid);
+    for target in owned.iter_mut() {
+        attach(target);
+    }
+    if let Some(target) = root.as_mut() {
+        attach(target);
+    }
+
+    // The child is stopped first: while it lives it can still spawn, and
+    // whatever it spawns would outlive the call. Its helpers are stopped
+    // right after, so none of them is left behind when it goes.
+    if let Some(root) = &root {
+        signal_term(&table, root);
+    }
     for target in owned.iter().rev() {
         signal_term(&table, target);
     }
+
     let grace_end = Instant::now() + TERM_GRACE;
     let mut next_scan = Instant::now() + RESCAN;
     while Instant::now() < grace_end {
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        // The child is looked for in the process table and not waited for:
+        // waiting would reap it, and a reaped pid is a pid that can be
+        // handed to somebody else while this call is still looking for
+        // processes by that number.
+        if child_is_gone(child, &table, pid) {
             break;
         }
         if Instant::now() >= next_scan {
             next_scan = Instant::now() + RESCAN;
             table = snapshot();
-            take_new(&mut owned, &table, pid);
+            // New helpers are only collected while the pid still names the
+            // child we started: a pid that was handed to somebody else must
+            // not drag a stranger's tree into our kill list.
+            if root_is_ours(&table, root.as_ref()) {
+                take_new(&mut owned, &table, pid);
+            }
         }
         std::thread::sleep(POLL);
     }
@@ -317,18 +354,25 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
     // spawns would outlive the call. The `kill` binary may be missing, so
     // `Child::kill` is the one that has to work.
     let _ = child.kill();
-    // The group is final now — everything left in it is ours. The identity of
-    // each process is looked at again right before the signal: a pid that was
-    // recycled in the meantime belongs to somebody else.
+    // The child is not reaped yet, so its pid is still its own: the group is
+    // still ours and can be collected one last time.
     table = snapshot();
-    take_new(&mut owned, &table, pid);
+    if root_is_ours(&table, root.as_ref()) {
+        take_new(&mut owned, &table, pid);
+    }
     for target in owned.iter().rev() {
         signal_kill(&table, target);
+    }
+    // The child itself, in case `Child::kill` did not get through.
+    if let Some(root) = &root {
+        signal_kill(&table, root);
     }
     // And once more: a helper that was still spawning when its parent died
     // may have left a child of its own behind.
     table = snapshot();
-    take_new(&mut owned, &table, pid);
+    if root_is_ours(&table, root.as_ref()) {
+        take_new(&mut owned, &table, pid);
+    }
     for target in owned.iter().rev() {
         signal_kill(&table, target);
     }
@@ -337,13 +381,109 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
 
 /// Add the processes that are not in the list yet, and ask them to stop.
 fn take_new(owned: &mut Vec<Target>, table: &Snapshot, root: u32) {
-    for target in owned_processes(table, root) {
-        if !owned.iter().any(|known| known.pid == target.pid) {
-            signal_term(table, &target);
-            owned.push(target);
+    for mut target in owned_processes(table, root) {
+        if owned.iter().any(|known| known.pid == target.pid) {
+            continue;
         }
+        attach(&mut target);
+        signal_term(table, &target);
+        owned.push(target);
     }
 }
+
+/// The child itself, as a target.
+#[cfg(unix)]
+fn root_target(table: &Snapshot, pid: u32) -> Option<Target> {
+    table
+        .iter()
+        .find(|proc| proc.pid == pid)
+        .map(|proc| Target::new(proc.pid, proc.pgid, proc.comm.clone(), proc.start))
+}
+
+/// Windows cannot tell one process from another, so the child is the only
+/// one that can be named.
+#[cfg(windows)]
+fn root_target(_table: &Snapshot, pid: u32) -> Option<Target> {
+    Some(Target::new(pid, 0, String::new(), None))
+}
+
+/// Whether the pid still names the child we started.
+///
+/// The tree is walked by the child's pid, so the pid has to be the child's.
+/// Where the kernel gave a handle to the child, the handle is the answer:
+/// while it is alive the pid is the child's, recycled or not. Elsewhere the
+/// start time tells the two apart, and where the OS does not give it the
+/// group and the command name are what we have to go by.
+#[cfg(unix)]
+fn root_is_ours(table: &Snapshot, root: Option<&Target>) -> bool {
+    let Some(root) = root else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(handle) = &root.pidfd {
+            if handle.is_alive() {
+                return true;
+            }
+        }
+    }
+    match table.iter().find(|proc| proc.pid == root.pid) {
+        Some(proc) => same_process(proc, root),
+        None => false,
+    }
+}
+
+/// Windows addresses the child by pid and by nothing else.
+#[cfg(windows)]
+fn root_is_ours(_table: &Snapshot, _root: Option<&Target>) -> bool {
+    true
+}
+
+/// Whether the child is over.
+///
+/// The child is looked for in the process table and not waited for: waiting
+/// would reap it, and a reaped pid is a pid the kernel may hand to somebody
+/// else while this call is still looking for processes by that number.
+#[cfg(unix)]
+fn child_is_gone(_child: &mut Child, table: &Snapshot, pid: u32) -> bool {
+    match table.iter().find(|proc| proc.pid == pid) {
+        // A zombie is over: it only waits to be reaped, and it still holds
+        // its pid.
+        Some(proc) => matches!(proc.state, Some('Z')),
+        None => true,
+    }
+}
+
+/// Windows cannot read the process table, so the child is waited for there.
+/// Its handle keeps its pid reserved, so the pid cannot be handed to
+/// somebody else while this call is still running.
+#[cfg(windows)]
+fn child_is_gone(child: &mut Child, _table: &Snapshot, _pid: u32) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+/// Give the target a handle to the exact process it names.
+///
+/// The handle is what the signal goes through: a pid is a name that gets
+/// reused, a handle is not. Where the kernel does not give one, the target
+/// keeps its pid and the identity is looked at before every signal instead.
+#[cfg(target_os = "linux")]
+fn attach(target: &mut Target) {
+    let Ok(handle) = pidfd::PidFd::open(target.pid) else {
+        return;
+    };
+    // The pid may have been recycled between the listing and the open, so
+    // the identity is looked at once more: the handle is only kept when it
+    // still names the process we listed.
+    match read_proc(target.pid) {
+        Some(proc) if proc.start == target.start => target.pidfd = Some(handle),
+        _ => {}
+    }
+}
+
+/// No handle to give: the identity is looked at before every signal instead.
+#[cfg(not(target_os = "linux"))]
+fn attach(_target: &mut Target) {}
 
 /// What we know about the processes on the machine right now.
 ///
@@ -410,13 +550,17 @@ fn process_by_pid(pid: u32) -> Option<Proc> {
     process_table().into_iter().find(|proc| proc.pid == pid)
 }
 
-/// The processes that belong to `root`: itself and its descendants.
+/// The processes that belong to `root`: its descendants and the rest of its
+/// process group.
 ///
-/// The list is built twice over: the process tree (the child and everything
-/// below it) and the call's own process group. The group is what makes the
+/// The list is built twice over: the process tree (everything below the
+/// child) and the call's own process group. The group is what makes the
 /// list complete — a process that was orphaned when its parent died stays in
 /// the group, and a process the tree does not know about yet (spawned while
 /// the child was being given its grace period) is in it too.
+///
+/// The child itself is not in the list: the caller keeps it apart, because
+/// the child's identity is what says that its pid is still ours to walk by.
 ///
 /// Nothing outside that call is ever killed, so the browser daemon (a
 /// long-lived process of its own) and other sessions' tabs stay alive. Two
@@ -446,12 +590,12 @@ fn owned_processes(table: &Snapshot, root: u32) -> Vec<Target> {
             if !(proc.pid != root && is_protected(proc)) {
                 frontier.push(proc.pid);
             }
-            owned.push(Target {
-                pid: proc.pid,
-                pgid: proc.pgid,
-                comm: proc.comm.clone(),
-                start: proc.start,
-            });
+            owned.push(Target::new(
+                proc.pid,
+                proc.pgid,
+                proc.comm.clone(),
+                proc.start,
+            ));
         }
     }
     // The group: whatever stayed in the call's own group, even after its
@@ -459,25 +603,15 @@ fn owned_processes(table: &Snapshot, root: u32) -> Vec<Target> {
     for proc in table.iter() {
         if proc.pgid == root && !seen.contains(&proc.pid) {
             seen.push(proc.pid);
-            owned.push(Target {
-                pid: proc.pid,
-                pgid: proc.pgid,
-                comm: proc.comm.clone(),
-                start: proc.start,
-            });
+            owned.push(Target::new(
+                proc.pid,
+                proc.pgid,
+                proc.comm.clone(),
+                proc.start,
+            ));
         }
     }
     owned.retain(|target| !protected.contains(&target.pid));
-    // The root comes last: the children are signalled before their parent, so
-    // a helper is not orphaned by its parent dying first.
-    if let Some(proc) = table.iter().find(|p| p.pid == root) {
-        owned.push(Target {
-            pid: root,
-            pgid: proc.pgid,
-            comm: proc.comm.clone(),
-            start: proc.start,
-        });
-    }
     owned
 }
 
@@ -547,12 +681,31 @@ struct Proc {
 /// is gone, and a reused pid that is still signalled kills a stranger. The
 /// start time tells two processes apart; where the OS does not give it, the
 /// group and the command name are what we have.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
+// Windows only ever names the pid; the rest of the identity is unix-only.
+#[cfg_attr(windows, allow(dead_code))]
 struct Target {
     pid: u32,
     pgid: u32,
     comm: String,
     start: Option<u64>,
+    /// A handle to the exact process, where the kernel gives one (Linux).
+    /// The signal goes through it, so it cannot land on a stranger.
+    #[cfg(target_os = "linux")]
+    pidfd: Option<pidfd::PidFd>,
+}
+
+impl Target {
+    fn new(pid: u32, pgid: u32, comm: String, start: Option<u64>) -> Target {
+        Target {
+            pid,
+            pgid,
+            comm,
+            start,
+            #[cfg(target_os = "linux")]
+            pidfd: None,
+        }
+    }
 }
 
 /// Every process on the machine, as far as we can see it.
@@ -715,10 +868,23 @@ fn alive(pid: u32) -> bool {
 
 /// Ask a process to stop.
 ///
-/// The identity of the process is looked at first: a pid that was recycled
-/// belongs to somebody else, and that somebody is not ours to signal.
+/// The signal goes through the handle to the exact process where the kernel
+/// gives one: a pid is a name that gets reused, and a reused pid that is
+/// still signalled kills a stranger. Without a handle the identity is looked
+/// at first, and then the pid is signalled.
 #[cfg(unix)]
 fn signal_term(table: &Snapshot, target: &Target) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(handle) = &target.pidfd {
+            match handle.signal(nix::libc::SIGTERM) {
+                Ok(()) => return,
+                // The process is gone: there is nobody left to ask.
+                Err(e) if e.raw_os_error() == Some(nix::libc::ESRCH) => return,
+                Err(_) => {}
+            }
+        }
+    }
     if !still_alive(table, target) {
         return;
     }
@@ -730,6 +896,17 @@ fn signal_term(table: &Snapshot, target: &Target) {
 /// Stop a process that did not.
 #[cfg(unix)]
 fn signal_kill(table: &Snapshot, target: &Target) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(handle) = &target.pidfd {
+            match handle.signal(nix::libc::SIGKILL) {
+                Ok(()) => return,
+                // The process is gone: there is nobody left to stop.
+                Err(e) if e.raw_os_error() == Some(nix::libc::ESRCH) => return,
+                Err(_) => {}
+            }
+        }
+    }
     if !still_alive(table, target) {
         return;
     }
@@ -760,31 +937,11 @@ fn signal_kill(_table: &Snapshot, target: &Target) {
         .status();
 }
 
-/// The only process we can name on Windows: the one we started.
+/// Windows can only address the process we started, and the caller keeps it
+/// apart: there is no tree to walk and no group to look at.
 #[cfg(windows)]
-fn owned_processes(_table: &Snapshot, root: u32) -> Vec<Target> {
-    vec![Target {
-        pid: root,
-        pgid: 0,
-        comm: String::new(),
-        start: None,
-    }]
-}
-
-/// Windows cannot tell one process from another, so only the process we
-/// started is ever addressed.
-#[cfg(windows)]
-fn still_alive(_table: &Snapshot, target: &Target) -> bool {
-    alive(target.pid)
-}
-
-#[cfg(windows)]
-fn alive(pid: u32) -> bool {
-    Command::new("tasklist.exe")
-        .args(["/FI", &format!("PID eq {pid}")])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
-        .unwrap_or(false)
+fn owned_processes(_table: &Snapshot, _root: u32) -> Vec<Target> {
+    Vec::new()
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -971,26 +1128,51 @@ mod tests {
             // cannot be told apart from a recycled one here.
             return;
         };
-        let target = Target {
-            pid: me.pid,
-            pgid: me.pgid,
-            comm: me.comm.clone(),
-            start: Some(start),
-        };
+        let target = Target::new(me.pid, me.pgid, me.comm.clone(), Some(start));
         assert!(still_alive(&table, &target), "the process is alive");
 
-        let stranger = Target {
-            pid: me.pid,
-            pgid: me.pgid,
-            // Same process, same name, same group — only the start time tells
-            // that the pid was recycled and somebody else holds it now.
-            comm: me.comm.clone(),
-            start: Some(start.wrapping_add(1)),
-        };
+        // Same process, same name, same group — only the start time tells
+        // that the pid was recycled and somebody else holds it now.
+        let stranger = Target::new(
+            me.pid,
+            me.pgid,
+            me.comm.clone(),
+            Some(start.wrapping_add(1)),
+        );
         assert!(
             !still_alive(&table, &stranger),
             "a pid that was recycled must not be signalled"
         );
+    }
+
+    /// The signal goes through a handle to the exact process where the
+    /// kernel gives one — and the handle is only given to the process we
+    /// listed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_handle_is_only_given_to_the_process_we_listed() {
+        let table = snapshot();
+        let me = table
+            .iter()
+            .find(|proc| proc.pid == std::process::id())
+            .expect("this process is in the table");
+        let Some(start) = me.start else {
+            return;
+        };
+        let mut ours = Target::new(me.pid, me.pgid, me.comm.clone(), Some(start));
+        attach(&mut ours);
+        assert!(ours.pidfd.is_some(), "no handle to the process we listed");
+
+        // Same pid, same name, same group — only the start time tells that
+        // the pid was recycled and somebody else holds it now.
+        let mut stranger = Target::new(
+            me.pid,
+            me.pgid,
+            me.comm.clone(),
+            Some(start.wrapping_add(1)),
+        );
+        attach(&mut stranger);
+        assert!(stranger.pidfd.is_none(), "a stranger got a handle");
     }
 
     /// The output of `ps` is aligned with spaces, and the command name may

@@ -4150,6 +4150,10 @@ fn wait_composer(ab: &PathBuf, session: &str, deadline: Instant, tries: u32) -> 
                     return Ok(true);
                 }
             }
+            // A timeout is not "the composer is not ready yet": the browser
+            // never answered, and the caller has to hear that instead of a
+            // quiet "not ready".
+            Err(e) if fatal_eval_error(&e) => return Err(e),
             _ => {}
         }
 
@@ -4159,6 +4163,18 @@ fn wait_composer(ab: &PathBuf, session: &str, deadline: Instant, tries: u32) -> 
         std::thread::sleep(Duration::from_secs(1));
     }
     Ok(false)
+}
+
+/// Whether an evaluation failed in a way that must not be swallowed.
+///
+/// A timeout or a cancellation means the chrome-use command never came back:
+/// the browser is not answering at all, and that is a different failure from
+/// "the composer is not on the page yet".
+fn fatal_eval_error(e: &anyhow::Error) -> bool {
+    match channel_error(e) {
+        Some(ce) => matches!(ce.kind, ErrorKind::Timeout | ErrorKind::Cancelled),
+        None => false,
+    }
 }
 
 /// Detect Chrome profiles that have an active chatgpt.com session cookie.
@@ -4671,6 +4687,29 @@ mod tests {
     fn find_chrome_use_returns_option() {
         // Verify the function runs without panic; result depends on the host.
         let _ = find_chrome_use();
+    }
+
+    /// A timeout is not "the composer is not ready yet": the browser never
+    /// answered, and the caller has to hear that.
+    #[test]
+    fn a_timeout_is_not_swallowed_by_the_composer_wait() {
+        let timeout: anyhow::Error = ChannelError::new(ErrorKind::Timeout, "timed out").into();
+        assert!(
+            fatal_eval_error(&timeout),
+            "a timeout must not be swallowed"
+        );
+
+        let cancelled: anyhow::Error = ChannelError::new(ErrorKind::Cancelled, "cancelled").into();
+        assert!(
+            fatal_eval_error(&cancelled),
+            "a cancellation must not be swallowed"
+        );
+
+        let ordinary: anyhow::Error = anyhow!("chrome-use failed");
+        assert!(
+            !fatal_eval_error(&ordinary),
+            "an ordinary failure is worth another try"
+        );
     }
 
     #[test]

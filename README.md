@@ -170,9 +170,11 @@ others hostage. Three rules keep that true:
   helpers with it, because the daemon's helpers belong to the daemon. The list is looked at again
   while the child is given its grace period, so a child that keeps spawning does not leave helpers
   behind. Before a signal goes out, the process behind the pid is checked again — a pid that was
-  recycled in the meantime belongs to somebody else and is left alone. On Windows only the process
-  that was started is stopped: the tree cannot be read there without a dependency this project does
-  not have, and a whole-tree kill there would take the shared browser with it.
+  recycled in the meantime belongs to somebody else and is left alone. On Linux the signal itself
+  goes through a handle to that exact process (a pidfd), so a pid that was recycled cannot be hit
+  even in the moment between the check and the signal. On Windows only the process that was started
+  is stopped: the tree cannot be read there without a dependency this project does not have, and a
+  whole-tree kill there would take the shared browser with it.
 - **The wait for the window is bounded.** A queued request waits at most its `--timeout` budget
   and then gives up with `busy`; when the holder's process ends — normally, by timeout, or killed
   outright — the OS releases the lock and the next request runs.
