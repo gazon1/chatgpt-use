@@ -9,13 +9,69 @@ permissions:
   contents: read
 
 jobs:
+  # The canonical Python gate: exactly `mise run check`, the command a
+  # developer runs locally, with the toolchain pinned by mise.toml.
+  # Offline with respect to ChatGPT and the browser: the tests never reach
+  # chatgpt.com and never start Chrome.
+  python-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: install the pinned toolchain
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        env:
+          MISE_NO_HOOKS: "1" # git hooks belong to a developer's clone, not CI
+        with:
+          version: "2026.11.16"
+          install: true # runs `mise install`, i.e. the versions in mise.toml
+      - name: sync the locked environment
+        run: uv sync --locked
+      - name: run every quality gate
+        run: mise run check
+
+  # pytest on every supported OS and Python version, plus a packaging smoke
+  # test that installs the built wheel instead of the source tree.
+  # The uv cache only makes this faster; every step still verifies the
+  # lockfile against the network.
+  python-test:
+    name: pytest (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26, macos-26-intel, windows-latest]
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.10" # the version mise.toml pins
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - run: uv sync --locked
+      - run: uv run --locked pytest
+      - name: packaging smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv build --out-dir dist
+          uv run --no-project --with "$(ls dist/*.whl)" chatgpt-use --version
+          uv run --no-project --with "$(ls dist/*.whl)" chatgpt-use --help
+
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: cargo test --locked   # offline; never calls chrome-use
 
   # The Linux release binaries must start on older distros (#6). Build them the
@@ -28,10 +84,10 @@ jobs:
       matrix:
         target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
       - run: pip3 install --user --break-system-packages ziglang cargo-zigbuild
@@ -44,7 +100,7 @@ jobs:
           docker run --rm -v "$PWD/target/${{ matrix.target }}/release:/b:ro" centos:7 /b/chatgpt-use --help
 
   prepare-release:
-    needs: [test, linux-glibc-floor]
+    needs: [test, linux-glibc-floor, python-check, python-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -55,7 +111,7 @@ jobs:
     outputs:
       tag: ${{ steps.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # zizmor: ignore[artipacked] this job pushes the release tag, so it needs the token
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -88,6 +144,6 @@ jobs:
     if: needs.prepare-release.outputs.tag != ''
     permissions:
       contents: write
-    uses: ./.github/workflows/release-binaries.yml
+    uses: ./.github/workflows/release-binaries.yml # zizmor: ignore[self-repository] actionlint does not know GitHub's `$/` syntax yet
     with:
       tag: ${{ needs.prepare-release.outputs.tag }}

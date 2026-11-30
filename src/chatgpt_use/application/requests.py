@@ -1,0 +1,228 @@
+"""The typed requests the CLI hands to the application layer.
+
+One dataclass per command: the CLI parses, the application layer receives
+already-typed values. This is the seam the later porting issues fill in.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import ClassVar
+
+from ..domain.defaults import (
+    CONNECTORS_SETTINGS_URL,
+    DEFAULT_SESSION,
+    WORK_MODEL,
+    WORK_TIMEOUT_FLOOR,
+)
+from ..domain.enums import (
+    AuthMode,
+    BusyPolicy,
+    DelegationMode,
+    Executor,
+    McpProfile,
+    PermissionMode,
+)
+
+__all__ = [
+    "AgentMcpRequest",
+    "AskRequest",
+    "CancelRequest",
+    "ChannelOptions",
+    "CommandRequest",
+    "HandoffRequest",
+    "InitRequest",
+    "McpRequest",
+    "RefreshRequest",
+    "ResumeRequest",
+    "ReviewRequest",
+    "RunRequest",
+    "ServeRequest",
+    "StatusRequest",
+    "UpgradeRequest",
+    "WorkRequest",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelOptions:
+    """The options every command that drives the ChatGPT window accepts."""
+
+    profile: str = "auto"
+    session: str | None = None
+    project: str = "chatgpt-use"
+    timeout: int = 300
+    model: str | None = None
+    busy: BusyPolicy = BusyPolicy.wait
+
+    def __post_init__(self) -> None:
+        # `--session` with no value is not "no session": every run reuses ONE
+        # ChatGPT window (`contract.json` → `effective_default`).
+        if self.session is None:
+            object.__setattr__(self, "session", DEFAULT_SESSION)
+
+
+@dataclass(frozen=True, slots=True)
+class CommandRequest:
+    """The base of every command request."""
+
+    command: ClassVar[str]
+
+
+@dataclass(frozen=True, slots=True)
+class AskRequest(CommandRequest):
+    command: ClassVar[str] = "ask"
+
+    prompt: str
+    files: tuple[str, ...] = ()
+    images: tuple[str, ...] = ()
+    mode: DelegationMode = DelegationMode.ask
+    json_output: bool = False
+    stdin: bool = False
+    no_stdin: bool = False
+    output_schema: Path | None = None
+    request_id: str | None = None
+    channel: ChannelOptions = field(default_factory=ChannelOptions)
+
+
+@dataclass(frozen=True, slots=True)
+class RunRequest(CommandRequest):
+    command: ClassVar[str] = "run"
+
+    task: str
+    cwd: Path | None = None
+    approve: bool = False
+    max_steps: int = 40
+    permission_mode: PermissionMode = PermissionMode.trusted
+    channel: ChannelOptions = field(default_factory=ChannelOptions)
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewRequest(CommandRequest):
+    command: ClassVar[str] = "review"
+
+    base: str = "main"
+    focus: str | None = None
+    max_steps: int = 20
+    keep: bool = False
+    channel: ChannelOptions = field(default_factory=ChannelOptions)
+
+
+@dataclass(frozen=True, slots=True)
+class ServeRequest(CommandRequest):
+    command: ClassVar[str] = "serve"
+
+    port: int = 8787
+    host: str = "127.0.0.1"
+    channel: ChannelOptions = field(default_factory=ChannelOptions)
+
+
+@dataclass(frozen=True, slots=True)
+class McpRequest(CommandRequest):
+    command: ClassVar[str] = "mcp"
+
+    port: int = 8788
+    host: str = "127.0.0.1"
+    cwd: Path | None = None
+    token: str | None = None
+    profile: McpProfile = McpProfile.read_only
+    permission_mode: PermissionMode = PermissionMode.safe
+    auth_mode: AuthMode = AuthMode.token
+    bash_timeout: int = 300
+    skills_dir: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HandoffRequest(CommandRequest):
+    command: ClassVar[str] = "handoff"
+
+    packet: str
+    to: Executor
+    cwd: Path | None = None
+    execute: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class InitRequest(CommandRequest):
+    command: ClassVar[str] = "init"
+
+    force: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class WorkRequest(CommandRequest):
+    command: ClassVar[str] = "work"
+
+    task: str
+    retries: int = 1
+    loop: bool = False
+    max_turns: int = 8
+    connector: str = "chatgpt-use"
+    channel: ChannelOptions = field(default_factory=ChannelOptions)
+
+    def __post_init__(self) -> None:
+        # `work` needs minutes per turn and a non-Pro model
+        # (`contract.json` → `effective_default`).
+        object.__setattr__(
+            self,
+            "channel",
+            replace(
+                self.channel,
+                timeout=max(self.channel.timeout, WORK_TIMEOUT_FLOOR),
+                model=self.channel.model or WORK_MODEL,
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshRequest(CommandRequest):
+    command: ClassVar[str] = "refresh"
+
+    connector: str = "chatgpt-use"
+    url: str | None = None
+    channel: ChannelOptions = field(default_factory=ChannelOptions)
+
+    def __post_init__(self) -> None:
+        # `refresh` opens the Connectors settings page unless it is told otherwise.
+        if self.url is None:
+            object.__setattr__(self, "url", CONNECTORS_SETTINGS_URL)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentMcpRequest(CommandRequest):
+    command: ClassVar[str] = "agent-mcp"
+
+    channel: ChannelOptions = field(default_factory=ChannelOptions)
+
+
+@dataclass(frozen=True, slots=True)
+class StatusRequest(CommandRequest):
+    command: ClassVar[str] = "status"
+
+    request_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeRequest(CommandRequest):
+    command: ClassVar[str] = "resume"
+
+    request_id: str
+    output_schema: Path | None = None
+    channel: ChannelOptions = field(default_factory=ChannelOptions)
+
+
+@dataclass(frozen=True, slots=True)
+class CancelRequest(CommandRequest):
+    command: ClassVar[str] = "cancel"
+
+    request_id: str
+    channel: ChannelOptions = field(default_factory=ChannelOptions)
+
+
+@dataclass(frozen=True, slots=True)
+class UpgradeRequest(CommandRequest):
+    command: ClassVar[str] = "upgrade"
+
+    check: bool = False
+    json_output: bool = False

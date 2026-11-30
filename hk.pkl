@@ -1,0 +1,62 @@
+amends "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
+
+// The full gate set. `hk check --all` — what `mise run check` runs — and the
+// pre-push hook run exactly these steps, so CI and the developer agree.
+//
+// The Python tools (basedpyright, pytest, import-linter) live in the uv
+// environment, so they run through `mise exec -- uv run --locked`: the pinned
+// uv, the locked environment, the pinned Python. They are exclusive because
+// they share one virtualenv.
+local full = new Mapping<String, Step> {
+    ["ruff-format"] = Builtins.ruff_format
+    ["ruff"] = Builtins.ruff
+    ["typos"] = Builtins.typos
+    ["taplo"] = Builtins.taplo
+    ["hk-validate"] = Builtins.hk_validate
+    ["actionlint"] = Builtins.actionlint
+    ["zizmor"] = Builtins.zizmor
+    ["osv-scanner"] = Builtins.osv_scanner
+    ["basedpyright"] {
+        exclusive = true
+        check = "mise exec -- uv run --locked basedpyright"
+    }
+    ["pytest"] {
+        exclusive = true
+        check = "mise exec -- uv run --locked pytest"
+    }
+    ["import-linter"] {
+        exclusive = true
+        check = "mise exec -- uv run --locked lint-imports"
+    }
+}
+
+hooks {
+    // `hk check --all` and `hk fix` — the local commands.
+    ["check"] {
+        steps = full
+    }
+    ["fix"] {
+        fix = true
+        steps = full
+    }
+
+    // Fast feedback: the format, the lint, the spelling and the config
+    // syntax. Nothing that needs the virtualenv or the network.
+    ["pre-commit"] {
+        fix = true
+        stash = "git"
+        steps = new Mapping<String, Step> {
+            ["ruff-format"] = Builtins.ruff_format
+            ["ruff"] = Builtins.ruff
+            ["typos"] = Builtins.typos
+            ["taplo"] = Builtins.taplo
+            ["hk-validate"] = Builtins.hk_validate
+        }
+    }
+
+    // The full set before anything leaves the machine.
+    ["pre-push"] {
+        steps = full
+    }
+}

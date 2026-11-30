@@ -5,6 +5,7 @@ Prints the new tag after bumping every version file, or nothing when no commit
 is releasable. feat -> minor, fix -> patch; everything else is ignored, which
 also skips the bot's own chore(release) commits. CI commits, tags and pushes.
 """
+
 import re
 import subprocess
 from pathlib import Path
@@ -21,7 +22,7 @@ RELEASABLE = re.compile(r"^(feat|fix)(\([^)]*\))?(!)?: ")
 
 
 def git(*args):
-    return subprocess.check_output(("git",) + args, text=True)
+    return subprocess.check_output(("git", *args), text=True)
 
 
 def main():
@@ -30,7 +31,7 @@ def main():
     latest = next(tag for tag in tags if stable.match(tag))
     log = ["log", "--no-merges", "--format=%s", latest + "..HEAD"]
     if RELEASE_PATHS:
-        log += ["--"] + RELEASE_PATHS
+        log += ["--", *RELEASE_PATHS]
     subjects = [RELEASABLE.match(line) for line in git(*log).splitlines()]
     subjects = [match for match in subjects if match]
     if not subjects:
@@ -40,16 +41,16 @@ def main():
         minor, patch = minor + 1, 0
     else:
         patch += 1
-    current = latest[len(TAG_PREFIX):]
-    version = "%d.%d.%d" % (major, minor, patch)
+    current = latest[len(TAG_PREFIX) :]
+    version = f"{major}.{minor}.{patch}"
     if (TAG_PREFIX + version) in tags:
-        raise SystemExit("tag for %s already exists" % version)
+        raise SystemExit(f"tag for {version} already exists")
     for name, pattern, count in VERSION_FILES:
         path = Path(name)
         text = path.read_text(encoding="utf-8")
         found = re.findall(pattern, text, re.M | re.S)
         if len(found) != count or any(item[1] != current for item in found):
-            raise SystemExit("%s: expected version %s x%d, found %r" % (name, current, count, found))
+            raise SystemExit(f"{name}: expected version {current} x{count}, found {found!r}")
         path.write_text(
             re.sub(pattern, lambda m: m.group(1) + version, text, flags=re.M | re.S),
             encoding="utf-8",
