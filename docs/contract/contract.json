@@ -2406,7 +2406,6 @@
         "stderr": "progress; tool output goes into the conversation, not the terminal",
         "stdout": "the model's final answer",
         "writes": [
-          "ledger",
           "whatever the tools write under --cwd"
         ]
       },

@@ -553,7 +553,7 @@ fn output() -> Value {
             "run": {
                 "stdout": "the model's final answer",
                 "stderr": "progress; tool output goes into the conversation, not the terminal",
-                "writes": ["ledger", "whatever the tools write under --cwd"],
+                "writes": ["whatever the tools write under --cwd"],
             },
             "review": {
                 "stdout": "the review",
