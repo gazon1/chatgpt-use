@@ -88,7 +88,9 @@ pinned tree is the reference the Python port must satisfy.
 
 The pinned commit is ahead of the `v0.1.0` release commit. Every difference
 below is observable to a caller and is **`intentional_change`**: it came from
-the process/lock fixes in #2–#6 merged just before this contract.
+the process/lock fixes in #2–#6 merged just before this contract. The one row
+marked *no change* is listed for completeness and is `preserve` — it sits beside
+a change and is easy to break while making one.
 
 | Behavior | Released `7e97684` | Pinned `964798b` | Why it changed |
 |---|---|---|---|
