@@ -629,8 +629,11 @@ fn output() -> Value {
                 "writes": ["the installed binary", "the refreshed skill copies"],
             },
         },
-        "note": "`writes` is the maximum, not a guarantee: a command that fails before reaching \
-                 the write creates nothing. An empty list is a promise that nothing is created.",
+        "note": "`writes` lists the command-specific state a run may create, not every file the \
+                 process touches: a command that fails before reaching the write creates \
+                 nothing, and `process_wide` applies on top of every command. An empty list \
+                 means the command creates no state of its own — it does not mean the process \
+                 writes nothing, because the update check may still run before dispatch.",
     })
 }
 
@@ -987,9 +990,48 @@ mod tests {
     pub(super) fn read_shipped_source(path: &std::path::Path) -> String {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         match text.find("\n#[cfg(test)]\nmod ") {
-            Some(at) => text[..at].to_string(),
+            Some(at) => {
+                // Everything after the test module is NOT automatically
+                // test-only: a top-level item may follow it. Keeping only the
+                // head would silently stop scanning that item, so the tail is
+                // scanned separately and only its `#[cfg(test)]`-gated parts
+                // are expected to hold test reads.
+                let mut kept = text[..at].to_string();
+                kept.push('\n');
+                kept.push_str(&shipped_after_test_modules(&text[at..]));
+                kept
+            }
             None => text,
         }
+    }
+
+    /// The production code that follows a `#[cfg(test)] mod tests` block.
+    ///
+    /// A test module is a block, not the rest of the file. This returns
+    /// everything after its closing brace, minus any further test modules, so
+    /// a top-level function written below a test module is still scanned.
+    fn shipped_after_test_modules(tail: &str) -> String {
+        let mut kept = String::new();
+        let mut depth = 0usize;
+        let mut started = false;
+        for line in tail.lines() {
+            // The module opens on the `#[cfg(test)]` / `mod` pair; count braces
+            // until it closes, then keep what follows.
+            if !started {
+                started = line.contains("mod ") || line.contains('{');
+                depth += line.matches('{').count();
+                depth = depth.saturating_sub(line.matches('}').count());
+                continue;
+            }
+            if depth > 0 {
+                depth += line.matches('{').count();
+                depth = depth.saturating_sub(line.matches('}').count());
+                continue;
+            }
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        kept
     }
 
     /// The environment names a source file reads.
@@ -1049,10 +1091,17 @@ mod tests {
 
     /// A name in environment-variable shape.
     fn is_env_name(name: &str) -> bool {
+        // An environment name is `[A-Za-z0-9_]+` and contains no space or
+        // punctuation. Case is NOT part of it: `std::env::var("my_setting")` is
+        // a perfectly legal read, and requiring upper case would miss it.
+        //
+        // A `const [&str; N]` list is filtered by shape instead: a list whose
+        // entries look like words (`png`, `jpg`) is not an environment list,
+        // while `CI` and `my_setting` are. The lowercase-only rule this used to
+        // apply is what the review flagged.
         !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && name.bytes().any(|b| b == b'_' || b.is_ascii_uppercase())
     }
 
     /// The scanner must find the variables, not just pass by finding none.

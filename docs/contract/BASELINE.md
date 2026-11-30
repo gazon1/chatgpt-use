@@ -106,12 +106,16 @@ a change and is easy to break while making one.
 | The `timeout` error kind | Did not exist. A wall-clock timeout surfaced as `incomplete` with a message | Exists as its own kind; it maps to status `failed`, not `incomplete` | `incomplete` says "sent, not finished"; a killed subprocess before submission is a different failure (#2) |
 | Waiting for the surface lock | `SurfaceLock::acquire(fail_fast)` polled until it won; with no deadline, a holder that never finished blocked every waiter forever | `acquire(fail_fast, wait_limit)`; the waiter returns `busy` at the deadline | One stuck session blocked every other request indefinitely (#4) |
 | `cancel` while queued for the lock | Already worked: the loop checked `cancel_requested()` and returned `cancelled` with nothing sent | Same, plus the deadline path | No change; listed because the deadline sits beside it and it would be easy to break while adding one (#3) |
-| Process cleanup | Nothing was killed: the released tree had no child-process management at all (`src/proc.rs` does not exist at `7e97684`) | The spawned `chrome-use` is tracked and terminated at its deadline; only the invocation-owned process is signalled | A hung child had to be cleaned up, and only after it became possible to name the right one (#2, #3) |
+| Process cleanup | Nothing managed the spawned `chrome-use` child: there was no `src/proc.rs` at `7e97684`, so a hung CLI simply blocked. Owner-process cancellation *did* exist and already signalled by pid (`SIGTERM`, or `taskkill /PID … /T /F` on Windows) | The spawned `chrome-use` is tracked and terminated at its deadline; owner cancellation still signals by pid; only the invocation-owned process is ever touched | A hung child had to be cleaned up, and only after it became possible to name the right one (#2, #3) |
 
-The last row is worth reading carefully. The released tree did not kill by pid
-— it did not kill anything. Pid-based termination was introduced during these
-fixes and then replaced, in the same series, with handle/pidfd-based
-termination. Only the final behavior is part of the contract.
+The last row is worth reading carefully, because it is easy to overstate. The
+released tree *did* kill by pid — `cancel` already signalled the owner process,
+and still does. What it did not have was any management of the `chrome-use`
+child it spawned: no deadline, no handle, no tree walk. Pid-based termination of
+`chrome-use` was tried during these fixes and then replaced, in the same series,
+with handle/pidfd-based termination. Only the final behavior is the contract, and
+the two kinds of kill — an owner process the caller asked to cancel, versus a
+child this invocation owns — must not be conflated.
 
 The contract files always describe the **pinned** column. A Python port that
 reproduces the released column is wrong.

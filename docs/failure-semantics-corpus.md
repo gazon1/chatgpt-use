@@ -55,10 +55,15 @@ persisted; *pinned* = the implementation has recorded that id for the session.
 
 ## 6. Out of scope for chatgpt-use (kept so the corpus is honest)
 
+`ask --image` does upload images (png/jpg/jpeg/gif/webp) into the composer, and
+that path is part of the contract. The cases below are about capabilities the
+tool does not have: no generic file upload, no download, no attachment
+bookkeeping across transports.
+
 | # | Case | chatgpt-use |
 |---|---|---|
-| 6.1 | Attachment ordering across a multi-file upload | n/a — no attachment path exists |
-| 6.2 | Byte integrity of uploaded/downloaded files | n/a |
+| 6.1 | Attachment ordering across a multi-file upload | n/a — images upload one by one; there is no general multi-file upload |
+| 6.2 | Byte integrity of uploaded/downloaded files | n/a — image bytes are the browser's to move; nothing is downloaded |
 | 6.3 | Persistent message identity across transports | n/a — text in, text out; no envelope |
 
 ## Running it

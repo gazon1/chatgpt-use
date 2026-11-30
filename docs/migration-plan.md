@@ -165,7 +165,7 @@ in [`MIGRATION.md`](MIGRATION.md), together with the features that are
 | **A DI container, a service locator, an event bus, a plugin framework.** | No generic framework without at least two concrete uses. The composition root wires concrete implementations explicitly. |
 | **A custom MCP, JSON-RPC, HTTP server, CLI parser or lock primitive.** | The official SDKs and the OS primitives cover them; the contract, not the implementation, is what we own. |
 | **Changing the observable contract to make the port easier.** | If the port is harder because the Rust behavior was odd, that is what the contract is for: document it, and propose a breaking change separately. |
-| **A new attachment, upload or download path.** | Corpus cases 6.1–6.3 are out of scope for `chatgpt-use`; the port does not grow the product. |
+| **A new attachment, upload or download path.** | `ask --image` already uploads images and the port keeps that. What is out of scope is *growing* the product: generic file attachments, artifact downloads, a new transport. Corpus cases 6.1–6.3 describe the paths that do not exist. |
 | **Changing the concurrency model.** | Global concurrency stays 1. Named sessions select tabs; they do not authorize parallel turns. |
 | **Removing the Rust implementation before parity.** | #20 only, and only after P1–P14 pass. |
 

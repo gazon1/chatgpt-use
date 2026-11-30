@@ -48,7 +48,7 @@ exact bytes**, and a port that changes them breaks that caller.
 | The daily update notice | stderr | required | P12 | #7 | One line, at most once a day, stderr only, suppressed by three variables. |
 | Pacing warnings and the cooldown | stderr | required | P12 | #16 | `CHATGPT_USE_IGNORE_COOLDOWN` and the two thresholds are documented environment. |
 | The update-check cache | file | required | P12 | #7 | `${XDG_CACHE_HOME:-~/.cache}/chatgpt-use/update-check.json` is a state path. |
-| **Attachments, uploads, downloads** | — | **intentionally_removed** | — | #13 (exclusions) | Corpus 6.1–6.3: no attachment path exists; the transport is text in, text out. The port does not grow one. |
+| **A *new* generic attachment, upload or download path** | — | **intentionally_removed** | — | #13 (exclusions) | The existing `ask --image` upload is required parity (above) and is preserved. What is excluded is *growing* the product: no generic file attachments, no artifact download, no new transport. Corpus 6.1–6.3 describe those absent paths. |
 | **Porting `channel.rs` / `tools.rs` module for module** | — | **intentionally_removed** | — | #11 | The epic forbids it. The split is by responsibility. |
 | **A DI container / event bus / plugin framework** | — | **intentionally_removed** | — | #11 | No generic framework without two concrete uses. |
 | **Custom MCP / HTTP / JSON-RPC / CLI / lock implementations** | — | **intentionally_removed** | — | #18, #19, #4 | Maintained libraries cover them; a ~40-line lock module stays because interoperability with the Rust lock is the constraint. |

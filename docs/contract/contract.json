@@ -2438,7 +2438,7 @@
         ]
       }
     },
-    "note": "`writes` is the maximum, not a guarantee: a command that fails before reaching the write creates nothing. An empty list is a promise that nothing is created.",
+    "note": "`writes` lists the command-specific state a run may create, not every file the process touches: a command that fails before reaching the write creates nothing, and `process_wide` applies on top of every command. An empty list means the command creates no state of its own — it does not mean the process writes nothing, because the update check may still run before dispatch.",
     "process_wide": {
       "note": "It never writes to stdout; the notice is one stderr line. A caller that needs a truly read-only invocation sets one of the three variables.",
       "update_check": "Before dispatching a command, every command except `upgrade` may read and write the update-check cache at paths.update_check_cache and may fetch the release list once a day. This happens before the command runs, so it applies even to `status`. CI, CHATGPT_USE_NO_UPDATE_CHECK or USE_NO_UPDATE_CHECK suppress it."

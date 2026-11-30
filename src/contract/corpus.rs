@@ -329,6 +329,15 @@ mod tests {
     /// in this tree, so a case naming a helper — or a function in a module
     /// without a test harness — is caught instead of counted as covered.
     fn declared_tests() -> Vec<String> {
+        tests_with_files().into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// Every `#[test]` fn, paired with the file that declares it.
+    ///
+    /// The file is what lets a corpus case's module path be checked: a path
+    /// says `channel::lock_tests::…`, so the test must live in a file whose
+    /// path ends that way, not merely share the function's name.
+    fn tests_with_files() -> Vec<(String, std::path::PathBuf)> {
         let mut names = Vec::new();
         for file in source_function_files() {
             let text = std::fs::read_to_string(&file).unwrap_or_default();
@@ -363,43 +372,8 @@ mod tests {
                     }
                 }
                 if is_test && !ignored && !name.is_empty() {
-                    names.push(name);
+                    names.push((name, file.clone()));
                 }
-            }
-        }
-        names
-    }
-
-    /// The `#[test]` functions this file itself declares.
-    ///
-    /// A corpus case names a fully qualified path; checking the last segment
-    /// alone lets a same-named test elsewhere satisfy it, so the cases that
-    /// claim a corpus test are checked against this file's own tests.
-    fn corpus_module_tests() -> Vec<String> {
-        let mut names = Vec::new();
-        let text = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/contract/corpus.rs"),
-        )
-        .unwrap_or_default();
-        let lines: Vec<&str> = text.lines().collect();
-        for (i, line) in lines.iter().enumerate() {
-            let Some(rest) = line.trim().strip_prefix("fn ") else {
-                continue;
-            };
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if name.is_empty() {
-                continue;
-            }
-            if lines[..i]
-                .iter()
-                .rev()
-                .take(2)
-                .any(|l| l.trim() == "#[test]")
-            {
-                names.push(name);
             }
         }
         names
@@ -467,26 +441,46 @@ mod tests {
                 case["id"]
             );
             // The name alone is not enough: the same name in another module
-            // would satisfy it. A `contract::corpus::tests::…` path must name a
-            // test the corpus module declares.
+            // would satisfy it. Resolve the module path to a file and require
+            // the named test to be declared there.
             if let Some((module, _)) = test.rsplit_once("::") {
-                if module.contains("corpus") {
+                let expected = module_path_to_file(module);
+                let all = tests_with_files();
+                let declared_in: Vec<&std::path::PathBuf> = all
+                    .iter()
+                    .filter(|(n, _)| n == name)
+                    .map(|(_, f)| f)
+                    .collect();
+                if let Some(expected) = expected {
                     assert!(
-                        corpus_module_tests().contains(&name.to_string()),
-                        "case {} names {test}, but the corpus module declares no \
-                         `#[test] fn {name}`",
-                        case["id"]
-                    );
-                } else {
-                    assert!(
-                        !corpus_module_tests().contains(&name.to_string()),
-                        "case {} names {test}, but `fn {name}` is a corpus test — \
-                         the path points at the wrong module",
+                        declared_in.iter().any(|f| f.ends_with(&expected)),
+                        "case {} names {test}, but no `#[test] fn {name}` is declared in \
+                         a file ending {expected:?}; found in {declared_in:?}",
                         case["id"]
                     );
                 }
             }
         }
+    }
+
+    /// Turn a module path into the file that should hold it.
+    ///
+    /// `channel::lock_tests` is `src/channel/lock_tests.rs`; `settings` (a test
+    /// file) is `tests/settings.rs`. A path this cannot resolve returns `None`
+    /// and is checked by name only, which is stated rather than pretended.
+    fn module_path_to_file(module: &str) -> Option<std::path::PathBuf> {
+        let parts: Vec<&str> = module.split("::").collect();
+        // Drop a leading crate/module qualifier that names no file.
+        let parts: Vec<&str> = parts
+            .iter()
+            .copied()
+            .filter(|p| !matches!(*p, "crate" | "tests" | "self" | "super"))
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let joined = parts.join("/");
+        Some(std::path::PathBuf::from(format!("{joined}.rs")))
     }
 
     /// A `\|` in a cell is a literal pipe, not a column break.
