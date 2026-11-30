@@ -54,7 +54,11 @@ exact bytes**, and a port that changes them breaks that caller.
 | **Custom MCP / HTTP / JSON-RPC / CLI / lock implementations** | — | **intentionally_removed** | — | #18, #19, #4 | Maintained libraries cover them; a ~40-line lock module stays because interoperability with the Rust lock is the constraint. |
 | **The `filelock` / `portalocker` lock** | — | **intentionally_removed** | — | #4 | Rejected in ADR 0001: not byte-compatible with the Rust `flock` during the transition. |
 | **PyInstaller standalone binaries as the primary route** | — | **deferred** | — | #7 | Revisit only if a platform proves to need it. |
-| **Windows-specific OS integration tests for the lock** | — | **deferred** | P13 | #5 | Required by P13, owned by #5; CI coverage is where it gets proven. |
+
+The Windows lock tests are **not** deferred: P13 requires the process and lock
+tests to pass on every declared platform, including Windows and Rust-lock
+interoperability. They are owed by #5, and this register does not soften that —
+it is why there is no "deferred Windows tests" row above.
 
 ## What "experimental" does *not* mean
 
