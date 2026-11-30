@@ -362,7 +362,7 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
         // waiting would reap it, and a reaped pid is a pid that can be
         // handed to somebody else while this call is still looking for
         // processes by that number.
-        if !root_gone && child_is_gone(child, &table, pid) {
+        if !root_gone && child_is_gone(child, &table, pid, root.as_ref()) {
             root_gone = true;
             ended = ended_status(child);
         }
@@ -391,12 +391,11 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
         std::thread::sleep(POLL);
     }
     // The root goes first: while it lives it can still spawn, and whatever it
-    // spawns would outlive the call. The `kill` binary may be missing, so
-    // `Child::kill` is the one that has to work. A child that is already
-    // over is not killed: the kill would replace the exit code of a process
-    // that ended on its own with the code of the signal.
+    // spawns would outlive the call. A child that is already over is not
+    // killed: the kill would replace the exit code of a process that ended on
+    // its own with the code of the signal.
     if !root_gone {
-        let _ = child.kill();
+        kill_root(child, root.as_ref(), &table);
     }
     // The child is not reaped yet, so its pid is still its own: the group is
     // still ours and can be collected one last time.
@@ -561,8 +560,13 @@ fn identity_matches(_table: &Snapshot, target: &Target) -> Option<bool> {
         // /proc knows a single process exactly, and asking it costs nothing.
         match read_proc(target.pid) {
             Some(proc) => Some(same_process(&proc, target)),
-            // /proc has nothing for this pid: the process is gone.
-            None => Some(false),
+            // /proc has nothing for this pid. That is proof of death only
+            // when the kernel says so: a read that failed for another reason
+            // says nothing about the identity, and the answer stays unknown.
+            None => match pid_exists(target.pid) {
+                Some(false) => Some(false),
+                _ => None,
+            },
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -635,13 +639,76 @@ fn root_is_ours(_table: &Snapshot, _root: Option<&Target>) -> bool {
     true
 }
 
+/// Stop the child itself.
+///
+/// `Child::kill()` signals by pid, and a pid that was handed to somebody
+/// else in the meantime would kill a stranger: a child of a parent that
+/// ignores SIGCHLD is reaped without ever becoming a zombie, and its number
+/// can be reused while this call is still looking at it. The handle to the
+/// exact process is used where the kernel gives one, and without a handle
+/// the identity of the child is confirmed right before the signal — a pid
+/// that cannot be confirmed is not ours to kill.
+#[cfg(unix)]
+fn kill_root(child: &mut Child, root: Option<&Target>, table: &Snapshot) {
+    #[cfg(target_os = "linux")]
+    if let Some(handle) = root.and_then(|root| root.pidfd.as_ref()) {
+        match handle.signal(libc::SIGKILL) {
+            Ok(()) => return,
+            // The process is gone: there is nobody left to stop.
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return,
+            Err(e) => warn_by_pid(&format!(
+                "the handle of the child of this call did not take the signal ({e}); \
+                 it is signalled by pid, after its identity was checked"
+            )),
+        }
+    }
+    if let Some(root) = root {
+        match identity_matches(table, root) {
+            Some(true) => {}
+            // The pid names another process now, or nothing at all.
+            Some(false) => return,
+            // The identity could not be confirmed, and an unverified pid is
+            // not ours to kill. That is worth saying out loud rather than
+            // passing for a clean sweep.
+            None => {
+                warn_by_pid(&format!(
+                    "the identity of the child {} of this call could not be confirmed; \
+                     it is not killed, so it may have outlived the call",
+                    child.id()
+                ));
+                return;
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Windows keeps the child in a handle, so its pid cannot be handed to
+/// somebody else while that handle is open: the child can be stopped by pid.
+#[cfg(windows)]
+fn kill_root(child: &mut Child, _root: Option<&Target>, _table: &Snapshot) {
+    let _ = child.kill();
+}
+
 /// Whether the child is over.
 ///
 /// The child is looked for in the process table and not waited for: waiting
 /// would reap it, and a reaped pid is a pid the kernel may hand to somebody
 /// else while this call is still looking for processes by that number.
+///
+/// Where the kernel gives a handle to the child, the handle is asked as well:
+/// a child that was reaped by a parent that ignores SIGCHLD never becomes a
+/// zombie, and the kernel saying "no such process" is proof that it is over.
 #[cfg(unix)]
-fn child_is_gone(_child: &mut Child, table: &Snapshot, pid: u32) -> bool {
+fn child_is_gone(_child: &mut Child, table: &Snapshot, pid: u32, root: Option<&Target>) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(handle) = root.and_then(|root| root.pidfd.as_ref()) {
+        // The handle refers to the exact process: "no such process" means it
+        // is over, and a zombie still answers, so it is not taken for one.
+        if matches!(handle.probe(), Some(false)) {
+            return true;
+        }
+    }
     // Only positive evidence counts. A child that the table does not show is
     // a child the listing did not show us — a listing that failed, or one
     // that was cut short — and that is not evidence of anything: taking such
@@ -662,7 +729,7 @@ fn child_is_gone(_child: &mut Child, table: &Snapshot, pid: u32) -> bool {
 /// Its handle keeps its pid reserved, so the pid cannot be handed to
 /// somebody else while this call is still running.
 #[cfg(windows)]
-fn child_is_gone(child: &mut Child, _table: &Snapshot, _pid: u32) -> bool {
+fn child_is_gone(child: &mut Child, _table: &Snapshot, _pid: u32, _root: Option<&Target>) -> bool {
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
@@ -1450,7 +1517,7 @@ mod tests {
         let empty: Snapshot = Vec::new();
         let pid = child.id();
         assert!(
-            !child_is_gone(&mut child, &empty, pid),
+            !child_is_gone(&mut child, &empty, pid, None),
             "an empty listing says nothing about the child"
         );
         let _ = child.kill();
@@ -1519,6 +1586,55 @@ mod tests {
         signal_kill(&empty, &target);
         let _ = child.wait();
         assert!(!alive(pid), "the helper is still running");
+    }
+
+    /// The child is stopped through the handle to the exact process: a pid
+    /// that was handed to somebody else cannot be hit by it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_child_is_stopped_through_its_handle() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep is there");
+        let pid = child.id();
+        let table = snapshot();
+        let proc = table
+            .iter()
+            .find(|proc| proc.pid == pid)
+            .expect("the child is in the table");
+        let mut root = Target::new(pid, proc.pgid, proc.comm.clone(), proc.start);
+        attach(&mut root);
+        kill_root(&mut child, Some(&root), &table);
+        let _ = child.wait();
+        assert!(!alive(pid), "the child is still running");
+    }
+
+    /// A child that was reaped without ever becoming a zombie — the parent
+    /// ignored SIGCHLD — is over all the same: the kernel says so, and a
+    /// listing that does not show it is no proof of anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_the_kernel_says_is_gone_is_over() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep is there");
+        let pid = child.id();
+        let table = snapshot();
+        let proc = table
+            .iter()
+            .find(|proc| proc.pid == pid)
+            .expect("the child is in the table");
+        let mut root = Target::new(pid, proc.pgid, proc.comm.clone(), proc.start);
+        attach(&mut root);
+        let _ = child.kill();
+        let _ = child.wait();
+        let empty: Snapshot = Vec::new();
+        assert!(
+            child_is_gone(&mut child, &empty, pid, Some(&root)),
+            "the kernel says the child is gone"
+        );
     }
 
     /// A pid that was recycled belongs to somebody else: the start time tells
