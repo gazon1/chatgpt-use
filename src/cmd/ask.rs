@@ -18,18 +18,18 @@
 //! either as pretty JSON (--json) or as a human-readable summary.
 
 use crate::channel::{Channel, ChannelOptions};
+use crate::channel::{ChannelError, ErrorKind, Submitted};
 use crate::cli::AskArgs;
 use crate::delegation::{self, Mode};
-use crate::structured;
-use crate::channel::{ChannelError, ErrorKind, Submitted};
 use crate::receipt;
+use crate::structured;
+use anyhow::{Context, Result};
+use serde_json::Value;
+use std::fs;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use anyhow::{Context, Result};
-use serde_json::Value;
-use std::fs;
 
 /// Largest stdin accepted as context. Beyond this a prompt is unlikely to fit
 /// ChatGPT's message limit anyway, and failing before sending is cheaper than
@@ -73,10 +73,16 @@ pub fn run(args: &AskArgs) -> Result<()> {
         crate::channel::install_cancel_handler();
     }
     if args.output_schema.is_some() && args.mode != Mode::Ask {
-        anyhow::bail!("--output-schema works with plain ask only, not --mode {:?}", args.mode);
+        anyhow::bail!(
+            "--output-schema works with plain ask only, not --mode {:?}",
+            args.mode
+        );
     }
     if !args.images.is_empty() && args.mode != Mode::Ask {
-        anyhow::bail!("--image works with plain ask only, not --mode {:?}", args.mode);
+        anyhow::bail!(
+            "--image works with plain ask only, not --mode {:?}",
+            args.mode
+        );
     }
 
     let mode = if args.no_stdin {
@@ -170,7 +176,11 @@ pub fn execute(input: &AskInput, mut opts: ChannelOptions) -> Value {
         Ok(i) => i,
         Err(e) => return tag(structured::failure(&e), input),
     };
-    match claim_receipt(input.request_id.as_deref(), input.owner, input.owner_token.as_deref()) {
+    match claim_receipt(
+        input.request_id.as_deref(),
+        input.owner,
+        input.owner_token.as_deref(),
+    ) {
         Ok(path) => opts.receipt = path,
         Err(e) => return tag(structured::failure(&e), input),
     }
@@ -198,7 +208,11 @@ pub fn execute(input: &AskInput, mut opts: ChannelOptions) -> Value {
     finish_receipt(opts.receipt.as_deref(), &envelope);
 
     crate::ledger::record(
-        if schema.is_some() { "ask_schema" } else { "ask" },
+        if schema.is_some() {
+            "ask_schema"
+        } else {
+            "ask"
+        },
         serde_json::json!({
             "prompt_chars": input.prompt.len(),
             "files": input.files.len(),
@@ -234,7 +248,10 @@ pub fn check_images(paths: &[String]) -> Result<Vec<String>> {
     const KINDS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
     const MAX_IMAGES: usize = 10;
     if paths.len() > MAX_IMAGES {
-        anyhow::bail!("at most {MAX_IMAGES} images per message, got {}", paths.len());
+        anyhow::bail!(
+            "at most {MAX_IMAGES} images per message, got {}",
+            paths.len()
+        );
     }
     paths
         .iter()
@@ -295,11 +312,7 @@ fn compose(files: &[(String, String)], context: Option<&str>, prompt: &str) -> S
 /// `text` in a code fence longer than any backtick run inside it, so content
 /// that itself holds ``` (a diff of a Markdown file, say) cannot end it early.
 fn fenced(text: &str) -> String {
-    let longest = text
-        .split(|c| c != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
     format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
 }
@@ -337,7 +350,10 @@ const AUTO_WAIT: StdinWait = StdinWait {
     total: Some(STDIN_TOTAL_WAIT),
 };
 /// `--stdin`: the caller said the context is coming, so wait for it.
-const EXPLICIT_WAIT: StdinWait = StdinWait { first: None, total: None };
+const EXPLICIT_WAIT: StdinWait = StdinWait {
+    first: None,
+    total: None,
+};
 
 fn read_stdin(mode: StdinMode) -> StdinRead {
     let wait = match mode {
@@ -400,7 +416,11 @@ fn read_capped<R: Read + Send + 'static>(mut r: R, cap: usize, wait: StdinWait) 
     let mut started = false;
     loop {
         // The next deadline: the first byte until one arrives, then EOF.
-        let limit = if started { wait.total } else { wait.first.or(wait.total) };
+        let limit = if started {
+            wait.total
+        } else {
+            wait.first.or(wait.total)
+        };
         let ev = match limit {
             None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             Some(d) => rx.recv_timeout(d.saturating_sub(begun.elapsed())),
@@ -409,7 +429,11 @@ fn read_capped<R: Read + Send + 'static>(mut r: R, cap: usize, wait: StdinWait) 
             Ok(Ev::Started) => started = true,
             Ok(Ev::Done(Ok(bytes))) => {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
-                return if text.trim().is_empty() { StdinRead::None } else { StdinRead::Text(text) };
+                return if text.trim().is_empty() {
+                    StdinRead::None
+                } else {
+                    StdinRead::Text(text)
+                };
             }
             Ok(Ev::Done(Err(e))) => return not_submitted(format!("could not read stdin: {e}")),
             Ok(Ev::TooLarge) => {
@@ -449,9 +473,13 @@ fn claim_receipt(
     owner: Option<&str>,
     owner_token: Option<&str>,
 ) -> Result<Option<PathBuf>> {
-    let Some(id) = request_id else { return Ok(None) };
+    let Some(id) = request_id else {
+        return Ok(None);
+    };
     if !receipt::valid_id(id) {
-        anyhow::bail!("invalid --request-id {id:?}: use letters, digits, '.', '_' or '-' (up to 128)");
+        anyhow::bail!(
+            "invalid --request-id {id:?}: use letters, digits, '.', '_' or '-' (up to 128)"
+        );
     }
     let path = receipt::path_for(id);
     let mut fresh = receipt::Receipt::accepted(id);
@@ -472,7 +500,11 @@ fn claim_receipt(
             .unwrap_or(("unreadable", "unknown"));
         // `submitted` describes the EARLIER request — the one a caller must
         // not resend — not this refused call, which sent nothing.
-        let prior = if submitted == "yes" { Submitted::Yes } else { Submitted::Unknown };
+        let prior = if submitted == "yes" {
+            Submitted::Yes
+        } else {
+            Submitted::Unknown
+        };
         return Err(ChannelError::new(
             ErrorKind::Duplicate,
             format!(
@@ -663,8 +695,16 @@ mod tests {
 
     #[test]
     fn compose_puts_files_then_stdin_then_prompt() {
-        let m = compose(&[("a.rs".into(), "fn a() {}\n".into())], Some("diff --git x"), "review");
-        let (a, s, p) = (m.find("a.rs").unwrap(), m.find("diff --git").unwrap(), m.rfind("review").unwrap());
+        let m = compose(
+            &[("a.rs".into(), "fn a() {}\n".into())],
+            Some("diff --git x"),
+            "review",
+        );
+        let (a, s, p) = (
+            m.find("a.rs").unwrap(),
+            m.find("diff --git").unwrap(),
+            m.rfind("review").unwrap(),
+        );
         assert!(a < s && s < p, "{m}");
         assert!(m.contains("Additional context:"), "{m}");
         assert!(m.ends_with("review"));
@@ -770,7 +810,10 @@ mod tests {
     fn a_silent_open_pipe_fails_closed_in_auto_mode() {
         let started = Instant::now();
         let msg = failure_message(read_capped(script(vec![]), 1024, QUICK));
-        assert!(msg.contains("sent nothing") && msg.contains("--no-stdin"), "{msg}");
+        assert!(
+            msg.contains("sent nothing") && msg.contains("--no-stdin"),
+            "{msg}"
+        );
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
@@ -782,7 +825,12 @@ mod tests {
 
     #[test]
     fn a_first_byte_in_time_then_a_prompt_close_is_read() {
-        let r = script(vec![Step::Wait(100), Step::Bytes(b"diff"), Step::Wait(100), Step::Eof]);
+        let r = script(vec![
+            Step::Wait(100),
+            Step::Bytes(b"diff"),
+            Step::Wait(100),
+            Step::Eof,
+        ]);
         assert!(matches!(read_capped(r, 1024, QUICK), StdinRead::Text(t) if t == "diff"));
     }
 
@@ -791,13 +839,21 @@ mod tests {
         let started = Instant::now();
         let r = script(vec![Step::Bytes(b"some")]);
         let msg = failure_message(read_capped(r, 1024, QUICK));
-        assert!(msg.contains("still open") && msg.contains("--stdin"), "{msg}");
+        assert!(
+            msg.contains("still open") && msg.contains("--stdin"),
+            "{msg}"
+        );
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
     fn explicit_stdin_waits_past_the_auto_deadlines() {
-        let r = script(vec![Step::Wait(1200), Step::Bytes(b"late"), Step::Wait(200), Step::Eof]);
+        let r = script(vec![
+            Step::Wait(1200),
+            Step::Bytes(b"late"),
+            Step::Wait(200),
+            Step::Eof,
+        ]);
         assert!(matches!(read_capped(r, 1024, EXPLICIT_WAIT), StdinRead::Text(t) if t == "late"));
     }
 
@@ -810,7 +866,10 @@ mod tests {
         assert_eq!(env["status"], "failed");
         assert_eq!(env["error"]["submitted"], "no");
         assert_eq!(env["request_id"], "cgu-test-unreadable");
-        assert!(env["error"]["message"].as_str().unwrap().contains("cgu-ask-test"));
+        assert!(env["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cgu-ask-test"));
         // Failed before the receipt was claimed: the id stays free.
         assert!(receipt::load(&receipt::path_for("cgu-test-unreadable")).is_none());
     }

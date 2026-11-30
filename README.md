@@ -134,7 +134,9 @@ chatgpt-use status pr-42-head-9f3c   # never touches the browser
   `detached` when the prompt was on the server, and `submission_unknown` when it can't tell.
   Neither of those is permission to resend.
 - `--busy fail` returns `busy` immediately instead of queueing behind another run of the shared
-  window. The default is to wait.
+  window. The default is to wait — but only for as long as the request's own `--timeout` budget:
+  when that runs out the request gives up with `busy` and the name of the holder. The lock file is
+  never deleted by hand; the OS releases the lock when the holder's process ends, however it ends.
 - `cancel <id>` stops that request's generation. If the owner is alive, it is sent SIGTERM and
   presses stop in its own tab, which only ever shows its own pinned conversation. If the owner is
   gone, `cancel` attaches to the recorded conversation and stops that one. The possible results:
@@ -150,6 +152,47 @@ chatgpt-use status pr-42-head-9f3c   # never touches the browser
   too). It refuses a request whose owner is still running (`busy`). A request with no recorded
   conversation (sent, or maybe sent, before ChatGPT assigned one) is `submission_unknown`: there
   is nothing to attach to, and it is never resent.
+
+#### Hangs, timeouts and the shared window
+
+The shared window is one tab and one account, so a run that hangs must not be able to hold the
+others hostage. Three rules keep that true:
+
+- **Every `chrome-use` call has a real deadline.** When it passes, the CLI is asked to stop
+  (SIGTERM), gets a short grace period, and is then killed; the turn fails with the error kind
+  `timeout`, which is distinct from an ordinary chrome-use failure. A child that ended on its own
+  keeps the exit code it ended with — it is not killed afterwards, which would report the signal
+  instead. A wedged chrome-use can no
+  longer hold the turn open indefinitely. The cleanup itself is bounded too: both listings of the
+  processes run under a deadline of their own — the walk of `/proc` and the `ps` fallback — and
+  there is one walk of `/proc` at a time, so a stuck listing cannot keep the call from ever
+  reaching the
+  kill. The signal is sent by the kernel itself — no `kill` program is started, and every wait for
+  a process to end is bounded, so nothing in the cleanup can hang.
+- **Only that call's own processes are killed.** The shared Chrome, the browser daemon and other
+  sessions' tabs are never signalled: the kill list is the call's own process tree and its own
+  process group, with browsers and detached daemons excluded — and what is excluded takes its own
+  helpers with it, because the daemon's helpers belong to the daemon. The list is looked at again
+  while the child is given its grace period, so a child that keeps spawning does not leave helpers
+  behind; the helpers keep that grace period even when the child they belong to is already gone. Before a signal goes out, the process behind the pid is checked again — a pid that was
+  recycled in the meantime belongs to somebody else and is left alone. On Linux the signal itself
+  goes through a handle to that exact process (a pidfd), so a pid that was recycled cannot be hit
+  even in the moment between the check and the signal. The handle to the child itself is taken the
+  moment it is spawned, so its number cannot be handed to somebody else while the call runs, and
+  the tree below the child is walked only while the child is confirmed to be ours — the process
+  group it leads is ours in any case, because the kernel keeps that number reserved while the
+  group lives. Whether a process is gone is decided the
+  same way: only the kernel saying "no such process" is proof of death — a process that a listing
+  did not show is not taken for one that ended, and it still gets a final attempt at being
+  stopped. The tree of the child is only walked while the child is confirmed to be ours: a handle
+  that does not answer says neither that the child is alive nor that it is gone, so the identity
+  is looked at instead — and an identity that cannot be confirmed never authorises the walk, since
+  a tree that belongs to somebody else must not be killed. On Windows only the process that was started
+  is stopped: the tree cannot be read there without a dependency this project does not have, and a
+  whole-tree kill there would take the shared browser with it.
+- **The wait for the window is bounded.** A queued request waits at most its `--timeout` budget
+  and then gives up with `busy`; when the holder's process ends — normally, by timeout, or killed
+  outright — the OS releases the lock and the next request runs.
 
 ### Mode 2 · 大脑 / Brain — `chatgpt-use run`
 

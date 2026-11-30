@@ -28,8 +28,13 @@ jsonschema = { version = "0.55", default-features = false }
 
 # SIGTERM/SIGINT → graceful cancel for `ask --request-id` (stop the reply,
 # confirm it). Only the flag API is used, so no default features.
+#
+# `libc` is the signals of a process: a signal goes out through the kernel,
+# so it cannot wait for a program to start and finish. It is already in the
+# dependency graph (via `signal-hook`), so this adds nothing new.
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "0.4", default-features = false }
+libc = "0.2"
 
 [profile.release]
 strip = true

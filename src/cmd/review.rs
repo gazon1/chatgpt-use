@@ -28,7 +28,8 @@ pub fn run(args: &ReviewArgs) -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("chatgpt-use-review-{}-{nanos}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("chatgpt-use-review-{}-{nanos}", std::process::id()));
     let ws = Workspace::prepare(&here, &args.base, &dir)?;
     eprintln!(
         "reviewing {} change(s) since {} ({}) in {}",
@@ -139,19 +140,37 @@ impl Workspace {
     /// uncommitted changes applied and its untracked files copied in (and
     /// marked intent-to-add, so `git diff` shows them).
     fn prepare(cwd: &Path, base: &str, dir: &Path) -> Result<Self> {
-        let repo = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])
-            .context("chatgpt-use review must run inside a git repository")?
-            .trim());
+        let repo = PathBuf::from(
+            git(cwd, &["rev-parse", "--show-toplevel"])
+                .context("chatgpt-use review must run inside a git repository")?
+                .trim(),
+        );
         let merge_base = git(&repo, &["merge-base", base, "HEAD"])
-            .with_context(|| format!("no merge-base with {base:?}; pass --base <branch or commit>"))?
+            .with_context(|| {
+                format!("no merge-base with {base:?}; pass --base <branch or commit>")
+            })?
             .trim()
             .to_string();
         let _ = std::fs::remove_dir_all(dir);
         // Drop registrations of worktrees whose directories are gone (a run
         // that crashed before cleaning up), so `add` is never refused for them.
         let _ = git(&repo, &["worktree", "prune"]);
-        git(&repo, &["worktree", "add", "--detach", &dir.to_string_lossy(), "HEAD"])?;
-        let ws = Workspace { repo: repo.clone(), dir: dir.to_path_buf(), merge_base, changed_files: 0 };
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &dir.to_string_lossy(),
+                "HEAD",
+            ],
+        )?;
+        let ws = Workspace {
+            repo: repo.clone(),
+            dir: dir.to_path_buf(),
+            merge_base,
+            changed_files: 0,
+        };
 
         let copy = || -> Result<()> {
             let patch = git(&repo, &["diff", "HEAD", "--binary"])?;
@@ -164,7 +183,10 @@ impl Workspace {
                     crate::throttle::now_secs()
                 ));
                 std::fs::write(&file, patch)?;
-                let applied = git(dir, &["apply", "--whitespace=nowarn", &file.to_string_lossy()]);
+                let applied = git(
+                    dir,
+                    &["apply", "--whitespace=nowarn", &file.to_string_lossy()],
+                );
                 let _ = std::fs::remove_file(&file);
                 applied?;
             }
@@ -190,11 +212,17 @@ impl Workspace {
                 return Err(e.context("listing the change in the review worktree"));
             }
         };
-        Ok(Workspace { changed_files: changed.lines().count(), ..ws })
+        Ok(Workspace {
+            changed_files: changed.lines().count(),
+            ..ws
+        })
     }
 
     fn remove(&self) {
-        let _ = git(&self.repo, &["worktree", "remove", "--force", &self.dir.to_string_lossy()]);
+        let _ = git(
+            &self.repo,
+            &["worktree", "remove", "--force", &self.dir.to_string_lossy()],
+        );
         let _ = std::fs::remove_dir_all(&self.dir);
         let _ = git(&self.repo, &["worktree", "prune"]);
     }
@@ -208,11 +236,22 @@ mod tests {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
@@ -236,13 +275,25 @@ mod tests {
         let ws = Workspace::prepare(&repo, "main", &dir).unwrap();
         let main = git(&repo, &["rev-parse", "main"]).unwrap();
         assert_eq!(ws.merge_base, main.trim());
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\ntwo\nthree uncommitted\n");
-        assert_eq!(std::fs::read_to_string(dir.join("new/b.txt")).unwrap(), "untracked\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\ntwo\nthree uncommitted\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("new/b.txt")).unwrap(),
+            "untracked\n"
+        );
         let diff = git(&dir, &["diff", &ws.merge_base, "--name-only"]).unwrap();
-        assert!(diff.contains("a.txt") && diff.contains("new/b.txt"), "{diff}");
+        assert!(
+            diff.contains("a.txt") && diff.contains("new/b.txt"),
+            "{diff}"
+        );
         assert_eq!(ws.changed_files, 2);
         // The caller's checkout is untouched.
-        assert_eq!(git(&repo, &["status", "--short"]).unwrap().lines().count(), 2);
+        assert_eq!(
+            git(&repo, &["status", "--short"]).unwrap().lines().count(),
+            2
+        );
 
         ws.remove();
         assert!(!dir.exists());
@@ -262,7 +313,16 @@ mod tests {
         sh(&repo, &["commit", "-q", "-m", "x"]);
         // A crashed run: its worktree registered, its directory deleted.
         let dir = root.join("wt");
-        sh(&repo, &["worktree", "add", "--detach", &dir.to_string_lossy(), "HEAD"]);
+        sh(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &dir.to_string_lossy(),
+                "HEAD",
+            ],
+        );
         std::fs::remove_dir_all(&dir).unwrap();
         let ws = Workspace::prepare(&repo, "main", &dir).unwrap();
         assert!(dir.join("a").exists());
@@ -290,9 +350,15 @@ mod tests {
     #[test]
     fn the_task_pins_a_literal_commit_and_forbids_edits() {
         let t = review_task("main", "abc123", Some("the cancel path"));
-        assert!(t.contains("rev=abc123") && !t.contains("$("), "a literal commit");
+        assert!(
+            t.contains("rev=abc123") && !t.contains("$("),
+            "a literal commit"
+        );
         assert!(t.contains("Do not modify any file"));
-        assert!(t.contains("do not run builds or test suites"), "tests passing is not a review");
+        assert!(
+            t.contains("do not run builds or test suites"),
+            "tests passing is not a review"
+        );
         for section in ["FINDINGS", "EXAMINED", "NOT CHECKED"] {
             assert!(t.contains(section), "{section}");
         }
@@ -326,7 +392,10 @@ mod tests {
         sh(&repo, &["commit", "-q", "-m", "x"]);
         std::fs::write(repo.join("a"), "2\n").unwrap();
         let ws = Workspace::prepare(&repo, "main", &root.join("wt")).unwrap();
-        assert_eq!(std::fs::read_to_string(root.join("wt/.chatgpt-use-review.patch")).unwrap(), "mine\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("wt/.chatgpt-use-review.patch")).unwrap(),
+            "mine\n"
+        );
         assert_eq!(std::fs::read_to_string(root.join("wt/a")).unwrap(), "2\n");
         ws.remove();
         let _ = std::fs::remove_dir_all(&root);

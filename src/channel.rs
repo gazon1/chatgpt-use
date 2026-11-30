@@ -24,7 +24,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 // Accepted chrome-use binary names, newest name first (mirrors chatgpt-imagegen).
-const AB_BIN_CANDIDATES: &[&str] = &["chrome-use", "agent-browser", "agent-browser-stealth", "abs"];
+const AB_BIN_CANDIDATES: &[&str] = &[
+    "chrome-use",
+    "agent-browser",
+    "agent-browser-stealth",
+    "abs",
+];
 
 const WEB_NEW_CHAT_URL: &str = "https://chatgpt.com/";
 /// One shared chrome-use session name — deliberately NOT per-process.
@@ -87,8 +92,12 @@ pub enum ErrorKind {
     /// Enter was pressed but no receipt appeared. The prompt may be on the
     /// server; resending it could post it twice.
     SubmitUnknown,
-    /// Another run holds the ChatGPT window and `--busy fail` was asked for.
+    /// Another run holds the ChatGPT window and `--busy fail` was asked for,
+    /// or the wait for it ran out.
     Busy,
+    /// A chrome-use command ran out of time and was killed. The prompt was
+    /// not sent by that command.
+    Timeout,
     /// The `--request-id` already names a request that may have reached
     /// ChatGPT; it is not sent again.
     Duplicate,
@@ -113,6 +122,7 @@ impl ErrorKind {
             ErrorKind::NotSubmitted => "not_submitted",
             ErrorKind::SubmitUnknown => "submit_unknown",
             ErrorKind::Busy => "busy",
+            ErrorKind::Timeout => "timeout",
             ErrorKind::Duplicate => "duplicate_request",
             ErrorKind::Cancelled => "cancelled",
             ErrorKind::CancelRequested => "cancel_requested",
@@ -129,6 +139,7 @@ impl ErrorKind {
             | ErrorKind::SessionUnavailable
             | ErrorKind::PageBlocked => "unavailable",
             ErrorKind::NotSubmitted => "failed",
+            ErrorKind::Timeout => "failed",
             ErrorKind::SubmitUnknown | ErrorKind::Incomplete => "incomplete",
             ErrorKind::Busy => "busy",
             ErrorKind::Duplicate => "duplicate",
@@ -165,7 +176,11 @@ pub struct ChannelError {
 
 impl ChannelError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        ChannelError { kind, submitted: Submitted::No, message: message.into() }
+        ChannelError {
+            kind,
+            submitted: Submitted::No,
+            message: message.into(),
+        }
     }
 
     pub fn with_submitted(mut self, submitted: Submitted) -> Self {
@@ -192,7 +207,11 @@ pub fn channel_error(e: &anyhow::Error) -> Option<&ChannelError> {
 /// takes its `submitted` from the turn, except `Unknown`, which only the
 /// submit step can know and nothing later may downgrade.
 fn classify(mut e: anyhow::Error, submitted: bool) -> anyhow::Error {
-    let phase = if submitted { Submitted::Yes } else { Submitted::No };
+    let phase = if submitted {
+        Submitted::Yes
+    } else {
+        Submitted::No
+    };
     if let Some(ce) = e.downcast_mut::<ChannelError>() {
         if ce.submitted != Submitted::Unknown {
             ce.submitted = phase;
@@ -200,7 +219,10 @@ fn classify(mut e: anyhow::Error, submitted: bool) -> anyhow::Error {
         return e;
     }
     let (kind, label) = if submitted {
-        (ErrorKind::Incomplete, "the prompt was sent but the reply did not complete")
+        (
+            ErrorKind::Incomplete,
+            "the prompt was sent but the reply did not complete",
+        )
     } else {
         (ErrorKind::NotSubmitted, "the prompt was not sent")
     };
@@ -336,7 +358,11 @@ impl UserTurns {
         let strs = |k: &str| -> Vec<String> {
             v.get(k)
                 .and_then(|a| a.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         Some(UserTurns {
@@ -360,8 +386,12 @@ fn user_turn_rose(base: &UserTurns, now: &UserTurns) -> bool {
     if !identified(base) || !identified(now) {
         return now.count > base.count;
     }
-    let seen: std::collections::HashSet<&str> =
-        base.ids.iter().chain(&base.known).map(String::as_str).collect();
+    let seen: std::collections::HashSet<&str> = base
+        .ids
+        .iter()
+        .chain(&base.known)
+        .map(String::as_str)
+        .collect();
     now.ids.iter().any(|id| !seen.contains(id.as_str()))
 }
 
@@ -1219,7 +1249,11 @@ const JS_TAG_UPLOAD: &str = concat!(
 /// `error.png`. That wording is English: how a failed upload looks in other
 /// languages is not known.
 fn js_upload_state(names: &[String]) -> String {
-    let lower: Vec<String> = names.iter().map(|n| n.to_lowercase()).filter(|n| !n.is_empty()).collect();
+    let lower: Vec<String> = names
+        .iter()
+        .map(|n| n.to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
     let names = serde_json::to_string(&lower).unwrap_or_else(|_| "[]".to_string());
     format!(
         r#"(() => {{
@@ -1270,7 +1304,8 @@ fn upload_step(state: &serde_json::Value, want: u64) -> UploadStep {
     if state.get("form").and_then(|v| v.as_bool()) != Some(true) {
         return UploadStep::Wait;
     }
-    let (Some(tiles), Some(uploading), Some(failed)) = (n("tiles"), n("uploading"), n("failed")) else {
+    let (Some(tiles), Some(uploading), Some(failed)) = (n("tiles"), n("uploading"), n("failed"))
+    else {
         return UploadStep::Wait;
     };
     if failed > 0 {
@@ -1437,7 +1472,10 @@ pub struct SendOptions {
 impl Default for SendOptions {
     fn default() -> Self {
         // One-shot defaults: ~4s of unchanged text confirms; ~60s of silence aborts.
-        SendOptions { stable_needed: 2, idle_limit: 30 }
+        SendOptions {
+            stable_needed: 2,
+            idle_limit: 30,
+        }
     }
 }
 
@@ -1447,7 +1485,10 @@ impl SendOptions {
     /// silence before the safety net fires (the wall-clock `timeout_secs` is the
     /// real ceiling).
     pub fn work() -> Self {
-        SendOptions { stable_needed: 3, idle_limit: 90 }
+        SendOptions {
+            stable_needed: 3,
+            idle_limit: 90,
+        }
     }
 }
 
@@ -1503,8 +1544,10 @@ impl Channel {
         }
 
         // Take the surface BEFORE touching the browser: opening the tab and
-        // entering a project already mutate the shared window.
-        let surface = SurfaceLock::acquire(opts.busy_fail)?;
+        // entering a project already mutate the shared window. The wait is
+        // bounded, so a holder that never comes back cannot block this run
+        // forever.
+        let surface = SurfaceLock::acquire(opts.busy_fail, lock_wait_limit(opts.timeout_secs))?;
 
         let ab = find_chrome_use().ok_or_else(|| {
             anyhow!(
@@ -1576,21 +1619,25 @@ impl Channel {
             // gave a page whose composer never appeared, and an unchanged rerun
             // seconds later worked. So a candidate whose page merely failed to
             // render gets one more try before we move on.
-            let mut opened_now = try_open(&ab, &session, WEB_NEW_CHAT_URL, prof.as_deref(), deadline);
+            let mut opened_now =
+                try_open(&ab, &session, WEB_NEW_CHAT_URL, prof.as_deref(), deadline);
             if matches!(opened_now, Ok(false)) {
                 let (login, what) = page_probe(&ab, &session);
                 if !login {
                     eprintln!("the ChatGPT page never showed its composer ({what}); retrying once");
                     ab_close(&ab, &session);
                     std::thread::sleep(Duration::from_secs(3));
-                    opened_now = try_open(&ab, &session, WEB_NEW_CHAT_URL, prof.as_deref(), deadline);
+                    opened_now =
+                        try_open(&ab, &session, WEB_NEW_CHAT_URL, prof.as_deref(), deadline);
                 }
             }
             if matches!(&opened_now, Err(e) if tab_gone(&format!("{e:#}"))) {
                 // The session is bound to a tab chrome-use has lost (seen after
                 // chrome-use updated itself mid-session). Closing the session
                 // drops the dead binding; the next open gets a fresh tab.
-                eprintln!("the chrome-use session lost its tab; closing it and opening a fresh one");
+                eprintln!(
+                    "the chrome-use session lost its tab; closing it and opening a fresh one"
+                );
                 ab_close(&ab, &session);
                 opened_now = try_open(&ab, &session, WEB_NEW_CHAT_URL, prof.as_deref(), deadline);
             }
@@ -1635,8 +1682,10 @@ impl Channel {
                     // chatgpt.com" tells the user to fix the one thing that is
                     // not broken. Say what happened and give a way through now.
                     if msg.contains("session unresponsive") || msg.contains("stuck") {
-                        return Err(ChannelError::new(ErrorKind::SessionUnavailable, format!(
-                            "the chrome-use session {session:?} is wedged — every command on \
+                        return Err(ChannelError::new(
+                            ErrorKind::SessionUnavailable,
+                            format!(
+                                "the chrome-use session {session:?} is wedged — every command on \
                              that name is returning \"session unresponsive\". You are still \
                              signed in; this is not a login problem.\n\n  Use another name \
                              meanwhile:  chatgpt-use <cmd> --session chatgpt-web-2\n\n\
@@ -1644,7 +1693,8 @@ impl Channel {
                              `keyboard inserttext`, say) being judged unresponsive. The name \
                              frees itself later — about an hour, in the case we measured — so \
                              the original is worth retrying rather than abandoning."
-                        ))
+                            ),
+                        )
                         .into());
                     }
                     // other errors: log and try the next candidate
@@ -1713,8 +1763,13 @@ impl Channel {
                         );
                         chan.pending_project = Some(gizmo);
                         let restore_deadline = Instant::now() + Duration::from_secs(30);
-                        let _ =
-                            ab_open(&chan.ab, &chan.session, WEB_NEW_CHAT_URL, None, restore_deadline);
+                        let _ = ab_open(
+                            &chan.ab,
+                            &chan.session,
+                            WEB_NEW_CHAT_URL,
+                            None,
+                            restore_deadline,
+                        );
                         let _ = wait_composer(&chan.ab, &chan.session, restore_deadline, 15);
                     }
                 }
@@ -1810,7 +1865,10 @@ impl Channel {
         let tagged = ab_eval(&self.ab, JS_TAG_UPLOAD, &self.session, budget)
             .context("finding the composer's file input")?;
         if !tagged.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let why = tagged.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let why = tagged
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
             bail!("cannot attach images: {why}");
         }
         // Start from an empty composer, confirmed, so every tile counted
@@ -1886,10 +1944,20 @@ impl Channel {
             if attempt > 0 {
                 let _ = ab_eval(&self.ab, JS_CLEAR_COMPOSER, &self.session, budget);
             }
-            ab_cmd(&self.ab, &["click", "[data-cgu-composer]"], &self.session, budget)
-                .context("focusing the composer for the app mention")?;
-            ab_cmd(&self.ab, &["keyboard", "type", &format!("@{name}")], &self.session, budget)
-                .context("typing the app mention")?;
+            ab_cmd(
+                &self.ab,
+                &["click", "[data-cgu-composer]"],
+                &self.session,
+                budget,
+            )
+            .context("focusing the composer for the app mention")?;
+            ab_cmd(
+                &self.ab,
+                &["keyboard", "type", &format!("@{name}")],
+                &self.session,
+                budget,
+            )
+            .context("typing the app mention")?;
             let until = Instant::now() + Duration::from_millis(2500);
             loop {
                 seen = menu(self);
@@ -1911,22 +1979,34 @@ impl Channel {
                  enabled, and that its server and tunnel are up; then `chatgpt-use refresh`."
             );
         }
-        let rows = seen.get("titles").and_then(|t| t.as_array()).map_or(1, |a| a.len());
+        let rows = seen
+            .get("titles")
+            .and_then(|t| t.as_array())
+            .map_or(1, |a| a.len());
         for _ in 0..rows {
-            if seen.get("highlighted").and_then(|h| h.as_bool()).unwrap_or(false) {
+            if seen
+                .get("highlighted")
+                .and_then(|h| h.as_bool())
+                .unwrap_or(false)
+            {
                 break;
             }
             let _ = ab_cmd(&self.ab, &["press", "ArrowDown"], &self.session, budget);
             seen = menu(self);
         }
-        if !seen.get("highlighted").and_then(|h| h.as_bool()).unwrap_or(false) {
+        if !seen
+            .get("highlighted")
+            .and_then(|h| h.as_bool())
+            .unwrap_or(false)
+        {
             let _ = ab_eval(&self.ab, JS_CLEAR_COMPOSER, &self.session, budget);
             bail!("could not highlight the {name:?} row in the mention menu");
         }
         ab_cmd(&self.ab, &["press", "Enter"], &self.session, budget)
             .context("choosing the app in the mention menu")?;
         std::thread::sleep(Duration::from_millis(300));
-        let pill = ab_eval(&self.ab, &js_connector_pill(name), &self.session, budget).unwrap_or_default();
+        let pill =
+            ab_eval(&self.ab, &js_connector_pill(name), &self.session, budget).unwrap_or_default();
         if !pill.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
             let _ = ab_eval(&self.ab, JS_CLEAR_COMPOSER, &self.session, budget);
             bail!("chose {name:?} in the mention menu but no pill for it appeared ({pill})");
@@ -1953,7 +2033,9 @@ impl Channel {
                 .filter(|v| v.is_object())
                 .map(|v| {
                     v.get("stop").and_then(|b| b.as_bool()).unwrap_or(false)
-                        || v.get("tool_active").and_then(|b| b.as_bool()).unwrap_or(false)
+                        || v.get("tool_active")
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false)
                 })
                 .unwrap_or(false)
         };
@@ -1974,7 +2056,9 @@ impl Channel {
             // help; reloading the conversation does. This is the same trade the
             // rest of the channel makes: the record is authoritative, the page
             // is just a keyboard, and a keyboard that has locked up gets reset.
-            eprintln!("the page is stuck mid-generation; reloading the conversation to free the composer");
+            eprintln!(
+                "the page is stuck mid-generation; reloading the conversation to free the composer"
+            );
             if self.convo_id.is_some() {
                 self.reopen_pinned(budget)
                     .context("reloading a page stuck mid-generation")?;
@@ -1992,8 +2076,13 @@ impl Channel {
         if !found {
             bail!("no single visible ChatGPT composer to type into");
         }
-        ab_cmd(&self.ab, &["click", "[data-cgu-composer]"], &self.session, budget)
-            .context("clicking the composer")?;
+        ab_cmd(
+            &self.ab,
+            &["click", "[data-cgu-composer]"],
+            &self.session,
+            budget,
+        )
+        .context("clicking the composer")?;
         // Clear, then CONFIRM the composer is actually empty. One `delete` is not
         // enough after a reattach: the page may still be hydrating, and ChatGPT
         // restores a saved draft into the composer once it is — which silently
@@ -2056,7 +2145,11 @@ impl Channel {
     }
 
     /// Press Enter and return only once a new user turn proves it landed.
-    fn submit(&self, baseline_users: &UserTurns, budget: f64) -> std::result::Result<(), SubmitFailure> {
+    fn submit(
+        &self,
+        baseline_users: &UserTurns,
+        budget: f64,
+    ) -> std::result::Result<(), SubmitFailure> {
         // From here on a retry could DUPLICATE the message, so every failure is
         // reported as ambiguous and the caller must not resend blindly.
         ab_cmd(&self.ab, &["press", "Enter"], &self.session, budget)
@@ -2086,12 +2179,7 @@ impl Channel {
                 // events are weaker than the CDP `press Enter` above, but the
                 // editor's own keydown handler may still act on one. Harmless if
                 // the submit did land late: the composer is empty by then.
-                let _ = ab_eval(
-                    &self.ab,
-                    JS_DISPATCH_ENTER,
-                    &self.session,
-                    budget,
-                );
+                let _ = ab_eval(&self.ab, JS_DISPATCH_ENTER, &self.session, budget);
                 if !self.await_user_turn(baseline_users, Duration::from_secs(5), budget) {
                     return Err(SubmitFailure::Ambiguous(anyhow!(
                         "the message was never submitted: no new user turn appeared \
@@ -2147,7 +2235,10 @@ impl Channel {
         if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
             return Ok(());
         }
-        let detail = res.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let detail = res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
 
         // This is the one place a remembered gizmo id gets tested against the
         // server, so it is where a stale one has to be dropped. A project that
@@ -2180,7 +2271,9 @@ impl Channel {
     /// the multi-turn modes rely on context accumulated in the pinned chat, so
     /// answering from a different one is worse than erroring.
     fn verify_convo(&self, budget: f64) -> Result<()> {
-        let Some(ref pinned) = self.convo_id else { return Ok(()) };
+        let Some(ref pinned) = self.convo_id else {
+            return Ok(());
+        };
         if convo_drift(pinned, self.current_convo_id(budget).as_deref()).is_none() {
             return Ok(());
         }
@@ -2275,7 +2368,9 @@ impl Channel {
             if !tab_gone(&format!("{first:#}")) {
                 return Err(first).context("reopening the pinned conversation");
             }
-            eprintln!("the chrome-use session lost its tab; reopening conversation {id} in a fresh one");
+            eprintln!(
+                "the chrome-use session lost its tab; reopening conversation {id} in a fresh one"
+            );
             ab_close(&self.ab, &self.session);
             ab_open(&self.ab, &self.session, &url, None, deadline)
                 .context("reopening the pinned conversation in a fresh tab")?;
@@ -2298,7 +2393,10 @@ impl Channel {
     fn await_user_turn(&self, baseline: &UserTurns, within: Duration, budget: f64) -> bool {
         let until = Instant::now() + within;
         loop {
-            if self.user_turns(budget).is_some_and(|now| user_turn_rose(baseline, &now)) {
+            if self
+                .user_turns(budget)
+                .is_some_and(|now| user_turn_rose(baseline, &now))
+            {
                 return true;
             }
             if Instant::now() >= until {
@@ -2368,7 +2466,9 @@ impl Channel {
                 // Stop WAITING; the generation itself is not ours to stop here.
                 return Err(ChannelError::new(
                     ErrorKind::Incomplete,
-                    format!("stopped waiting for conversation {id}; the reply may still be generating"),
+                    format!(
+                        "stopped waiting for conversation {id}; the reply may still be generating"
+                    ),
                 )
                 .with_submitted(Submitted::Yes)
                 .into());
@@ -2526,10 +2626,15 @@ impl Channel {
 
         // Snapshot the current number of assistant messages so we can detect
         // when a NEW one arrives.
-        let baseline_count: u64 = ab_eval(&self.ab, JS_ASSISTANT_COUNT, &self.session, remaining_secs())
-            .ok()
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let baseline_count: u64 = ab_eval(
+            &self.ab,
+            JS_ASSISTANT_COUNT,
+            &self.session,
+            remaining_secs(),
+        )
+        .ok()
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
 
         // Fill + submit, with ONE reattach-and-retry: the tab can vanish between
         // turns (closed, crashed, browser restarted) and the conversation itself
@@ -2598,10 +2703,15 @@ impl Channel {
         // Re-read the assistant baseline: if we reattached above, the reloaded
         // page reflects the server's view and the pre-crash count is meaningless.
         let baseline_count = baseline_count.min(
-            ab_eval(&self.ab, JS_ASSISTANT_COUNT, &self.session, remaining_secs())
-                .ok()
-                .and_then(|v| v.as_u64())
-                .unwrap_or(baseline_count),
+            ab_eval(
+                &self.ab,
+                JS_ASSISTANT_COUNT,
+                &self.session,
+                remaining_secs(),
+            )
+            .ok()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(baseline_count),
         );
 
         // Poll until the stop button is gone AND a new assistant message count
@@ -2749,7 +2859,12 @@ impl Channel {
             // Checked only now, after a conversation id in the URL had its
             // chance to pin us: a pinned turn is recoverable and the URL check
             // above is its authority.
-            if unpinned_page_lost(self.convo_id.is_some(), users_now, baseline_users.count, &mut unpinned_dips) {
+            if unpinned_page_lost(
+                self.convo_id.is_some(),
+                users_now,
+                baseline_users.count,
+                &mut unpinned_dips,
+            ) {
                 bail!(
                     "the ChatGPT page was replaced while the first turn was still \
                      running, and ChatGPT does not put a conversation id in the URL \
@@ -2807,7 +2922,9 @@ impl Channel {
                 nap(backoff);
                 if let Some(text) = self.server_verdict(remaining_secs().min(30.0))? {
                     if !text.trim().is_empty() {
-                        eprintln!("the turn completed despite the throttle; taking it from the record");
+                        eprintln!(
+                            "the turn completed despite the throttle; taking it from the record"
+                        );
                         return self.finish_turn(text, remaining_secs());
                     }
                 }
@@ -2815,7 +2932,10 @@ impl Channel {
             }
 
             let stop = st.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
-            let tool_active = st.get("tool_active").and_then(|v| v.as_bool()).unwrap_or(false);
+            let tool_active = st
+                .get("tool_active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let cur_count = st
                 .get("assistant_count")
                 .and_then(|v| v.as_u64())
@@ -2857,7 +2977,10 @@ impl Channel {
                 } else {
                     "waiting for reply"
                 };
-                eprintln!("[{elapsed:5}.0s] {phase} (msgs={cur_count}, len={})", atext.len());
+                eprintln!(
+                    "[{elapsed:5}.0s] {phase} (msgs={cur_count}, len={})",
+                    atext.len()
+                );
             }
 
             if !atext.is_empty() {
@@ -2923,16 +3046,11 @@ impl Channel {
         }
 
         // Scrape the last assistant message — prefer innerText (rendered markdown).
-        let reply_text = ab_eval(
-            &self.ab,
-            JS_LAST_ASSISTANT,
-            &self.session,
-            remaining_secs(),
-        )
-        .ok()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| last_atext.clone());
+        let reply_text = ab_eval(&self.ab, JS_LAST_ASSISTANT, &self.session, remaining_secs())
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| last_atext.clone());
 
         self.finish_turn(reply_text, remaining_secs())
     }
@@ -3103,9 +3221,20 @@ impl Channel {
             if Instant::now() >= deadline {
                 break;
             }
-            if let Ok(st) = ab_eval(&self.ab, &js_project_ready, &self.session, remaining().min(20.0)) {
-                let composer = st.get("composer").and_then(|v| v.as_bool()).unwrap_or(false);
-                let in_project = st.get("in_project").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Ok(st) = ab_eval(
+                &self.ab,
+                &js_project_ready,
+                &self.session,
+                remaining().min(20.0),
+            ) {
+                let composer = st
+                    .get("composer")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let in_project = st
+                    .get("in_project")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if composer && in_project {
                     ready = true;
                     break;
@@ -3175,7 +3304,10 @@ impl Channel {
             std::thread::sleep(Duration::from_millis(600));
         }
         if !pick.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let detail = pick.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let detail = pick
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
             bail!("could not find the composer model picker: {detail}");
         }
         let (px, py) = match (
@@ -3185,8 +3317,13 @@ impl Channel {
             (Some(x), Some(y)) => (x, y),
             _ => bail!("composer model picker has no usable coordinates"),
         };
-        ab_cmd(&self.ab, &["click", &px.to_string(), &py.to_string()], &self.session, remaining())
-            .context("opening the composer model picker")?;
+        ab_cmd(
+            &self.ab,
+            &["click", &px.to_string(), &py.to_string()],
+            &self.session,
+            remaining(),
+        )
+        .context("opening the composer model picker")?;
         std::thread::sleep(Duration::from_millis(500));
 
         let st = ab_eval(&self.ab, JS_PICKER_MENU, &self.session, remaining())?;
@@ -3244,22 +3381,37 @@ impl Channel {
         // Either may move the value by itself, so the arrow presses are
         // counted from a fresh read, and success is judged on the final index.
         let on_row = slider.get("focus").and_then(|v| v.as_str()) == Some("row");
-        let ways: &[&str] = if on_row { &["hover", "click"] } else { &["click"] };
+        let ways: &[&str] = if on_row {
+            &["hover", "click"]
+        } else {
+            &["click"]
+        };
         let read_now = |v: &serde_json::Value| {
-            v.get("slider").and_then(|s| s.get("now")).and_then(|n| n.as_i64())
+            v.get("slider")
+                .and_then(|s| s.get("now"))
+                .and_then(|n| n.as_i64())
         };
         let mut after = st.clone();
         let mut got = now;
         for way in ways {
-            ab_cmd(&self.ab, &[way, &tx.to_string(), &ty.to_string()], &self.session, remaining())
-                .context("focusing the thinking-effort slider")?;
+            ab_cmd(
+                &self.ab,
+                &[way, &tx.to_string(), &ty.to_string()],
+                &self.session,
+                remaining(),
+            )
+            .context("focusing the thinking-effort slider")?;
             std::thread::sleep(Duration::from_millis(300));
             after = ab_eval(&self.ab, JS_PICKER_MENU, &self.session, remaining())?;
             let Some(cur) = read_now(&after) else {
                 bail!("the thinking-effort slider went away while focusing it ({way})");
             };
 
-            let key = if target >= cur { "ArrowRight" } else { "ArrowLeft" };
+            let key = if target >= cur {
+                "ArrowRight"
+            } else {
+                "ArrowLeft"
+            };
             for _ in 0..(target - cur).abs() {
                 ab_cmd(&self.ab, &["press", key], &self.session, remaining())
                     .context("moving the thinking-effort slider")?;
@@ -3282,8 +3434,16 @@ impl Channel {
             );
         }
         let shown = after.get("level").and_then(|v| v.as_str()).unwrap_or("");
-        eprintln!("model: {} (slider {}{})", LEVEL_ORDER[idx], target,
-            if shown.is_empty() { String::new() } else { format!(", shown as {shown:?}") });
+        eprintln!(
+            "model: {} (slider {}{})",
+            LEVEL_ORDER[idx],
+            target,
+            if shown.is_empty() {
+                String::new()
+            } else {
+                format!(", shown as {shown:?}")
+            }
+        );
         Ok(())
     }
 
@@ -3295,21 +3455,39 @@ impl Channel {
         remaining: &dyn Fn() -> f64,
     ) -> Result<()> {
         let empty = vec![];
-        let radios = st.get("radios").and_then(|v| v.as_array()).unwrap_or(&empty);
+        let radios = st
+            .get("radios")
+            .and_then(|v| v.as_array())
+            .unwrap_or(&empty);
         let names: Vec<String> = radios
             .iter()
-            .filter_map(|r| r.get("text").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .filter_map(|r| {
+                r.get("text")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
             .collect();
         let wl = want.to_lowercase();
-        let hit = names.iter().find(|n| n.to_lowercase() == wl).cloned().or_else(|| {
-            names.iter().find(|n| n.to_lowercase().contains(&wl)).cloned()
-        });
+        let hit = names
+            .iter()
+            .find(|n| n.to_lowercase() == wl)
+            .cloned()
+            .or_else(|| {
+                names
+                    .iter()
+                    .find(|n| n.to_lowercase().contains(&wl))
+                    .cloned()
+            });
         let Some(hit) = hit else {
             bail!(
                 "{want:?} is neither a thinking-effort level ({}) nor one of the \\
                  models this account offers ({})",
                 LEVEL_ORDER.join(", "),
-                if names.is_empty() { "none listed".to_string() } else { names.join(", ") }
+                if names.is_empty() {
+                    "none listed".to_string()
+                } else {
+                    names.join(", ")
+                }
             );
         };
 
@@ -3320,7 +3498,6 @@ impl Channel {
         eprintln!("model: {hit}");
         Ok(())
     }
-
 }
 
 // ---- chrome-use helpers (mirrors _ab / _ab_eval in chatgpt-imagegen) --------
@@ -3351,8 +3528,11 @@ impl SubmitFailure {
                     return e;
                 }
                 e.context(
-                    ChannelError::new(ErrorKind::SubmitUnknown, "the prompt may or may not have been sent")
-                        .with_submitted(Submitted::Unknown),
+                    ChannelError::new(
+                        ErrorKind::SubmitUnknown,
+                        "the prompt may or may not have been sent",
+                    )
+                    .with_submitted(Submitted::Unknown),
                 )
             }
         }
@@ -3427,11 +3607,21 @@ struct SurfaceLock {
 impl SurfaceLock {
     /// Block until this process owns the surface, best-effort.
     ///
+    /// The wait is bounded: a queue behind another run may last as long as the
+    /// run ahead of it, but not forever — past `wait_limit` the request gives
+    /// up with a Busy error instead of waiting for a holder that may never
+    /// come back. A cancelled request stops waiting at once.
+    ///
     /// If the lock file can't be created (no home directory, read-only home), run without
     /// it and say so: refusing to work because we couldn't take an advisory lock
     /// would be worse than the race it guards.
-    fn acquire(fail_fast: bool) -> Result<Self> {
-        let Some(path) = lock_path() else {
+    fn acquire(fail_fast: bool, wait_limit: Duration) -> Result<Self> {
+        Self::acquire_at(lock_path(), fail_fast, wait_limit)
+    }
+
+    /// The same, against an explicit lock file (tests point it at a temp dir).
+    fn acquire_at(path: Option<PathBuf>, fail_fast: bool, wait_limit: Duration) -> Result<Self> {
+        let Some(path) = path else {
             return Ok(SurfaceLock { _file: None });
         };
         if let Some(dir) = path.parent() {
@@ -3472,7 +3662,9 @@ impl SurfaceLock {
                 .into());
             }
             eprintln!("waiting for {who} to finish with ChatGPT…");
-            // Poll rather than block, so a queued request can be cancelled.
+            // Poll rather than block, so a queued request can be cancelled —
+            // and so the wait can end at a deadline instead of running forever.
+            let deadline = Instant::now() + wait_limit;
             loop {
                 match file.try_lock() {
                     Ok(()) => break,
@@ -3489,6 +3681,22 @@ impl SurfaceLock {
                     )
                     .into());
                 }
+                if Instant::now() >= deadline {
+                    // The holder is still there: name it, and let the caller
+                    // decide whether to retry. The lock file itself is NOT
+                    // deleted — the OS releases the lock when the holder's
+                    // descriptor closes.
+                    let who = holder_label(&std::fs::read_to_string(&path).unwrap_or_default());
+                    return Err(ChannelError::new(
+                        ErrorKind::Busy,
+                        format!(
+                            "gave up waiting {}s for {who} to finish with ChatGPT; \
+                             the surface is still busy",
+                            wait_limit.as_secs()
+                        ),
+                    )
+                    .into());
+                }
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
@@ -3497,11 +3705,21 @@ impl SurfaceLock {
         // Best-effort: a lock we hold but could not stamp is still a good lock.
         let _ = file
             .seek(std::io::SeekFrom::Start(0))
-            .and_then(|_| file.write_all(format!("chatgpt-use {}\n", std::process::id()).as_bytes()))
+            .and_then(|_| {
+                file.write_all(format!("chatgpt-use {}\n", std::process::id()).as_bytes())
+            })
             .and_then(|_| file.flush());
 
         Ok(SurfaceLock { _file: Some(file) })
     }
+}
+
+/// How long a queued request may wait for the surface before it gives up.
+///
+/// The caller's own turn budget is the natural bound: waiting longer for the
+/// lock than for the turn itself would make `--timeout` a lie.
+fn lock_wait_limit(timeout_secs: u64) -> Duration {
+    Duration::from_secs(timeout_secs.max(1))
 }
 
 /// Strip ChatGPT's private-use control markers from a record-sourced reply.
@@ -3592,12 +3810,17 @@ fn cached_gizmo(name: &str) -> Option<String> {
 }
 
 fn remember_gizmo(name: &str, gizmo_id: &str) {
-    let Some(path) = project_cache_path() else { return };
+    let Some(path) = project_cache_path() else {
+        return;
+    };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let mut map = read_project_cache();
-    map.insert(name.to_string(), serde_json::Value::String(gizmo_id.to_string()));
+    map.insert(
+        name.to_string(),
+        serde_json::Value::String(gizmo_id.to_string()),
+    );
     if let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(map)) {
         let _ = std::fs::write(path, text);
     }
@@ -3606,7 +3829,9 @@ fn remember_gizmo(name: &str, gizmo_id: &str) {
 /// Drop a remembered id after it turns out not to work — a deleted project, or
 /// one that belongs to a different account than the browser is now signed into.
 fn forget_gizmo(name: &str) {
-    let Some(path) = project_cache_path() else { return };
+    let Some(path) = project_cache_path() else {
+        return;
+    };
     let mut map = read_project_cache();
     if map.remove(name).is_some() {
         if let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(map)) {
@@ -3734,12 +3959,17 @@ fn pick_binary(names: &[&str], tiers: &[Vec<PathBuf>], suffixes: &[&str]) -> Opt
 /// Run a chrome-use subcommand with optional profile; return stdout.
 /// Mirrors `_ab` in chatgpt-imagegen: `--profile <p>` precedes the subcommand;
 /// `--session <s>` trails everything.
+///
+/// The timeout is real: the child runs under a deadline and is killed when it
+/// passes (see `crate::proc`). A wedged chrome-use must never hold the turn
+/// hostage, and a timeout reads differently from an ordinary chrome-use
+/// failure: it is `ErrorKind::Timeout`.
 fn ab_cmd_with_profile(
     ab: &PathBuf,
     args: &[&str],
     session: &str,
     profile: Option<&str>,
-    _timeout_secs: f64,
+    timeout_secs: f64,
 ) -> Result<String> {
     let mut cmd = Command::new(ab);
     if let Some(prof) = profile {
@@ -3748,13 +3978,31 @@ fn ab_cmd_with_profile(
     cmd.args(args);
     cmd.args(["--session", session]);
 
-    let output = cmd
-        .output()
-        .map_err(|e| anyhow!("failed to run {} {args:?}: {e}", ab.display()))?;
+    let timeout = Duration::from_secs_f64(timeout_secs.max(0.1));
+    let output =
+        crate::proc::run(&mut cmd, timeout, &|| cancel_requested()).map_err(|e| match e {
+            crate::proc::RunError::Timeout { secs, status, .. } => ChannelError::new(
+                ErrorKind::Timeout,
+                format!(
+                    "chrome-use {args:?} timed out after {secs:.1}s and was killed ({})",
+                    crate::proc::describe(status)
+                ),
+            )
+            .into(),
+            crate::proc::RunError::Cancelled { status, .. } => ChannelError::new(
+                ErrorKind::Cancelled,
+                format!(
+                    "chrome-use {args:?} was cancelled and killed ({}); nothing was sent",
+                    crate::proc::describe(status)
+                ),
+            )
+            .into(),
+            other => anyhow!("failed to run {} {args:?}: {other}", ab.display()),
+        })?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = output.stderr;
+        let stdout = output.stdout;
         let tail: String = stderr
             .lines()
             .rev()
@@ -3777,7 +4025,7 @@ fn ab_cmd_with_profile(
         );
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 /// Run a chrome-use subcommand (no profile override).
@@ -3790,12 +4038,7 @@ fn ab_cmd(ab: &PathBuf, args: &[&str], session: &str, timeout_secs: f64) -> Resu
 /// Convention (mirrors `_ab_eval`): the JS does `return JSON.stringify(value)`;
 /// chrome-use prints THAT string JSON-encoded, so we decode twice — once to get
 /// the inner JSON text, once to parse it into a value.
-fn ab_eval(
-    ab: &PathBuf,
-    js: &str,
-    session: &str,
-    timeout_secs: f64,
-) -> Result<serde_json::Value> {
+fn ab_eval(ab: &PathBuf, js: &str, session: &str, timeout_secs: f64) -> Result<serde_json::Value> {
     let raw = ab_cmd(ab, &["eval", js], session, timeout_secs)?;
 
     // Scan from the last non-empty line for the first that decodes to a string.
@@ -3840,7 +4083,10 @@ fn ab_open(
         .min(30.0)
         .max(5.0);
     // A full navigation is the expensive request burst (about 45 for chatgpt.com).
-    crate::throttle::note_event(crate::throttle::EVENT_PAGE_LOAD, serde_json::json!({ "url": url }));
+    crate::throttle::note_event(
+        crate::throttle::EVENT_PAGE_LOAD,
+        serde_json::json!({ "url": url }),
+    );
     ab_cmd_with_profile(ab, &["open", url], session, profile, remaining)?;
     Ok(())
 }
@@ -3870,7 +4116,10 @@ fn page_probe(ab: &PathBuf, session: &str) -> (bool, String) {
         Ok(v) => {
             let login = v.get("login").and_then(|b| b.as_bool()).unwrap_or(false);
             let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-            (login, format!("path {:?}, title {:?}", field("path"), field("title")))
+            (
+                login,
+                format!("path {:?}, title {:?}", field("path"), field("title")),
+            )
         }
         Err(e) => (false, format!("page unreadable: {e}")),
     }
@@ -3879,12 +4128,7 @@ fn page_probe(ab: &PathBuf, session: &str) -> (bool, String) {
 /// Poll until a composer is on the page (see `js_composer_helper!`).
 /// Returns `Ok(true)` when the composer is ready, `Ok(false)` on timeout.
 /// Bails with an error if the rate-limit dialog is detected.
-fn wait_composer(
-    ab: &PathBuf,
-    session: &str,
-    deadline: Instant,
-    tries: u32,
-) -> Result<bool> {
+fn wait_composer(ab: &PathBuf, session: &str, deadline: Instant, tries: u32) -> Result<bool> {
     for _ in 0..tries {
         let remaining = deadline
             .checked_duration_since(Instant::now())
@@ -3898,10 +4142,18 @@ fn wait_composer(
                 if st.get("limited").and_then(|v| v.as_bool()).unwrap_or(false) {
                     return Err(rate_limited(RATE_LIMIT_MSG));
                 }
-                if st.get("composer").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if st
+                    .get("composer")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
                     return Ok(true);
                 }
             }
+            // A timeout is not "the composer is not ready yet": the browser
+            // never answered, and the caller has to hear that instead of a
+            // quiet "not ready".
+            Err(e) if fatal_eval_error(&e) => return Err(e),
             _ => {}
         }
 
@@ -3911,6 +4163,18 @@ fn wait_composer(
         std::thread::sleep(Duration::from_secs(1));
     }
     Ok(false)
+}
+
+/// Whether an evaluation failed in a way that must not be swallowed.
+///
+/// A timeout or a cancellation means the chrome-use command never came back:
+/// the browser is not answering at all, and that is a different failure from
+/// "the composer is not on the page yet".
+fn fatal_eval_error(e: &anyhow::Error) -> bool {
+    match channel_error(e) {
+        Some(ce) => matches!(ce.kind, ErrorKind::Timeout | ErrorKind::Cancelled),
+        None => false,
+    }
 }
 
 /// Detect Chrome profiles that have an active chatgpt.com session cookie.
@@ -4024,15 +4288,24 @@ mod tests {
     fn composer_fingerprint_detects_reordering_at_equal_length() {
         let (n1, h1) = composer_fingerprint("abcdef");
         let (n2, h2) = composer_fingerprint("abcdfe");
-        assert_eq!(n1, n2, "the failure mode under test keeps the count identical");
-        assert_ne!(h1, h2, "a reordered payload must not pass the integrity check");
+        assert_eq!(
+            n1, n2,
+            "the failure mode under test keeps the count identical"
+        );
+        assert_ne!(
+            h1, h2,
+            "a reordered payload must not pass the integrity check"
+        );
         assert_eq!((n1, h1), (6, 829399410));
         assert_eq!((n2, h2), (6, 793662762));
     }
 
     #[test]
     fn holder_label_reads_tool_and_pid() {
-        assert_eq!(holder_label("chatgpt-imagegen 4321\n"), "chatgpt-imagegen (pid 4321)");
+        assert_eq!(
+            holder_label("chatgpt-imagegen 4321\n"),
+            "chatgpt-imagegen (pid 4321)"
+        );
     }
 
     /// The case that caught the O_APPEND bug on the imagegen side: a PREVIOUS
@@ -4149,10 +4422,21 @@ mod tests {
         // no author-role attribute at all; every probe must still see its turns.
         // Behaviour is checked against DOM fixtures by scripts/check-dom.sh;
         // this only pins that every probe carries the shared helpers.
-        for js in [JS_USER_TURNS, JS_STATE, JS_ASSISTANT_COUNT, JS_LAST_ASSISTANT] {
+        for js in [
+            JS_USER_TURNS,
+            JS_STATE,
+            JS_ASSISTANT_COUNT,
+            JS_LAST_ASSISTANT,
+        ] {
             assert!(js.contains("[data-user-message-bubble]"), "{js}");
-            assert!(js.contains(r#"[data-conversation-role="assistant"]"#), "{js}");
-            assert!(js.contains(r#"[data-content-search-unit-key$=":${role}"]"#), "{js}");
+            assert!(
+                js.contains(r#"[data-conversation-role="assistant"]"#),
+                "{js}"
+            );
+            assert!(
+                js.contains(r#"[data-content-search-unit-key$=":${role}"]"#),
+                "{js}"
+            );
         }
         assert!(JS_USER_TURNS.contains("data-turn-id-container"));
         assert!(JS_CLICK_STOP.contains("composer-stop-button"));
@@ -4163,15 +4447,33 @@ mod tests {
     fn an_upload_is_settled_only_on_a_complete_known_state() {
         let st = |v: serde_json::Value| upload_step(&v, 2);
         use serde_json::json;
-        assert_eq!(st(json!({"form": true, "tiles": 2, "uploading": 0, "failed": 0})), UploadStep::Settled);
-        assert_eq!(st(json!({"form": true, "tiles": 2, "uploading": 1, "failed": 0})), UploadStep::Wait);
-        assert_eq!(st(json!({"form": true, "tiles": 1, "uploading": 0, "failed": 0})), UploadStep::Wait);
+        assert_eq!(
+            st(json!({"form": true, "tiles": 2, "uploading": 0, "failed": 0})),
+            UploadStep::Settled
+        );
+        assert_eq!(
+            st(json!({"form": true, "tiles": 2, "uploading": 1, "failed": 0})),
+            UploadStep::Wait
+        );
+        assert_eq!(
+            st(json!({"form": true, "tiles": 1, "uploading": 0, "failed": 0})),
+            UploadStep::Wait
+        );
         // Unreadable or partial state is never grounds to send.
         assert_eq!(st(serde_json::Value::Null), UploadStep::Wait);
-        assert_eq!(st(json!({"form": false, "tiles": 2, "uploading": 0, "failed": 0})), UploadStep::Wait);
+        assert_eq!(
+            st(json!({"form": false, "tiles": 2, "uploading": 0, "failed": 0})),
+            UploadStep::Wait
+        );
         assert_eq!(st(json!({"form": true, "tiles": 2})), UploadStep::Wait);
-        assert!(matches!(st(json!({"form": true, "tiles": 2, "uploading": 0, "failed": 1})), UploadStep::Failed(_)));
-        assert!(matches!(st(json!({"form": true, "tiles": 3, "uploading": 0, "failed": 0})), UploadStep::Failed(_)));
+        assert!(matches!(
+            st(json!({"form": true, "tiles": 2, "uploading": 0, "failed": 1})),
+            UploadStep::Failed(_)
+        ));
+        assert!(matches!(
+            st(json!({"form": true, "tiles": 3, "uploading": 0, "failed": 0})),
+            UploadStep::Failed(_)
+        ));
     }
 
     #[test]
@@ -4205,8 +4507,14 @@ mod tests {
             ("picker_menu", JS_PICKER_MENU),
             ("click_radio_latest", &js_click_radio("Latest")),
             ("tag_upload", JS_TAG_UPLOAD),
-            ("upload_state", &js_upload_state(&["login-failed.PNG".to_string()])),
-            ("upload_state_short", &js_upload_state(&["a.png".to_string(), "error.png".to_string()])),
+            (
+                "upload_state",
+                &js_upload_state(&["login-failed.PNG".to_string()]),
+            ),
+            (
+                "upload_state_short",
+                &js_upload_state(&["a.png".to_string(), "error.png".to_string()]),
+            ),
         ] {
             std::fs::write(dir.join(format!("{name}.js")), js).unwrap();
         }
@@ -4215,7 +4523,12 @@ mod tests {
     #[test]
     fn rate_limit_probes_match_localized_dialogs() {
         for js in [JS_COMPOSER, JS_STATE, JS_DISMISS_DIALOG] {
-            for phrase in ["too many requests", "太多请求", "リクエストが多すぎます", "요청이 너무 많습니다"] {
+            for phrase in [
+                "too many requests",
+                "太多请求",
+                "リクエストが多すぎます",
+                "요청이 너무 많습니다",
+            ] {
                 assert!(js.contains(phrase), "{phrase} missing from {js}");
             }
         }
@@ -4251,12 +4564,24 @@ mod tests {
     fn the_fingerprint_check_fails_closed() {
         let ok = serde_json::json!({"n": 3, "h": 7});
         assert!(check_fingerprint(Some(&ok), 3, 7).is_ok());
-        assert!(check_fingerprint(Some(&ok), 4, 7).unwrap_err().to_string().contains("truncated"));
-        assert!(check_fingerprint(Some(&ok), 3, 8).unwrap_err().to_string().contains("scrambled"));
+        assert!(check_fingerprint(Some(&ok), 4, 7)
+            .unwrap_err()
+            .to_string()
+            .contains("truncated"));
+        assert!(check_fingerprint(Some(&ok), 3, 8)
+            .unwrap_err()
+            .to_string()
+            .contains("scrambled"));
         // A probe that failed or answered in another shape is not a pass.
-        for bad in [None, Some(serde_json::json!({})), Some(serde_json::json!({"n": 3})),
-                    Some(serde_json::json!("error"))] {
-            let e = check_fingerprint(bad.as_ref(), 3, 7).unwrap_err().to_string();
+        for bad in [
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({"n": 3})),
+            Some(serde_json::json!("error")),
+        ] {
+            let e = check_fingerprint(bad.as_ref(), 3, 7)
+                .unwrap_err()
+                .to_string();
             assert!(e.contains("not verified"), "{e}");
         }
     }
@@ -4288,7 +4613,10 @@ mod tests {
 
     #[test]
     fn user_turn_rose_on_a_fresh_chat() {
-        assert!(user_turn_rose(&turns(0, &[], &[]), &turns(1, &["u1"], &["u1"])));
+        assert!(user_turn_rose(
+            &turns(0, &[], &[]),
+            &turns(1, &["u1"], &["u1"])
+        ));
         assert!(!user_turn_rose(&turns(0, &[], &[]), &turns(0, &[], &[])));
     }
 
@@ -4296,20 +4624,29 @@ mod tests {
     fn user_turn_rose_by_identity_despite_virtualization() {
         // Two old turns at baseline; one scrolls out as ours arrives: count flat.
         let base = turns(2, &["u1", "u2"], &["u1", "u2"]);
-        assert!(user_turn_rose(&base, &turns(2, &["u2", "u3"], &["u1", "u2", "u3"])));
+        assert!(user_turn_rose(
+            &base,
+            &turns(2, &["u2", "u3"], &["u1", "u2", "u3"])
+        ));
     }
 
     #[test]
     fn remounting_an_old_turn_is_not_a_submit() {
         // u1 was virtualized at baseline (container only); it remounts later.
         let base = turns(1, &["u2"], &["u1", "u2"]);
-        assert!(!user_turn_rose(&base, &turns(2, &["u1", "u2"], &["u1", "u2"])));
+        assert!(!user_turn_rose(
+            &base,
+            &turns(2, &["u1", "u2"], &["u1", "u2"])
+        ));
     }
 
     #[test]
     fn grouped_renderer_identities_work_too() {
         let base = turns(1, &["group:a"], &["group:a"]);
-        assert!(user_turn_rose(&base, &turns(2, &["group:a", "group:b"], &["group:a", "group:b"])));
+        assert!(user_turn_rose(
+            &base,
+            &turns(2, &["group:a", "group:b"], &["group:a", "group:b"])
+        ));
     }
 
     #[test]
@@ -4317,27 +4654,62 @@ mod tests {
         assert!(user_turn_rose(&turns(2, &[], &[]), &turns(3, &[], &[])));
         assert!(!user_turn_rose(&turns(2, &[], &[]), &turns(2, &[], &[])));
         // One rendered turn has no identity: the id test could miss it, so count.
-        assert!(user_turn_rose(&turns(1, &["u1"], &["u1"]), &turns(2, &["u1"], &["u1"])));
+        assert!(user_turn_rose(
+            &turns(1, &["u1"], &["u1"]),
+            &turns(2, &["u1"], &["u1"])
+        ));
     }
 
     #[test]
     fn user_turns_parse_from_probe_json() {
         let v = serde_json::json!({"count": 2, "ids": ["a", "b"], "known": ["a", "b", "c"]});
-        assert_eq!(UserTurns::from_json(&v), Some(turns(2, &["a", "b"], &["a", "b", "c"])));
+        assert_eq!(
+            UserTurns::from_json(&v),
+            Some(turns(2, &["a", "b"], &["a", "b", "c"]))
+        );
         assert_eq!(UserTurns::from_json(&serde_json::json!(3)), None);
     }
 
     #[test]
     fn js_ensure_project_embeds_name() {
         let js = js_ensure_project("my-project");
-        assert!(js.contains("my-project"), "JS should embed the project name");
-        assert!(js.contains("backend-api/projects"), "JS should reference the project API");
+        assert!(
+            js.contains("my-project"),
+            "JS should embed the project name"
+        );
+        assert!(
+            js.contains("backend-api/projects"),
+            "JS should reference the project API"
+        );
     }
 
     #[test]
     fn find_chrome_use_returns_option() {
         // Verify the function runs without panic; result depends on the host.
         let _ = find_chrome_use();
+    }
+
+    /// A timeout is not "the composer is not ready yet": the browser never
+    /// answered, and the caller has to hear that.
+    #[test]
+    fn a_timeout_is_not_swallowed_by_the_composer_wait() {
+        let timeout: anyhow::Error = ChannelError::new(ErrorKind::Timeout, "timed out").into();
+        assert!(
+            fatal_eval_error(&timeout),
+            "a timeout must not be swallowed"
+        );
+
+        let cancelled: anyhow::Error = ChannelError::new(ErrorKind::Cancelled, "cancelled").into();
+        assert!(
+            fatal_eval_error(&cancelled),
+            "a cancellation must not be swallowed"
+        );
+
+        let ordinary: anyhow::Error = anyhow!("chrome-use failed");
+        assert!(
+            !fatal_eval_error(&ordinary),
+            "an ordinary failure is worth another try"
+        );
     }
 
     #[test]
@@ -4352,8 +4724,7 @@ mod tests {
         // Reproduce the decode loop from ab_eval.
         let inner: serde_json::Value = serde_json::from_str(&chrome_use_line).unwrap();
         assert!(inner.is_string());
-        let second: serde_json::Value =
-            serde_json::from_str(inner.as_str().unwrap()).unwrap();
+        let second: serde_json::Value = serde_json::from_str(inner.as_str().unwrap()).unwrap();
         assert_eq!(second["key"], "val");
     }
 
@@ -4373,13 +4744,22 @@ mod tests {
         assert_eq!(pick_binary(&["chrome-use"], &tiers, &windows), None);
 
         std::fs::write(shims.join("chrome-use.cmd"), "@echo off").unwrap();
-        assert_eq!(pick_binary(&["chrome-use"], &tiers, &windows), Some(shims.join("chrome-use.cmd")));
+        assert_eq!(
+            pick_binary(&["chrome-use"], &tiers, &windows),
+            Some(shims.join("chrome-use.cmd"))
+        );
 
         std::fs::write(real.join("chrome-use.exe"), "MZ").unwrap();
-        assert_eq!(pick_binary(&["chrome-use"], &tiers, &windows), Some(real.join("chrome-use.exe")));
+        assert_eq!(
+            pick_binary(&["chrome-use"], &tiers, &windows),
+            Some(real.join("chrome-use.exe"))
+        );
 
         // Elsewhere the plain name is the binary, and earlier tiers still win.
-        assert_eq!(pick_binary(&["chrome-use"], &tiers, &[""]), Some(shims.join("chrome-use")));
+        assert_eq!(
+            pick_binary(&["chrome-use"], &tiers, &[""]),
+            Some(shims.join("chrome-use"))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4389,27 +4769,44 @@ mod tests {
 
     #[test]
     fn channel_error_survives_context_layers() {
-        let e = typed(ErrorKind::RateLimited).context("resubmitting").context("outer");
-        assert_eq!(channel_error(&e).map(|c| c.kind), Some(ErrorKind::RateLimited));
+        let e = typed(ErrorKind::RateLimited)
+            .context("resubmitting")
+            .context("outer");
+        assert_eq!(
+            channel_error(&e).map(|c| c.kind),
+            Some(ErrorKind::RateLimited)
+        );
     }
 
     #[test]
     fn untyped_failures_are_typed_by_how_far_the_turn_got() {
         let before = classify(anyhow!("tab vanished"), false);
         let ce = channel_error(&before).unwrap();
-        assert_eq!((ce.kind, ce.submitted), (ErrorKind::NotSubmitted, Submitted::No));
-        assert!(format!("{before:#}").contains("tab vanished"), "the cause is kept");
+        assert_eq!(
+            (ce.kind, ce.submitted),
+            (ErrorKind::NotSubmitted, Submitted::No)
+        );
+        assert!(
+            format!("{before:#}").contains("tab vanished"),
+            "the cause is kept"
+        );
 
         let after = classify(anyhow!("page swapped"), true);
         let ce = channel_error(&after).unwrap();
-        assert_eq!((ce.kind, ce.submitted), (ErrorKind::Incomplete, Submitted::Yes));
+        assert_eq!(
+            (ce.kind, ce.submitted),
+            (ErrorKind::Incomplete, Submitted::Yes)
+        );
     }
 
     #[test]
     fn a_typed_failure_keeps_its_kind_and_takes_the_turn_phase() {
         let e = classify(typed(ErrorKind::RateLimited).context("while polling"), true);
         let ce = channel_error(&e).unwrap();
-        assert_eq!((ce.kind, ce.submitted), (ErrorKind::RateLimited, Submitted::Yes));
+        assert_eq!(
+            (ce.kind, ce.submitted),
+            (ErrorKind::RateLimited, Submitted::Yes)
+        );
     }
 
     #[test]
@@ -4424,20 +4821,34 @@ mod tests {
         let e = SubmitFailure::Ambiguous(typed(ErrorKind::RateLimited)).into_error();
         let e = classify(e, false);
         let ce = channel_error(&e).unwrap();
-        assert_eq!((ce.kind, ce.submitted), (ErrorKind::RateLimited, Submitted::Unknown));
+        assert_eq!(
+            (ce.kind, ce.submitted),
+            (ErrorKind::RateLimited, Submitted::Unknown)
+        );
     }
 
     #[test]
     fn no_failure_maps_to_completed() {
         use ErrorKind::*;
         for k in [
-            LoginRequired, RateLimited, SessionUnavailable, PageBlocked, NotSubmitted, SubmitUnknown,
-            Incomplete, Busy, Duplicate, Cancelled, CancelRequested,
+            LoginRequired,
+            RateLimited,
+            SessionUnavailable,
+            PageBlocked,
+            NotSubmitted,
+            SubmitUnknown,
+            Incomplete,
+            Busy,
+            Timeout,
+            Duplicate,
+            Cancelled,
+            CancelRequested,
         ] {
             assert_ne!(k.status(), "completed", "{k:?}");
         }
         assert_eq!(Incomplete.status(), "incomplete");
         assert_eq!(RateLimited.status(), "unavailable");
+        assert_eq!(Timeout.as_str(), "timeout");
     }
 
     fn turn(done: bool, text: &str, finish: Option<&str>, reason: Option<&str>) -> ServerTurn {
@@ -4452,10 +4863,18 @@ mod tests {
     #[test]
     fn a_stopped_turn_is_incomplete_not_a_reply() {
         // Exactly what the record showed after the stop button, live.
-        let e = judge_record(turn(true, "partial essay", Some("interrupted"), Some("client_stopped")))
-            .unwrap_err();
+        let e = judge_record(turn(
+            true,
+            "partial essay",
+            Some("interrupted"),
+            Some("client_stopped"),
+        ))
+        .unwrap_err();
         let ce = channel_error(&e).unwrap();
-        assert_eq!((ce.kind, ce.submitted), (ErrorKind::Incomplete, Submitted::Yes));
+        assert_eq!(
+            (ce.kind, ce.submitted),
+            (ErrorKind::Incomplete, Submitted::Yes)
+        );
         assert!(e.to_string().contains("client_stopped"), "{e}");
 
         let e = judge_record(turn(true, "", Some("max_tokens"), None)).unwrap_err();
@@ -4464,18 +4883,36 @@ mod tests {
 
     #[test]
     fn a_real_finish_is_a_reply_and_an_open_turn_is_not_yet() {
-        assert_eq!(judge_record(turn(true, "done", Some("stop"), None)).unwrap(), Some("done".into()));
+        assert_eq!(
+            judge_record(turn(true, "done", Some("stop"), None)).unwrap(),
+            Some("done".into())
+        );
         // An unknown finish type is not treated as a failure.
-        assert_eq!(judge_record(turn(true, "done", Some("new_kind"), None)).unwrap(), Some("done".into()));
-        assert_eq!(judge_record(turn(true, "done", None, None)).unwrap(), Some("done".into()));
-        assert_eq!(judge_record(turn(false, "streaming", None, None)).unwrap(), None);
-        assert_eq!(judge_record(turn(true, "  ", Some("stop"), None)).unwrap(), None);
+        assert_eq!(
+            judge_record(turn(true, "done", Some("new_kind"), None)).unwrap(),
+            Some("done".into())
+        );
+        assert_eq!(
+            judge_record(turn(true, "done", None, None)).unwrap(),
+            Some("done".into())
+        );
+        assert_eq!(
+            judge_record(turn(false, "streaming", None, None)).unwrap(),
+            None
+        );
+        assert_eq!(
+            judge_record(turn(true, "  ", Some("stop"), None)).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn the_record_walk_stops_at_this_turns_prompt() {
         let js = js_server_final("c-1");
-        assert!(js.contains("m.author.role === 'user') break"), "must not reach the previous turn");
+        assert!(
+            js.contains("m.author.role === 'user') break"),
+            "must not reach the previous turn"
+        );
         assert!(js.contains("finish_details"));
     }
 
@@ -4483,5 +4920,52 @@ mod tests {
     fn opening_a_project_in_place_only_clicks_the_project_page_link() {
         let js = js_open_project_in_place("g-p-abc");
         assert!(js.contains(r"/\/project\/?$/"), "{js}");
+    }
+
+    /// A wedged chrome-use must not hold the turn: it is killed at the
+    /// deadline and reported as a timeout, which is a different kind of
+    /// failure than a chrome-use that answered with an error.
+    ///
+    /// Offline: the "chrome-use" is a shell script that hangs. Nothing here
+    /// touches a browser or ChatGPT.
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_chrome_use_is_killed_and_reads_as_a_timeout() {
+        let dir = std::env::temp_dir().join(format!("cgu-hang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("chrome-use");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let error = ab_cmd_with_profile(&script, &["eval", "1"], "s", None, 0.3).unwrap_err();
+        let error = channel_error(&error).expect("a timeout must be a typed error");
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert_eq!(error.submitted, Submitted::No);
+        assert!(format!("{error}").contains("timed out"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An ordinary chrome-use failure stays an ordinary failure: the timeout
+    /// kind is reserved for a command that ran out of time.
+    #[cfg(unix)]
+    #[test]
+    fn an_ordinary_chrome_use_failure_is_not_a_timeout() {
+        let dir = std::env::temp_dir().join(format!("cgu-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("chrome-use");
+        std::fs::write(&script, "#!/bin/sh\necho 'tab is gone' >&2\nexit 3\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let error = ab_cmd_with_profile(&script, &["eval", "1"], "s", None, 5.0).unwrap_err();
+        assert!(
+            channel_error(&error).is_none(),
+            "a chrome-use failure is not a timeout"
+        );
+        assert!(format!("{error:#}").contains("tab is gone"), "{error:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
