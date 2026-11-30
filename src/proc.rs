@@ -36,7 +36,9 @@ use std::time::{Duration, Instant};
 
 // The walk of /proc runs beside the call, to give it a deadline of its own.
 #[cfg(target_os = "linux")]
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 
 #[cfg(target_os = "linux")]
 mod pidfd;
@@ -161,6 +163,13 @@ pub fn run(
 
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
     let pid = child.id();
+    // The handle to the exact child is taken right here: while it is held,
+    // the number is not handed to anybody else, so the tree is walked by the
+    // child's own pid and never by a stranger's.
+    #[cfg(target_os = "linux")]
+    let handle = pidfd::PidFd::open(pid).ok();
+    #[cfg(not(target_os = "linux"))]
+    let handle: Option<RootHandle> = None;
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -170,7 +179,7 @@ pub fn run(
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(e) => {
-                let _ = kill_tree(&mut child, pid);
+                let _ = kill_tree(&mut child, pid, handle);
                 return Err(RunError::Wait(e));
             }
         }
@@ -187,7 +196,7 @@ pub fn run(
 
     let status = match finished {
         Some(status) => Some(status),
-        None => kill_tree(&mut child, pid),
+        None => kill_tree(&mut child, pid, handle),
     };
     let (stdout, stderr) = capture.read();
 
@@ -315,6 +324,14 @@ static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
 
 // ---- killing ---------------------------------------------------------------
 
+/// A handle to the exact child, where the kernel gives one.
+#[cfg(target_os = "linux")]
+type RootHandle = pidfd::PidFd;
+
+// The platforms that do not give a handle have nothing to keep.
+#[cfg(not(target_os = "linux"))]
+type RootHandle = ();
+
 /// Kill the child and the processes it spawned, then reap it.
 ///
 /// The list of processes is taken BEFORE the first signal, while the tree is
@@ -330,13 +347,28 @@ static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
 /// The child is not reaped before the last sweep: a reaped pid is a pid the
 /// kernel may hand to somebody else, and this call looks for processes by
 /// that number.
-fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn kill_tree(child: &mut Child, pid: u32, handle: Option<RootHandle>) -> Option<ExitStatus> {
     let mut table = snapshot();
+    // The child itself, as a target. The handle was taken right after the
+    // spawn: it refers to that exact process, and while it is held the
+    // number cannot be handed to somebody else.
+    let mut root = root_target(&table, pid);
+    #[cfg(target_os = "linux")]
+    if let Some(handle) = handle {
+        let target = root.get_or_insert_with(|| Target::new(pid, pid, String::new(), None));
+        target.pidfd = Some(handle);
+    }
+    // The tree of the child is walked only while the child is confirmed to be
+    // ours: a pid that was handed to somebody else must not drag a stranger's
+    // tree into our kill list. The group is ours by construction — the child
+    // leads it, and the kernel keeps its number reserved while the group
+    // lives, so the group is ours even after the child is gone.
+    let ours = root_is_ours(&table, root.as_ref());
     // The processes that are ours: the tree of the child and the rest of its
     // own process group. The child itself is kept apart — its identity is
     // what says that the pid still belongs to us.
-    let mut owned = owned_processes(&table, pid);
-    let mut root = root_target(&table, pid);
+    let mut owned = owned_processes(&table, pid, ours);
     for target in owned.iter_mut() {
         attach(target);
     }
@@ -584,8 +616,11 @@ fn identity_matches(_table: &Snapshot, target: &Target) -> Option<bool> {
 }
 
 /// Add the processes that are not in the list yet, and ask them to stop.
+///
+/// The tree is walked here: the caller only comes this way while the child
+/// is confirmed to be ours.
 fn take_new(owned: &mut Vec<Target>, table: &Snapshot, root: u32) {
-    for mut target in owned_processes(table, root) {
+    for mut target in owned_processes(table, root, true) {
         if owned.iter().any(|known| known.pid == target.pid) {
             continue;
         }
@@ -758,6 +793,11 @@ fn child_is_gone(child: &mut Child, _table: &Snapshot, _pid: u32, _root: Option<
 /// keeps its pid and the identity is looked at before every signal instead.
 #[cfg(target_os = "linux")]
 fn attach(target: &mut Target) {
+    // A handle that is already there refers to the exact process: it is not
+    // replaced by another one.
+    if target.pidfd.is_some() {
+        return;
+    }
     let handle = match pidfd::PidFd::open(target.pid) {
         Ok(handle) => handle,
         // The kernel is too old for pidfds: the pid is the only handle there
@@ -781,6 +821,18 @@ fn attach(target: &mut Target) {
     // still names the process we listed.
     match read_proc(target.pid) {
         Some(proc) if proc.start == target.start => target.pidfd = Some(handle),
+        // The listing did not say when the process started — the `ps`
+        // fallback does not know — so the group and the name are what we
+        // have, and they are checked against /proc. The start time is taken
+        // from there, so that the handle is kept and the signal travels
+        // through it instead of by a pid that could be recycled in the
+        // meantime.
+        Some(proc)
+            if target.start.is_none() && proc.pgid == target.pgid && proc.comm == target.comm =>
+        {
+            target.start = proc.start;
+            target.pidfd = Some(handle);
+        }
         _ => {}
     }
 }
@@ -873,6 +925,12 @@ fn process_by_pid(pid: u32) -> Option<Proc> {
 /// the group, and a process the tree does not know about yet (spawned while
 /// the child was being given its grace period) is in it too.
 ///
+/// The tree is walked only when the child is confirmed to be ours: the tree
+/// is followed by the ppid of the child, and a pid that was handed to
+/// somebody else would lead to a stranger's descendants. The group does not
+/// need that proof — the child leads it, and the kernel keeps its number
+/// reserved while the group lives.
+///
 /// The child itself is not in the list: the caller keeps it apart, because
 /// the child's identity is what says that its pid is still ours to walk by.
 ///
@@ -887,29 +945,32 @@ fn process_by_pid(pid: u32) -> Option<Proc> {
 /// daemon are the daemon's, not ours, and killing them would disturb the
 /// shared browser just as much as killing the daemon itself.
 #[cfg(unix)]
-fn owned_processes(table: &Snapshot, root: u32) -> Vec<Target> {
+fn owned_processes(table: &Snapshot, root: u32, tree_is_ours: bool) -> Vec<Target> {
     let protected = protected_subtrees(table, root);
 
     let mut owned: Vec<Target> = Vec::new();
     let mut seen = vec![root];
-    let mut frontier = vec![root];
-    while let Some(parent) = frontier.pop() {
-        for proc in table.iter() {
-            if proc.ppid != parent || seen.contains(&proc.pid) {
-                continue;
+    // The tree: everything below the child.
+    if tree_is_ours {
+        let mut frontier = vec![root];
+        while let Some(parent) = frontier.pop() {
+            for proc in table.iter() {
+                if proc.ppid != parent || seen.contains(&proc.pid) {
+                    continue;
+                }
+                seen.push(proc.pid);
+                // A protected process is not ours to walk into either, because
+                // everything below it belongs to it.
+                if !(proc.pid != root && is_protected(proc)) {
+                    frontier.push(proc.pid);
+                }
+                owned.push(Target::new(
+                    proc.pid,
+                    proc.pgid,
+                    proc.comm.clone(),
+                    proc.start,
+                ));
             }
-            seen.push(proc.pid);
-            // A protected process is not ours to walk into either, because
-            // everything below it belongs to it.
-            if !(proc.pid != root && is_protected(proc)) {
-                frontier.push(proc.pid);
-            }
-            owned.push(Target::new(
-                proc.pid,
-                proc.pgid,
-                proc.comm.clone(),
-                proc.start,
-            ));
         }
     }
     // The group: whatever stayed in the call's own group, even after its
@@ -1056,35 +1117,60 @@ fn proc_table() -> (Vec<Proc>, bool) {
 /// What the walk has collected by the deadline is what we go by; whether it
 /// got through says whether the listing is the whole table or only a part of
 /// it.
+///
+/// There is one walk at a time: a walk that gets stuck must not be able to
+/// pile up threads behind it. A call that finds a walk in progress does not
+/// start another one — it goes by what that walk has collected so far, and
+/// asks `ps` for the whole table.
 #[cfg(target_os = "linux")]
 fn proc_table_within(limit: Duration) -> (Vec<Proc>, bool) {
-    let found = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&found);
-    let (sender, receiver) = mpsc::channel::<()>();
-    let spawned = std::thread::Builder::new()
-        .name("chatgpt-use-proc-walk".to_string())
-        .spawn(move || {
-            walk_proc(&sink);
-            let _ = sender.send(());
-        });
-    if spawned.is_err() {
-        // The walk could not even be started: there is no listing.
-        return (Vec::new(), false);
+    let started = WALKING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    if started {
+        // The entries of the walk that is about to start.
+        walk_entries().clear();
+        let spawned = std::thread::Builder::new()
+            .name("chatgpt-use-proc-walk".to_string())
+            .spawn(|| {
+                walk_proc();
+                WALKING.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            // The walk could not even be started: there is no listing.
+            WALKING.store(false, Ordering::SeqCst);
+            return (Vec::new(), false);
+        }
+        // The walk is waited for, but not for ever.
+        let deadline = Instant::now() + limit;
+        while WALKING.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
     }
-    let finished = receiver.recv_timeout(limit).is_ok();
-    let table = found
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    (table, finished)
+    let finished = !WALKING.load(Ordering::SeqCst);
+    (walk_entries().clone(), finished)
 }
+
+/// The entries the walk of /proc collects.
+#[cfg(target_os = "linux")]
+fn walk_entries() -> std::sync::MutexGuard<'static, Vec<Proc>> {
+    WALK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The entries of the walk of /proc that is in progress.
+#[cfg(target_os = "linux")]
+static WALK: Mutex<Vec<Proc>> = Mutex::new(Vec::new());
+
+/// Whether a walk of /proc is in progress.
+#[cfg(target_os = "linux")]
+static WALKING: AtomicBool = AtomicBool::new(false);
 
 /// The walk of /proc itself.
 ///
 /// The entries are collected as they are read, so that a walk that runs out
 /// of time still hands over what it has.
 #[cfg(target_os = "linux")]
-fn walk_proc(found: &Mutex<Vec<Proc>>) {
+fn walk_proc() {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return;
     };
@@ -1094,10 +1180,7 @@ fn walk_proc(found: &Mutex<Vec<Proc>>) {
             continue;
         };
         if let Some(proc) = read_proc(pid) {
-            found
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(proc);
+            walk_entries().push(proc);
         }
     }
 }
@@ -1376,7 +1459,7 @@ fn run_bounded(program: &str, args: &[&str], limit: Duration) {
 /// Windows can only address the process we started, and the caller keeps it
 /// apart: there is no tree to walk and no group to look at.
 #[cfg(windows)]
-fn owned_processes(_table: &Snapshot, _root: u32) -> Vec<Target> {
+fn owned_processes(_table: &Snapshot, _root: u32, _tree_is_ours: bool) -> Vec<Target> {
     Vec::new()
 }
 
@@ -1757,12 +1840,97 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_walk_of_proc_gives_the_whole_table() {
-        let (table, finished) = proc_table();
+        let (table, finished) = whole_proc_table();
         assert!(finished, "the walk of /proc did not get through in time");
         assert!(
             table.iter().any(|proc| proc.pid == std::process::id()),
             "this process is not in the table"
         );
+    }
+
+    /// The table of /proc, waited for: another walk may be in progress, and
+    /// the call then goes by what that walk has collected.
+    #[cfg(target_os = "linux")]
+    fn whole_proc_table() -> (Vec<Proc>, bool) {
+        for _ in 0..50 {
+            let (table, finished) = proc_table();
+            if finished {
+                return (table, finished);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        proc_table()
+    }
+
+    /// The tree of a pid that is not ours is not walked: the group is ours,
+    /// but the tree is followed by the ppid of the child, and a pid that was
+    /// handed to somebody else would lead to a stranger's descendants.
+    #[test]
+    fn the_tree_of_a_pid_that_is_not_ours_is_not_walked() {
+        let dir = temp_dir("tree");
+        let pid_file = dir.join("helper.pid");
+        // The helper leaves the group of the child, so only the tree reaches
+        // it.
+        let script = format!(
+            "setsid sleep 30 & echo $! > {pid_file}; wait",
+            pid_file = pid_file.display()
+        );
+        let mut child = sh(&script).spawn().expect("sh is there");
+        let mut helper = 0;
+        for _ in 0..200 {
+            if pid_file.exists() {
+                helper = read_pid(&pid_file);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(helper > 0, "the helper was not spawned");
+
+        let table = snapshot();
+        let ours = owned_processes(&table, child.id(), true);
+        let theirs = owned_processes(&table, child.id(), false);
+        assert!(
+            ours.iter().any(|target| target.pid == helper),
+            "the tree of our own child is not walked"
+        );
+        assert!(
+            !theirs.iter().any(|target| target.pid == helper),
+            "the tree of a pid that is not ours is walked"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = Command::new("kill")
+            .args(["-KILL", &helper.to_string()])
+            .status();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A process the `ps` fallback gave us — a listing without a start time —
+    /// still gets a handle: the group and the name are checked against /proc,
+    /// and the start time is taken from there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_without_a_start_time_still_gets_a_handle() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep is there");
+        let pid = child.id();
+        let proc = read_proc(pid).expect("the child is in /proc");
+        // The listing that the `ps` fallback gives: no start time.
+        let mut target = Target::new(pid, proc.pgid, proc.comm.clone(), None);
+        attach(&mut target);
+        assert!(
+            target.pidfd.is_some(),
+            "no handle for a process of the listing"
+        );
+        assert!(
+            target.start.is_some(),
+            "the start time was not taken from /proc"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// A pid that was recycled belongs to somebody else: the start time tells

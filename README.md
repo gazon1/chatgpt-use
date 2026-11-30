@@ -164,8 +164,9 @@ others hostage. Three rules keep that true:
   keeps the exit code it ended with — it is not killed afterwards, which would report the signal
   instead. A wedged chrome-use can no
   longer hold the turn open indefinitely. The cleanup itself is bounded too: both listings of the
-  processes run under a deadline of their own — the walk of `/proc` and the `ps` fallback — so a
-  stuck listing cannot keep the call from ever reaching the
+  processes run under a deadline of their own — the walk of `/proc` and the `ps` fallback — and
+  there is one walk of `/proc` at a time, so a stuck listing cannot keep the call from ever
+  reaching the
   kill. The signal is sent by the kernel itself — no `kill` program is started, and every wait for
   a process to end is bounded, so nothing in the cleanup can hang.
 - **Only that call's own processes are killed.** The shared Chrome, the browser daemon and other
@@ -176,7 +177,11 @@ others hostage. Three rules keep that true:
   behind; the helpers keep that grace period even when the child they belong to is already gone. Before a signal goes out, the process behind the pid is checked again — a pid that was
   recycled in the meantime belongs to somebody else and is left alone. On Linux the signal itself
   goes through a handle to that exact process (a pidfd), so a pid that was recycled cannot be hit
-  even in the moment between the check and the signal. Whether a process is gone is decided the
+  even in the moment between the check and the signal. The handle to the child itself is taken the
+  moment it is spawned, so its number cannot be handed to somebody else while the call runs, and
+  the tree below the child is walked only while the child is confirmed to be ours — the process
+  group it leads is ours in any case, because the kernel keeps that number reserved while the
+  group lives. Whether a process is gone is decided the
   same way: only the kernel saying "no such process" is proof of death — a process that a listing
   did not show is not taken for one that ended, and it still gets a final attempt at being
   stopped. The tree of the child is only walked while the child is confirmed to be ours: a handle
