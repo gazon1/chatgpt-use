@@ -42,6 +42,12 @@ const POLL: Duration = Duration::from_millis(20);
 /// given its grace period: it may be spawning the whole time.
 const RESCAN: Duration = Duration::from_millis(200);
 
+/// How long the cleanup waits for the child to be reaped after it was killed.
+///
+/// The kill is SIGKILL, so the child is gone at once; the bound is there for
+/// the case where the kill did not get through.
+const REAP_WAIT: Duration = Duration::from_secs(1);
+
 /// How much of a child's output is kept in memory.
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 
@@ -275,13 +281,24 @@ impl Drop for Capture {
 }
 
 /// The output of one stream, capped so a runaway child cannot eat our memory.
+///
+/// A capped output is marked: a truncated result that looks like a whole one
+/// is worse than a result that says it was cut.
 fn read_capped(path: &Path) -> String {
     let Ok(file) = File::open(path) else {
         return String::new();
     };
+    let truncated = file
+        .metadata()
+        .map(|meta| meta.len() > MAX_OUTPUT)
+        .unwrap_or(false);
     let mut buf = Vec::new();
     let _ = file.take(MAX_OUTPUT).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    let mut out = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        out.push_str("\n[the output was cut at 4 MiB]\n");
+    }
+    out
 }
 
 /// Keeps the temporary capture files apart from each other.
@@ -396,7 +413,35 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
     // code it had already left with. Where the status was not read in time
     // (a unix child cannot be read without reaping it, and reaping it early
     // would give its pid away), the wait at the end is the only source.
-    ended.or_else(|| child.wait().ok())
+    ended.or_else(|| wait_bounded(child))
+}
+
+/// The status of the child, with a bound.
+///
+/// `Child::wait()` waits for as long as the child lives, and the kill before
+/// it may not have got through. An unbounded wait would turn a cleanup that
+/// cannot kill its child into a hang — and the cleanup is what stands between
+/// a wedged child and a wedged session.
+fn wait_bounded(child: &mut Child) -> Option<ExitStatus> {
+    let deadline = Instant::now() + REAP_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            // The kill did not get through: the child is still there, and
+            // that is worth saying out loud rather than reporting a timeout
+            // as if the call were over.
+            eprintln!(
+                "warning: the child {} is still running after the kill",
+                child.id()
+            );
+            return None;
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// The status of a child that has ended.
@@ -498,12 +543,20 @@ fn root_is_ours(_table: &Snapshot, _root: Option<&Target>) -> bool {
 /// else while this call is still looking for processes by that number.
 #[cfg(unix)]
 fn child_is_gone(_child: &mut Child, table: &Snapshot, pid: u32) -> bool {
-    match table.iter().find(|proc| proc.pid == pid) {
-        // A zombie is over: it only waits to be reaped, and it still holds
-        // its pid.
-        Some(proc) => matches!(proc.state, Some('Z')),
-        None => true,
-    }
+    // Only positive evidence counts. A child that the table does not show is
+    // a child the listing did not show us — a listing that failed, or one
+    // that was cut short — and that is not evidence of anything: taking such
+    // a child for one that ended would leave it running.
+    //
+    // A zombie is over: it only waits to be reaped, and it still holds
+    // its pid.
+    matches!(
+        table
+            .iter()
+            .find(|proc| proc.pid == pid)
+            .and_then(|proc| proc.state),
+        Some('Z')
+    )
 }
 
 /// Windows cannot read the process table, so the child is waited for there.
@@ -1233,6 +1286,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A listing that failed shows no child at all: that is not evidence that
+    /// the child ended, and a child that is alive must not be taken for one
+    /// that is gone — it would outlive the cleanup.
+    #[test]
+    fn a_child_the_listing_did_not_show_is_not_taken_for_one_that_ended() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep is there");
+        let empty: Snapshot = Vec::new();
+        let pid = child.id();
+        assert!(
+            !child_is_gone(&mut child, &empty, pid),
+            "an empty listing says nothing about the child"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     /// A pid that was recycled belongs to somebody else: the start time tells
     /// the two apart, and the stranger must not be signalled.
     #[test]
@@ -1334,6 +1406,29 @@ mod tests {
             out.stdout.lines().count() >= 2000,
             "the output was truncated"
         );
+    }
+
+    /// A capped output says that it was cut: a truncated result that looks
+    /// like a whole one is worse than a result that says it was cut.
+    #[test]
+    fn a_capped_output_says_that_it_was_cut() {
+        let dir = temp_dir("capped");
+        let path = dir.join("big");
+        let mut file = std::fs::File::create(&path).unwrap();
+        {
+            use std::io::Write;
+            let chunk = vec![b'x'; 1024 * 1024];
+            for _ in 0..5 {
+                file.write_all(&chunk).unwrap();
+            }
+        }
+        let out = read_capped(&path);
+        assert!(
+            out.ends_with("[the output was cut at 4 MiB]\n"),
+            "the cut is not marked"
+        );
+        assert!(out.len() < 5 * 1024 * 1024, "the output was not capped");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The output file is ours alone, and a name that is taken is never
