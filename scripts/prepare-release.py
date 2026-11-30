@@ -17,6 +17,14 @@ RELEASE_PATHS = []
 VERSION_FILES = [
     ("Cargo.toml", r'\A(.*?^version = ")([^"]+)', 1),
     ("Cargo.lock", r'(^name = "chatgpt-use"\nversion = ")([^"]+)', 1),
+    # The Python package keeps a version of its own and hatchling reads it
+    # from here: a release that left it behind would leave the Python
+    # `chatgpt-use --version` out of step with the Rust one, and the contract
+    # (which names the version the Python CLI must print) with it. The
+    # contract snapshot itself is generated from the Rust version and is not
+    # rewritten here; #7 moves the version authority to the Python package
+    # and publishes the wheel.
+    ("src/chatgpt_use/__init__.py", r'(__version__ = ")([^"]+)', 1),
 ]
 RELEASABLE = re.compile(r"^(feat|fix)(\([^)]*\))?(!)?: ")
 
