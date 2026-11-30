@@ -476,18 +476,57 @@ mod tests {
     /// file) is `tests/settings.rs`. A path this cannot resolve returns `None`
     /// and is checked by name only, which is stated rather than pretended.
     fn module_path_to_file(module: &str) -> Option<std::path::PathBuf> {
-        let parts: Vec<&str> = module.split("::").collect();
-        // Drop a leading crate/module qualifier that names no file.
-        let parts: Vec<&str> = parts
-            .iter()
-            .copied()
-            .filter(|p| !matches!(*p, "crate" | "tests" | "self" | "super"))
-            .collect();
-        if parts.is_empty() {
-            return None;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut current: Option<std::path::PathBuf> = None;
+        for part in module.split("::") {
+            if matches!(part, "crate" | "self" | "super") {
+                continue;
+            }
+            // Follow the module tree instead of assuming every segment is a
+            // directory: extending the current file path is right while the
+            // next segment names a real file, and an INLINE module (`mod tests
+            // { … }` inside a file) adds no path segment at all. This is what
+            // makes `contract::corpus::tests` resolve to
+            // `src/contract/corpus.rs` rather than `…/corpus/tests.rs`.
+            let as_nested = match &current {
+                Some(p) => p.with_file_name(part).with_extension("rs"),
+                None => root.join("src").join(format!("{part}.rs")),
+            };
+            let as_child_of_dir = match &current {
+                Some(p) => p.with_extension("").join(format!("{part}.rs")),
+                None => root.join("src").join(format!("{part}.rs")),
+            };
+            current = if as_nested.exists() {
+                Some(as_nested)
+            } else if as_child_of_dir.exists() {
+                Some(as_child_of_dir)
+            } else {
+                // No file for this segment: an inline module (or a module
+                // declared with `#[path]`), so it contributes no path.
+                current
+            };
         }
-        let joined = parts.join("/");
-        Some(std::path::PathBuf::from(format!("{joined}.rs")))
+        current.map(|p| p.strip_prefix(root).unwrap_or(&p).to_path_buf())
+    }
+
+    /// A module path resolves to the file that really holds it.
+    ///
+    /// Two shapes must both work: a file module (`channel::lock_tests` →
+    /// `src/channel/lock_tests.rs`) and an INLINE module, which adds no path
+    /// segment (`contract::corpus::tests` → `src/contract/corpus.rs`). Getting
+    /// the second wrong is what two review rounds mistook for a failing suite.
+    #[test]
+    fn a_module_path_resolves_to_the_file_that_declares_it() {
+        let got = module_path_to_file("contract::corpus::tests").expect("resolves");
+        assert!(
+            got.ends_with("src/contract/corpus.rs"),
+            "inline module must resolve to its containing file, got {got:?}"
+        );
+        let got = module_path_to_file("channel::lock_tests").expect("resolves");
+        assert!(
+            got.ends_with("src/channel/lock_tests.rs"),
+            "file module must resolve to its own file, got {got:?}"
+        );
     }
 
     /// A `\|` in a cell is a literal pipe, not a column break.
