@@ -186,6 +186,14 @@ carry: **which offline test decides each command**. That column is informative �
 a command with no unit test says `none` and why, which is a gap, not a pass. The
 dispositions are defined in [`BASELINE.md`](BASELINE.md).
 
+**One process-wide effect applies to every command.** Before dispatching,
+`main` runs the once-a-day release check: it may read and write
+`${XDG_CACHE_HOME:-~/.cache}/chatgpt-use/update-check.json` and may fetch the
+release list. That is true of `status` too, so `status` is read-only about
+*requests*, not literally about the filesystem. `CI`,
+`CHATGPT_USE_NO_UPDATE_CHECK` or `USE_NO_UPDATE_CHECK` turn it off. It never
+writes to stdout.
+
 | Command | Side effects | Offline test |
 |---|---|---|
 | `ask` | ledger line; a receipt when `--request-id` is set; an image upload mutates the conversation | `cmd::ask::tests::compose_puts_files_then_stdin_then_prompt`, `…::images_are_checked_before_anything_is_sent`, `…::a_late_first_byte_fails_rather_than_dropping_the_context`, `…::empty_stdin_is_no_context` |
@@ -198,7 +206,7 @@ dispositions are defined in [`BASELINE.md`](BASELINE.md).
 | `init` | creates the state dir, writes `auth.json`, mode 0600 on unix | none — the path is covered through `mcp`, which loads the file `init` writes |
 | `work` | ledger line; drives the MCP connector | `cmd::work::tests::status_done_detected_at_tail`, `…::thin_report_accepts_real_output`, `…::thin_report_flags_hedging` |
 | `refresh` | opens the settings page in the browser; ledger line | none — browser-driven end to end |
-| `status` | **reads only** — creates nothing, writes nothing | `receipt::tests::only_a_proven_unsent_request_frees_its_id`; `tests/contract_cli.rs::status_with_an_unknown_id_fails_the_same_way` |
+| `status` | **no request state**: creates no receipt, marker or ledger line, and never touches the browser. It does inherit the process-wide update check (below) | `receipt::tests::only_a_proven_unsent_request_frees_its_id`; `tests/contract_cli.rs::status_with_an_unknown_id_fails_the_same_way` |
 | `resume` | updates the receipt; never sends | `cmd::resume::tests::attaches_to_a_detached_request_with_a_conversation`, `…::never_attaches_under_a_live_owner`, `…::a_request_without_a_conversation_is_submission_unknown_not_resent` |
 | `cancel` | three routes by receipt: settled touches nothing; a live owner is signalled (or marked, for an `agent-mcp` server); a dead owner with a conversation is attached to and stopped server-side, which takes the surface lock; updates the receipt | `cmd::cancel::tests::an_mcp_owner_is_never_signalled`, `…::only_a_recorded_cancel_counts_as_cancelled`, `…::outcome_status` |
 | `upgrade` | reinstalls through the detected route; refreshes the installed skill | `cmd::upgrade::tests::json_shape`, `…::routes`, `…::finds_plugin_copy_and_clone` |

@@ -156,18 +156,46 @@ fn markdown_rows() -> Vec<Row> {
         }
         let trimmed = line.trim();
         if trimmed.starts_with('|') && trimmed.ends_with('|') {
-            let cells = trimmed
-                .trim_matches('|')
-                .split('|')
-                .map(|c| c.trim().to_string())
-                .collect();
-            table.push(cells);
+            table.push(split_row(trimmed));
         } else {
             flush(&mut table, &section, &mut rows);
         }
     }
     flush(&mut table, &section, &mut rows);
     rows
+}
+
+/// The cells of one `| a | b |` row, honouring `\|` as a literal pipe.
+///
+/// A corpus case may need a pipe in its prose. Splitting on every `|` would
+/// turn it into an extra cell, so an escaped one is preserved and unescaped,
+/// and the count check in `flush` still catches a genuinely malformed row.
+fn split_row(line: &str) -> Vec<String> {
+    let inner = line.trim_matches('|');
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            if ch != '|' {
+                cell.push('\\');
+            }
+            cell.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            cells.push(cell.trim().to_string());
+            cell.clear();
+        } else {
+            cell.push(ch);
+        }
+    }
+    if escaped {
+        cell.push('\\');
+    }
+    cells.push(cell.trim().to_string());
+    cells
 }
 
 /// Turn one markdown table into rows: the header and the separator go.
@@ -315,12 +343,17 @@ mod tests {
                     .collect();
                 let mut j = i;
                 let mut is_test = false;
+                let mut ignored = false;
                 // Walk back over the attributes directly above the `fn`.
                 while j > 0 {
                     let above = lines[j - 1].trim();
                     if above.starts_with("#[") {
                         if above.starts_with("#[test]") || above.starts_with("#[tokio::test") {
                             is_test = true;
+                        }
+                        // An ignored test is not coverage: `cargo test` skips it.
+                        if above.starts_with("#[ignore") {
+                            ignored = true;
                         }
                         j -= 1;
                     } else if above.is_empty() {
@@ -329,7 +362,7 @@ mod tests {
                         break;
                     }
                 }
-                if is_test && !name.is_empty() {
+                if is_test && !ignored && !name.is_empty() {
                     names.push(name);
                 }
             }
@@ -454,6 +487,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A `\|` in a cell is a literal pipe, not a column break.
+    ///
+    /// Without this a case that needs a pipe in its prose becomes an extra
+    /// cell and the corpus panics on a row that is actually well-formed.
+    #[test]
+    fn a_row_honours_an_escaped_pipe() {
+        let cells = split_row(r"| a | b \| c | d |");
+        assert_eq!(cells, vec!["a", "b | c", "d"], "{cells:?}");
+        // An unescaped pipe is still a column break.
+        assert_eq!(split_row("| a | b |"), vec!["a", "b"]);
     }
 
     /// Every case that is not automated must say why.

@@ -542,6 +542,15 @@ fn output() -> Value {
     json!({
         "rule": "stdout carries the result and nothing else; progress, warnings and errors go \
                  to stderr. A caller may pipe stdout without filtering it.",
+        "process_wide": {
+            "update_check": "Before dispatching a command, every command except `upgrade` may \
+                             read and write the update-check cache at paths.update_check_cache \
+                             and may fetch the release list once a day. This happens before the \
+                             command runs, so it applies even to `status`. CI, \
+                             CHATGPT_USE_NO_UPDATE_CHECK or USE_NO_UPDATE_CHECK suppress it.",
+            "note": "It never writes to stdout; the notice is one stderr line. A caller that \
+                     needs a truly read-only invocation sets one of the three variables.",
+        },
         "commands": {
             "ask": {
                 "stdout": "the reply text, or one JSON envelope with --json/--output-schema; \
@@ -599,7 +608,10 @@ fn output() -> Value {
                 "stdout": "one JSON object with the receipt's fields",
                 "stderr": "`error: …` when there is no readable receipt",
                 "writes": [],
-                "note": "status never writes: it answers while another run holds the window.",
+                "note": "status writes no request state: it answers while another run holds the \
+                         window. The one thing it may still touch is the process-wide \
+                         update-check cache (see `update_check`), which every command may touch \
+                         before dispatch, and which three environment variables turn off.",
             },
             "resume": {
                 "stdout": "one JSON envelope",
@@ -896,6 +908,18 @@ mod tests {
                 found.push(format!("{}: {pattern}", path.display()));
             }
         }
+        // An aliased accessor: `let read_env = std::env::var;` bypasses every
+        // call-site pattern below, so the alias itself is the finding.
+        for alias in [
+            "= std::env::var;",
+            "= std::env::var_os;",
+            "= env::var;",
+            "= env::var_os;",
+        ] {
+            if source.contains(alias) {
+                found.push(format!("{}: {alias}", path.display()));
+            }
+        }
         // A helper handed something that is not a string literal. Offsets
         // advance by whole characters so the slices stay on a char boundary.
         for helper in ["var(", "var_os(", "env(", "env_flag(", "env_u64("] {
@@ -992,19 +1016,20 @@ mod tests {
         }
         // `const NAME: [&str; N] = ["A", "B"]` — every quoted element is a
         // candidate; the environment-shape filter keeps prompt or format lists
-        // out. Both the declaration and its elements sit on one line here.
-        for line in source.lines() {
-            let line = line.trim();
-            let Some(rest) = line.strip_prefix("const ") else {
-                continue;
-            };
-            if !rest.contains(": [&str;") {
+        // out. The array is read from `= [` to its closing `];`, so an array
+        // spread over several lines is scanned just like a one-line one.
+        let mut rest = source;
+        while let Some(at) = rest.find("const ") {
+            let after = &rest[at..];
+            rest = &after["const ".len()..];
+            if !after.contains(": [&str;") {
                 continue;
             }
-            let Some((_, items)) = rest.split_once("= [") else {
+            let Some((_, tail)) = after.split_once("= [") else {
                 continue;
             };
-            for piece in items.split('"').skip(1).step_by(2) {
+            let body = tail.split_once("];").map_or(tail, |(b, _)| b);
+            for piece in body.split('"').skip(1).step_by(2) {
                 if is_env_name(piece) {
                     names.push(piece.to_string());
                 }
@@ -1048,6 +1073,83 @@ mod tests {
         );
     }
 
+    /// The shapes that used to slip through: a multi-line const array and an
+    /// aliased accessor.
+    ///
+    /// Both were reported by the review, and both are the kind of thing a
+    /// future change would plausibly write, so they are pinned here.
+    #[test]
+    fn the_environment_scanner_handles_arrays_across_lines_and_aliases() {
+        let multiline = r#"
+const NO_CHECK_VARS: [&str; 2] = [
+    "CI",
+    "SKIP_IT",
+];
+"#;
+        let found = env_names_in(multiline);
+        assert!(found.contains(&"CI".to_string()), "{found:?}");
+        assert!(found.contains(&"SKIP_IT".to_string()), "{found:?}");
+
+        let alias = r#"let read_env = std::env::var;"#;
+        let opaque = opaque_env_reads_in(alias, std::path::Path::new("x.rs"));
+        assert!(
+            opaque.iter().any(|r| r.contains("std::env::var;")),
+            "an aliased accessor must be reported, got {opaque:?}"
+        );
+    }
+
+    /// The runtime defaults that differ from clap must stay listed.
+    ///
+    /// `effective_default` is a hand-written match, so a flag can lose its
+    /// entry when the match is edited and nothing would notice — a port would
+    /// then read the clap default, which is not what runs.
+    ///
+    /// Two checks. Every flag whose clap default is a *different value* must
+    /// carry an `effective_default` (that is the whole point of the field), and
+    /// the specific defaults a caller would trip over are named one by one so
+    /// losing one fails by name.
+    #[test]
+    fn the_runtime_defaults_that_differ_from_clap_are_still_declared() {
+        let tree = cli_tree();
+        let commands = tree["commands"].as_array().unwrap();
+        let arg_of = |command: &str, arg: &str| -> Option<&Value> {
+            commands
+                .iter()
+                .find(|c| c["name"].as_str() == Some(command))
+                .and_then(|c| c["args"].as_array())
+                .and_then(|args| args.iter().find(|a| a["id"].as_str() == Some(arg)))
+        };
+
+        // Named cases: the runtime value is not the clap value.
+        for (command, arg) in [
+            ("ask", "session"),
+            ("work", "timeout"),
+            ("work", "model"),
+            ("mcp", "token"),
+            ("mcp", "skills_dir"),
+            ("refresh", "url"),
+            ("run", "cwd"),
+        ] {
+            let declared =
+                arg_of(command, arg).unwrap_or_else(|| panic!("{command} has no `{arg}`"));
+            let eff = &declared["effective_default"];
+            assert!(
+                !eff.is_null(),
+                "{command} --{arg} lost its effective_default; a port would read the clap \
+                 default, which is not what runs"
+            );
+        }
+
+        // `work --timeout` is the one flag whose two defaults are both set and
+        // disagree; if that stops being true, the docs claiming it are wrong.
+        let timeout = &arg_of("work", "timeout").unwrap()["effective_default"]["value"];
+        assert_eq!(
+            timeout.as_str(),
+            Some("1200"),
+            "work --timeout must still resolve above the clap default of 300"
+        );
+    }
+
     /// The prose must not fall behind the contract.
     ///
     /// `CLI.md` is informative, but a command that exists in `contract.json`
@@ -1087,6 +1189,10 @@ mod tests {
                 "{name} must say what it prints on stdout"
             );
             assert!(
+                entry["stderr"].as_str().is_some(),
+                "{name} must say what it prints on stderr"
+            );
+            assert!(
                 entry["writes"].as_array().is_some(),
                 "{name} must say what it writes, `[]` if nothing"
             );
@@ -1103,10 +1209,17 @@ mod tests {
                 "the output section names {name}, which is not a command"
             );
         }
+        // `status` writes no request state. It is not literally side-effect
+        // free: the process-wide update check may write its cache first, which
+        // the output section says in `process_wide` rather than hiding here.
         assert_eq!(
             commands["status"]["writes"].as_array().unwrap().len(),
             0,
-            "status must write nothing"
+            "status must not write request state"
+        );
+        assert!(
+            output["process_wide"]["update_check"].as_str().is_some(),
+            "the process-wide update check must be declared, or `writes: []` overpromises"
         );
     }
 

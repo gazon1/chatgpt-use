@@ -2417,7 +2417,7 @@
         ]
       },
       "status": {
-        "note": "status never writes: it answers while another run holds the window.",
+        "note": "status writes no request state: it answers while another run holds the window. The one thing it may still touch is the process-wide update-check cache (see `update_check`), which every command may touch before dispatch, and which three environment variables turn off.",
         "stderr": "`error: …` when there is no readable receipt",
         "stdout": "one JSON object with the receipt's fields",
         "writes": []
@@ -2439,6 +2439,10 @@
       }
     },
     "note": "`writes` is the maximum, not a guarantee: a command that fails before reaching the write creates nothing. An empty list is a promise that nothing is created.",
+    "process_wide": {
+      "note": "It never writes to stdout; the notice is one stderr line. A caller that needs a truly read-only invocation sets one of the three variables.",
+      "update_check": "Before dispatching a command, every command except `upgrade` may read and write the update-check cache at paths.update_check_cache and may fetch the release list once a day. This happens before the command runs, so it applies even to `status`. CI, CHATGPT_USE_NO_UPDATE_CHECK or USE_NO_UPDATE_CHECK suppress it."
+    },
     "rule": "stdout carries the result and nothing else; progress, warnings and errors go to stderr. A caller may pipe stdout without filtering it."
   },
   "package": {
