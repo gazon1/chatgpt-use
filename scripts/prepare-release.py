@@ -13,18 +13,24 @@ from pathlib import Path
 TAG_PREFIX = "v"
 # Only commits touching these paths count; empty means the whole repository.
 RELEASE_PATHS = []
-# (file, regex with the version as group 2, expected number of matches)
+# (file, regex with the version as group 2, expected number of matches).
+# `{version}` is the version the file must hold right now: the patterns name
+# the places that carry it, so a file that does not carry it where it must is
+# caught instead of rewritten.
 VERSION_FILES = [
-    ("Cargo.toml", r'\A(.*?^version = ")([^"]+)', 1),
-    ("Cargo.lock", r'(^name = "chatgpt-use"\nversion = ")([^"]+)', 1),
+    ("Cargo.toml", r'\A(.*?^version = ")({version})', 1),
+    ("Cargo.lock", r'(^name = "chatgpt-use"\nversion = ")({version})', 1),
     # The Python package keeps a version of its own and hatchling reads it
     # from here: a release that left it behind would leave the Python
     # `chatgpt-use --version` out of step with the Rust one, and the contract
-    # (which names the version the Python CLI must print) with it. The
-    # contract snapshot itself is generated from the Rust version and is not
-    # rewritten here; #7 moves the version authority to the Python package
-    # and publishes the wheel.
-    ("src/chatgpt_use/__init__.py", r'(__version__ = ")([^"]+)', 1),
+    # (which names the version the Python CLI must print) with it.
+    ("src/chatgpt_use/__init__.py", r'(__version__ = ")({version})', 1),
+    # The contract snapshot is generated from the Rust version, and the Rust
+    # test gate proves it fresh on every commit, so only the version can be
+    # stale here. The recorded MCP example keeps the version it was recorded
+    # with and is not one of these three.
+    ("docs/contract/contract.json", r'("version": ")({version})', 3),
+    ("docs/contract/help.txt", r"(chatgpt-use )({version})", 1),
 ]
 RELEASABLE = re.compile(r"^(feat|fix)(\([^)]*\))?(!)?: ")
 
@@ -53,9 +59,10 @@ def main():
     version = f"{major}.{minor}.{patch}"
     if (TAG_PREFIX + version) in tags:
         raise SystemExit(f"tag for {version} already exists")
-    for name, pattern, count in VERSION_FILES:
+    for name, template, count in VERSION_FILES:
         path = Path(name)
         text = path.read_text(encoding="utf-8")
+        pattern = template.replace("{version}", re.escape(current))
         found = re.findall(pattern, text, re.M | re.S)
         if len(found) != count or any(item[1] != current for item in found):
             raise SystemExit(f"{name}: expected version {current} x{count}, found {found!r}")
