@@ -89,6 +89,23 @@ def test_command_arguments_match_the_contract(name: str) -> None:
         assert (param.metavar or param.name.upper()) == spec["value_name"], (
             f"{name}: {spec['id']} value name"
         )
+        assert bool(param.multiple) is (spec.get("action") == "Append"), (
+            f"{name}: {spec['id']} repeatability"
+        )
+
+
+@pytest.mark.parametrize("name", sorted(CONTRACT_COMMANDS))
+def test_the_command_has_no_argument_the_contract_lacks(name: str) -> None:
+    command = _cli_commands()[name]
+    specs = CONTRACT_COMMANDS[name]["args"]
+    contract_flags = {f"--{spec['long']}" for spec in specs if spec.get("long")}
+    contract_ids = {spec["id"] for spec in specs}
+    for param in command.params:
+        flags = {opt for opt in (*param.opts, *param.secondary_opts) if opt.startswith("--")}
+        if flags:
+            assert flags <= contract_flags, f"{name}: {sorted(flags)} is not in the contract"
+        else:
+            assert param.name in contract_ids, f"{name}: {param.name} is not in the contract"
 
 
 def test_the_cli_has_no_command_the_contract_lacks() -> None:

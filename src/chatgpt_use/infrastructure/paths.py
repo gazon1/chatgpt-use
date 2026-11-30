@@ -52,7 +52,10 @@ class Paths:
 
     @property
     def surface_lock(self) -> Path:
-        return self.home / ".chatgpt-web.lock"
+        # The Rust binary keeps an explicit HOME first so every tool that shares
+        # the lock finds the same file (`src/channel.rs` → `lock_path`).
+        home = Path(os.environ["HOME"]) if os.environ.get("HOME") else self.home
+        return home / ".chatgpt-web.lock"
 
     @property
     def update_check_cache(self) -> Path:
@@ -62,11 +65,24 @@ class Paths:
 
 def _home() -> Path:
     """`contract.json` → `paths.home`: the home directory, or the current one."""
-    home = os.environ.get("HOME")
-    if not home:
-        home = os.environ.get("USERPROFILE")
-    if not home:
-        homedrive = os.environ.get("HOMEDRIVE")
-        homepath = os.environ.get("HOMEPATH")
-        home = f"{homedrive}{homepath}" if homedrive and homepath else None
+    home = _home_env()
     return Path(home) if home else Path.cwd()
+
+
+def _home_env(windows: bool | None = None) -> str | None:
+    """The home directory the contract asks for on this platform.
+
+    Windows resolves `USERPROFILE` and then `HOMEDRIVE`+`HOMEPATH` and ignores
+    `HOME`, like the Rust `platform::home_dir`, so both implementations share
+    one state directory and one lock.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    if not windows:
+        return os.environ.get("HOME") or None
+    profile = os.environ.get("USERPROFILE")
+    if profile:
+        return profile
+    homedrive = os.environ.get("HOMEDRIVE")
+    homepath = os.environ.get("HOMEPATH")
+    return f"{homedrive}{homepath}" if homedrive and homepath else None

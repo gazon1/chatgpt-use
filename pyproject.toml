@@ -3,7 +3,7 @@ name = "chatgpt-use"
 version = "0.1.0"
 description = "Drive your ChatGPT web subscription as a coding-agent backend (no API key)."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<4"
 license = { text = "MIT" }
 dependencies = [
     "pydantic>=2.7",
