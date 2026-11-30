@@ -187,7 +187,11 @@ fn a_waiter_gives_up_at_its_deadline() {
     // The holder still has it, and the lock file was not deleted behind its
     // back: the OS releases it when the descriptor closes.
     drop(held);
-    let lock = SurfaceLock::acquire_at(Some(path.clone()), true, Duration::from_secs(5)).unwrap();
+    // The release is not visible at once: a child forked while the lock was
+    // held inherits a copy of the descriptor, and the lock belongs to that
+    // copy too until the child execs away. Wait for the lock instead of
+    // failing on the very first try.
+    let lock = SurfaceLock::acquire_at(Some(path.clone()), false, Duration::from_secs(5)).unwrap();
     assert!(lock._file.is_some());
     assert!(path.exists(), "the lock file must not be removed by hand");
     drop(lock);
@@ -213,7 +217,10 @@ fn a_cancelled_waiter_leaves_the_lock_free() {
 
     // The queue is free again: the next request gets the lock.
     drop(held);
-    let lock = SurfaceLock::acquire_at(Some(path.clone()), true, Duration::from_secs(5)).unwrap();
+    // As above: the copy of the descriptor a forked child may still hold
+    // delays the release a little, so wait for the lock instead of failing
+    // on the first try.
+    let lock = SurfaceLock::acquire_at(Some(path.clone()), false, Duration::from_secs(5)).unwrap();
     assert!(lock._file.is_some());
     drop(lock);
     std::fs::remove_file(&path).unwrap();

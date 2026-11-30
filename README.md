@@ -164,7 +164,8 @@ others hostage. Three rules keep that true:
   longer hold the turn open indefinitely.
 - **Only that call's own processes are killed.** The shared Chrome, the browser daemon and other
   sessions' tabs are never signalled: the kill list is the call's own process tree, with browsers
-  and detached daemons excluded.
+  and detached daemons excluded — and what is excluded takes its own helpers with it, because the
+  daemon's helpers belong to the daemon.
 - **The wait for the window is bounded.** A queued request waits at most its `--timeout` budget
   and then gives up with `busy`; when the holder's process ends — normally, by timeout, or killed
   outright — the OS releases the lock and the next request runs.

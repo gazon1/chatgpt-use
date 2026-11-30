@@ -10,12 +10,14 @@
 //! The kill list is built from the call's OWN process tree (the child and its
 //! descendants, in its own process group). The shared Chrome, the browser
 //! daemon and other sessions' tabs are never in it — a browser process is
-//! excluded by name even if it turns up in the tree.
+//! excluded by name even if it turns up in the tree, and so is everything
+//! below it: the daemon's own helpers belong to the daemon.
 
+use std::fs::File;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a signalled child may take to exit before it is SIGKILLed.
@@ -24,8 +26,8 @@ pub const TERM_GRACE: Duration = Duration::from_secs(2);
 /// How often the wait loop looks at the child, the clock and the cancel flag.
 const POLL: Duration = Duration::from_millis(20);
 
-/// How long the output of a finished child is waited for.
-const READ_GRACE: Duration = Duration::from_millis(250);
+/// How much of a child's output is kept in memory.
+const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 
 /// What a managed run ended in.
 #[derive(Debug)]
@@ -117,7 +119,7 @@ pub fn run(
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Output, RunError> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let capture = Capture::attach(cmd).map_err(RunError::Spawn)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -128,10 +130,6 @@ pub fn run(
 
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
     let pid = child.id();
-    // Drain both pipes while the child runs: a full pipe buffer would
-    // otherwise block the child forever.
-    let out = child.stdout.take().map(drain);
-    let err = child.stderr.take().map(drain);
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -160,8 +158,7 @@ pub fn run(
         Some(status) => Some(status),
         None => kill_tree(&mut child, pid),
     };
-    let stdout = out.map(collect).unwrap_or_default();
-    let stderr = err.map(collect).unwrap_or_default();
+    let (stdout, stderr) = capture.read();
 
     if timed_out {
         return Err(RunError::Timeout {
@@ -180,38 +177,99 @@ pub fn run(
     })
 }
 
-/// Read a pipe to its end on its own thread.
+/// Where the child's output goes.
 ///
-/// The bytes are collected in a shared buffer, so the caller can take what
-/// has arrived so far even if the pipe is still open.
-fn drain(mut pipe: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, Receiver<()>) {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let (tx, rx) = mpsc::channel();
-    let sink = buf.clone();
-    std::thread::spawn(move || {
-        let mut chunk = [0u8; 8192];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => sink.lock().unwrap().extend_from_slice(&chunk[..n]),
-            }
-        }
-        let _ = tx.send(());
-    });
-    (buf, rx)
+/// A pipe needs a reader thread that only ends at EOF — and a process we
+/// deliberately spared (the browser) can hold the write end open for the whole
+/// life of the session, so every timeout would leak a thread and its file
+/// descriptor. A file needs no reader at all: the child writes into it, we
+/// read whatever is there once the child is gone, and the file goes away with
+/// the capture.
+struct Capture {
+    out: PathBuf,
+    err: PathBuf,
 }
 
-/// What a pipe has to say, without waiting for it forever.
-///
-/// A process we deliberately spared — the browser — can hold the pipe open
-/// long after the child is gone. Waiting for the end of the stream would
-/// hand the deadline back to exactly the process the deadline is there to
-/// bound, so the wait is short and whatever arrived is used.
-fn collect((buf, done): (Arc<Mutex<Vec<u8>>>, Receiver<()>)) -> String {
-    let _ = done.recv_timeout(READ_GRACE);
-    let bytes = buf.lock().map(|b| b.clone()).unwrap_or_default();
-    String::from_utf8_lossy(&bytes).into_owned()
+impl Capture {
+    /// Send the child's stdout and stderr to two temporary files.
+    fn attach(cmd: &mut Command) -> std::io::Result<Self> {
+        let dir = std::env::temp_dir();
+        let base = format!(
+            "chatgpt-use-proc-{}-{}",
+            std::process::id(),
+            NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed)
+        );
+        let out = capture_file(&dir, &base, "out")?;
+        let err = capture_file(&dir, &base, "err")?;
+        cmd.stdout(Stdio::from(out.file))
+            .stderr(Stdio::from(err.file));
+        Ok(Self {
+            out: out.path,
+            err: err.path,
+        })
+    }
+
+    /// What the child wrote, as far as it got.
+    fn read(&self) -> (String, String) {
+        (read_capped(&self.out), read_capped(&self.err))
+    }
 }
+
+/// A temporary file the child writes into.
+struct CaptureFile {
+    file: File,
+    path: PathBuf,
+}
+
+/// A fresh, private file for the child's output.
+///
+/// The temp directory is shared, and the name of the file is only as private
+/// as the process id in it: create the file exclusively, so a name that is
+/// already taken is never written into, and keep it readable by us alone,
+/// because it holds whatever the child says.
+fn capture_file(dir: &Path, base: &str, ext: &str) -> std::io::Result<CaptureFile> {
+    for attempt in 0..16 {
+        let path = dir.join(format!("{base}-{attempt}.{ext}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok(CaptureFile { file, path }),
+            // Taken by an earlier run of ours, or by someone else: try the
+            // next name rather than writing into a file we did not create.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free name for the output file",
+    ))
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.out);
+        let _ = std::fs::remove_file(&self.err);
+    }
+}
+
+/// The output of one stream, capped so a runaway child cannot eat our memory.
+fn read_capped(path: &Path) -> String {
+    let Ok(file) = File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(MAX_OUTPUT).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Keeps the temporary capture files apart from each other.
+static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
 
 // ---- killing ---------------------------------------------------------------
 
@@ -251,6 +309,10 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
 /// tree: a browser process (Chrome is shared and must survive) and a daemon
 /// that detached into a process group of its own (the browser daemon is
 /// exactly that).
+///
+/// A dropped process takes its subtree with it: the helpers of the browser
+/// daemon are the daemon's, not ours, and killing them would disturb the
+/// shared browser just as much as killing the daemon itself.
 #[cfg(unix)]
 fn owned_processes(root: u32) -> Vec<u32> {
     let table = process_table();
@@ -258,28 +320,31 @@ fn owned_processes(root: u32) -> Vec<u32> {
     let mut frontier = vec![root];
     while let Some(parent) = frontier.pop() {
         for proc in &table {
-            if proc.ppid == parent && !owned.contains(&proc.pid) {
-                owned.push(proc.pid);
-                frontier.push(proc.pid);
+            if proc.ppid != parent || owned.contains(&proc.pid) {
+                continue;
             }
+            // Protected: not ours to kill — and not ours to walk into either,
+            // because everything below it belongs to it.
+            if proc.pid != root && is_protected(proc) {
+                continue;
+            }
+            owned.push(proc.pid);
+            frontier.push(proc.pid);
         }
     }
-    owned.retain(|pid| {
-        let Some(proc) = table.iter().find(|p| p.pid == *pid) else {
-            return true;
-        };
-        if is_browser(&proc.comm) {
-            return false;
-        }
-        // A descendant that leads a process group of its own is a daemon that
-        // detached from us — the browser daemon is exactly that, and it is
-        // not ours to kill.
-        if *pid != root && proc.pgid == proc.pid && proc.comm.contains("chrome-use") {
-            return false;
-        }
-        true
-    });
     owned
+}
+
+/// A process we must never kill.
+#[cfg(unix)]
+fn is_protected(proc: &Proc) -> bool {
+    if is_browser(&proc.comm) {
+        return true;
+    }
+    // A descendant that leads a process group of its own is a daemon that
+    // detached from us — the browser daemon is exactly that, and it is not
+    // ours to kill.
+    proc.pgid == proc.pid && proc.comm.contains("chrome-use")
 }
 
 /// Chrome, Chromium and their crash handlers are shared: never kill them.
@@ -293,6 +358,7 @@ fn is_browser(comm: &str) -> bool {
 
 /// One process as the OS sees it.
 #[cfg(unix)]
+#[derive(Debug, PartialEq)]
 struct Proc {
     pid: u32,
     ppid: u32,
@@ -303,6 +369,17 @@ struct Proc {
 /// Every process on the machine, as far as we can see it.
 #[cfg(target_os = "linux")]
 fn process_table() -> Vec<Proc> {
+    let table = proc_table();
+    if table.is_empty() {
+        // No /proc to read: ask ps instead.
+        return parse_ps_output(&ps_output());
+    }
+    table
+}
+
+/// Every process in /proc.
+#[cfg(target_os = "linux")]
+fn proc_table() -> Vec<Proc> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -317,6 +394,16 @@ fn process_table() -> Vec<Proc> {
         }
     }
     table
+}
+
+/// The output of `ps -eo pid=,ppid=,pgid=,comm=`.
+#[cfg(unix)]
+fn ps_output() -> String {
+    Command::new("ps")
+        .args(["-eo", "pid=,ppid=,pgid=,comm="])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default()
 }
 
 /// `/proc/<pid>/stat`: the command name, the parent and the process group.
@@ -343,24 +430,28 @@ fn read_proc(pid: u32) -> Option<Proc> {
 /// No /proc on this unix: ask `ps` instead.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn process_table() -> Vec<Proc> {
-    let Ok(out) = Command::new("ps")
-        .args(["-eo", "pid=,ppid=,pgid=,comm="])
-        .output()
-    else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ps_output(&ps_output())
+}
+
+/// The processes of `ps -eo pid=,ppid=,pgid=,comm=`.
+///
+/// `ps` aligns its columns with spaces, so the fields are separated by runs
+/// of whitespace; the command name is the rest of the line and may contain
+/// spaces of its own.
+#[cfg(unix)]
+fn parse_ps_output(text: &str) -> Vec<Proc> {
     let mut table = Vec::new();
     for line in text.lines() {
-        let mut parts = line.trim().splitn(4, char::is_whitespace);
+        // Collapse the alignment spaces, but keep the spaces inside the
+        // command name.
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut parts = collapsed.splitn(4, ' ');
         let (Some(pid), Some(ppid), Some(pgid)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
-        let (Ok(pid), Ok(ppid), Ok(pgid)) = (
-            pid.trim().parse::<u32>(),
-            ppid.trim().parse::<u32>(),
-            pgid.trim().parse::<u32>(),
-        ) else {
+        let (Ok(pid), Ok(ppid), Ok(pgid)) =
+            (pid.parse::<u32>(), ppid.parse::<u32>(), pgid.parse::<u32>())
+        else {
             continue;
         };
         table.push(Proc {
@@ -374,9 +465,25 @@ fn process_table() -> Vec<Proc> {
 }
 
 /// Whether a process is still there.
+///
+/// A zombie is not: it is over, only waiting to be reaped, and the entry in
+/// /proc outlives the process for a moment.
 #[cfg(target_os = "linux")]
 fn alive(pid: u32) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+    match process_state(pid) {
+        Some(state) => state != 'Z',
+        None => std::path::Path::new(&format!("/proc/{pid}")).exists(),
+    }
+}
+
+/// The state letter of a process: `R` (running), `S` (sleeping), `Z` (zombie)…
+#[cfg(target_os = "linux")]
+fn process_state(pid: u32) -> Option<char> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name is parenthesised and may contain spaces and parens,
+    // so the state starts after the LAST ')'.
+    let close = text.rfind(')')?;
+    text[close + 1..].split_whitespace().next()?.chars().next()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -448,6 +555,14 @@ mod tests {
         dir
     }
 
+    fn read_pid(path: &std::path::Path) -> u32 {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
     #[test]
     fn a_normal_run_returns_stdout_and_a_status() {
         let mut cmd = sh("echo hello");
@@ -503,10 +618,11 @@ mod tests {
         let dir = temp_dir("browser");
         let browser = dir.join("chromium");
         std::fs::copy("/bin/sleep", &browser).unwrap();
-        // The daemon: the same binary under the name the CLI has, but
-        // detached into a process group of its own.
+        // The daemon: a shell under the name the CLI has, detached into a
+        // process group of its own. It spawns a helper of its own, which
+        // belongs to the daemon just as much as the daemon does.
         let daemon = dir.join("chrome-use");
-        std::fs::copy("/bin/sleep", &daemon).unwrap();
+        std::fs::copy("/bin/sh", &daemon).unwrap();
         for path in [&browser, &daemon] {
             let mut perms = std::fs::metadata(path).unwrap().permissions();
             std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
@@ -515,42 +631,47 @@ mod tests {
         let helper_pid_file = dir.join("helper.pid");
         let browser_pid_file = dir.join("browser.pid");
         let daemon_pid_file = dir.join("daemon.pid");
+        let daemon_helper_pid_file = dir.join("daemon-helper.pid");
         let script = format!(
             "sleep 30 & echo $! > {helper}; \
              {browser} 30 & echo $! > {browser_pid}; \
-             setsid sh -c 'echo $$ > {daemon_pid}; exec {daemon} 30' & \
+             setsid {daemon} -c 'echo $$ > {daemon_pid}; sleep 30 & echo $! > {daemon_helper}; wait' & \
              sleep 30",
             helper = helper_pid_file.display(),
             browser = browser.display(),
             browser_pid = browser_pid_file.display(),
             daemon = daemon.display(),
             daemon_pid = daemon_pid_file.display(),
+            daemon_helper = daemon_helper_pid_file.display(),
         );
 
         let mut cmd = sh(&script);
-        let error = run(&mut cmd, Duration::from_millis(300), &|| false).unwrap_err();
-        assert!(matches!(error, RunError::Timeout { .. }), "{error:?}");
+        // Wait for the script to have spawned everything it promises before the
+        // run is cut short: a deadline that expires while the machine is busy
+        // would leave a helper out of the kill list, and the test would then
+        // prove nothing about the browser.
+        let spawned = || {
+            helper_pid_file.exists()
+                && browser_pid_file.exists()
+                && daemon_pid_file.exists()
+                && daemon_helper_pid_file.exists()
+        };
+        let error = run(&mut cmd, Duration::from_secs(15), &spawned).unwrap_err();
+        assert!(matches!(error, RunError::Cancelled { .. }), "{error:?}");
 
-        let helper: u32 = std::fs::read_to_string(&helper_pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let browser_pid: u32 = std::fs::read_to_string(&browser_pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let daemon_pid: u32 = std::fs::read_to_string(&daemon_pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let helper: u32 = read_pid(&helper_pid_file);
+        let browser_pid: u32 = read_pid(&browser_pid_file);
+        let daemon_pid: u32 = read_pid(&daemon_pid_file);
+        let daemon_helper: u32 = read_pid(&daemon_helper_pid_file);
         assert!(!alive(helper), "a helper of this call is still running");
         assert!(alive(browser_pid), "the browser must not be killed");
         assert!(alive(daemon_pid), "the browser daemon must not be killed");
+        assert!(
+            alive(daemon_helper),
+            "a helper of the browser daemon must not be killed either"
+        );
 
-        for pid in [browser_pid, daemon_pid] {
+        for pid in [browser_pid, daemon_pid, daemon_helper] {
             let _ = Command::new("kill")
                 .args(["-KILL", &pid.to_string()])
                 .status();
@@ -558,15 +679,59 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A chatty child must not block on a full pipe: its output is drained
-    /// while it runs.
+    /// The output of `ps` is aligned with spaces, and the command name may
+    /// contain spaces of its own.
     #[test]
-    fn a_verbose_child_does_not_deadlock_on_a_full_pipe() {
+    fn the_ps_parser_reads_aligned_columns() {
+        let table = parse_ps_output(
+            "  1234     1  1234 chrome-use\n  2345  1234  1234 Google Chrome Helper\n",
+        );
+        assert_eq!(
+            table,
+            vec![
+                Proc {
+                    pid: 1234,
+                    ppid: 1,
+                    pgid: 1234,
+                    comm: "chrome-use".to_string(),
+                },
+                Proc {
+                    pid: 2345,
+                    ppid: 1234,
+                    pgid: 1234,
+                    comm: "Google Chrome Helper".to_string(),
+                },
+            ]
+        );
+    }
+
+    /// A chatty child must not block on its output: the capture is a file, so
+    /// the child never waits for a reader.
+    #[test]
+    fn a_verbose_child_does_not_deadlock_on_its_output() {
         let mut cmd = sh("i=0; while [ $i -lt 2000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done");
         let out = run(&mut cmd, Duration::from_secs(30), &|| false).unwrap();
         assert!(
             out.stdout.lines().count() >= 2000,
             "the output was truncated"
         );
+    }
+
+    /// The output file is ours alone, and a name that is taken is never
+    /// written into.
+    #[test]
+    fn a_capture_file_is_private_and_never_reused() {
+        let dir = temp_dir("capture");
+        let first = capture_file(&dir, "cgu-capture-test", "out").unwrap();
+        let second = capture_file(&dir, "cgu-capture-test", "out").unwrap();
+        assert_ne!(first.path, second.path, "the name was reused");
+        assert!(first.path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the output file is readable by others");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
