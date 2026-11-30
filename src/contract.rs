@@ -923,9 +923,9 @@ mod tests {
         // An aliased accessor: `let read_env = std::env::var;` bypasses every
         // call-site pattern below, so the alias itself is the finding.
         // An aliased accessor: either an assignment (`let read_env =
-        // std::env::var;`) or an import (`use std::env::var as read_env;`).
-        // Both bypass every call-site pattern below, so the alias itself is
-        // the finding.
+        // std::env::var;`), a simple import (`use std::env::var as read_env;`),
+        // or a grouped import (`use std::env::{var as read_env};`). All three
+        // bypass every call-site pattern below, so the alias is the finding.
         for alias in [
             "= std::env::var;",
             "= std::env::var_os;",
@@ -938,6 +938,32 @@ mod tests {
         ] {
             if source.contains(alias) {
                 found.push(format!("{}: {alias}", path.display()));
+            }
+        }
+        // A grouped import that renames an accessor cannot be found by a fixed
+        // string, so the braces are inspected: `use std::env::{var as f}` and
+        // `use std::env::{var_os as g, var}` both hide a call site. Any `as`
+        // inside a `{...}` that follows `std::env::` is reported, because the
+        // call site then uses a name the helper scan does not know.
+        for (at, _) in source.match_indices("std::env::{") {
+            let body = &source[at + "std::env::{".len()..];
+            let Some(closing) = body.find('}') else {
+                continue;
+            };
+            let group = &body[..closing];
+            if group.contains(" as ") {
+                found.push(format!("{}: use std::env::{{{group}}}", path.display()));
+            }
+        }
+        for (at, _) in source.match_indices("use std::{env::") {
+            // `use std::{env::{var as f}}` — the env module nested a level deeper.
+            let to_end = &source[at..];
+            let Some(closing) = to_end.find('}') else {
+                continue;
+            };
+            let group = &to_end[..closing];
+            if group.contains(" as ") {
+                found.push(format!("{}: {group}", path.display()));
             }
         }
         // A helper handed something that is not a string literal. Offsets
@@ -1169,6 +1195,14 @@ const NO_CHECK_VARS: [&str; 2] = [
         assert!(
             opaque.iter().any(|r| r.contains("as ")),
             "an imported accessor alias must be reported, got {opaque:?}"
+        );
+
+        // A grouped import renames the accessor just as effectively.
+        let grouped = r#"use std::env::{var as lookup_key};"#;
+        let opaque = opaque_env_reads_in(grouped, std::path::Path::new("x.rs"));
+        assert!(
+            opaque.iter().any(|r| r.contains("lookup_key")),
+            "a grouped-import alias must be reported, got {opaque:?}"
         );
     }
 
