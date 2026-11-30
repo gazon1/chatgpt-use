@@ -2330,6 +2330,118 @@
       "token_type": "Bearer"
     }
   },
+  "output": {
+    "commands": {
+      "agent-mcp": {
+        "stderr": "diagnostics only",
+        "stdout": "newline-delimited JSON-RPC, one response per line",
+        "writes": [
+          "ledger",
+          "receipt per request",
+          "cancel marker while a request runs"
+        ]
+      },
+      "ask": {
+        "stderr": "progress, the heartbeat while a reply generates, the wait line when another run holds the window",
+        "stdout": "the reply text, or one JSON envelope with --json/--output-schema; a delegation packet in a non-ask --mode with --json",
+        "writes": [
+          "ledger",
+          "receipt when --request-id is set"
+        ]
+      },
+      "cancel": {
+        "stderr": "progress",
+        "stdout": "one JSON envelope, always with request_id",
+        "writes": [
+          "ledger",
+          "receipt update",
+          "cancel marker for an agent-mcp owner"
+        ]
+      },
+      "handoff": {
+        "stderr": "progress",
+        "stdout": "the assembled command (dry-run) or the executor's output",
+        "writes": [
+          "ledger — always, dry-run included"
+        ]
+      },
+      "init": {
+        "stderr": "progress",
+        "stdout": "the token and the next steps",
+        "writes": [
+          "auth (mode 0600 on unix)"
+        ]
+      },
+      "mcp": {
+        "stderr": "startup lines and per-request errors",
+        "stdout": "nothing — it is an HTTP server",
+        "writes": [
+          "whatever the exposed tools write under --cwd"
+        ]
+      },
+      "refresh": {
+        "stderr": "progress",
+        "stdout": "nothing",
+        "writes": [
+          "ledger"
+        ]
+      },
+      "resume": {
+        "stderr": "progress",
+        "stdout": "one JSON envelope",
+        "writes": [
+          "ledger",
+          "receipt update"
+        ]
+      },
+      "review": {
+        "stderr": "progress; the kept worktree path with --keep",
+        "stdout": "the review",
+        "writes": [
+          "ledger",
+          "a throwaway git worktree, removed unless --keep"
+        ]
+      },
+      "run": {
+        "stderr": "progress; tool output goes into the conversation, not the terminal",
+        "stdout": "the model's final answer",
+        "writes": [
+          "ledger",
+          "whatever the tools write under --cwd"
+        ]
+      },
+      "serve": {
+        "stderr": "startup lines and per-request errors",
+        "stdout": "nothing — it is an HTTP server",
+        "writes": [
+          "ledger entries for the channel's page-load and send events"
+        ]
+      },
+      "status": {
+        "note": "status never writes: it answers while another run holds the window.",
+        "stderr": "`error: …` when there is no readable receipt",
+        "stdout": "one JSON object with the receipt's fields",
+        "writes": []
+      },
+      "upgrade": {
+        "stderr": "progress and the install route it chose",
+        "stdout": "the version line, or JSON with --json",
+        "writes": [
+          "the installed binary",
+          "the refreshed skill copies"
+        ]
+      },
+      "work": {
+        "stderr": "progress and turn markers",
+        "stdout": "the model's report",
+        "writes": [
+          "ledger"
+        ]
+      }
+    },
+    "note": "`writes` is the maximum, not a guarantee: a command that fails before reaching the write creates nothing. An empty list is a promise that nothing is created.",
+    "rule": "stdout carries the result and nothing else; progress, warnings and errors go to stderr. A caller may pipe stdout without filtering it."
+  },
   "package": {
     "name": "chatgpt-use",
     "version": "0.1.0"

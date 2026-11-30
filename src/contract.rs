@@ -44,6 +44,7 @@ pub fn snapshot() -> Value {
         "oauth": oauth(),
         "paths": paths(),
         "environment": environment(),
+        "output": output(),
     })
 }
 
@@ -528,6 +529,99 @@ fn paths() -> Value {
     })
 }
 
+/// Where each command's result goes, and what it writes to disk.
+///
+/// This is normative: `CLI.md` presents it in prose, but the JSON is what the
+/// port is tested against. A caller that pipes stdout depends on the split, and
+/// a Python `status` that wrote a cache would be a different tool.
+///
+/// `stdout` is what a caller may parse. `stderr` is progress and diagnostics.
+/// `writes` names the state a command may create; `none` means it must not
+/// create anything, which is the one thing `status` promises.
+fn output() -> Value {
+    json!({
+        "rule": "stdout carries the result and nothing else; progress, warnings and errors go \
+                 to stderr. A caller may pipe stdout without filtering it.",
+        "commands": {
+            "ask": {
+                "stdout": "the reply text, or one JSON envelope with --json/--output-schema; \
+                           a delegation packet in a non-ask --mode with --json",
+                "stderr": "progress, the heartbeat while a reply generates, the wait line when \
+                           another run holds the window",
+                "writes": ["ledger", "receipt when --request-id is set"],
+            },
+            "run": {
+                "stdout": "the model's final answer",
+                "stderr": "progress; tool output goes into the conversation, not the terminal",
+                "writes": ["ledger", "whatever the tools write under --cwd"],
+            },
+            "review": {
+                "stdout": "the review",
+                "stderr": "progress; the kept worktree path with --keep",
+                "writes": ["ledger", "a throwaway git worktree, removed unless --keep"],
+            },
+            "serve": {
+                "stdout": "nothing — it is an HTTP server",
+                "stderr": "startup lines and per-request errors",
+                "writes": ["ledger entries for the channel's page-load and send events"],
+            },
+            "mcp": {
+                "stdout": "nothing — it is an HTTP server",
+                "stderr": "startup lines and per-request errors",
+                "writes": ["whatever the exposed tools write under --cwd"],
+            },
+            "agent-mcp": {
+                "stdout": "newline-delimited JSON-RPC, one response per line",
+                "stderr": "diagnostics only",
+                "writes": ["ledger", "receipt per request", "cancel marker while a request runs"],
+            },
+            "handoff": {
+                "stdout": "the assembled command (dry-run) or the executor's output",
+                "stderr": "progress",
+                "writes": ["ledger — always, dry-run included"],
+            },
+            "init": {
+                "stdout": "the token and the next steps",
+                "stderr": "progress",
+                "writes": ["auth (mode 0600 on unix)"],
+            },
+            "work": {
+                "stdout": "the model's report",
+                "stderr": "progress and turn markers",
+                "writes": ["ledger"],
+            },
+            "refresh": {
+                "stdout": "nothing",
+                "stderr": "progress",
+                "writes": ["ledger"],
+            },
+            "status": {
+                "stdout": "one JSON object with the receipt's fields",
+                "stderr": "`error: …` when there is no readable receipt",
+                "writes": [],
+                "note": "status never writes: it answers while another run holds the window.",
+            },
+            "resume": {
+                "stdout": "one JSON envelope",
+                "stderr": "progress",
+                "writes": ["ledger", "receipt update"],
+            },
+            "cancel": {
+                "stdout": "one JSON envelope, always with request_id",
+                "stderr": "progress",
+                "writes": ["ledger", "receipt update", "cancel marker for an agent-mcp owner"],
+            },
+            "upgrade": {
+                "stdout": "the version line, or JSON with --json",
+                "stderr": "progress and the install route it chose",
+                "writes": ["the installed binary", "the refreshed skill copies"],
+            },
+        },
+        "note": "`writes` is the maximum, not a guarantee: a command that fails before reaching \
+                 the write creates nothing. An empty list is a promise that nothing is created.",
+    })
+}
+
 fn environment() -> Value {
     json!({
         "read": [
@@ -970,6 +1064,50 @@ mod tests {
                 "CLI.md does not document `{name}`, which the contract names"
             );
         }
+    }
+
+    /// The contract's `output` section must cover every command, and must keep
+    /// the one promise a caller can rely on without reading output: `status`
+    /// writes nothing.
+    ///
+    /// The section is hand-maintained, so this test is what stops a new command
+    /// (or a new side effect) from existing only in the prose.
+    #[test]
+    fn every_command_declares_where_it_writes_and_what_it_prints() {
+        let output = output();
+        let commands = output["commands"].as_object().unwrap();
+        for command in cli_tree()["commands"].as_array().unwrap() {
+            let name = command["name"].as_str().unwrap();
+            let entry = commands
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} has no entry in the contract's output section"));
+            // Every entry answers both questions, even when the answer is "nothing".
+            assert!(
+                entry["stdout"].as_str().is_some(),
+                "{name} must say what it prints on stdout"
+            );
+            assert!(
+                entry["writes"].as_array().is_some(),
+                "{name} must say what it writes, `[]` if nothing"
+            );
+        }
+        // No entry without a command: a renamed command would otherwise leave a
+        // stale line behind and the coverage above would not notice.
+        for name in commands.keys() {
+            assert!(
+                cli_tree()["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["name"].as_str() == Some(name.as_str())),
+                "the output section names {name}, which is not a command"
+            );
+        }
+        assert_eq!(
+            commands["status"]["writes"].as_array().unwrap().len(),
+            0,
+            "status must write nothing"
+        );
     }
 
     /// The contract must name every kind of error the code can produce.

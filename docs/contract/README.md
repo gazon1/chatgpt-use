@@ -39,6 +39,8 @@ The tests:
 | `contract::tests::the_checked_in_contract_matches_the_code` | Any change to the CLI, envelopes, statuses, exit codes, receipts, tools, MCP, serve, OAuth, paths or environment. |
 | `contract::tests::the_checked_in_help_matches_the_code` | Any change to the rendered help. |
 | `contract::tests::the_contract_lists_every_environment_variable_the_code_reads` | Reading an environment variable that the contract does not list, so the port never learns to read it. It resolves literal calls and `const` arrays, and **fails closed** on any read it cannot resolve (an indirect `var(x)`, `env::vars()`), so an unresolvable read must be reviewed and allowed by name and count instead of passing silently. |
+| `contract::tests::every_command_declares_where_it_writes_and_what_it_prints` | A command without an entry in the contract's `output` section, an entry naming a non-command, or `status` declaring a write. |
+| `contract::tests::the_prose_documents_every_command_the_contract_names` | A command in `contract.json` that `CLI.md` never mentions. |
 | `contract::tests::every_error_status_has_an_exit_code` | A new failure kind without an exit code of its own. |
 | `contract::tests::the_contract_lists_every_error_kind` | A new failure kind missing from the contract. |
 | `contract::corpus::tests::the_checked_in_corpus_matches_the_markdown` | A corpus case added, changed or removed. |

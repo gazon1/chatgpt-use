@@ -51,18 +51,24 @@ against freshly generated output on every `cargo test` run, so neither can drift
 silently. Everything else — `CLI.md`, `FIXTURES.md`, this file — is
 **informative prose**, and no test compares it to the JSON.
 
-That is a real limitation, not a formality: if a default changes in the code,
+What is normative *inside* `contract.json` includes the parts that are not clap
+metadata: the `output` section (per-command stdout, stderr and writes), the
+`paths`, the `environment` and the `exit_codes`. Those are hand-maintained
+literals in `src/contract.rs`, not derived from the code, so a change to a real
+path or a runtime default must be made in both places. A test guards the shape
+(every command has an entry; `status` writes nothing), not the literal values.
+
+That leaves a real limitation, stated plainly: if a default changes in the code,
 `contract.json` is regenerated, the golden test passes, and the prose may still
-describe the old value. The prose is therefore a reading aid for a reviewer, and
-a reviewer is expected to check it against the JSON. Where a rule exists *only*
-in prose (the `cancel` exit-0 rule, the two kinds of default), `CLI.md` says so
-explicitly.
+describe the old value. The prose is a reading aid for a reviewer, and a reviewer
+is expected to check it against the JSON.
 
 One rule keeps the prose from inventing requirements: **it may explain the JSON,
 never overrule it.** Where prose and JSON disagree, the JSON is right and the
 prose is a bug to fix. A test reads `contract.json` and fails when a command
-there is missing from `CLI.md`, so the prose cannot silently lose a command;
-its per-command prose (side effects, test coverage) is not checked, and says so.
+there is missing from `CLI.md`, so the prose cannot silently lose a command. The
+per-command *test coverage* column in `CLI.md` is the one inventory with no
+machine-readable counterpart; it is a reading aid and says so.
 
 ## Disposition vocabulary
 

@@ -176,14 +176,15 @@ override model, project and timeout.
 
 ## Side effects and offline test coverage
 
-The flags and defaults above come from `contract.json`. What a command *does* to
-the machine, and which offline test decides it, is recorded here — that part is
-not in the generated JSON, because it is not a parser fact.
+**Where each command writes and what it prints is normative**, and lives in
+`contract.json` → `output`: for every command, what goes to stdout, what goes to
+stderr, and which state it may create. A test asserts the section covers every
+command and that `status` declares no writes.
 
-Two rules keep this section honest. A command with **no** unit test says `none`
-and why: that is a gap, not a pass. And only `preserve` entries are listed as
-covered; the dispositions themselves are defined in
-[`BASELINE.md`](BASELINE.md).
+The table below is the same facts in prose, plus the one thing the JSON does not
+carry: **which offline test decides each command**. That column is informative —
+a command with no unit test says `none` and why, which is a gap, not a pass. The
+dispositions are defined in [`BASELINE.md`](BASELINE.md).
 
 | Command | Side effects | Offline test |
 |---|---|---|
