@@ -106,11 +106,6 @@ impl PidFd {
         Ok(())
     }
 
-    /// Whether the process is still there: signal 0 asks without sending.
-    pub fn is_alive(&self) -> bool {
-        !matches!(self.probe(), Some(false))
-    }
-
     /// What the kernel says about the process.
     ///
     /// `Some(true)` — it is running. `Some(false)` — it is gone: the kernel
@@ -146,15 +141,16 @@ mod tests {
             .spawn()
             .expect("sleep is there");
         let handle = PidFd::open(child.id()).expect("the kernel has pidfds");
-        assert!(handle.is_alive(), "the process is running");
+        assert_eq!(handle.probe(), Some(true), "the process is running");
 
         handle
             .signal(libc::SIGKILL)
             .expect("the signal gets through");
         let status = child.wait().expect("the child is reaped");
         assert!(!status.success(), "the process died");
-        assert!(
-            !handle.is_alive(),
+        assert_eq!(
+            handle.probe(),
+            Some(false),
             "the handle still refers to a process that is gone"
         );
     }

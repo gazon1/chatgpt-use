@@ -163,8 +163,9 @@ others hostage. Three rules keep that true:
   `timeout`, which is distinct from an ordinary chrome-use failure. A child that ended on its own
   keeps the exit code it ended with — it is not killed afterwards, which would report the signal
   instead. A wedged chrome-use can no
-  longer hold the turn open indefinitely. The cleanup itself is bounded too: listing the processes
-  runs under a deadline of its own, so a stuck listing cannot keep the call from ever reaching the
+  longer hold the turn open indefinitely. The cleanup itself is bounded too: both listings of the
+  processes run under a deadline of their own — the walk of `/proc` and the `ps` fallback — so a
+  stuck listing cannot keep the call from ever reaching the
   kill. The signal is sent by the kernel itself — no `kill` program is started, and every wait for
   a process to end is bounded, so nothing in the cleanup can hang.
 - **Only that call's own processes are killed.** The shared Chrome, the browser daemon and other
@@ -178,7 +179,10 @@ others hostage. Three rules keep that true:
   even in the moment between the check and the signal. Whether a process is gone is decided the
   same way: only the kernel saying "no such process" is proof of death — a process that a listing
   did not show is not taken for one that ended, and it still gets a final attempt at being
-  stopped. On Windows only the process that was started
+  stopped. The tree of the child is only walked while the child is confirmed to be ours: a handle
+  that does not answer says neither that the child is alive nor that it is gone, so the identity
+  is looked at instead — and an identity that cannot be confirmed never authorises the walk, since
+  a tree that belongs to somebody else must not be killed. On Windows only the process that was started
   is stopped: the tree cannot be read there without a dependency this project does not have, and a
   whole-tree kill there would take the shared browser with it.
 - **The wait for the window is bounded.** A queued request waits at most its `--timeout` budget

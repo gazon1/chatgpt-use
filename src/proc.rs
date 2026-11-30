@@ -34,6 +34,10 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+// The walk of /proc runs beside the call, to give it a deadline of its own.
+#[cfg(target_os = "linux")]
+use std::sync::{mpsc, Arc, Mutex};
+
 #[cfg(target_os = "linux")]
 mod pidfd;
 
@@ -592,12 +596,17 @@ fn take_new(owned: &mut Vec<Target>, table: &Snapshot, root: u32) {
 }
 
 /// The child itself, as a target.
+///
+/// The entry is taken from the listing where the listing has it, and read
+/// straight from /proc where it does not: the walk of /proc is given a
+/// deadline, and a listing that ran out of time must not cost us the child
+/// itself.
 #[cfg(unix)]
 fn root_target(table: &Snapshot, pid: u32) -> Option<Target> {
-    table
-        .iter()
-        .find(|proc| proc.pid == pid)
-        .map(|proc| Target::new(proc.pid, proc.pgid, proc.comm.clone(), proc.start))
+    let proc = table.iter().find(|proc| proc.pid == pid).cloned();
+    #[cfg(target_os = "linux")]
+    let proc = proc.or_else(|| read_proc(pid));
+    proc.map(|proc| Target::new(proc.pid, proc.pgid, proc.comm.clone(), proc.start))
 }
 
 /// Windows cannot tell one process from another, so the child is the only
@@ -610,10 +619,13 @@ fn root_target(_table: &Snapshot, pid: u32) -> Option<Target> {
 /// Whether the pid still names the child we started.
 ///
 /// The tree is walked by the child's pid, so the pid has to be the child's.
+///
 /// Where the kernel gave a handle to the child, the handle is the answer:
-/// while it is alive the pid is the child's, recycled or not. Elsewhere the
-/// start time tells the two apart, and where the OS does not give it the
-/// group and the command name are what we have to go by.
+/// while it is alive the pid is the child's, recycled or not. But a handle
+/// that does not answer is not proof of anything — it says neither that the
+/// child is alive nor that it is gone — so the identity of the process is
+/// looked at instead. An answer of "not known" is never taken for ours: a
+/// tree that belongs to somebody else must not be walked.
 #[cfg(unix)]
 fn root_is_ours(table: &Snapshot, root: Option<&Target>) -> bool {
     let Some(root) = root else {
@@ -622,15 +634,21 @@ fn root_is_ours(table: &Snapshot, root: Option<&Target>) -> bool {
     #[cfg(target_os = "linux")]
     {
         if let Some(handle) = &root.pidfd {
-            if handle.is_alive() {
-                return true;
+            match handle.probe() {
+                // The handle refers to the exact process: it is the child.
+                Some(true) => return true,
+                // The kernel says the process is gone: the pid may belong to
+                // somebody else now, and the tree is not ours to walk.
+                Some(false) => return false,
+                // The kernel did not answer: that is not proof of anything,
+                // so the identity is looked at instead.
+                None => {}
             }
         }
     }
-    match table.iter().find(|proc| proc.pid == root.pid) {
-        Some(proc) => same_process(proc, root),
-        None => false,
-    }
+    // The start time tells the two apart where the OS gives it. Elsewhere
+    // the group and the command name are what we have to go by.
+    matches!(identity_matches(table, root), Some(true))
 }
 
 /// Windows addresses the child by pid and by nothing else.
@@ -1007,32 +1025,86 @@ impl Target {
 /// Every process on the machine, as far as we can see it.
 #[cfg(target_os = "linux")]
 fn process_table() -> Vec<Proc> {
-    let table = proc_table();
-    if table.is_empty() {
-        // No /proc to read: ask ps instead.
-        return parse_ps_output(&ps_output());
+    let (table, finished) = proc_table();
+    if finished && !table.is_empty() {
+        return table;
     }
-    table
+    // The walk of /proc ran out of time: its listing is partial, and a
+    // partial listing can leave processes of our own tree out of it. `ps`
+    // has a deadline of its own and gives the whole table.
+    let from_ps = parse_ps_output(&ps_output());
+    if from_ps.is_empty() {
+        table
+    } else {
+        from_ps
+    }
 }
 
-/// Every process in /proc.
+/// Every process in /proc, and whether the walk got through in time.
+///
+/// The walk is given a deadline: /proc is read one entry at a time, and a
+/// process that is stuck in a wait the kernel mirrors into /proc can hold a
+/// read open for as long as it stays stuck. The walk therefore runs beside
+/// the call, and the call goes on without it once the deadline is past.
 #[cfg(target_os = "linux")]
-fn proc_table() -> Vec<Proc> {
+fn proc_table() -> (Vec<Proc>, bool) {
+    proc_table_within(PROC_LIMIT)
+}
+
+/// The walk of /proc, with a deadline of its own.
+///
+/// What the walk has collected by the deadline is what we go by; whether it
+/// got through says whether the listing is the whole table or only a part of
+/// it.
+#[cfg(target_os = "linux")]
+fn proc_table_within(limit: Duration) -> (Vec<Proc>, bool) {
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&found);
+    let (sender, receiver) = mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("chatgpt-use-proc-walk".to_string())
+        .spawn(move || {
+            walk_proc(&sink);
+            let _ = sender.send(());
+        });
+    if spawned.is_err() {
+        // The walk could not even be started: there is no listing.
+        return (Vec::new(), false);
+    }
+    let finished = receiver.recv_timeout(limit).is_ok();
+    let table = found
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    (table, finished)
+}
+
+/// The walk of /proc itself.
+///
+/// The entries are collected as they are read, so that a walk that runs out
+/// of time still hands over what it has.
+#[cfg(target_os = "linux")]
+fn walk_proc(found: &Mutex<Vec<Proc>>) {
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
+        return;
     };
-    let mut table = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
         };
         if let Some(proc) = read_proc(pid) {
-            table.push(proc);
+            found
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(proc);
         }
     }
-    table
 }
+
+/// How long the cleanup path may spend walking /proc.
+#[cfg(target_os = "linux")]
+const PROC_LIMIT: Duration = Duration::from_secs(1);
 
 /// The output of `ps -eo pid=,ppid=,pgid=,stat=,comm=`.
 ///
@@ -1634,6 +1706,62 @@ mod tests {
         assert!(
             child_is_gone(&mut child, &empty, pid, Some(&root)),
             "the kernel says the child is gone"
+        );
+    }
+
+    /// A tree of a pid that is gone is not ours to walk: the kernel says the
+    /// child is over, and the number it had may belong to somebody else now.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tree_of_a_child_that_is_gone_is_not_walked() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep is there");
+        let pid = child.id();
+        let table = snapshot();
+        let proc = table
+            .iter()
+            .find(|proc| proc.pid == pid)
+            .expect("the child is in the table");
+        let mut root = Target::new(pid, proc.pgid, proc.comm.clone(), proc.start);
+        attach(&mut root);
+        assert!(
+            root_is_ours(&table, Some(&root)),
+            "the tree of our own child is ours"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            !root_is_ours(&table, Some(&root)),
+            "the tree of a child that is gone is not ours to walk"
+        );
+    }
+
+    /// The walk of /proc is given a deadline: the call goes on without it
+    /// rather than waiting for a read that never ends.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_walk_of_proc_does_not_outlast_its_deadline() {
+        let started = Instant::now();
+        let (_table, _finished) = proc_table_within(Duration::from_millis(0));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the walk of /proc was not bounded"
+        );
+    }
+
+    /// A walk that got through gives the whole table — our own process among
+    /// it, so that the tree of the call can be built from it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_walk_of_proc_gives_the_whole_table() {
+        let (table, finished) = proc_table();
+        assert!(finished, "the walk of /proc did not get through in time");
+        assert!(
+            table.iter().any(|proc| proc.pid == std::process::id()),
+            "this process is not in the table"
         );
     }
 
