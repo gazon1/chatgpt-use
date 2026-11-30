@@ -439,7 +439,6 @@ says so: flags, defaults and exit codes are normative; prose is not.
 
 - Contract: [`../contract/`](../contract/)
 - Baseline and dispositions: [`../contract/BASELINE.md`](../contract/BASELINE.md)
-- Command matrix: [`../contract/MATRIX.md`](../contract/MATRIX.md)
 - Migration plan: [`../migration-plan.md`](../migration-plan.md)
 - Feature register: [`../MIGRATION.md`](../MIGRATION.md)
 - Parent epic: #21

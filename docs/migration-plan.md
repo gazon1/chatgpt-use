@@ -193,7 +193,6 @@ it has to pass:
 
 - Contract: [`contract/`](contract/)
 - Baseline and dispositions: [`contract/BASELINE.md`](contract/BASELINE.md)
-- Command matrix: [`contract/MATRIX.md`](contract/MATRIX.md)
 - Feature register: [`MIGRATION.md`](MIGRATION.md)
 - ADR: [`adr/0001-python-migration.md`](adr/0001-python-migration.md)
 - Failure corpus: [`failure-semantics-corpus.md`](failure-semantics-corpus.md)

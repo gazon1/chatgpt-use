@@ -954,23 +954,17 @@ mod tests {
         );
     }
 
-    /// The command matrix and the prose must not fall behind the contract.
+    /// The prose must not fall behind the contract.
     ///
-    /// The prose is informative, but a command that exists in `contract.json`
-    /// and is missing from `MATRIX.md`, or from the command table in `CLI.md`,
-    /// is a reviewer being told the surface is smaller than it is. This does
-    /// not check the prose *content* — only that every command is covered.
+    /// `CLI.md` is informative, but a command that exists in `contract.json`
+    /// and is missing from it is a reviewer being told the surface is smaller
+    /// than it is. This does not check the prose *content* — only coverage.
     #[test]
     fn the_prose_documents_every_command_the_contract_names() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/contract");
-        let matrix = std::fs::read_to_string(dir.join("MATRIX.md")).unwrap();
         let cli = std::fs::read_to_string(dir.join("CLI.md")).unwrap();
         for command in cli_tree()["commands"].as_array().unwrap() {
             let name = command["name"].as_str().unwrap();
-            assert!(
-                matrix.contains(&format!("`{name}`")),
-                "MATRIX.md does not document `{name}`, which the contract names"
-            );
             assert!(
                 cli.contains(&format!("`{name}`")),
                 "CLI.md does not document `{name}`, which the contract names"

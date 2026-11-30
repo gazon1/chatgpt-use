@@ -174,6 +174,55 @@ override model, project and timeout.
 | `--check` | off | Only report `current -> latest` and the skill installs; change nothing. |
 | `--json` | off | The same, as JSON: `{name, current, latest, update_available, skills}`. |
 
+## Side effects and offline test coverage
+
+The flags and defaults above come from `contract.json`. What a command *does* to
+the machine, and which offline test decides it, is recorded here — that part is
+not in the generated JSON, because it is not a parser fact.
+
+Two rules keep this section honest. A command with **no** unit test says `none`
+and why: that is a gap, not a pass. And only `preserve` entries are listed as
+covered; the dispositions themselves are defined in
+[`BASELINE.md`](BASELINE.md).
+
+| Command | Side effects | Offline test |
+|---|---|---|
+| `ask` | ledger line; a receipt when `--request-id` is set; an image upload mutates the conversation | `cmd::ask::tests::compose_puts_files_then_stdin_then_prompt`, `…::images_are_checked_before_anything_is_sent`, `…::a_late_first_byte_fails_rather_than_dropping_the_context`, `…::empty_stdin_is_no_context` |
+| `run` | tools write into `--cwd`; the channel records page-load and send events; no ledger line of its own | none — browser-driven end to end; the tool layer is covered under `tools` |
+| `review` | a throwaway `git worktree`, removed unless `--keep`; ledger line | `cmd::review::tests::the_review_worktree_holds_the_whole_change_and_goes_away`, `…::an_unknown_base_says_how_to_fix_it`, `…::the_reviewer_gets_only_read_only_tools` |
+| `serve` | binds a TCP port; the channel records page-load and send events; no file of its own | `cmd::serve::tests::sse_frame`, `…::error_response`, `…::error_sse_body` |
+| `mcp` | binds a TCP port; the `bash` tool keeps a persistent shell with its own cwd/env; no ledger line of its own | `cmd::mcp::tests::dispatch`, `…::respond_json`, `…::respond_not_found` |
+| `agent-mcp` | receipt and cancel marker per request; channel events; no ledger line of its own | `cmd::agent_mcp::tests::initialize_result`, `…::tool_list`, `…::tool_result`; `tests/agent_mcp_stdio.rs` |
+| `handoff` | ledger line **always**, dry-run included; with `--execute`, also spawns the executor | `cmd::handoff::tests::test_verdict_blocked_returns_err`, `…::test_verdict_revise_returns_err`, `…::test_render_instruction_proceed` |
+| `init` | creates the state dir, writes `auth.json`, mode 0600 on unix | none — the path is covered through `mcp`, which loads the file `init` writes |
+| `work` | ledger line; drives the MCP connector | `cmd::work::tests::status_done_detected_at_tail`, `…::thin_report_accepts_real_output`, `…::thin_report_flags_hedging` |
+| `refresh` | opens the settings page in the browser; ledger line | none — browser-driven end to end |
+| `status` | **reads only** — creates nothing, writes nothing | `receipt::tests::only_a_proven_unsent_request_frees_its_id`; `tests/contract_cli.rs::status_with_an_unknown_id_fails_the_same_way` |
+| `resume` | updates the receipt; never sends | `cmd::resume::tests::attaches_to_a_detached_request_with_a_conversation`, `…::never_attaches_under_a_live_owner`, `…::a_request_without_a_conversation_is_submission_unknown_not_resent` |
+| `cancel` | signals the CLI owner, or leaves a marker for an mcp owner; updates the receipt | `cmd::cancel::tests::an_mcp_owner_is_never_signalled`, `…::only_a_recorded_cancel_counts_as_cancelled`, `…::outcome_status` |
+| `upgrade` | reinstalls through the detected route; refreshes the installed skill | `cmd::upgrade::tests::json_shape`, `…::routes`, `…::finds_plugin_copy_and_clone` |
+
+Closing a `none` belongs to #12 (the offline test foundation), not to this
+contract.
+
+## The request lifecycle, in one place
+
+The states below are the corpus cases, not a separate invention. `id` is the
+stable handle; only `failed` + `submitted: no` frees an id.
+
+| Transition | Trigger | Corpus case | Test |
+|---|---|---|---|
+| accepted → submitted | the prompt provably reached the composer and Enter landed | 1.1, 3.1 | `contract::corpus::tests::case_1_1_an_unpinned_turn_is_not_blocked`, `…case_3_1_…` |
+| submitted → completed | the assistant turn finished and the reply matches the pinned conversation | 4.1 | `…case_4_1_an_unfinished_turn_yields_no_reply` |
+| drifted | the tab shows another conversation; steer back once, then fail closed | 1.3 | `…case_1_3_a_drifted_conversation_fails_closed` |
+| poll lost | one miss is a hiccup; three mean reattach | 2.3 | `…case_2_3_one_miss_does_not_reattach` |
+| ambiguous | Enter pressed, no evidence; typed `submit_unknown`, never resent | 3.1 | `…case_3_1_…` |
+| cancelled | the reply was stopped and the conversation record confirms it | — | `cmd::cancel::tests::only_a_recorded_cancel_counts_as_cancelled` |
+
+Cases that need a live browser are listed in
+[`failure-corpus.json`](failure-corpus.json) with `automated: false` and the
+reason. They are unverified, not passing.
+
 ## Output
 
 ### stdout

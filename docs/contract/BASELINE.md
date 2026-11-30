@@ -44,12 +44,11 @@ normative.
 | `failure-corpus.json` | `src/contract/corpus.rs::corpus()` from `docs/failure-semantics-corpus.md` | **yes** |
 | `help.txt` | `src/contract.rs::help_text()` | no — a snapshot of clap's rendering |
 | `CLI.md` | hand-written prose about the JSON | no |
-| `MATRIX.md` | hand-written; its CLI column is checked against the JSON | no |
 | `FIXTURES.md`, this file | hand-written | no |
 
 **Only the two generated files are normative.** They are compared byte for byte
 against freshly generated output on every `cargo test` run, so neither can drift
-silently. Everything else — `CLI.md`, `MATRIX.md`, `FIXTURES.md`, this file — is
+silently. Everything else — `CLI.md`, `FIXTURES.md`, this file — is
 **informative prose**, and no test compares it to the JSON.
 
 That is a real limitation, not a formality: if a default changes in the code,
@@ -61,10 +60,9 @@ explicitly.
 
 One rule keeps the prose from inventing requirements: **it may explain the JSON,
 never overrule it.** Where prose and JSON disagree, the JSON is right and the
-prose is a bug to fix. `MATRIX.md`'s CLI column is covered by a test that reads
-`contract.json`, so a flag added to the contract but missing from the matrix
-fails the suite; its prose columns (side effects, tests, dispositions) are not,
-and are marked as such.
+prose is a bug to fix. A test reads `contract.json` and fails when a command
+there is missing from `CLI.md`, so the prose cannot silently lose a command;
+its per-command prose (side effects, test coverage) is not checked, and says so.
 
 ## Disposition vocabulary
 
@@ -128,6 +126,5 @@ matches the required outcome.
 ## Related
 
 - [`README.md`](README.md) — what each contract file is, and the parity gates.
-- [`MATRIX.md`](MATRIX.md) — the command-by-command inventory.
 - [`../migration-plan.md`](../migration-plan.md) — phases and parity gates.
 - [`../adr/0001-python-migration.md`](../adr/0001-python-migration.md) — architecture.

@@ -11,7 +11,6 @@ implementation can be tested against.
 | [`help.txt`](help.txt) | A snapshot of `--version` and every `--help`, as rendered today. Informative, not normative. |
 | [`failure-corpus.json`](failure-corpus.json) | The failure-semantics corpus as data: every case with its required and forbidden outcome, and whether a test decides it. Generated from [`../failure-semantics-corpus.md`](../failure-semantics-corpus.md). |
 | [`BASELINE.md`](BASELINE.md) | Which commit this contract describes, how it was generated, and the disposition of every behavior that is not simply `preserve`. Start here. |
-| [`MATRIX.md`](MATRIX.md) | Every public command against the eight things a migration can break, with the test that decides each one. |
 | [`FIXTURES.md`](FIXTURES.md) | Which fields are normalized, which must match exactly, and how a fixture update is reviewed. |
 
 `contract.json` and `failure-corpus.json` are **generated from the code and the

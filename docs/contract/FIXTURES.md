@@ -94,4 +94,3 @@ That default is deliberate: silence must not become an accidental approval.
 
 - [`BASELINE.md`](BASELINE.md) — the pinned tree and the disposition vocabulary.
 - [`README.md`](README.md) — what each file is and how it is checked.
-- [`MATRIX.md`](MATRIX.md) — the command-by-command inventory.

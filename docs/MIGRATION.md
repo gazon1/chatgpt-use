@@ -72,4 +72,3 @@ prevent.
 - [`migration-plan.md`](migration-plan.md) — phases, dependencies, P1–P14.
 - [`adr/0001-python-migration.md`](adr/0001-python-migration.md) — the architecture.
 - [`contract/BASELINE.md`](contract/BASELINE.md) — dispositions and the pinned tree.
-- [`contract/MATRIX.md`](contract/MATRIX.md) — the command-by-command contract.
