@@ -922,11 +922,19 @@ mod tests {
         }
         // An aliased accessor: `let read_env = std::env::var;` bypasses every
         // call-site pattern below, so the alias itself is the finding.
+        // An aliased accessor: either an assignment (`let read_env =
+        // std::env::var;`) or an import (`use std::env::var as read_env;`).
+        // Both bypass every call-site pattern below, so the alias itself is
+        // the finding.
         for alias in [
             "= std::env::var;",
             "= std::env::var_os;",
             "= env::var;",
             "= env::var_os;",
+            "use std::env::var as ",
+            "use std::env::var_os as ",
+            "use std::env::vars as ",
+            "use std::env::vars_os as ",
         ] {
             if source.contains(alias) {
                 found.push(format!("{}: {alias}", path.display()));
@@ -1153,6 +1161,14 @@ const NO_CHECK_VARS: [&str; 2] = [
         assert!(
             opaque.iter().any(|r| r.contains("std::env::var;")),
             "an aliased accessor must be reported, got {opaque:?}"
+        );
+
+        // An import alias is the other way to hide a read.
+        let import = r#"use std::env::var as lookup_key;"#;
+        let opaque = opaque_env_reads_in(import, std::path::Path::new("x.rs"));
+        assert!(
+            opaque.iter().any(|r| r.contains("as ")),
+            "an imported accessor alias must be reported, got {opaque:?}"
         );
     }
 
