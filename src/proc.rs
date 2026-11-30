@@ -293,9 +293,12 @@ static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
 /// is stopped before the last round, so that nothing can be spawned behind
 /// our back once the list is complete.
 fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
-    let mut owned = owned_processes(pid);
+    let mut table = snapshot();
+    let mut owned = owned_processes(&table, pid);
+    // The children are signalled before their parent, so a helper is not
+    // orphaned by its parent dying first.
     for target in owned.iter().rev() {
-        signal_term(*target);
+        signal_term(&table, target);
     }
     let grace_end = Instant::now() + TERM_GRACE;
     let mut next_scan = Instant::now() + RESCAN;
@@ -305,7 +308,8 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
         }
         if Instant::now() >= next_scan {
             next_scan = Instant::now() + RESCAN;
-            take_new(&mut owned, pid);
+            table = snapshot();
+            take_new(&mut owned, &table, pid);
         }
         std::thread::sleep(POLL);
     }
@@ -313,32 +317,97 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
     // spawns would outlive the call. The `kill` binary may be missing, so
     // `Child::kill` is the one that has to work.
     let _ = child.kill();
-    // The group is final now — everything left in it is ours.
-    take_new(&mut owned, pid);
+    // The group is final now — everything left in it is ours. The identity of
+    // each process is looked at again right before the signal: a pid that was
+    // recycled in the meantime belongs to somebody else.
+    table = snapshot();
+    take_new(&mut owned, &table, pid);
     for target in owned.iter().rev() {
-        if alive(*target) {
-            signal_kill(*target);
-        }
+        signal_kill(&table, target);
     }
     // And once more: a helper that was still spawning when its parent died
     // may have left a child of its own behind.
-    take_new(&mut owned, pid);
+    table = snapshot();
+    take_new(&mut owned, &table, pid);
     for target in owned.iter().rev() {
-        if alive(*target) {
-            signal_kill(*target);
-        }
+        signal_kill(&table, target);
     }
     child.wait().ok()
 }
 
 /// Add the processes that are not in the list yet, and ask them to stop.
-fn take_new(owned: &mut Vec<u32>, root: u32) {
-    for target in owned_processes(root) {
-        if !owned.contains(&target) {
-            signal_term(target);
+fn take_new(owned: &mut Vec<Target>, table: &Snapshot, root: u32) {
+    for target in owned_processes(table, root) {
+        if !owned.iter().any(|known| known.pid == target.pid) {
+            signal_term(table, &target);
             owned.push(target);
         }
     }
+}
+
+/// What we know about the processes on the machine right now.
+///
+/// On unix this is the whole table; Windows only ever addresses the process
+/// we started, so it needs no table at all.
+#[cfg(unix)]
+type Snapshot = Vec<Proc>;
+#[cfg(windows)]
+type Snapshot = ();
+
+/// A fresh look at the processes on the machine.
+#[cfg(unix)]
+fn snapshot() -> Snapshot {
+    process_table()
+}
+
+#[cfg(windows)]
+fn snapshot() -> Snapshot {}
+
+/// Whether the process behind the target is still the one we listed.
+///
+/// A pid is reused as soon as the process it named is gone, and the process
+/// that gets the pid is not ours to kill. The identity of the process is
+/// therefore looked at again right before the signal.
+#[cfg(unix)]
+fn still_alive(table: &Snapshot, target: &Target) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // /proc knows a single process exactly, and asking it costs nothing.
+        if let Some(proc) = read_proc(target.pid) {
+            return same_process(&proc, target) && !matches!(proc.state, Some('Z'));
+        }
+    }
+    // Everywhere else the table is what we have.
+    match table.iter().find(|proc| proc.pid == target.pid) {
+        Some(proc) => same_process(proc, target) && !matches!(proc.state, Some('Z')),
+        None => false,
+    }
+}
+
+/// Whether the process behind the target is the one we listed.
+///
+/// The start time tells two processes apart where the OS gives it. Elsewhere
+/// the group and the command name are what we have to go by.
+#[cfg(unix)]
+fn same_process(proc: &Proc, target: &Target) -> bool {
+    match (proc.start, target.start) {
+        (Some(have), Some(wanted)) => have == wanted,
+        _ => proc.pgid == target.pgid && proc.comm == target.comm,
+    }
+}
+
+/// One process, as the OS tells it right now.
+#[cfg(all(unix, test))]
+fn process_by_pid(pid: u32) -> Option<Proc> {
+    #[cfg(target_os = "linux")]
+    {
+        // /proc knows a single process exactly.
+        if let Some(proc) = read_proc(pid) {
+            return Some(proc);
+        }
+    }
+    // Everywhere else (and when /proc has nothing) we ask `ps`.
+    process_table().into_iter().find(|proc| proc.pid == pid)
 }
 
 /// The processes that belong to `root`: itself and its descendants.
@@ -360,33 +429,55 @@ fn take_new(owned: &mut Vec<u32>, root: u32) {
 /// daemon are the daemon's, not ours, and killing them would disturb the
 /// shared browser just as much as killing the daemon itself.
 #[cfg(unix)]
-fn owned_processes(root: u32) -> Vec<u32> {
-    let table = process_table();
-    let protected = protected_subtrees(&table, root);
+fn owned_processes(table: &Snapshot, root: u32) -> Vec<Target> {
+    let protected = protected_subtrees(table, root);
 
-    let mut owned = vec![root];
+    let mut owned: Vec<Target> = Vec::new();
+    let mut seen = vec![root];
     let mut frontier = vec![root];
     while let Some(parent) = frontier.pop() {
-        for proc in &table {
-            if proc.ppid != parent || owned.contains(&proc.pid) {
+        for proc in table.iter() {
+            if proc.ppid != parent || seen.contains(&proc.pid) {
                 continue;
             }
-            owned.push(proc.pid);
+            seen.push(proc.pid);
             // A protected process is not ours to walk into either, because
             // everything below it belongs to it.
             if !(proc.pid != root && is_protected(proc)) {
                 frontier.push(proc.pid);
             }
+            owned.push(Target {
+                pid: proc.pid,
+                pgid: proc.pgid,
+                comm: proc.comm.clone(),
+                start: proc.start,
+            });
         }
     }
     // The group: whatever stayed in the call's own group, even after its
     // parent died.
-    for proc in &table {
-        if proc.pgid == root && !owned.contains(&proc.pid) {
-            owned.push(proc.pid);
+    for proc in table.iter() {
+        if proc.pgid == root && !seen.contains(&proc.pid) {
+            seen.push(proc.pid);
+            owned.push(Target {
+                pid: proc.pid,
+                pgid: proc.pgid,
+                comm: proc.comm.clone(),
+                start: proc.start,
+            });
         }
     }
-    owned.retain(|pid| !protected.contains(pid));
+    owned.retain(|target| !protected.contains(&target.pid));
+    // The root comes last: the children are signalled before their parent, so
+    // a helper is not orphaned by its parent dying first.
+    if let Some(proc) = table.iter().find(|p| p.pid == root) {
+        owned.push(Target {
+            pid: root,
+            pgid: proc.pgid,
+            comm: proc.comm.clone(),
+            start: proc.start,
+        });
+    }
     owned
 }
 
@@ -437,12 +528,31 @@ fn is_browser(comm: &str) -> bool {
 
 /// One process as the OS sees it.
 #[cfg(unix)]
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Proc {
     pid: u32,
     ppid: u32,
     pgid: u32,
     comm: String,
+    /// The state letter: `R` (running), `S` (sleeping), `Z` (zombie)…
+    state: Option<char>,
+    /// When the process started, in clock ticks since boot. Linux knows this
+    /// without asking anybody (`/proc`), the other unixes do not.
+    start: Option<u64>,
+}
+
+/// A process we may have to signal.
+///
+/// The pid alone is not enough: it is reused as soon as the process it named
+/// is gone, and a reused pid that is still signalled kills a stranger. The
+/// start time tells two processes apart; where the OS does not give it, the
+/// group and the command name are what we have.
+#[derive(Clone, Debug, PartialEq)]
+struct Target {
+    pid: u32,
+    pgid: u32,
+    comm: String,
+    start: Option<u64>,
 }
 
 /// Every process on the machine, as far as we can see it.
@@ -475,17 +585,53 @@ fn proc_table() -> Vec<Proc> {
     table
 }
 
-/// The output of `ps -eo pid=,ppid=,pgid=,comm=`.
+/// The output of `ps -eo pid=,ppid=,pgid=,stat=,comm=`.
+///
+/// The cleanup path must not hang: a `ps` that never answers would keep the
+/// call from ever reaching SIGKILL. So the command runs under a deadline of
+/// its own and is killed when it misses it.
 #[cfg(unix)]
 fn ps_output() -> String {
-    Command::new("ps")
-        .args(["-eo", "pid=,ppid=,pgid=,comm="])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default()
+    let mut cmd = Command::new("ps");
+    cmd.args(["-eo", "pid=,ppid=,pgid=,stat=,comm="]);
+    bounded_output(&mut cmd, PS_LIMIT)
 }
 
-/// `/proc/<pid>/stat`: the command name, the parent and the process group.
+/// How long the cleanup path waits for `ps`.
+#[cfg(unix)]
+const PS_LIMIT: Duration = Duration::from_secs(1);
+
+/// Run a command with a deadline and give back what it wrote.
+///
+/// The output goes to a file, not a pipe: a pipe fills up and the command
+/// waits for a reader that is not there yet.
+#[cfg(unix)]
+fn bounded_output(cmd: &mut Command, limit: Duration) -> String {
+    let Ok(capture) = Capture::attach(cmd) else {
+        return String::new();
+    };
+    let Ok(mut child) = cmd.spawn() else {
+        return String::new();
+    };
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(POLL);
+    }
+    capture.read().0
+}
+
+/// `/proc/<pid>/stat`: the command name, the parent, the process group, the
+/// state and the start time.
 #[cfg(target_os = "linux")]
 fn read_proc(pid: u32) -> Option<Proc> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -495,14 +641,20 @@ fn read_proc(pid: u32) -> Option<Proc> {
     let open = text.find('(')?;
     let comm = text[open + 1..close].to_string();
     let fields: Vec<&str> = text[close + 1..].split_whitespace().collect();
-    // fields: state, ppid, pgrp, ...
+    // fields: state, ppid, pgrp, session, tty_nr, tpgid, flags, minflt,
+    // cminflt, majflt, cmajflt, utime, stime, cutime, cstime, priority,
+    // nice, num_threads, itrealvalue, starttime, ...
+    let state = fields.first()?.chars().next();
     let ppid = fields.get(1)?.parse().ok()?;
     let pgid = fields.get(2)?.parse().ok()?;
+    let start = fields.get(19)?.parse().ok()?;
     Some(Proc {
         pid,
         ppid,
         pgid,
         comm,
+        state,
+        start: Some(start),
     })
 }
 
@@ -512,7 +664,7 @@ fn process_table() -> Vec<Proc> {
     parse_ps_output(&ps_output())
 }
 
-/// The processes of `ps -eo pid=,ppid=,pgid=,comm=`.
+/// The processes of `ps -eo pid=,ppid=,pgid=,stat=,comm=`.
 ///
 /// `ps` aligns its columns with spaces, so the fields are separated by runs
 /// of whitespace; the command name is the rest of the line and may contain
@@ -524,8 +676,10 @@ fn parse_ps_output(text: &str) -> Vec<Proc> {
         // Collapse the alignment spaces, but keep the spaces inside the
         // command name.
         let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut parts = collapsed.splitn(4, ' ');
-        let (Some(pid), Some(ppid), Some(pgid)) = (parts.next(), parts.next(), parts.next()) else {
+        let mut parts = collapsed.splitn(5, ' ');
+        let (Some(pid), Some(ppid), Some(pgid), Some(stat)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
         let (Ok(pid), Ok(ppid), Ok(pgid)) =
@@ -538,6 +692,10 @@ fn parse_ps_output(text: &str) -> Vec<Proc> {
             ppid,
             pgid,
             comm: parts.next().unwrap_or("").trim().to_string(),
+            state: stat.chars().next(),
+            // `ps` does not tell us when the process started, so a recycled
+            // pid can only be recognised by its group and its name.
+            start: None,
         });
     }
     table
@@ -547,42 +705,36 @@ fn parse_ps_output(text: &str) -> Vec<Proc> {
 ///
 /// A zombie is not: it is over, only waiting to be reaped, and the entry in
 /// /proc outlives the process for a moment.
-#[cfg(target_os = "linux")]
+#[cfg(all(unix, test))]
 fn alive(pid: u32) -> bool {
-    match process_state(pid) {
-        Some(state) => state != 'Z',
-        None => std::path::Path::new(&format!("/proc/{pid}")).exists(),
+    match process_by_pid(pid) {
+        Some(proc) => !matches!(proc.state, Some('Z')),
+        None => false,
     }
 }
 
-/// The state letter of a process: `R` (running), `S` (sleeping), `Z` (zombie)…
-#[cfg(target_os = "linux")]
-fn process_state(pid: u32) -> Option<char> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name is parenthesised and may contain spaces and parens,
-    // so the state starts after the LAST ')'.
-    let close = text.rfind(')')?;
-    text[close + 1..].split_whitespace().next()?.chars().next()
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn alive(pid: u32) -> bool {
-    process_table().iter().any(|p| p.pid == pid)
-}
-
 /// Ask a process to stop.
+///
+/// The identity of the process is looked at first: a pid that was recycled
+/// belongs to somebody else, and that somebody is not ours to signal.
 #[cfg(unix)]
-fn signal_term(pid: u32) {
+fn signal_term(table: &Snapshot, target: &Target) {
+    if !still_alive(table, target) {
+        return;
+    }
     let _ = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
+        .args(["-TERM", &target.pid.to_string()])
         .status();
 }
 
 /// Stop a process that did not.
 #[cfg(unix)]
-fn signal_kill(pid: u32) {
+fn signal_kill(table: &Snapshot, target: &Target) {
+    if !still_alive(table, target) {
+        return;
+    }
     let _ = Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
+        .args(["-KILL", &target.pid.to_string()])
         .status();
 }
 
@@ -594,24 +746,36 @@ fn signal_kill(pid: u32) {
 /// that happens to be a descendant of our call is still not ours to kill.
 /// The price is that the call's own helpers may survive the timeout.
 #[cfg(windows)]
-fn signal_term(pid: u32) {
+fn signal_term(_table: &Snapshot, target: &Target) {
     let _ = Command::new("taskkill.exe")
-        .args(["/PID", &pid.to_string()])
+        .args(["/PID", &target.pid.to_string()])
         .status();
 }
 
 /// Stop a process that did not.
 #[cfg(windows)]
-fn signal_kill(pid: u32) {
+fn signal_kill(_table: &Snapshot, target: &Target) {
     let _ = Command::new("taskkill.exe")
-        .args(["/PID", &pid.to_string(), "/F"])
+        .args(["/PID", &target.pid.to_string(), "/F"])
         .status();
 }
 
 /// The only process we can name on Windows: the one we started.
 #[cfg(windows)]
-fn owned_processes(root: u32) -> Vec<u32> {
-    vec![root]
+fn owned_processes(_table: &Snapshot, root: u32) -> Vec<Target> {
+    vec![Target {
+        pid: root,
+        pgid: 0,
+        comm: String::new(),
+        start: None,
+    }]
+}
+
+/// Windows cannot tell one process from another, so only the process we
+/// started is ever addressed.
+#[cfg(windows)]
+fn still_alive(_table: &Snapshot, target: &Target) -> bool {
+    alive(target.pid)
 }
 
 #[cfg(windows)]
@@ -793,12 +957,48 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A pid that was recycled belongs to somebody else: the start time tells
+    /// the two apart, and the stranger must not be signalled.
+    #[test]
+    fn a_recycled_pid_is_not_the_process_we_listed() {
+        let table = snapshot();
+        let me = table
+            .iter()
+            .find(|proc| proc.pid == std::process::id())
+            .expect("this process is in the table");
+        let Some(start) = me.start else {
+            // The OS does not tell us when a process started, so the pid
+            // cannot be told apart from a recycled one here.
+            return;
+        };
+        let target = Target {
+            pid: me.pid,
+            pgid: me.pgid,
+            comm: me.comm.clone(),
+            start: Some(start),
+        };
+        assert!(still_alive(&table, &target), "the process is alive");
+
+        let stranger = Target {
+            pid: me.pid,
+            pgid: me.pgid,
+            // Same process, same name, same group — only the start time tells
+            // that the pid was recycled and somebody else holds it now.
+            comm: me.comm.clone(),
+            start: Some(start.wrapping_add(1)),
+        };
+        assert!(
+            !still_alive(&table, &stranger),
+            "a pid that was recycled must not be signalled"
+        );
+    }
+
     /// The output of `ps` is aligned with spaces, and the command name may
     /// contain spaces of its own.
     #[test]
     fn the_ps_parser_reads_aligned_columns() {
         let table = parse_ps_output(
-            "  1234     1  1234 chrome-use\n  2345  1234  1234 Google Chrome Helper\n",
+            "  1234     1  1234 S chrome-use\n  2345  1234  1234 S Google Chrome Helper\n",
         );
         assert_eq!(
             table,
@@ -808,12 +1008,16 @@ mod tests {
                     ppid: 1,
                     pgid: 1234,
                     comm: "chrome-use".to_string(),
+                    state: Some('S'),
+                    start: None,
                 },
                 Proc {
                     pid: 2345,
                     ppid: 1234,
                     pgid: 1234,
                     comm: "Google Chrome Helper".to_string(),
+                    state: Some('S'),
+                    start: None,
                 },
             ]
         );
