@@ -270,12 +270,21 @@ Rules the port must keep:
 | `serve` | **yes, once at startup — held for the server's whole lifetime** | yes | requests are then handled serially on that one channel. A running `serve` keeps other runs waiting on the surface lock, which is a real property of the tool today, not an artifact. |
 | `agent-mcp` | yes, per tool call | yes | each `ask` tool call reconnects through `ask::execute`; it returns `busy` at once rather than queueing |
 | `resume` | yes, through `Channel::attach` | **no** | `attach` calls `connect` and pins the conversation id; it only observes |
-| `cancel` | **no** | no | signals the owner, or writes the marker |
+| `cancel` | **only when the owner is already gone** | no | Three routes, decided by the receipt. A settled request touches nothing. A live owner is signalled, or marked if it is an `agent-mcp` server — neither takes the lock, so cancellation answers while another run holds it. A **dead** owner with a recorded conversation is the one route that takes the lock: it attaches through `Channel::attach` to stop the generation server-side. |
 | `status` | **no** | no | reads the receipt only |
 | `handoff`, `init`, `upgrade` | no | no | touch no ChatGPT surface |
 
-`status` and `cancel` deliberately never take the lock: they must answer while
-another run holds it, which is the whole point of a receipt.
+`status` deliberately never takes the lock: it must answer while another run
+holds it, which is the whole point of a receipt. `cancel` takes the lock **only
+on the dead-owner route**. That route is not a free read: it opens a tab and
+stops a reply that is still generating, so it is a real browser operation and it
+serializes like one. The other two routes — signal a live owner, mark a live
+`agent-mcp` server — touch neither the browser nor the lock.
+
+The port must keep that split. Implementing *all* of `cancel` outside the lock
+would let a dead-owner cancellation drive the browser while another process is
+mid-turn; implementing *none* of it inside the lock would make `cancel` block
+behind an unrelated run and stop answering the moment a receipt exists.
 
 ### Cancellation ownership
 
@@ -285,6 +294,13 @@ another run holds it, which is the whole point of a receipt.
   whole server, and a signal would end every request it holds. It is cancelled
   through a marker file whose name carries the owner's token, so a refused
   duplicate, a stale marker and a later retry cannot act on each other.
+- A **dead** owner with a recorded conversation is stopped server-side: the
+  canceller attaches to that conversation and stops the generation. This is the
+  one cancellation route that takes the surface lock, because it drives the
+  browser.
+- A request whose owner is gone and which recorded no conversation cannot be
+  stopped at all; it reports `unknown` with kind `no_conversation` rather than
+  guessing at a chat.
 - A timeout kills the `chrome-use` process **this invocation spawned**, through
   its handle or a pidfd. Never the daemon, never Chrome, never another tab.
 - A waiter cancelled while queued leaves the lock free and has sent nothing

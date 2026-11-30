@@ -337,6 +337,41 @@ mod tests {
         names
     }
 
+    /// The `#[test]` functions this file itself declares.
+    ///
+    /// A corpus case names a fully qualified path; checking the last segment
+    /// alone lets a same-named test elsewhere satisfy it, so the cases that
+    /// claim a corpus test are checked against this file's own tests.
+    fn corpus_module_tests() -> Vec<String> {
+        let mut names = Vec::new();
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/contract/corpus.rs"),
+        )
+        .unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(rest) = line.trim().strip_prefix("fn ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.is_empty() {
+                continue;
+            }
+            if lines[..i]
+                .iter()
+                .rev()
+                .take(2)
+                .any(|l| l.trim() == "#[test]")
+            {
+                names.push(name);
+            }
+        }
+        names
+    }
+
     /// Every `.rs` under `src/`, plus the standalone files in `tests/`.
     fn source_function_files() -> Vec<std::path::PathBuf> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -398,6 +433,26 @@ mod tests {
                  a case may only claim automated coverage by a real test",
                 case["id"]
             );
+            // The name alone is not enough: the same name in another module
+            // would satisfy it. A `contract::corpus::tests::…` path must name a
+            // test the corpus module declares.
+            if let Some((module, _)) = test.rsplit_once("::") {
+                if module.contains("corpus") {
+                    assert!(
+                        corpus_module_tests().contains(&name.to_string()),
+                        "case {} names {test}, but the corpus module declares no \
+                         `#[test] fn {name}`",
+                        case["id"]
+                    );
+                } else {
+                    assert!(
+                        !corpus_module_tests().contains(&name.to_string()),
+                        "case {} names {test}, but `fn {name}` is a corpus test — \
+                         the path points at the wrong module",
+                        case["id"]
+                    );
+                }
+            }
         }
     }
 
