@@ -3,6 +3,10 @@
 The CLI is handed a runtime; it never builds a browser, a filesystem or a
 server itself. There is no container and no service locator — the wiring is
 plain constructor arguments.
+
+Only the dependencies a command actually reaches are wired here. The paths
+and the other infrastructure services arrive with the port that uses them
+(the receipts and the auth store), not before.
 """
 
 from __future__ import annotations
@@ -13,7 +17,6 @@ from dataclasses import dataclass
 from .application.requests import CommandRequest
 from .application.use_cases import execute
 from .domain.models import CommandOutcome
-from .infrastructure.paths import Paths
 
 __all__ = ["Runtime", "build_runtime"]
 
@@ -22,9 +25,8 @@ __all__ = ["Runtime", "build_runtime"]
 class Runtime:
     """Everything a command handler is allowed to reach."""
 
-    paths: Paths
     execute: Callable[[CommandRequest], CommandOutcome]
 
 
 def build_runtime() -> Runtime:
-    return Runtime(paths=Paths.from_environment(), execute=execute)
+    return Runtime(execute=execute)

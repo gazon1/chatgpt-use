@@ -37,7 +37,6 @@ from chatgpt_use.domain.defaults import (
 from chatgpt_use.domain.enums import BusyPolicy, DelegationMode, Executor, PermissionMode
 from chatgpt_use.domain.errors import RequestStatus
 from chatgpt_use.domain.models import CommandOutcome
-from chatgpt_use.infrastructure.paths import Paths
 
 runner = CliRunner()
 
@@ -50,7 +49,7 @@ def run_command(command: str, *args: str, monkeypatch: pytest.MonkeyPatch) -> Co
         captured.append(request)
         return CommandOutcome(status=RequestStatus.completed)
 
-    runtime = Runtime(paths=Paths.from_environment(), execute=record)
+    runtime = Runtime(execute=record)
     monkeypatch.setattr(cli, "build_runtime", lambda: runtime)
     result = runner.invoke(cli.app, [command, *args])
     assert result.exit_code == 0, result.output
