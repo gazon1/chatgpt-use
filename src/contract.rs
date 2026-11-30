@@ -1115,7 +1115,7 @@ mod tests {
             };
             let body = tail.split_once("];").map_or(tail, |(b, _)| b);
             for piece in body.split('"').skip(1).step_by(2) {
-                if is_env_name(piece) {
+                if is_env_list_entry(piece) {
                     names.push(piece.to_string());
                 }
             }
@@ -1124,18 +1124,25 @@ mod tests {
     }
 
     /// A name in environment-variable shape.
+    /// An environment name as it appears in a direct read: `[A-Za-z0-9_]+`.
+    ///
+    /// Case is NOT part of it. `std::env::var("mysetting")` is a legal read and
+    /// requiring upper case (or an underscore) would silently miss it, which is
+    /// exactly what the review caught.
     fn is_env_name(name: &str) -> bool {
-        // An environment name is `[A-Za-z0-9_]+` and contains no space or
-        // punctuation. Case is NOT part of it: `std::env::var("my_setting")` is
-        // a perfectly legal read, and requiring upper case would miss it.
-        //
-        // A `const [&str; N]` list is filtered by shape instead: a list whose
-        // entries look like words (`png`, `jpg`) is not an environment list,
-        // while `CI` and `my_setting` are. The lowercase-only rule this used to
-        // apply is what the review flagged.
-        !name.is_empty()
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && name.bytes().any(|b| b == b'_' || b.is_ascii_uppercase())
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
+    /// Whether an element of a `const [&str; N]` list is plausibly an
+    /// environment name.
+    ///
+    /// A list has no call site to disambiguate it, so the shape has to. Real
+    /// environment names in this tree are upper case or contain an underscore
+    /// (`CI`, `my_setting`); a list of plain lower-case words is a content list
+    /// (`png`, `jpg`), not an environment list. Direct reads use
+    /// [`is_env_name`] and get the stricter, case-independent answer.
+    fn is_env_list_entry(name: &str) -> bool {
+        is_env_name(name) && name.bytes().any(|b| b == b'_' || b.is_ascii_uppercase())
     }
 
     /// The scanner must find the variables, not just pass by finding none.
@@ -1162,6 +1169,12 @@ mod tests {
             !env_names_in(r#"const KINDS: [&str; 2] = ["png", "jpg"];"#)
                 .contains(&"png".to_string()),
             "a lowercase list is not an environment list"
+        );
+        // A direct read is not filtered by shape: a lower-case-only name is a
+        // legal environment variable and must be found.
+        assert!(
+            env_names_in(r#"std::env::var("mysetting")"#).contains(&"mysetting".to_string()),
+            "a lower-case-only name read directly must be reported"
         );
     }
 

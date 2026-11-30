@@ -171,7 +171,14 @@ fn markdown_rows() -> Vec<Row> {
 /// turn it into an extra cell, so an escaped one is preserved and unescaped,
 /// and the count check in `flush` still catches a genuinely malformed row.
 fn split_row(line: &str) -> Vec<String> {
-    let inner = line.trim_matches('|');
+    // Strip exactly ONE unescaped delimiter at each end. `trim_matches('|')`
+    // would also eat a literal `\|` that opens or closes a cell.
+    let inner = line.strip_prefix('|').unwrap_or(line);
+    let inner = match inner.strip_suffix('|') {
+        // `...\|` is a literal pipe in the last cell, not the delimiter.
+        Some(rest) if !rest.ends_with('\\') => rest,
+        _ => inner,
+    };
     let mut cells = Vec::new();
     let mut cell = String::new();
     let mut escaped = false;
@@ -493,6 +500,8 @@ mod tests {
         assert_eq!(cells, vec!["a", "b | c", "d"], "{cells:?}");
         // An unescaped pipe is still a column break.
         assert_eq!(split_row("| a | b |"), vec!["a", "b"]);
+        // A literal pipe at a cell boundary is not a delimiter.
+        assert_eq!(split_row(r"|\|lead | tail\| |"), vec!["|lead", "tail|"]);
     }
 
     /// Every case that is not automated must say why.
