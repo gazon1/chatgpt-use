@@ -65,10 +65,12 @@ is expected to check it against the JSON.
 
 One rule keeps the prose from inventing requirements: **it may explain the JSON,
 never overrule it.** Where prose and JSON disagree, the JSON is right and the
-prose is a bug to fix. A test reads `contract.json` and fails when a command
-there is missing from `CLI.md`, so the prose cannot silently lose a command. The
-per-command *test coverage* column in `CLI.md` is the one inventory with no
-machine-readable counterpart; it is a reading aid and says so.
+prose is a bug to fix. Three tests keep that honest within reach: every command
+in `contract.json` must appear in `CLI.md`; the defaults `CLI.md` quotes for the
+flags a caller copies most (`--max-steps`, the ports, `--bash-timeout`,
+`--max-turns`, and `work`'s `1200`/`instant`) are compared against the JSON by
+value; and `status`'s no-write promise has a test of its own. Free-text prose is
+still not compared — that is what "informative" means here.
 
 ## Disposition vocabulary
 

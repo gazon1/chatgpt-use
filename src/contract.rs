@@ -788,6 +788,15 @@ mod tests {
     /// Scope is the REACHABLE binary, not every `src/*.rs`: test-only helpers
     /// read `CGU_TEST_LOCK_DIR` and use `env::set_var`, and config files under
     /// `src/contract/` are not part of the shipped surface either.
+    ///
+    /// What this is and is not: it is a lexical scan, not a Rust parser, and it
+    /// exists because centralizing every read behind one declaration would mean
+    /// changing the production code that issue #13 must not touch. It resolves
+    /// literal helper calls, `const` arrays (one line or several), and reports
+    /// an aliased accessor or an unresolvable argument through the fail-closed
+    /// allowlist below. It can still miss an access pattern nobody has written
+    /// yet; when that happens the allowlist forces a decision rather than a
+    /// silent pass, which is the property this test is here to provide.
     #[test]
     fn the_contract_lists_every_environment_variable_the_code_reads() {
         let mut listed: Vec<String> = Vec::new();
@@ -1147,6 +1156,61 @@ const NO_CHECK_VARS: [&str; 2] = [
             timeout.as_str(),
             Some("1200"),
             "work --timeout must still resolve above the clap default of 300"
+        );
+    }
+
+    /// The defaults quoted in the prose must match the JSON.
+    ///
+    /// `BASELINE.md` is honest that prose is not compared as a whole, and the
+    /// review pointed out the cost: a changed default regenerates the JSON,
+    /// the suite passes, and `CLI.md` keeps the old number. These are the
+    /// defaults a caller most often copies, so they are checked by value.
+    #[test]
+    fn the_defaults_the_prose_quotes_match_the_contract() {
+        let cli = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/contract/CLI.md"),
+        )
+        .unwrap();
+        let tree = cli_tree();
+        let commands = tree["commands"].as_array().unwrap();
+        let value = |command: &str, arg: &str| -> String {
+            let declared = commands
+                .iter()
+                .find(|c| c["name"].as_str() == Some(command))
+                .and_then(|c| c["args"].as_array())
+                .and_then(|args| args.iter().find(|a| a["id"].as_str() == Some(arg)))
+                .unwrap_or_else(|| panic!("{command} has no `{arg}`"));
+            let eff = &declared["effective_default"]["value"];
+            match (eff.as_str(), declared["default"].as_str()) {
+                (Some(s), _) => s.to_string(),
+                (None, Some(s)) => s.to_string(),
+                (None, None) => String::new(),
+            }
+        };
+        for (command, arg, must_appear) in [
+            ("run", "max_steps", "40"),
+            ("review", "max_steps", "20"),
+            ("serve", "port", "8787"),
+            ("mcp", "port", "8788"),
+            ("mcp", "bash_timeout", "300"),
+            ("work", "max_turns", "8"),
+        ] {
+            let got = value(command, arg);
+            assert_eq!(
+                got, must_appear,
+                "{command} --{arg} is {got} in the contract"
+            );
+            assert!(
+                cli.contains(must_appear),
+                "CLI.md no longer quotes {must_appear}, which {command} --{arg} still defaults to"
+            );
+        }
+        // The three defaults that are not the clap value, quoted in the prose.
+        assert_eq!(value("work", "timeout"), "1200");
+        assert_eq!(value("work", "model"), "instant");
+        assert!(
+            cli.contains("1200"),
+            "CLI.md must quote work's 1200 s floor"
         );
     }
 
