@@ -184,10 +184,22 @@ fn flush(table: &mut Vec<Vec<String>>, section: &str, rows: &mut Vec<Row>) {
         return;
     }
     let columns = header.len();
-    for cells in &body[1..] {
-        if cells.len() != columns || cells.iter().all(|c| is_separator(c)) {
+    for (offset, cells) in body[1..].iter().enumerate() {
+        if cells.iter().all(|c| is_separator(c)) {
             continue;
         }
+        // A row with the wrong cell count is a broken table, not a blank line:
+        // splitting on `|` means a literal pipe in a cell also lands here.
+        // Skipping it would quietly drop a corpus case, so it fails loudly.
+        assert_eq!(
+            cells.len(),
+            columns,
+            "corpus table under {section:?} has a row with {} cells where the header has \
+             {columns} (row {} after the separator): {:?}. Escape the pipe or fix the row.",
+            cells.len(),
+            offset + 2,
+            cells.join(" | ")
+        );
         rows.push(Row {
             section: section.to_string(),
             cells: cells.clone(),
@@ -282,11 +294,54 @@ mod tests {
         serde_json::from_str(&text).expect("docs/contract/failure-corpus.json is valid JSON")
     }
 
-    /// Every `fn` in the crate's sources, so a test can be looked up by name.
-    fn source_functions() -> String {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut text = String::new();
-        let mut stack = vec![root];
+    /// The `fn` names that carry a `#[test]` attribute.
+    ///
+    /// A corpus case may point at any function by name; only a real `#[test]`
+    /// can actually decide the case. The attribute sits directly above the `fn`
+    /// in this tree, so a case naming a helper — or a function in a module
+    /// without a test harness — is caught instead of counted as covered.
+    fn declared_tests() -> Vec<String> {
+        let mut names = Vec::new();
+        for file in source_function_files() {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let Some(rest) = line.trim().strip_prefix("fn ") else {
+                    continue;
+                };
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let mut j = i;
+                let mut is_test = false;
+                // Walk back over the attributes directly above the `fn`.
+                while j > 0 {
+                    let above = lines[j - 1].trim();
+                    if above.starts_with("#[") {
+                        if above.starts_with("#[test]") || above.starts_with("#[tokio::test") {
+                            is_test = true;
+                        }
+                        j -= 1;
+                    } else if above.is_empty() {
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                if is_test && !name.is_empty() {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// Every `.rs` under `src/`, plus the standalone files in `tests/`.
+    fn source_function_files() -> Vec<std::path::PathBuf> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        let mut stack = vec![root.join("src")];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -296,12 +351,19 @@ mod tests {
                 if path.is_dir() {
                     stack.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs") {
-                    text.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
-                    text.push('\n');
+                    files.push(path);
                 }
             }
         }
-        text
+        if let Ok(entries) = std::fs::read_dir(root.join("tests")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        files
     }
 
     /// The checked-in corpus must match the markdown and the table above.
@@ -319,7 +381,7 @@ mod tests {
     /// Every automated case must name a test that exists.
     #[test]
     fn every_automated_case_names_a_test_that_exists() {
-        let sources = source_functions();
+        let tests = declared_tests();
         for case in corpus()["cases"].as_array().unwrap() {
             if !case["automated"].as_bool().unwrap() {
                 continue;
@@ -328,9 +390,12 @@ mod tests {
                 .as_str()
                 .expect("an automated case names a test");
             let name = test.rsplit("::").next().unwrap();
+            // A name that merely appears in the source is not a test: only a
+            // `#[test]` actually decides the case.
             assert!(
-                sources.contains(&format!("fn {name}(")),
-                "case {} names the test {test}, but no `fn {name}` exists",
+                tests.iter().any(|t| t == name),
+                "case {} names the test {test}, but no `#[test] fn {name}` exists — \
+                 a case may only claim automated coverage by a real test",
                 case["id"]
             );
         }

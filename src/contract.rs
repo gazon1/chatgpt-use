@@ -696,6 +696,7 @@ mod tests {
         }
 
         let mut used: Vec<String> = Vec::new();
+        let mut opaque: Vec<String> = Vec::new();
         let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap().flatten() {
@@ -707,7 +708,9 @@ mod tests {
                     }
                     stack.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs") {
-                    used.extend(env_names_in(&read_shipped_source(&path)));
+                    let source = read_shipped_source(&path);
+                    used.extend(env_names_in(&source));
+                    opaque.extend(opaque_env_reads_in(&source, &path));
                 }
             }
         }
@@ -721,6 +724,132 @@ mod tests {
                  add it there so the port knows to read it too"
             );
         }
+
+        // Fail closed. A read this scan cannot resolve to a name would slip
+        // past the check above, which is exactly the miss the test exists to
+        // prevent. Each known indirect read is allowed by file AND by count, so
+        // a second one of the same shape in the same file still fails.
+        let mut stray: Vec<String> = Vec::new();
+        let mut seen: std::collections::BTreeMap<(String, String), usize> =
+            std::collections::BTreeMap::new();
+        for read in opaque {
+            let allowed = ALLOWED_OPAQUE_READS
+                .iter()
+                .find(|(file, what, _)| read.contains(file) && read.contains(what));
+            match allowed {
+                Some((file, what, limit)) => {
+                    let n = seen
+                        .entry((file.to_string(), what.to_string()))
+                        .or_insert(0);
+                    *n += 1;
+                    if *n > *limit {
+                        stray.push(read);
+                    }
+                }
+                None => stray.push(read),
+            }
+        }
+        stray.sort();
+        stray.dedup();
+        assert!(
+            stray.is_empty(),
+            "these environment reads are not literal and are not in the reviewed allowlist \
+             (or exceed its count), so the contract cannot be checked against them:\n  {}\n\
+             Give them a literal name, or add them to ALLOWED_OPAQUE_READS with a reason.",
+            stray.join("\n  ")
+        );
+    }
+
+    /// Indirect environment reads that are known and harmless to the contract,
+    /// each with the reason it cannot hide a variable the port must read.
+    ///
+    /// The literal scanners above still resolve the names at the call sites;
+    /// these entries only stop the fail-closed check from re-reporting plumbing.
+    ///
+    /// Each entry names the **construct**, not just the file: the same
+    /// `var(name)` in a file is allowed only as many times as listed here, so a
+    /// second, different indirect read in the same file still fails.
+    const ALLOWED_OPAQUE_READS: &[(&str, &str, usize)] = &[
+        // `real_env(k)` is the accessor `update::disabled` is handed. Its names
+        // are the NO_CHECK_VARS array (scanned) and XDG_CACHE_HOME (literal).
+        ("src/update.rs", "var(k", 1),
+        ("src/update.rs", "env(k", 2),
+        // The two pacing helpers, whose call sites pass literals, plus the
+        // `var(name)` inside their bodies.
+        ("src/throttle.rs", "env_flag(name", 1),
+        ("src/throttle.rs", "env_u64(name", 1),
+        ("src/throttle.rs", "var(name", 2),
+        // The secret-env filter walks every variable to drop the secret-looking
+        // ones from a child's environment. It reads no value the contract names.
+        ("src/tools.rs", "env::vars()", 1),
+    ];
+
+    /// Environment reads that do not name the variable literally.
+    ///
+    /// `std::env::vars()` and `env::var(x)` with an expression cannot be
+    /// compared to a name, so they are returned for the caller to judge instead
+    /// of being guessed at.
+    pub(super) fn opaque_env_reads_in(source: &str, path: &std::path::Path) -> Vec<String> {
+        const OPAQUE: [&str; 4] = [
+            "env::vars()",
+            "env::vars_os()",
+            "var(concat!",
+            "var_os(concat!",
+        ];
+        let mut found = Vec::new();
+        for pattern in OPAQUE {
+            if source.contains(pattern) {
+                found.push(format!("{}: {pattern}", path.display()));
+            }
+        }
+        // A helper handed something that is not a string literal. Offsets
+        // advance by whole characters so the slices stay on a char boundary.
+        for helper in ["var(", "var_os(", "env(", "env_flag(", "env_u64("] {
+            let bare = helper.trim_end_matches('(');
+            let mut from = 0;
+            while let Some(rel) = source[from..].find(helper) {
+                let start = from + rel;
+                let arg = start + helper.len();
+                from = arg;
+                // The helper name must start a word: `is_secret_env(name` is a
+                // definition, not a read.
+                let starts_word = source[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                if !starts_word {
+                    continue;
+                }
+                let before = source[..start].trim_end();
+                // The definition of the helper itself: `fn env_flag(name: …)`.
+                if before.ends_with("fn") || before.ends_with(&format!("fn {bare}")) {
+                    continue;
+                }
+                // `Command::env(k, v)` SETS a child's variable; it reads none
+                // of ours.
+                if before.ends_with("cmd.") || before.ends_with(".cmd.") {
+                    continue;
+                }
+                // A comment mentioning the call.
+                let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+                if source[line_start..start].trim_start().starts_with("//") {
+                    continue;
+                }
+                let after = &source[arg..];
+                if after.starts_with('"') || after.starts_with("concat!") {
+                    continue;
+                }
+                let ident: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                    .collect();
+                if ident.is_empty() {
+                    continue;
+                }
+                found.push(format!("{}: {helper}{ident}…", path.display()));
+            }
+        }
+        found
     }
 
     /// A source file with its `#[cfg(test)]` tail cut off.
@@ -823,6 +952,30 @@ mod tests {
                 .contains(&"png".to_string()),
             "a lowercase list is not an environment list"
         );
+    }
+
+    /// The command matrix and the prose must not fall behind the contract.
+    ///
+    /// The prose is informative, but a command that exists in `contract.json`
+    /// and is missing from `MATRIX.md`, or from the command table in `CLI.md`,
+    /// is a reviewer being told the surface is smaller than it is. This does
+    /// not check the prose *content* — only that every command is covered.
+    #[test]
+    fn the_prose_documents_every_command_the_contract_names() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/contract");
+        let matrix = std::fs::read_to_string(dir.join("MATRIX.md")).unwrap();
+        let cli = std::fs::read_to_string(dir.join("CLI.md")).unwrap();
+        for command in cli_tree()["commands"].as_array().unwrap() {
+            let name = command["name"].as_str().unwrap();
+            assert!(
+                matrix.contains(&format!("`{name}`")),
+                "MATRIX.md does not document `{name}`, which the contract names"
+            );
+            assert!(
+                cli.contains(&format!("`{name}`")),
+                "CLI.md does not document `{name}`, which the contract names"
+            );
+        }
     }
 
     /// The contract must name every kind of error the code can produce.
