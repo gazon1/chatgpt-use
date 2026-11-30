@@ -112,6 +112,22 @@ def test_the_cli_has_no_command_the_contract_lacks() -> None:
     assert set(_cli_commands()) == set(CONTRACT_COMMANDS)
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["ask"],  # the required prompt is missing
+        ["ask", "hello", "--mode", "nope"],  # a value the contract does not accept
+        ["ask", "hello", "--nope"],  # a flag the contract does not have
+        ["nope"],  # a command the contract does not have
+    ],
+)
+def test_a_usage_error_exits_with_the_reserved_code(args: list[str]) -> None:
+    """`contract.json` → `exit_codes.reserved`: 2 is the usage error."""
+    assert CONTRACT["exit_codes"]["reserved"]["2"] == "usage error (clap)"
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2, result.output
+
+
 def test_version_matches_the_contract() -> None:
     assert CONTRACT["cli"]["version"] == __version__
     result = CliRunner().invoke(app, ["--version"])
