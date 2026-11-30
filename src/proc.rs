@@ -7,11 +7,15 @@
 //! deadline: SIGTERM, a short grace period, then SIGKILL, and the exit status
 //! is always collected.
 //!
-//! The kill list is built from the call's OWN process tree (the child and its
-//! descendants, in its own process group). The shared Chrome, the browser
-//! daemon and other sessions' tabs are never in it — a browser process is
-//! excluded by name even if it turns up in the tree, and so is everything
-//! below it: the daemon's own helpers belong to the daemon.
+//! The kill list is built from the call's OWN process tree and its own
+//! process group (the child and its descendants). The shared Chrome, the
+//! browser daemon and other sessions' tabs are never in it — a browser
+//! process is excluded by name even if it turns up in the tree, and so is
+//! everything below it: the daemon's own helpers belong to the daemon.
+//!
+//! Windows is the exception: it cannot give us the tree without a dependency
+//! this project does not have, so only the process we started is stopped
+//! there.
 
 use std::fs::File;
 use std::io::Read;
@@ -25,6 +29,10 @@ pub const TERM_GRACE: Duration = Duration::from_secs(2);
 
 /// How often the wait loop looks at the child, the clock and the cancel flag.
 const POLL: Duration = Duration::from_millis(20);
+
+/// How often the process tree is looked at again while a signalled child is
+/// given its grace period: it may be spawning the whole time.
+const RESCAN: Duration = Duration::from_millis(200);
 
 /// How much of a child's output is kept in memory.
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
@@ -278,32 +286,70 @@ static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
 /// The list of processes is taken BEFORE the first signal, while the tree is
 /// still intact; children are signalled before the parent, so a helper is not
 /// orphaned by its parent dying first.
+///
+/// The list is looked at again while the child is given its grace period: a
+/// child that ignores SIGTERM keeps spawning, and the processes it spawns in
+/// the meantime are as much ours as the ones it had already spawned. The root
+/// is stopped before the last round, so that nothing can be spawned behind
+/// our back once the list is complete.
 fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
-    let owned = owned_processes(pid);
+    let mut owned = owned_processes(pid);
     for target in owned.iter().rev() {
         signal_term(*target);
     }
     let grace_end = Instant::now() + TERM_GRACE;
+    let mut next_scan = Instant::now() + RESCAN;
     while Instant::now() < grace_end {
         if matches!(child.try_wait(), Ok(Some(_))) {
             break;
         }
+        if Instant::now() >= next_scan {
+            next_scan = Instant::now() + RESCAN;
+            take_new(&mut owned, pid);
+        }
         std::thread::sleep(POLL);
     }
-    for target in &owned {
+    // The root goes first: while it lives it can still spawn, and whatever it
+    // spawns would outlive the call. The `kill` binary may be missing, so
+    // `Child::kill` is the one that has to work.
+    let _ = child.kill();
+    // The group is final now — everything left in it is ours.
+    take_new(&mut owned, pid);
+    for target in owned.iter().rev() {
         if alive(*target) {
             signal_kill(*target);
         }
     }
-    // The root is ours to end whatever happened to the signals above — the
-    // `kill` binary may be missing, `Child::kill` cannot.
-    let _ = child.kill();
+    // And once more: a helper that was still spawning when its parent died
+    // may have left a child of its own behind.
+    take_new(&mut owned, pid);
+    for target in owned.iter().rev() {
+        if alive(*target) {
+            signal_kill(*target);
+        }
+    }
     child.wait().ok()
+}
+
+/// Add the processes that are not in the list yet, and ask them to stop.
+fn take_new(owned: &mut Vec<u32>, root: u32) {
+    for target in owned_processes(root) {
+        if !owned.contains(&target) {
+            signal_term(target);
+            owned.push(target);
+        }
+    }
 }
 
 /// The processes that belong to `root`: itself and its descendants.
 ///
-/// Nothing outside that tree is ever killed, so the browser daemon (a
+/// The list is built twice over: the process tree (the child and everything
+/// below it) and the call's own process group. The group is what makes the
+/// list complete — a process that was orphaned when its parent died stays in
+/// the group, and a process the tree does not know about yet (spawned while
+/// the child was being given its grace period) is in it too.
+///
+/// Nothing outside that call is ever killed, so the browser daemon (a
 /// long-lived process of its own) and other sessions' tabs stay alive. Two
 /// things are dropped from the list even when they do show up inside the
 /// tree: a browser process (Chrome is shared and must survive) and a daemon
@@ -316,6 +362,8 @@ fn kill_tree(child: &mut Child, pid: u32) -> Option<ExitStatus> {
 #[cfg(unix)]
 fn owned_processes(root: u32) -> Vec<u32> {
     let table = process_table();
+    let protected = protected_subtrees(&table, root);
+
     let mut owned = vec![root];
     let mut frontier = vec![root];
     while let Some(parent) = frontier.pop() {
@@ -323,16 +371,47 @@ fn owned_processes(root: u32) -> Vec<u32> {
             if proc.ppid != parent || owned.contains(&proc.pid) {
                 continue;
             }
-            // Protected: not ours to kill — and not ours to walk into either,
-            // because everything below it belongs to it.
-            if proc.pid != root && is_protected(proc) {
-                continue;
-            }
             owned.push(proc.pid);
-            frontier.push(proc.pid);
+            // A protected process is not ours to walk into either, because
+            // everything below it belongs to it.
+            if !(proc.pid != root && is_protected(proc)) {
+                frontier.push(proc.pid);
+            }
         }
     }
+    // The group: whatever stayed in the call's own group, even after its
+    // parent died.
+    for proc in &table {
+        if proc.pgid == root && !owned.contains(&proc.pid) {
+            owned.push(proc.pid);
+        }
+    }
+    owned.retain(|pid| !protected.contains(pid));
     owned
+}
+
+/// The processes that must not be killed: a browser, a detached daemon, and
+/// everything below them.
+#[cfg(unix)]
+fn protected_subtrees(table: &[Proc], root: u32) -> Vec<u32> {
+    let mut protected = Vec::new();
+    for proc in table {
+        // The root is ours by definition, whatever it is called.
+        if proc.pid == root || !is_protected(proc) {
+            continue;
+        }
+        protected.push(proc.pid);
+        let mut frontier = vec![proc.pid];
+        while let Some(parent) = frontier.pop() {
+            for child in table {
+                if child.ppid == parent && !protected.contains(&child.pid) {
+                    protected.push(child.pid);
+                    frontier.push(child.pid);
+                }
+            }
+        }
+    }
+    protected
 }
 
 /// A process we must never kill.
@@ -507,21 +586,29 @@ fn signal_kill(pid: u32) {
         .status();
 }
 
-/// Windows has no signals: kill the tree the way the shell tool does.
+/// Windows has no signals: ask for the process to stop.
+///
+/// Only the process we started is addressed — never its whole tree. Windows
+/// cannot give us the tree without a dependency the project does not have,
+/// and a whole-tree kill would take the shared browser with it: a browser
+/// that happens to be a descendant of our call is still not ours to kill.
+/// The price is that the call's own helpers may survive the timeout.
 #[cfg(windows)]
 fn signal_term(pid: u32) {
     let _ = Command::new("taskkill.exe")
-        .args(["/PID", &pid.to_string(), "/T"])
+        .args(["/PID", &pid.to_string()])
         .status();
 }
 
+/// Stop a process that did not.
 #[cfg(windows)]
 fn signal_kill(pid: u32) {
     let _ = Command::new("taskkill.exe")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .args(["/PID", &pid.to_string(), "/F"])
         .status();
 }
 
+/// The only process we can name on Windows: the one we started.
 #[cfg(windows)]
 fn owned_processes(root: u32) -> Vec<u32> {
     vec![root]
@@ -609,6 +696,33 @@ mod tests {
             panic!("expected a cancellation");
         };
         assert!(!alive(pid), "the cancelled child is still running");
+    }
+
+    /// A child that ignores SIGTERM keeps spawning while it is being given
+    /// its grace period: the processes it spawns in the meantime are as much
+    /// ours as the ones it had already spawned, and must not be left behind.
+    #[test]
+    fn a_child_that_keeps_spawning_leaves_nothing_behind() {
+        let dir = temp_dir("spawning");
+        let pid_file = dir.join("spawned.pid");
+        let script = format!(
+            "trap '' TERM; while :; do sleep 30 & echo $! >> {pid_file}; sleep 0.05; done",
+            pid_file = pid_file.display()
+        );
+        let mut cmd = sh(&script);
+        let error = run(&mut cmd, Duration::from_millis(300), &|| false).unwrap_err();
+        assert!(matches!(error, RunError::Timeout { .. }), "{error:?}");
+
+        let pids: Vec<u32> = std::fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        assert!(!pids.is_empty(), "the child spawned nothing");
+        for pid in pids {
+            assert!(!alive(pid), "a helper ({pid}) of the call is still running");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The processes of THIS call go; the browser and the browser daemon do

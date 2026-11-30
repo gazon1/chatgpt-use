@@ -163,9 +163,13 @@ others hostage. Three rules keep that true:
   `timeout`, which is distinct from an ordinary chrome-use failure. A wedged chrome-use can no
   longer hold the turn open indefinitely.
 - **Only that call's own processes are killed.** The shared Chrome, the browser daemon and other
-  sessions' tabs are never signalled: the kill list is the call's own process tree, with browsers
-  and detached daemons excluded — and what is excluded takes its own helpers with it, because the
-  daemon's helpers belong to the daemon.
+  sessions' tabs are never signalled: the kill list is the call's own process tree and its own
+  process group, with browsers and detached daemons excluded — and what is excluded takes its own
+  helpers with it, because the daemon's helpers belong to the daemon. The list is looked at again
+  while the child is given its grace period, so a child that keeps spawning does not leave helpers
+  behind. On Windows only the process that was started is stopped: the tree cannot be read there
+  without a dependency this project does not have, and a whole-tree kill there would take the
+  shared browser with it.
 - **The wait for the window is bounded.** A queued request waits at most its `--timeout` budget
   and then gives up with `busy`; when the holder's process ends — normally, by timeout, or killed
   outright — the OS releases the lock and the next request runs.
