@@ -282,12 +282,34 @@ on Windows, and the current directory when none can be found.
 | `HOMEDRIVE`, `HOMEPATH` | The Windows home drive and path. |
 | `XDG_CACHE_HOME` | Where the update-check cache is kept. |
 | `PATH` | Where the `chrome-use` binary is looked for. |
+| `LOCALAPPDATA` | A Windows install spot searched for `chrome-use` when it is not on `PATH`. |
 | `CI` | Suppresses the daily new-version line. |
 | `CHATGPT_USE_NO_UPDATE_CHECK` | Suppresses the daily new-version line. |
 | `USE_NO_UPDATE_CHECK` | Suppresses the daily new-version line (family-wide). |
+| `GITHUB_TOKEN` | Sent to `api.github.com` as a Bearer header — **and only there** — to lift the rate limit on the release lookup. |
 
-Nothing else is read from the environment, and no secret is read from it: the
-`bash` tool rebuilds the child's environment without secret-looking names.
+Two more groups are read, and both are policy a port must copy:
+
+**Pacing.** The account-wide cooldown and the "you are going too fast" warnings.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CHATGPT_USE_IGNORE_COOLDOWN` | unset | Any non-empty value other than `0` skips the cooldown check. |
+| `CHATGPT_USE_WARN_LOADS_PER_HOUR` | `15` | Page loads in the last hour that trigger the pace warning; `0` disables it. |
+| `CHATGPT_USE_WARN_SENDS_PER_HOUR` | `40` | Prompts sent in the last hour that trigger the pace warning; `0` disables it. |
+
+**Install scripts.** Not the binary, but part of what a caller observes.
+
+| Variable | Meaning |
+|---|---|
+| `CHATGPT_USE_INSTALL_DIR` | Where `install.sh` puts the binary; `~/.local/bin` by default. |
+| `CHATGPT_USE_VERSION` | The release tag `install.sh` installs; without it the tag is resolved from the API. |
+| `CGU_BIN_DIR` | The directory `install.ps1` installs into. |
+
+Nothing else is read, and no secret is read from the environment: the `bash`
+tool rebuilds the child's environment without secret-looking names. A test in
+`src/contract.rs` scans the shipped source and fails if a variable is read
+without being listed here.
 
 ## Install, upgrade, release
 

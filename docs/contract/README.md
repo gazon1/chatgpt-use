@@ -10,6 +10,9 @@ implementation can be tested against.
 | [`CLI.md`](CLI.md) | The same facts in prose: every command, flag, default, what goes to stdout and what to stderr, the exit codes, the state paths, the environment variables, install and release. |
 | [`help.txt`](help.txt) | A snapshot of `--version` and every `--help`, as rendered today. Informative, not normative. |
 | [`failure-corpus.json`](failure-corpus.json) | The failure-semantics corpus as data: every case with its required and forbidden outcome, and whether a test decides it. Generated from [`../failure-semantics-corpus.md`](../failure-semantics-corpus.md). |
+| [`BASELINE.md`](BASELINE.md) | Which commit this contract describes, how it was generated, and the disposition of every behavior that is not simply `preserve`. Start here. |
+| [`MATRIX.md`](MATRIX.md) | Every public command against the eight things a migration can break, with the test that decides each one. |
+| [`FIXTURES.md`](FIXTURES.md) | Which fields are normalized, which must match exactly, and how a fixture update is reviewed. |
 
 `contract.json` and `failure-corpus.json` are **generated from the code and the
 markdown**, never hand-written. That is the whole point: a change to the public
@@ -36,6 +39,7 @@ The tests:
 |---|---|
 | `contract::tests::the_checked_in_contract_matches_the_code` | Any change to the CLI, envelopes, statuses, exit codes, receipts, tools, MCP, serve, OAuth, paths or environment. |
 | `contract::tests::the_checked_in_help_matches_the_code` | Any change to the rendered help. |
+| `contract::tests::the_contract_lists_every_environment_variable_the_code_reads` | Reading an environment variable that the contract does not list, so the port never learns to read it. |
 | `contract::tests::every_error_status_has_an_exit_code` | A new failure kind without an exit code of its own. |
 | `contract::tests::the_contract_lists_every_error_kind` | A new failure kind missing from the contract. |
 | `contract::corpus::tests::the_checked_in_corpus_matches_the_markdown` | A corpus case added, changed or removed. |

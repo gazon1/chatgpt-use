@@ -5,13 +5,17 @@ without a period where the two disagree about what the tool does.
 
 The authority for *what* the tool does is the contract in
 [`contract/`](contract/). This plan is the authority for *when* things are
-built and *how* parity is proven.
+built and *how* parity is proven. [`MIGRATION.md`](MIGRATION.md) is the
+authority for *which feature is owed at what parity class* — a feature does not
+leave the port because it is unimportant.
 
 ## Rules that hold throughout
 
 1. **The contract is the arbiter.** Any disagreement between the Rust and the
    Python implementation is settled by `docs/contract/contract.json`, not by
-   whichever implementation is newer.
+   whichever implementation is newer. That file describes one pinned commit;
+   [`contract/BASELINE.md`](contract/BASELINE.md) names it and records every
+   deviation from the last release.
 2. **Nothing is deleted before its replacement is proven.** The Rust source
    stays until every parity gate below passes. #20 is the only issue that
    removes Rust, and it is last.
@@ -150,7 +154,9 @@ reference and the contract files become the history.
 
 ## Explicit exclusions
 
-Things this migration deliberately does **not** do:
+Things this migration deliberately does **not** do. Each one is also classified
+in [`MIGRATION.md`](MIGRATION.md), together with the features that are
+*experimental* rather than excluded — an experimental feature still ships.
 
 | Excluded | Why |
 |---|---|
@@ -186,6 +192,9 @@ it has to pass:
 ## Links
 
 - Contract: [`contract/`](contract/)
+- Baseline and dispositions: [`contract/BASELINE.md`](contract/BASELINE.md)
+- Command matrix: [`contract/MATRIX.md`](contract/MATRIX.md)
+- Feature register: [`MIGRATION.md`](MIGRATION.md)
 - ADR: [`adr/0001-python-migration.md`](adr/0001-python-migration.md)
 - Failure corpus: [`failure-semantics-corpus.md`](failure-semantics-corpus.md)
 - Parent epic: #21

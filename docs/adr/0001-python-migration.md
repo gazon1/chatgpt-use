@@ -168,6 +168,178 @@ commands run locally and in CI, so CI cannot drift from what a developer ran.
 **Rejected.** `pre-commit` — a second configuration language next to `hk`.
 `mypy` — `basedpyright` is stricter and faster on this codebase's shape.
 
+### Decisions at a glance
+
+The same choices as a table, so a reviewer can check the set without reading
+the prose. Versions are constraints, not pins: the exact versions live in
+`uv.lock` and the toolchain pin (#8). "Custom" means the port keeps its own
+code and the row says what it replaces.
+
+| Need | Decision | Version | Rejected | Why | Custom | Owner |
+|---|---|---|---|---|---|---|
+| Runtime | CPython | `>=3.12,<4` (minor pinned in `mise.toml`) | 3.11 (no `asyncio.timeout`); 3.13+ as the floor | the floor buys `TaskGroup` and `asyncio.timeout` without excluding distribution channels | no | #8 |
+| Packaging | `uv` + `pyproject.toml` + `uv.lock` | `uv` as pinned by #8 | `poetry`, `pip-tools` | one resolver, one lockfile, `uv sync --locked` in CI | no | #8 |
+| Distribution | `uv tool install` / `pipx` | — | PyInstaller as primary | a frozen bundle is a second packaging story | no | #7 |
+| CLI | Typer | `>=0.12` | `argparse`, bare `click` | flag names, `--help` shape and exit 2 follow from one convention | no | #14 |
+| Models | Pydantic v2 at the boundary, dataclasses inside | `pydantic>=2.7` | Pydantic everywhere; dataclasses everywhere | validation belongs where untrusted input enters | no | #14 |
+| Async | `asyncio` | stdlib | `trio`, threads | the MCP SDK is asyncio-native; threads make "kill only our process" harder to prove | no | #15 |
+| MCP | Official MCP Python SDK | `mcp>=2,<3` | hand-written servers, `fastmcp` | the SDK is the maintained implementation of the protocol we currently hand-roll | no | #18 |
+| HTTP/SSE | Litestar | `litestar>=2` | `starlette`, `fastapi`, `aiohttp` | typed handlers and SSE for the `/v1/messages` adapter | no | #19 |
+| Cross-process lock | `fcntl.flock` / `msvcrt.locking` | stdlib, ~40 lines | `filelock`, `portalocker` | byte-compatibility with the Rust `flock` during the transition | **yes** | #4 |
+| JSON Schema | `jsonschema` | `>=4.22` | hand-rolled validation | it is already what `ask --output-schema` uses on the Rust side | no | #16 |
+| Tests | `pytest` + `pytest-asyncio` | `pytest>=8` | `unittest` | fixtures, parametrization, asyncio mode | no | #12 |
+| Property tests | `hypothesis` | `>=6.100` | hand-written generators | shrinks counterexamples for the turn state machine | no | #12 |
+| Lint/format | `ruff` | pinned by #8 | `flake8`+`black`+`isort` | one tool, one config | no | #9 |
+| Types | `basedpyright` | pinned by #8 | `mypy` | stricter, faster on this shape | no | #9 |
+| Import direction | `import-linter` | `>=2` | review discipline alone | the ADR's layer table is enforced, not advised | no | #11 |
+| Mutation | `mutmut` | pinned by #8 | — | targeted at the turn state machine only | no | #12 |
+| Browser driver | `chrome-use` (external) | the user's install | — | another project's contract; the port depends on it as the Rust binary does | no | #15 |
+
+Every "custom: yes" is explained in *What stays custom* below. A library whose
+maintenance status is unknown at implementation time is a dependency decision
+for the issue that adds it, recorded in the same row shape.
+
+## Concurrency, ownership and cancellation
+
+Global ChatGPT concurrency is exactly **1**, and the ADR has to say how the
+port keeps that, because a lock that is *narrower* than the resource is the
+easiest way to look correct per command and still send two turns at once.
+The full investigation is #6; this section is the decision the port is built
+on and the constraints it may not violate.
+
+### The resource map
+
+| Resource | Shared by | Owned by one invocation |
+|---|---|---|
+| The ChatGPT **account** — the thing that rate-limits | every process on the machine, and other tools in the family (`chatgpt-imagegen`) | nothing |
+| The **surface lock** at `~/.chatgpt-web.lock` | every process that wants a ChatGPT turn | nothing |
+| The Chrome **profile / daemon** | every `chrome-use` session on that profile | nothing — never killed |
+| The **tab** | every invocation that names the same `--session` | nothing |
+| The `chrome-use` **CLI process** | nothing | yes — the only thing a timeout may kill |
+| A **receipt** at `~/.chatgpt-use/requests/<id>.json` | every process, by id | written by the owner |
+| A **cancel marker** `<id>.<token>.cancel` | the owner run and whoever cancels it | the token names one run |
+
+The consequence: `--session` selects a **tab**, and a tab is not a mutex.
+Two sessions are two tabs in one account. That is why the lock is on the
+surface, not on the session.
+
+### The lock, its hierarchy and its lifecycle
+
+There is exactly **one** lock, and exactly **one** place that takes it:
+`Channel::connect` → `SurfaceLock::acquire(busy_fail, wait_limit)`. Every
+path that can touch a ChatGPT tab goes through `Channel::connect` — `resume`
+included, through `Channel::attach`, which calls `connect` and then pins the
+conversation. A CLI run, an HTTP request and an MCP tool call therefore contend
+on the same file, which is the only way "concurrency is 1 across entry points"
+can be true.
+
+```
+process starts
+  └─ Channel::connect
+       ├─ cooldown check            ← may refuse before any lock or browser
+       ├─ SurfaceLock::acquire      ← the single serialization point
+       │    ├─ try_lock             → owned, continue
+       │    ├─ busy_fail            → ErrorKind::Busy, nothing opened
+       │    ├─ cancelled while queued → ErrorKind::Cancelled, submitted: no
+       │    └─ deadline (== --timeout) → ErrorKind::Busy, names the holder
+       ├─ find chrome-use, open the tab, wait for the composer
+       └─ run the turn
+            └─ close() / drop   ← releases the lock
+```
+
+Rules the port must keep:
+
+- **Acquire before the browser.** A waiter blocks *before* opening a tab. That
+  is what keeps two runs from reattaching to each other's conversation.
+- **Release on drop.** The lock is owned by the channel value, not by an
+  explicit unlock that an early return can skip. Rust gets this from `Drop`
+  and the OS; Python gets it from a context manager around the acquirer and
+  the same OS-level release.
+- **The deadline is the turn budget.** `lock_wait_limit` is
+  `max(--timeout, 1)` seconds. A queued run does not get a second, longer wait
+  than the work it is queued behind.
+- **Never delete the lock file.** The OS releases the lock when the
+  descriptor closes. Unlinking it would let a third process lock a *new* inode
+  while the old holder still holds the old one.
+
+### Where each entry point sits
+
+| Entry point | Takes the surface lock | Can send a turn | Notes |
+|---|---|---|---|
+| `ask`, `run`, `review`, `work`, `refresh` | yes | yes | one connect, one turn, released when the channel closes |
+| `serve` | **yes, once at startup — held for the server's whole lifetime** | yes | requests are then handled serially on that one channel. A running `serve` keeps other runs waiting on the surface lock, which is a real property of the tool today, not an artifact. |
+| `agent-mcp` | yes, per tool call | yes | each `ask` tool call reconnects through `ask::execute`; it returns `busy` at once rather than queueing |
+| `resume` | yes, through `Channel::attach` | **no** | `attach` calls `connect` and pins the conversation id; it only observes |
+| `cancel` | **no** | no | signals the owner, or writes the marker |
+| `status` | **no** | no | reads the receipt only |
+| `handoff`, `init`, `upgrade` | no | no | touch no ChatGPT surface |
+
+`status` and `cancel` deliberately never take the lock: they must answer while
+another run holds it, which is the whole point of a receipt.
+
+### Cancellation ownership
+
+- A CLI-owned request is cancelled by signalling **that process**, identified
+  from its receipt. Nothing else is signalled.
+- An `agent-mcp`-owned request must **not** be signalled: its `pid` is the
+  whole server, and a signal would end every request it holds. It is cancelled
+  through a marker file whose name carries the owner's token, so a refused
+  duplicate, a stale marker and a later retry cannot act on each other.
+- A timeout kills the `chrome-use` process **this invocation spawned**, through
+  its handle or a pidfd. Never the daemon, never Chrome, never another tab.
+- A waiter cancelled while queued leaves the lock free and has sent nothing
+  (`submitted: no`).
+
+### Crash recovery and stale state
+
+Every failure mode here is decided by the OS, not by a heuristic:
+
+| Crash | What is left | What the next run does |
+|---|---|---|
+| The holder is killed | nothing — the kernel releases the lock when the descriptor closes | takes the lock normally |
+| A receipt write is interrupted | the previous receipt — writes are temp-file + rename | reads the old receipt; a half-written one is not possible |
+| A receipt is corrupt | an unparseable file | treats the id as **taken**, not free; never sends again |
+| An owner dies mid-turn | a receipt with `submitted: yes` or `unknown` | reports `submission_unknown` / `detached`; never resends |
+| A stale cancel marker survives its run | a file named with the dead run's token | the next run's token differs, so it is ignored |
+
+There is no stale-lock heuristic because there is no lock file state to go
+stale: `flock`/`LockFileEx` release on process death. That is the main reason
+the ADR rejects `filelock` and `portalocker` — a wrapper that adds a pid or an
+mtime check re-introduces the heuristic and can disagree with the Rust binary
+about the same file.
+
+### OS compatibility
+
+The Rust implementation uses `std::fs::File::try_lock`, which is `flock(2)` on
+POSIX and `LockFileEx` on Windows. The Python module must use the **same
+primitive on the same file**, so the two implementations exclude each other
+during the transition:
+
+| OS | Primitive | What the port must do |
+|---|---|---|
+| Linux, macOS | `fcntl.flock(LOCK_EX \| LOCK_NB)` | `flock`, not `fcntl.lockf` (which is `POSIX` record locks and does *not* exclude a `flock`) |
+| Windows | `msvcrt.locking` | matching the byte range `LockFileEx` uses; this is the case #5 has to prove first |
+
+`fcntl.lockf` and `flock` do not exclude each other on Linux. Using the wrong
+one gives a lock that looks correct in a single-implementation test and is
+invisible to the Rust binary sharing the file. That distinction is the reason
+for an internal ~40-line module instead of a library, and #5 owns the proof.
+
+### The tests this decision owes
+
+Deterministic and offline, owned by #5:
+
+- Two independent **processes** contending for the surface lock: exactly one
+  holds it, the other waits, and neither ever has two turns in flight.
+- A waiter that hits its deadline returns `busy` and names the holder.
+- A waiter cancelled while queued leaves the lock free.
+- Killing the holder releases the lock, and nobody deleted the file to do it.
+- The Python lock excludes the **Rust** binary on the same file (and vice
+  versa), on every declared platform.
+- `status` and `cancel` answer while the lock is held.
+
+A guarantee without one of these is a claim, not a gate.
+
 ## Module boundaries and dependency direction
 
 The package is layered, and the layers may only import downwards:
@@ -207,6 +379,36 @@ identity, reconnect) and a turn state machine (submit, observe, complete).
 filesystem tools, the shell tool, the git tools, the skills tools, and the
 permission/approval policy — separately testable.
 
+## Supported platforms and packaging constraints
+
+The Rust release ships five targets. The port must not narrow that set without
+saying so, because installation is part of the contract (P14).
+
+| Platform | Rust target | Python requirement |
+|---|---|---|
+| macOS, Apple silicon | `aarch64-apple-darwin` | `>=3.12`, from `uv`/`python.org` |
+| macOS, Intel | `x86_64-apple-darwin` | `>=3.12` |
+| Linux, x86_64 | `x86_64-unknown-linux-gnu` (built against glibc 2.17) | `>=3.12`; **glibc 2.17 stays the floor** — see below |
+| Linux, aarch64 | `aarch64-unknown-linux-gnu` (glibc 2.17) | `>=3.12` |
+| Windows, x86_64 | `x86_64-pc-windows-msvc` | `>=3.12` |
+
+Constraints that follow from that table:
+
+- **The glibc floor is a product constraint, not a build detail.** The Rust
+  build links against glibc 2.17 through zig so the binary starts on CentOS 7,
+  Ubuntu 22.04, Debian 12 and RHEL 9. A Python wheel or a `uv`-managed
+  interpreter must not quietly raise that floor. #7 owns the proof.
+- **Windows locks through `msvcrt.locking`, POSIX through `fcntl.flock`.** The
+  two are not interchangeable, and `flock` is not `lockf`. #5 owns the
+  cross-implementation proof on both.
+- **No platform may require the other implementation.** During the transition
+  both binaries are installed on the same machine and share
+  `~/.chatgpt-web.lock`; a lock that only excludes its own implementation is a
+  broken gate, not a narrow one.
+- **`uv tool install` is the default route; a single-file binary is not.**
+  PyInstaller is deferred (#7) and would be a second packaging story per
+  platform.
+
 ## What stays custom
 
 | Thing | Why it cannot be a library |
@@ -236,7 +438,10 @@ says so: flags, defaults and exit codes are normative; prose is not.
 ## Links
 
 - Contract: [`../contract/`](../contract/)
+- Baseline and dispositions: [`../contract/BASELINE.md`](../contract/BASELINE.md)
+- Command matrix: [`../contract/MATRIX.md`](../contract/MATRIX.md)
 - Migration plan: [`../migration-plan.md`](../migration-plan.md)
+- Feature register: [`../MIGRATION.md`](../MIGRATION.md)
 - Parent epic: #21
 - Module boundaries and import direction: #11
 - Tooling and gates: #8, #9, #10

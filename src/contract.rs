@@ -537,12 +537,47 @@ fn environment() -> Value {
             {"name": "HOMEPATH", "meaning": "the Windows home path"},
             {"name": "XDG_CACHE_HOME", "meaning": "where the update-check cache is kept"},
             {"name": "PATH", "meaning": "where the chrome-use binary is looked for"},
+            {
+                "name": "LOCALAPPDATA",
+                "meaning": "a Windows install spot searched for chrome-use when it is not on PATH",
+            },
         ],
         "read_for_update_check": [
             {"name": "CI", "meaning": "suppresses the daily new-version line"},
             {"name": "CHATGPT_USE_NO_UPDATE_CHECK", "meaning": "suppresses the daily new-version line"},
             {"name": "USE_NO_UPDATE_CHECK", "meaning": "suppresses the daily new-version line"},
+            {
+                "name": "GITHUB_TOKEN",
+                "meaning": "sent to api.github.com as a Bearer header, and only there, to lift \
+                            its rate limit on the release lookup",
+            },
         ],
+        "read_for_pacing": [
+            {
+                "name": "CHATGPT_USE_IGNORE_COOLDOWN",
+                "meaning": "any non-empty value other than 0 skips the account cooldown check",
+            },
+            {
+                "name": "CHATGPT_USE_WARN_LOADS_PER_HOUR",
+                "meaning": "page-load count per hour that triggers the pace warning; 0 disables it",
+                "default": "15",
+            },
+            {
+                "name": "CHATGPT_USE_WARN_SENDS_PER_HOUR",
+                "meaning": "prompt count per hour that triggers the pace warning; 0 disables it",
+                "default": "40",
+            },
+        ],
+        "install_script": [
+            {"name": "CHATGPT_USE_INSTALL_DIR", "meaning": "where install.sh puts the binary; defaults to ~/.local/bin"},
+            {"name": "CHATGPT_USE_VERSION", "meaning": "the release tag install.sh installs; without it the tag is resolved from the API"},
+            {"name": "CGU_BIN_DIR", "meaning": "the directory install.ps1 installs into"},
+        ],
+        "test_only": [
+            {"name": "CGU_TEST_LOCK_DIR", "meaning": "points the lock tests at a temp directory"},
+        ],
+        "note": "Nothing else is read from the environment. The `bash` tool rebuilds the child's \
+                 environment without secret-looking names.",
     })
 }
 
@@ -634,6 +669,113 @@ mod tests {
                 kind.as_str()
             );
         }
+    }
+
+    /// Every environment variable the shipped code reads must be in the
+    /// contract.
+    ///
+    /// A variable the contract omits is a contract a Python port can break
+    /// without any test noticing, which is exactly how `LOCALAPPDATA`,
+    /// `GITHUB_TOKEN`, the pacing variables and the install-script variables
+    /// went unlisted.
+    ///
+    /// Scope is the REACHABLE binary, not every `src/*.rs`: test-only helpers
+    /// read `CGU_TEST_LOCK_DIR` and use `env::set_var`, and config files under
+    /// `src/contract/` are not part of the shipped surface either.
+    #[test]
+    fn the_contract_lists_every_environment_variable_the_code_reads() {
+        let mut listed: Vec<String> = Vec::new();
+        for (group, vars) in environment().as_object().unwrap() {
+            // `note` is prose; every other key is a group of {name, ...}.
+            if group == "note" {
+                continue;
+            }
+            for var in vars.as_array().into_iter().flatten() {
+                listed.push(var["name"].as_str().unwrap().to_string());
+            }
+        }
+
+        let mut used: Vec<String> = Vec::new();
+        let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    // `contract/` holds this file's own data, not shipped reads.
+                    if path.file_name().is_some_and(|n| n == "contract") {
+                        continue;
+                    }
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    used.extend(env_names_in(&read_shipped_source(&path)));
+                }
+            }
+        }
+        used.sort();
+        used.dedup();
+
+        for name in used {
+            assert!(
+                listed.contains(&name),
+                "{name} is read by the code but missing from the contract's environment section; \
+                 add it there so the port knows to read it too"
+            );
+        }
+    }
+
+    /// A source file with its `#[cfg(test)]` tail cut off.
+    ///
+    /// Test modules read their own fixtures; they are not the public surface.
+    /// The cut looks for a `#[cfg(test)]` line that opens a module, which is
+    /// how every test module in this tree is written.
+    fn read_shipped_source(path: &std::path::Path) -> String {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        match text.find("\n#[cfg(test)]\nmod ") {
+            Some(at) => text[..at].to_string(),
+            None => text,
+        }
+    }
+
+    /// The environment names a source file reads through the usual helpers:
+    /// `env::var("X")`, `env::var_os("X")`, `env("X")`, `env_flag("X")`,
+    /// `env_u64("X")`.
+    fn env_names_in(source: &str) -> Vec<String> {
+        const HELPERS: [&str; 5] = ["var", "var_os", "env", "env_flag", "env_u64"];
+        let mut names = Vec::new();
+        for helper in HELPERS {
+            let mut rest = source;
+            while let Some(at) = rest.find(helper) {
+                let after = &rest[at + helper.len()..];
+                rest = after;
+                // Only `helper("X")` — a bare word match inside another name
+                // would invent variables.
+                let Some(call) = after.strip_prefix("(\"") else {
+                    continue;
+                };
+                let Some(end) = call.find('"') else { continue };
+                let name = &call[..end];
+                let is_env_shape = !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+                if is_env_shape {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names
+    }
+
+    /// The scanner must find the variables, not just pass by finding none.
+    #[test]
+    fn the_environment_scanner_finds_known_variables() {
+        let found = env_names_in(r#"let a = std::env::var("HOME"); let b = env_u64("X_Y", 1);"#);
+        assert!(found.contains(&"HOME".to_string()), "{found:?}");
+        assert!(found.contains(&"X_Y".to_string()), "{found:?}");
+        // A lowercase first argument is not an environment variable.
+        assert!(!env_names_in(r#"env("not-a-var")"#)
+            .iter()
+            .any(|n| n == "not-a-var"));
     }
 
     /// The contract must name every kind of error the code can produce.

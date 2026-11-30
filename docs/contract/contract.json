@@ -1712,6 +1712,21 @@
     }
   },
   "environment": {
+    "install_script": [
+      {
+        "meaning": "where install.sh puts the binary; defaults to ~/.local/bin",
+        "name": "CHATGPT_USE_INSTALL_DIR"
+      },
+      {
+        "meaning": "the release tag install.sh installs; without it the tag is resolved from the API",
+        "name": "CHATGPT_USE_VERSION"
+      },
+      {
+        "meaning": "the directory install.ps1 installs into",
+        "name": "CGU_BIN_DIR"
+      }
+    ],
+    "note": "Nothing else is read from the environment. The `bash` tool rebuilds the child's environment without secret-looking names.",
     "read": [
       {
         "meaning": "the home directory the state dir and the lock live in",
@@ -1736,6 +1751,26 @@
       {
         "meaning": "where the chrome-use binary is looked for",
         "name": "PATH"
+      },
+      {
+        "meaning": "a Windows install spot searched for chrome-use when it is not on PATH",
+        "name": "LOCALAPPDATA"
+      }
+    ],
+    "read_for_pacing": [
+      {
+        "meaning": "any non-empty value other than 0 skips the account cooldown check",
+        "name": "CHATGPT_USE_IGNORE_COOLDOWN"
+      },
+      {
+        "default": "15",
+        "meaning": "page-load count per hour that triggers the pace warning; 0 disables it",
+        "name": "CHATGPT_USE_WARN_LOADS_PER_HOUR"
+      },
+      {
+        "default": "40",
+        "meaning": "prompt count per hour that triggers the pace warning; 0 disables it",
+        "name": "CHATGPT_USE_WARN_SENDS_PER_HOUR"
       }
     ],
     "read_for_update_check": [
@@ -1750,6 +1785,16 @@
       {
         "meaning": "suppresses the daily new-version line",
         "name": "USE_NO_UPDATE_CHECK"
+      },
+      {
+        "meaning": "sent to api.github.com as a Bearer header, and only there, to lift its rate limit on the release lookup",
+        "name": "GITHUB_TOKEN"
+      }
+    ],
+    "test_only": [
+      {
+        "meaning": "points the lock tests at a temp directory",
+        "name": "CGU_TEST_LOCK_DIR"
       }
     ]
   },
