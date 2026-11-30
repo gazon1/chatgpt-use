@@ -728,7 +728,7 @@ mod tests {
     /// Test modules read their own fixtures; they are not the public surface.
     /// The cut looks for a `#[cfg(test)]` line that opens a module, which is
     /// how every test module in this tree is written.
-    fn read_shipped_source(path: &std::path::Path) -> String {
+    pub(super) fn read_shipped_source(path: &std::path::Path) -> String {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         match text.find("\n#[cfg(test)]\nmod ") {
             Some(at) => text[..at].to_string(),
@@ -736,10 +736,19 @@ mod tests {
         }
     }
 
-    /// The environment names a source file reads through the usual helpers:
-    /// `env::var("X")`, `env::var_os("X")`, `env("X")`, `env_flag("X")`,
-    /// `env_u64("X")`.
-    fn env_names_in(source: &str) -> Vec<String> {
+    /// The environment names a source file reads.
+    ///
+    /// Two shapes: a helper called with a literal (`env::var("X")`,
+    /// `env::var_os("X")`, `env("X")`, `env_flag("X")`, `env_u64("X")`), and a
+    /// list of names in a `const` array that is later iterated. The second is
+    /// how `update.rs` turns off the daily notice, and looking only for the
+    /// first made this test pass for a reason that had nothing to do with the
+    /// check.
+    ///
+    /// A name is accepted only in environment shape (upper case, digits,
+    /// `_`), so a helper that is handed something else does not invent a
+    /// variable.
+    pub(super) fn env_names_in(source: &str) -> Vec<String> {
         const HELPERS: [&str; 5] = ["var", "var_os", "env", "env_flag", "env_u64"];
         let mut names = Vec::new();
         for helper in HELPERS {
@@ -752,30 +761,68 @@ mod tests {
                 let Some(call) = after.strip_prefix("(\"") else {
                     continue;
                 };
-                let Some(end) = call.find('"') else { continue };
-                let name = &call[..end];
-                let is_env_shape = !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-                if is_env_shape {
-                    names.push(name.to_string());
+                match call.find('"') {
+                    Some(end) if is_env_name(&call[..end]) => names.push(call[..end].to_string()),
+                    _ => {}
+                }
+            }
+        }
+        // `const NAME: [&str; N] = ["A", "B"]` — every quoted element is a
+        // candidate; the environment-shape filter keeps prompt or format lists
+        // out. Both the declaration and its elements sit on one line here.
+        for line in source.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("const ") else {
+                continue;
+            };
+            if !rest.contains(": [&str;") {
+                continue;
+            }
+            let Some((_, items)) = rest.split_once("= [") else {
+                continue;
+            };
+            for piece in items.split('"').skip(1).step_by(2) {
+                if is_env_name(piece) {
+                    names.push(piece.to_string());
                 }
             }
         }
         names
     }
 
+    /// A name in environment-variable shape.
+    fn is_env_name(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    }
+
     /// The scanner must find the variables, not just pass by finding none.
+    ///
+    /// Both shapes matter: the direct call, and the `const` array that
+    /// `update.rs` iterates to read the three opt-out variables. The array
+    /// shape is the one a helper-only scan silently missed.
     #[test]
     fn the_environment_scanner_finds_known_variables() {
         let found = env_names_in(r#"let a = std::env::var("HOME"); let b = env_u64("X_Y", 1);"#);
         assert!(found.contains(&"HOME".to_string()), "{found:?}");
         assert!(found.contains(&"X_Y".to_string()), "{found:?}");
-        // A lowercase first argument is not an environment variable.
+
+        let found = env_names_in(r#"const NO_CHECK_VARS: [&str; 2] = ["CI", "SKIP_IT"];"#);
+        assert!(found.contains(&"CI".to_string()), "{found:?}");
+        assert!(found.contains(&"SKIP_IT".to_string()), "{found:?}");
+
+        // A lowercase first argument is not an environment variable, and a
+        // list of non-environment strings is not read from the environment.
         assert!(!env_names_in(r#"env("not-a-var")"#)
             .iter()
             .any(|n| n == "not-a-var"));
+        assert!(
+            !env_names_in(r#"const KINDS: [&str; 2] = ["png", "jpg"];"#)
+                .contains(&"png".to_string()),
+            "a lowercase list is not an environment list"
+        );
     }
 
     /// The contract must name every kind of error the code can produce.

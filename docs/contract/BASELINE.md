@@ -79,9 +79,14 @@ the process/lock fixes in #2–#6 merged just before this contract.
 |---|---|---|---|
 | A `chrome-use` subprocess that hangs | Waited forever: the timeout argument was accepted and ignored, and `Command::output()` blocked | Killed at the deadline; the failure is `ErrorKind::Timeout`, status `failed` | A stuck CLI held the whole session and the shared lock (#2) |
 | The `timeout` error kind | Did not exist. A wall-clock timeout surfaced as `incomplete` with a message | Exists as its own kind; it maps to status `failed`, not `incomplete` | `incomplete` says "sent, not finished"; a killed subprocess before submission is a different failure (#2) |
-| Waiting for the surface lock | `acquire(fail_fast)` blocked indefinitely when the holder never finished | `acquire(fail_fast, wait_limit)`; the waiter fails with `busy` at the deadline and can be cancelled while queued | One stuck session blocked every other request (#4) |
-| `cancel` while queued for the lock | Not reachable — the wait could not be interrupted | Returns `cancelled` with `submitted: no` and nothing sent | Cancellation must not require killing a process it does not own (#3) |
-| Process cleanup | Killed by pid; a recycled pid could take an unrelated process with it | Tracked through the child handle / a pidfd; only the invocation-owned tree is signalled | Must never kill shared Chrome, the daemon, or a stranger (#3) |
+| Waiting for the surface lock | `SurfaceLock::acquire(fail_fast)` polled until it won; with no deadline, a holder that never finished blocked every waiter forever | `acquire(fail_fast, wait_limit)`; the waiter returns `busy` at the deadline | One stuck session blocked every other request indefinitely (#4) |
+| `cancel` while queued for the lock | Already worked: the loop checked `cancel_requested()` and returned `cancelled` with nothing sent | Same, plus the deadline path | No change; listed because the deadline sits beside it and it would be easy to break while adding one (#3) |
+| Process cleanup | Nothing was killed: the released tree had no child-process management at all (`src/proc.rs` does not exist at `7e97684`) | The spawned `chrome-use` is tracked and terminated at its deadline; only the invocation-owned process is signalled | A hung child had to be cleaned up, and only after it became possible to name the right one (#2, #3) |
+
+The last row is worth reading carefully. The released tree did not kill by pid
+— it did not kill anything. Pid-based termination was introduced during these
+fixes and then replaced, in the same series, with handle/pidfd-based
+termination. Only the final behavior is part of the contract.
 
 The contract files always describe the **pinned** column. A Python port that
 reproduces the released column is wrong.
