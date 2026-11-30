@@ -31,6 +31,7 @@ from .application.requests import (
     ReviewRequest,
     RunRequest,
     ServeRequest,
+    SkillsDir,
     StatusRequest,
     UpgradeRequest,
     WorkRequest,
@@ -128,6 +129,16 @@ def _channel(
         model=model,
         busy=busy,
     )
+
+
+def _skills_dir(raw: str | None) -> SkillsDir:
+    """`--skills-dir` has three states: absent (the default root), empty
+    (discovery disabled) and a path (that root)."""
+    if raw is None:
+        return SkillsDir()
+    if raw == "":
+        return SkillsDir(disabled=True)
+    return SkillsDir(path=Path(raw))
 
 
 @app.command("ask")
@@ -403,7 +414,7 @@ def mcp(
         ),
         metavar="BASH_TIMEOUT",
     ),
-    skills_dir: Path | None = typer.Option(
+    skills_dir: str | None = typer.Option(
         None,
         "--skills-dir",
         help=(
@@ -427,7 +438,7 @@ def mcp(
             permission_mode=permission_mode,
             auth_mode=auth_mode,
             bash_timeout=bash_timeout,
-            skills_dir=skills_dir,
+            skills_dir=_skills_dir(skills_dir),
         ),
     )
 

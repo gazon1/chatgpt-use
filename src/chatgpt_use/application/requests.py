@@ -39,10 +39,24 @@ __all__ = [
     "ReviewRequest",
     "RunRequest",
     "ServeRequest",
+    "SkillsDir",
     "StatusRequest",
     "UpgradeRequest",
     "WorkRequest",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class SkillsDir:
+    """Where the MCP server looks for agent skills.
+
+    Three states, and they must not collapse into each other: no value means
+    the conventional root (`~/.claude/skills`), an empty string disables
+    skill discovery, and a path is the root to expose.
+    """
+
+    path: Path | None = None
+    disabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +144,7 @@ class McpRequest(CommandRequest):
     permission_mode: PermissionMode = PermissionMode.safe
     auth_mode: AuthMode = AuthMode.token
     bash_timeout: int = 300
-    skills_dir: Path | None = None
+    skills_dir: SkillsDir = SkillsDir()
 
 
 @dataclass(frozen=True, slots=True)
