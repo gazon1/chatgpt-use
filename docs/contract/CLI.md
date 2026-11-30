@@ -199,7 +199,7 @@ covered; the dispositions themselves are defined in
 | `refresh` | opens the settings page in the browser; ledger line | none — browser-driven end to end |
 | `status` | **reads only** — creates nothing, writes nothing | `receipt::tests::only_a_proven_unsent_request_frees_its_id`; `tests/contract_cli.rs::status_with_an_unknown_id_fails_the_same_way` |
 | `resume` | updates the receipt; never sends | `cmd::resume::tests::attaches_to_a_detached_request_with_a_conversation`, `…::never_attaches_under_a_live_owner`, `…::a_request_without_a_conversation_is_submission_unknown_not_resent` |
-| `cancel` | signals the CLI owner, or leaves a marker for an mcp owner; updates the receipt | `cmd::cancel::tests::an_mcp_owner_is_never_signalled`, `…::only_a_recorded_cancel_counts_as_cancelled`, `…::outcome_status` |
+| `cancel` | three routes by receipt: settled touches nothing; a live owner is signalled (or marked, for an `agent-mcp` server); a dead owner with a conversation is attached to and stopped server-side, which takes the surface lock; updates the receipt | `cmd::cancel::tests::an_mcp_owner_is_never_signalled`, `…::only_a_recorded_cancel_counts_as_cancelled`, `…::outcome_status` |
 | `upgrade` | reinstalls through the detected route; refreshes the installed skill | `cmd::upgrade::tests::json_shape`, `…::routes`, `…::finds_plugin_copy_and_clone` |
 
 Closing a `none` belongs to #12 (the offline test foundation), not to this
