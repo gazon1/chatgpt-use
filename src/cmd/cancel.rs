@@ -211,9 +211,33 @@ fn wait_settled(path: &std::path::Path, what: &str) -> Value {
 }
 
 /// Report a request that has already ended, in cancel's terms.
-fn settled(outcome: Option<&str>, submitted: &str) -> Value {
+pub(crate) fn settled(outcome: Option<&str>, submitted: &str) -> Value {
     let status = outcome_status(outcome);
     json!({"status": status, "outcome": outcome, "submitted": submitted})
+}
+
+/// The contract's examples of `cancel` envelopes.
+#[cfg(test)]
+pub(crate) fn contract_envelopes() -> Value {
+    json!({
+        "already_finished": settled(Some("completed"), "yes"),
+        "cancelled": settled(Some("cancelled"), "yes"),
+        "cancel_requested": settled(Some("cancel_requested"), "yes"),
+        "unknown_outcome": settled(None, "unknown"),
+        "invalid_id": {
+            "status": "failed",
+            "error": {"kind": "error", "message": "invalid request id \"bad id\""},
+        },
+        "no_conversation": {
+            "status": "unknown",
+            "error": {
+                "kind": "no_conversation",
+                "message": "request \"pr-42\" has no recorded conversation and its owner is gone; \
+                            there is nothing to stop. Check the ChatGPT sidebar.",
+                "submitted": "unknown",
+            },
+        },
+    })
 }
 
 /// A receipt outcome, as a cancel status. Only a recorded `cancelled` is a

@@ -136,7 +136,7 @@ fn err_response(id: &Option<Value>, code: i64, message: &str) -> Value {
 // ---- MCP method handlers ----------------------------------------------------
 
 /// `initialize` — advertise capabilities and server identity.
-fn handle_initialize(id: &Option<Value>) -> Value {
+pub(crate) fn handle_initialize(id: &Option<Value>) -> Value {
     ok_response(
         id,
         json!({
@@ -156,7 +156,7 @@ fn handle_initialize(id: &Option<Value>) -> Value {
 ///
 /// Our `ToolSpec` uses `input_schema`; the MCP spec calls the same field
 /// `inputSchema` (camelCase). We rename it here.
-fn handle_tools_list(id: &Option<Value>, read_only: bool) -> Value {
+pub(crate) fn handle_tools_list(id: &Option<Value>, read_only: bool) -> Value {
     let specs = crate::tools::builtin_specs();
     let tools: Vec<Value> = specs
         .into_iter()
@@ -234,6 +234,89 @@ fn handle_tools_call(
 }
 
 // ---- Request dispatch -------------------------------------------------------
+
+/// The contract's view of this server: the endpoints, the auth rules, the
+/// JSON-RPC methods and the exact response shapes.
+#[cfg(test)]
+pub(crate) fn contract() -> serde_json::Value {
+    let id = Some(serde_json::json!(1));
+    let list = handle_tools_list(&id, true);
+    serde_json::json!({
+        "transport": "HTTP JSON-RPC 2.0, one request per POST",
+        "endpoints": [
+            {"method": "POST", "path": "/", "status": 200, "note": "JSON-RPC"},
+            {"method": "POST", "path": "/mcp", "status": 200, "note": "JSON-RPC"},
+            {"method": "GET", "path": "/.well-known/oauth-authorization-server", "status": 200,
+             "note": "oauth mode only"},
+            {"method": "GET", "path": "/.well-known/oauth-protected-resource", "status": 200,
+             "note": "oauth mode only"},
+            {"method": "POST", "path": "/register", "status": 200, "note": "oauth mode only"},
+            {"method": "GET", "path": "/authorize", "status": 200, "note": "oauth mode only, HTML form"},
+            {"method": "POST", "path": "/authorize", "status": 302, "note": "oauth mode only, redirect"},
+            {"method": "POST", "path": "/token", "status": 200, "note": "oauth mode only"},
+            {"method": "*", "path": "*", "status": 404, "note": "{\"error\":\"not found\"}"},
+        ],
+        "status_codes": {
+            "notification": 204,
+            "unauthorized": 401,
+            "not_found": 404,
+            "bad_request": 400,
+            "ok": 200,
+        },
+        "auth": {
+            "modes": ["token", "oauth"],
+            "token_header": "Authorization: Bearer <token>",
+            "token_query": "?token=<token>",
+            "token_source": "--token, else the token `chatgpt-use init` wrote",
+            "no_token_configured": "the server accepts every request",
+            "oauth": "Authorization: Bearer <access_token>, one hour long",
+            "unauthorized_body": {
+                "jsonrpc": "2.0", "id": null,
+                "error": {"code": -32000, "message": "unauthorized: invalid or missing token"},
+            },
+        },
+        "methods": {
+            "initialize": handle_initialize(&id),
+            "tools/list": {
+                "shape": list["result"]["tools"][0].clone(),
+                "note": "the full catalog is in the `tools` section of this contract",
+            },
+            "tools/call": {
+                "success": {
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": {"content": [{"type": "text", "text": "<tool output>"}], "isError": false},
+                },
+                "tool_error": {
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": {"content": [{"type": "text", "text": "<the error>"}], "isError": true},
+                },
+                "read_only_refusal": {
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": {"content": [{"type": "text", "text":
+                        "tool 'write_file' is disabled: this MCP server runs in the read-only profile (read_file/list_dir/grep only). Restart with --profile full on a trusted, non-exposed setup to enable write_file/bash."}],
+                        "isError": true},
+                },
+                "missing_name": {
+                    "jsonrpc": "2.0", "id": 1,
+                    "error": {"code": -32602, "message": "tools/call: missing required param 'name'"},
+                },
+            },
+            "notifications/initialized": "no response (it is a notification)",
+        },
+        "error_codes": {
+            "-32700": "parse error — the body is not JSON",
+            "-32600": "invalid request — the method is missing",
+            "-32601": "method not found",
+            "-32602": "invalid params",
+            "-32000": "unauthorized",
+        },
+        "notes": [
+            "a notification (a request without an `id`) is answered with HTTP 204 and no body",
+            "a parse error is answered with HTTP 200 and a JSON-RPC error body",
+            "tool calls run with auto-approve on: there is no human in this loop",
+        ],
+    })
+}
 
 /// Dispatch a single JSON-RPC request and return the response body, or `None`
 /// for notifications (requests without an `id`).

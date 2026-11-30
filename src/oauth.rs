@@ -181,6 +181,15 @@ pub fn register() -> serde_json::Value {
     })
 }
 
+/// The registration response with its random client id replaced by a
+/// placeholder, so the contract file stays stable.
+#[cfg(test)]
+pub fn contract_registration() -> serde_json::Value {
+    let mut reg = register();
+    reg["client_id"] = "cgu-client-<8 hex>".into();
+    reg
+}
+
 // ---------------------------------------------------------------------------
 // Authorization endpoint
 // ---------------------------------------------------------------------------

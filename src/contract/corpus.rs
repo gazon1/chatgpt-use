@@ -1,0 +1,459 @@
+//! The failure-semantics corpus, executable.
+//!
+//! `docs/failure-semantics-corpus.md` states what must happen and what must
+//! never happen. This module turns it into a machine-readable file
+//! (`docs/contract/failure-corpus.json`) and into tests for the cases that can
+//! be decided WITHOUT a browser.
+//!
+//! Nothing here talks to chatgpt.com. A case whose precondition is browser
+//! state is listed with `"automated": false` and the reason it cannot be
+//! decided offline — an unverified case is said to be unverified, not quietly
+//! counted as a pass.
+
+use serde_json::{json, Value};
+
+/// Bumped when the SHAPE of the corpus file changes (not when a case does).
+pub const CORPUS_VERSION: u32 = 1;
+
+/// The markdown the corpus is derived from.
+const SOURCE: &str = "docs/failure-semantics-corpus.md";
+
+// ---------------------------------------------------------------------------
+// What each case is, and whether it can be decided offline
+// ---------------------------------------------------------------------------
+
+/// One corpus case: the prose, plus how (or whether) it is checked.
+struct Meta {
+    id: &'static str,
+    /// The test that decides this case offline.
+    test: Option<&'static str>,
+    /// Why the case cannot be decided offline.
+    reason: Option<&'static str>,
+}
+
+impl Meta {
+    const fn automated(id: &'static str, test: &'static str) -> Self {
+        Meta {
+            id,
+            test: Some(test),
+            reason: None,
+        }
+    }
+
+    const fn browser(id: &'static str, reason: &'static str) -> Self {
+        Meta {
+            id,
+            test: None,
+            reason: Some(reason),
+        }
+    }
+}
+
+/// The hand-written half: which cases are executable, and which are not.
+///
+/// The case TEXT lives in the markdown; only this table is hand-maintained
+/// here. A case that becomes decidable offline moves from `browser` to
+/// `automated` — that is the whole point of the conversion.
+const META: &[Meta] = &[
+    Meta::automated(
+        "1.1",
+        "contract::corpus::tests::case_1_1_an_unpinned_turn_is_not_blocked",
+    ),
+    Meta::browser(
+        "1.2",
+        "needs a browser: the tab must show `/c/A` and then be navigated to `/c/B` by hand",
+    ),
+    Meta::automated(
+        "1.3",
+        "contract::corpus::tests::case_1_3_a_drifted_conversation_fails_closed",
+    ),
+    Meta::browser(
+        "1.4",
+        "needs a browser: the conversation must be deleted server-side",
+    ),
+    Meta::browser(
+        "2.1",
+        "needs a browser: the tab has to be closed while the assistant is generating",
+    ),
+    Meta::browser(
+        "2.2",
+        "needs a browser: the tab has to be closed before the first turn is persisted",
+    ),
+    Meta::automated(
+        "2.3",
+        "contract::corpus::tests::case_2_3_one_miss_does_not_reattach",
+    ),
+    Meta::automated(
+        "3.1",
+        "contract::corpus::tests::case_3_1_an_ambiguous_submit_is_typed_and_never_resent",
+    ),
+    Meta::browser(
+        "3.2",
+        "needs a browser: Enter has to be swallowed and the composer left filled",
+    ),
+    Meta::browser(
+        "3.3",
+        "needs a browser: the send button has to be clicked while it is already a stop button",
+    ),
+    Meta::browser(
+        "3.4",
+        "needs a browser: the tab has to die between the submit and the receipt",
+    ),
+    Meta::automated(
+        "4.1",
+        "contract::corpus::tests::case_4_1_an_unfinished_turn_yields_no_reply",
+    ),
+    Meta::browser(
+        "4.2",
+        "needs a browser: React has to clear the composer slowly after a real submit",
+    ),
+    Meta::browser(
+        "4.3",
+        "needs a browser: the reply has to stream for minutes without a DOM change",
+    ),
+    Meta::automated(
+        "5.1",
+        "channel::lock_tests::explicit_home_preserves_shared_lock_location",
+    ),
+    Meta::browser(
+        "5.2",
+        "needs a browser: another process has to close the shared browser",
+    ),
+    Meta::browser(
+        "5.3",
+        "needs a browser: another process has to close the shared browser mid-turn",
+    ),
+    Meta::browser("6.1", "out of scope: no attachment path exists"),
+    Meta::browser("6.2", "out of scope: no upload or download path exists"),
+    Meta::browser("6.3", "out of scope: the transport is text in, text out"),
+];
+
+// ---------------------------------------------------------------------------
+// The markdown corpus
+// ---------------------------------------------------------------------------
+
+/// One row of a corpus table in the markdown.
+struct Row {
+    section: String,
+    cells: Vec<String>,
+}
+
+/// Read the corpus tables out of the markdown.
+///
+/// The tables are the source of truth for the case text: the JSON is generated
+/// from them, so the two can never disagree.
+fn markdown_rows() -> Vec<Row> {
+    let text = include_str!("../../docs/failure-semantics-corpus.md");
+    let mut rows = Vec::new();
+    let mut section = String::new();
+    let mut table: Vec<Vec<String>> = Vec::new();
+
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            flush(&mut table, &section, &mut rows);
+            section = rest.trim().to_string();
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            let cells = trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim().to_string())
+                .collect();
+            table.push(cells);
+        } else {
+            flush(&mut table, &section, &mut rows);
+        }
+    }
+    flush(&mut table, &section, &mut rows);
+    rows
+}
+
+/// Turn one markdown table into rows: the header and the separator go.
+fn flush(table: &mut Vec<Vec<String>>, section: &str, rows: &mut Vec<Row>) {
+    let table = std::mem::take(table);
+    let Some((header, body)) = table.split_first() else {
+        return;
+    };
+    if !body
+        .first()
+        .is_some_and(|r| r.iter().all(|c| is_separator(c)))
+    {
+        // Not a table (or a table without a separator): leave it alone.
+        return;
+    }
+    let columns = header.len();
+    for cells in &body[1..] {
+        if cells.len() != columns || cells.iter().all(|c| is_separator(c)) {
+            continue;
+        }
+        rows.push(Row {
+            section: section.to_string(),
+            cells: cells.clone(),
+        });
+    }
+}
+
+fn is_separator(cell: &str) -> bool {
+    !cell.is_empty() && cell.chars().all(|c| c == '-' || c == ':')
+}
+
+// ---------------------------------------------------------------------------
+// The corpus
+// ---------------------------------------------------------------------------
+
+/// The whole corpus, as JSON: the markdown's cases plus the table above.
+pub fn corpus() -> Value {
+    let rows = markdown_rows();
+    let mut cases = Vec::new();
+    for row in &rows {
+        let id = row.cells[0].clone();
+        let meta = META
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("the corpus case {id} has no entry in META"));
+        cases.push(case_json(row, meta));
+    }
+    for meta in META {
+        assert!(
+            rows.iter().any(|r| r.cells[0] == meta.id),
+            "META names the case {}, which the markdown does not have",
+            meta.id
+        );
+    }
+
+    json!({
+        "corpus_version": CORPUS_VERSION,
+        "source": SOURCE,
+        "note": "The case text comes from the markdown; only the automation \
+                 metadata is hand-written. A case with `automated: false` is NOT \
+                 verified — it needs a browser and is listed with the reason.",
+        "cases": cases,
+    })
+}
+
+/// One case, in the shape of the corpus file.
+fn case_json(row: &Row, meta: &Meta) -> Value {
+    let id = row.cells[0].clone();
+    let out_of_scope = row.cells.len() == 3;
+    let (case, precondition, action, required, forbidden) = if out_of_scope {
+        (Some(row.cells[1].clone()), None, None, None, None)
+    } else {
+        (
+            None,
+            Some(row.cells[1].clone()),
+            Some(row.cells[2].clone()),
+            Some(row.cells[3].clone()),
+            Some(row.cells[4].clone()),
+        )
+    };
+    let implementation = row.cells[row.cells.len() - 1].clone();
+    json!({
+        "id": id,
+        "section": row.section,
+        "scope": if out_of_scope { "out_of_scope" } else { "in_scope" },
+        "case": case,
+        "precondition": precondition,
+        "action": action,
+        "required": required,
+        "forbidden": forbidden,
+        "implementation": implementation,
+        "automated": meta.test.is_some(),
+        "test": meta.test,
+        "reason": meta.reason,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The tests that keep the corpus honest
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The checked-in corpus, parsed.
+    fn checked_in() -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs/contract/failure-corpus.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        serde_json::from_str(&text).expect("docs/contract/failure-corpus.json is valid JSON")
+    }
+
+    /// Every `fn` in the crate's sources, so a test can be looked up by name.
+    fn source_functions() -> String {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut text = String::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    text.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    }
+
+    /// The checked-in corpus must match the markdown and the table above.
+    #[test]
+    fn the_checked_in_corpus_matches_the_markdown() {
+        let want = checked_in();
+        let got = corpus();
+        assert_eq!(
+            want, got,
+            "the corpus changed; update it with: \
+             cargo test contract::corpus::tests::update_the_corpus_file -- --ignored"
+        );
+    }
+
+    /// Every automated case must name a test that exists.
+    #[test]
+    fn every_automated_case_names_a_test_that_exists() {
+        let sources = source_functions();
+        for case in corpus()["cases"].as_array().unwrap() {
+            if !case["automated"].as_bool().unwrap() {
+                continue;
+            }
+            let test = case["test"]
+                .as_str()
+                .expect("an automated case names a test");
+            let name = test.rsplit("::").next().unwrap();
+            assert!(
+                sources.contains(&format!("fn {name}(")),
+                "case {} names the test {test}, but no `fn {name}` exists",
+                case["id"]
+            );
+        }
+    }
+
+    /// Every case that is not automated must say why.
+    #[test]
+    fn every_unautomated_case_says_why() {
+        for case in corpus()["cases"].as_array().unwrap() {
+            if case["automated"].as_bool().unwrap() {
+                assert!(
+                    case["reason"].is_null(),
+                    "case {} is automated and needs no reason",
+                    case["id"]
+                );
+                continue;
+            }
+            assert!(
+                case["reason"].as_str().is_some_and(|r| !r.is_empty()),
+                "case {} is not automated and must say why",
+                case["id"]
+            );
+        }
+    }
+
+    /// Rewrite the checked-in corpus. Run it when a case changed:
+    ///
+    /// ```text
+    /// cargo test contract::corpus::tests::update_the_corpus_file -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "rewrites docs/contract/failure-corpus.json"]
+    fn update_the_corpus_file() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs/contract/failure-corpus.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string_pretty(&corpus()).unwrap()),
+        )
+        .unwrap();
+        eprintln!("wrote {}", path.display());
+    }
+
+    // -- the executable cases ------------------------------------------------
+
+    /// 1.1 — a fresh chat has no conversation id yet, and that must not stop
+    /// the first turn: ChatGPT only puts `/c/<id>` in the URL once the first
+    /// turn is persisted.
+    #[test]
+    fn case_1_1_an_unpinned_turn_is_not_blocked() {
+        assert!(crate::channel::convo_drift(None, None).is_none());
+        assert!(crate::channel::convo_drift(None, Some("some-other-chat")).is_none());
+    }
+
+    /// 1.3 — the tab drifted off the pinned conversation: the turn must fail
+    /// closed, naming both conversations, instead of answering from the wrong
+    /// chat.
+    #[test]
+    fn case_1_3_a_drifted_conversation_fails_closed() {
+        let msg = crate::channel::convo_drift(Some("A"), Some("B")).expect("must fail closed");
+        assert!(msg.contains("A") && msg.contains("B"), "{msg}");
+        // A blank new chat is a drift too, not a place to continue.
+        let msg = crate::channel::convo_drift(Some("A"), None).expect("must fail closed");
+        assert!(msg.contains("A"), "{msg}");
+    }
+
+    /// 2.3 — one failed poll is a hiccup; only a run of them means the tab is
+    /// gone.
+    #[test]
+    fn case_2_3_one_miss_does_not_reattach() {
+        assert_eq!(crate::channel::LOST_POLLS_BEFORE_REATTACH, 3);
+        assert!(!crate::channel::reattach_after(1));
+        assert!(!crate::channel::reattach_after(2));
+        assert!(crate::channel::reattach_after(3));
+    }
+
+    /// 3.1 — an ambiguous submit is typed as such and is never retried.
+    #[test]
+    fn case_3_1_an_ambiguous_submit_is_typed_and_never_resent() {
+        use crate::channel::{channel_error, ErrorKind, SubmitFailure, Submitted};
+
+        let error =
+            SubmitFailure::Ambiguous(anyhow::anyhow!("the page did not answer")).into_error();
+        let typed = channel_error(&error).expect("an ambiguous submit is typed");
+        assert_eq!(typed.kind, ErrorKind::SubmitUnknown);
+        assert_eq!(typed.submitted, Submitted::Unknown);
+
+        // A failure BEFORE the prompt was sent stays retryable.
+        let error =
+            SubmitFailure::BeforeSubmit(anyhow::anyhow!("the composer was gone")).into_error();
+        assert!(channel_error(&error).is_none());
+
+        // And the receipt keeps the id: an unknown submission never frees it.
+        let mut receipt = crate::receipt::Receipt::accepted("example");
+        receipt.state = "failed".into();
+        receipt.submitted = "unknown".into();
+        assert!(!crate::receipt::may_send(Some(&receipt)));
+    }
+
+    /// 4.1 — an unfinished turn yields no reply, so the previous turn's text is
+    /// never scraped as this turn's answer.
+    #[test]
+    fn case_4_1_an_unfinished_turn_yields_no_reply() {
+        use crate::channel::{judge_record, ServerTurn};
+
+        let previous = ServerTurn {
+            done: false,
+            text: "the previous turn's text".into(),
+            finish: None,
+            reason: None,
+        };
+        assert_eq!(judge_record(previous).unwrap(), None);
+
+        let finished = ServerTurn {
+            done: true,
+            text: "this turn's text".into(),
+            finish: Some("stop".into()),
+            reason: None,
+        };
+        assert_eq!(
+            judge_record(finished).unwrap(),
+            Some("this turn's text".into())
+        );
+    }
+}

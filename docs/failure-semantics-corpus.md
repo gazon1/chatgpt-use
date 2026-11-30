@@ -69,3 +69,15 @@ hand (close the tab, click the sidebar, delete the conversation, press Enter
 twice), trigger the action, and check the outcome against the two columns.
 Cases 3.x and 4.x are the ones worth automating first — their failure modes
 are silent and return plausible wrong output.
+
+## The executable copy
+
+`docs/contract/failure-corpus.json` is this file, machine-readable: every case
+with its `required`/`forbidden` outcome, plus whether it is decided by a test
+and which test. It is GENERATED from this file by `src/contract/corpus.rs`, so
+the two cannot disagree; only the "is it automated" column is hand-written.
+
+The cases that can be decided without a browser are tests today: 1.1, 1.3, 2.3,
+3.1, 4.1 and 5.1. The rest say why they cannot be decided offline. A case
+marked `"automated": false` is NOT verified — it is listed so the corpus stays
+honest about what nobody has checked.

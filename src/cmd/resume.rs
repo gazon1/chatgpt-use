@@ -194,8 +194,39 @@ fn plan(r: &Receipt, alive: impl Fn(u32) -> bool) -> Result<String, Value> {
     }
 }
 
-fn refusal(status: &str, kind: &str, message: &str, submitted: &str) -> Value {
+pub(crate) fn refusal(status: &str, kind: &str, message: &str, submitted: &str) -> Value {
     json!({"status": status, "error": {"kind": kind, "message": message, "submitted": submitted}})
+}
+
+/// The contract's examples of `resume` envelopes.
+#[cfg(test)]
+pub(crate) fn contract_envelopes() -> Value {
+    let mut done = crate::cmd::ask::plain_envelope("the answer");
+    done["conversation_id"] = "c-1234".into();
+    done["text"] = "the answer".into();
+    done["request_id"] = "pr-42".into();
+    json!({
+        "completed": done,
+        "busy": refusal(
+            "busy",
+            "busy",
+            "request \"pr-42\" is still running (pid 123); not attaching to it",
+            "no",
+        ),
+        "not_submitted": refusal(
+            "failed",
+            "not_submitted",
+            "request \"pr-42\" was never sent, so there is nothing to resume; send it again with ask",
+            "no",
+        ),
+        "no_conversation": refusal(
+            "submission_unknown",
+            "no_conversation",
+            "request \"pr-42\" has no recorded conversation (state detached); there is nothing to \
+             attach to, and it will not be resent. Check the ChatGPT sidebar.",
+            "unknown",
+        ),
+    })
 }
 
 #[cfg(test)]

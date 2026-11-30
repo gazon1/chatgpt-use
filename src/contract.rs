@@ -1,0 +1,658 @@
+//! The frozen public behavior contract (issue #13).
+//!
+//! Everything a machine caller can observe is captured in ONE machine-readable
+//! file, `docs/contract/contract.json`: the CLI tree, the JSON envelopes, the
+//! status strings, the exit codes, the receipt lifecycle, the delegation
+//! packet, the tool schemas, both MCP surfaces, the Anthropic-compatible
+//! endpoint and the OAuth flow.
+//!
+//! The snapshot is GENERATED FROM THE CODE, never hand-written, so it cannot
+//! drift: the test at the bottom compares it with the checked-in file and fails
+//! when the public surface changes. That failure is the point — a change to the
+//! surface must be a deliberate change to the contract.
+//!
+//! The file is language-neutral on purpose: the Python port (see
+//! `docs/adr/0001-python-migration.md`) reads the same JSON as its parity
+//! target, so the two implementations are compared against one artifact
+//! instead of against prose.
+
+use clap::CommandFactory;
+use serde_json::{json, Value};
+
+pub mod corpus;
+
+/// Bumped when the SHAPE of the contract file changes (not when the surface does).
+pub const CONTRACT_VERSION: u32 = 1;
+
+/// The whole public surface, as one JSON value.
+pub fn snapshot() -> Value {
+    json!({
+        "contract_version": CONTRACT_VERSION,
+        "package": {
+            "name": env!("CARGO_PKG_NAME"),
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "cli": cli_tree(),
+        "errors": error_kinds(),
+        "exit_codes": exit_codes(),
+        "envelopes": envelopes(),
+        "receipts": receipts(),
+        "delegation": delegation(),
+        "tools": tools(),
+        "mcp": mcp(),
+        "serve": serve(),
+        "oauth": oauth(),
+        "paths": paths(),
+        "environment": environment(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The CLI surface
+// ---------------------------------------------------------------------------
+
+/// The clap tree: every command, every flag, every default.
+fn cli_tree() -> Value {
+    let root = crate::cli::Cli::command();
+    json!({
+        "name": root.get_name(),
+        "version": root.get_version().unwrap_or_default(),
+        "about": root.get_about().map(|s| s.to_string()),
+        "commands": root.get_subcommands().map(command_json).collect::<Vec<_>>(),
+    })
+}
+
+fn command_json(cmd: &clap::Command) -> Value {
+    json!({
+        "name": cmd.get_name(),
+        "about": cmd.get_about().map(|s| s.to_string()),
+        "aliases": cmd.get_visible_aliases().collect::<Vec<_>>(),
+        "args": cmd
+            .get_arguments()
+            .filter(|a| !a.is_hide_set())
+            .map(|a| arg_json(cmd.get_name(), a))
+            .collect::<Vec<_>>(),
+        "subcommands": cmd.get_subcommands().map(command_json).collect::<Vec<_>>(),
+    })
+}
+
+/// The default a flag really gets when the caller omits it, when that is not
+/// the clap default.
+///
+/// The port has to reproduce these. `--session` with no value is not "no
+/// session", it is the shared `chatgpt-web` session; `work` without
+/// `--timeout` gets 1200 seconds, not 300.
+fn effective_default(command: &str, id: &str) -> Option<Value> {
+    let entry = match (command, id) {
+        // `work` needs a non-Pro model for the connector, and minutes per turn.
+        ("work", "model") => json!({
+            "value": crate::cmd::work::WORK_MODEL,
+            "meaning": "the connector needs a non-Pro model",
+        }),
+        ("work", "timeout") => json!({
+            "value": crate::cmd::work::WORK_TIMEOUT_FLOOR.to_string(),
+            "meaning": "raised to at least this many seconds: building and testing take minutes",
+        }),
+        // Every command that opens a channel shares ONE ChatGPT window.
+        (_, "session") => json!({
+            "value": crate::channel::DEFAULT_SESSION,
+            "meaning": "the shared chrome-use session; every run reuses ONE ChatGPT window",
+        }),
+        (_, "model") => json!({
+            "value": Value::Null,
+            "meaning": "the account's current Intelligence level; the picker is left alone",
+        }),
+        // The tools run where the caller stands.
+        (_, "cwd") => json!({
+            "value": Value::Null,
+            "meaning": "the current working directory",
+        }),
+        // `init` saved it; `mcp` loads it when the flag is absent.
+        ("mcp", "token") => json!({
+            "value": Value::Null,
+            "meaning": "the token `chatgpt-use init` saved in ~/.chatgpt-use/auth.json",
+        }),
+        ("mcp", "skills_dir") => json!({
+            "value": Value::Null,
+            "meaning": "~/.claude/skills; an empty string disables skill discovery",
+        }),
+        ("refresh", "url") => json!({
+            "value": crate::cmd::refresh::DEFAULT_SETTINGS_URL,
+            "meaning": "the Connectors settings page",
+        }),
+        // The switch is off, but stdin is still read when it is a pipe.
+        ("ask", "stdin") => json!({
+            "value": false,
+            "meaning": "auto: stdin is read as context when it is not a terminal and data arrives \
+                        within a few seconds",
+        }),
+        _ => return None,
+    };
+    Some(entry)
+}
+
+fn arg_json(command: &str, arg: &clap::Arg) -> Value {
+    let id = arg.get_id().as_str();
+    // A switch with no clap default is off, not "unset".
+    let default = match arg.get_default_values().first() {
+        Some(v) => Some(v.to_string_lossy().to_string()),
+        None if matches!(arg.get_action(), clap::ArgAction::SetTrue) => Some("false".to_string()),
+        None => None,
+    };
+    json!({
+        "id": id,
+        "long": arg.get_long(),
+        "short": arg.get_short().map(|c| c.to_string()),
+        "value_name": arg.get_value_names().and_then(|v| v.first().map(|s| s.to_string())),
+        "required": arg.is_required_set(),
+        "action": format!("{:?}", arg.get_action()),
+        "default": default,
+        "effective_default": effective_default(command, id),
+        "possible_values": arg
+            .get_possible_values()
+            .iter()
+            .map(|v| v.get_name().to_string())
+            .collect::<Vec<_>>(),
+        "help": arg.get_help().map(|h| h.to_string()),
+    })
+}
+
+/// The rendered `--help` of every command, plus `--version`.
+///
+/// The prose is informative, not normative: the flags, defaults and exit codes
+/// are the contract. The port may word its help differently.
+pub fn help_text() -> String {
+    let mut root = crate::cli::Cli::command();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "$ chatgpt-use --version\n{}\n",
+        root.render_version()
+    ));
+    out.push_str(&format!("$ chatgpt-use --help\n{}\n", root.render_help()));
+    let subs: Vec<clap::Command> = root.get_subcommands().cloned().collect();
+    for mut cmd in subs {
+        let name = cmd.get_name().to_string();
+        out.push_str(&format!(
+            "$ chatgpt-use {} --help\n{}\n",
+            name,
+            cmd.render_help()
+        ));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Errors, statuses, exit codes
+// ---------------------------------------------------------------------------
+
+/// Every typed failure: its machine kind and the status it maps to.
+fn error_kinds() -> Value {
+    let kinds: Vec<Value> = crate::channel::ALL_KINDS
+        .iter()
+        .map(|k| {
+            json!({
+                "kind": k.as_str(),
+                "status": k.status(),
+                "variant": format!("{k:?}"),
+            })
+        })
+        .collect();
+    json!({
+        "kinds": kinds,
+        "submitted": ["no", "yes", "unknown"],
+        "note": "kind and status are different vocabularies: the kind names the failure, \
+                 the status is what the envelope says. `duplicate_request` maps to status \
+                 `duplicate`; `submit_unknown` maps to status `incomplete`.",
+    })
+}
+
+/// The status -> exit code table a shell caller branches on.
+fn exit_codes() -> Value {
+    let statuses = [
+        "completed",
+        "schema_violation",
+        "unparseable",
+        "incomplete",
+        "unavailable",
+        "busy",
+        "schema_error",
+        "duplicate",
+        "submission_unknown",
+        "cancelled",
+        "cancel_requested",
+        "failed",
+        "unknown",
+        "already_finished",
+    ];
+    let mut map = serde_json::Map::new();
+    for s in statuses {
+        map.insert(s.to_string(), json!(crate::structured::exit_code(s)));
+    }
+    json!({
+        "by_status": Value::Object(map),
+        "reserved": {
+            "2": "usage error (clap)",
+            "1": "any other failure, including the `failed` status and an unhandled error",
+        },
+        "note": "`cancel` exits 0 for both `cancelled` and `already_finished`; read `status`.",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The JSON envelopes
+// ---------------------------------------------------------------------------
+
+/// One example of every envelope a machine caller can receive.
+fn envelopes() -> Value {
+    let schema = crate::structured::Schema::from_value(json!({
+        "type": "object",
+        "required": ["status"],
+        "properties": {"status": {"type": "string"}},
+    }))
+    .expect("the contract schema compiles");
+
+    let busy: anyhow::Error =
+        crate::channel::ChannelError::new(crate::channel::ErrorKind::Busy, "the window is busy")
+            .into();
+    let incomplete: anyhow::Error = crate::channel::ChannelError::new(
+        crate::channel::ErrorKind::Incomplete,
+        "the reply did not finish",
+    )
+    .with_submitted(crate::channel::Submitted::Yes)
+    .into();
+
+    json!({
+        "ask_json": {
+            "completed": crate::cmd::ask::plain_envelope("the answer"),
+            "failed": crate::structured::failure(&anyhow::anyhow!("the context file could not be read")),
+            "busy": crate::structured::failure(&busy),
+        },
+        "ask_output_schema": {
+            "completed": crate::structured::evaluate(Ok(r#"{"status":"ok"}"#.to_string()), &schema),
+            "schema_violation": crate::structured::evaluate(Ok(r#"{"status":7}"#.to_string()), &schema),
+            "unparseable": crate::structured::evaluate(Ok("not json at all".to_string()), &schema),
+            "schema_error": crate::structured::schema_error("cannot read schema /tmp/x.json: no such file"),
+            "failed": crate::structured::failure(&incomplete),
+        },
+        "status": crate::cmd::status::contract_envelope(),
+        "resume": crate::cmd::resume::contract_envelopes(),
+        "cancel": crate::cmd::cancel::contract_envelopes(),
+        "notes": [
+            "`ask --json` prints exactly one JSON line on stdout.",
+            "`ask --mode plan|review|debug|research --json` prints a delegation packet, not an envelope.",
+            "`status` prints the receipt's fields, not a `status`/`error` envelope; a failure is \
+             reported on stderr with exit 1.",
+            "`resume` and `cancel` always carry `request_id`.",
+        ],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Receipts
+// ---------------------------------------------------------------------------
+
+/// The receipt lifecycle: fields, states, and what `status` reports.
+fn receipts() -> Value {
+    use crate::receipt::{live_state, Receipt};
+
+    let mut states = Vec::new();
+    for state in ["accepted", "submitted", "completed", "failed"] {
+        for alive in [true, false] {
+            let mut r = Receipt::accepted("example");
+            r.state = state.to_string();
+            r.submitted = if state == "submitted" {
+                "yes".into()
+            } else {
+                "no".into()
+            };
+            states.push(json!({
+                "receipt_state": state,
+                "owner_alive": alive,
+                "reported_state": live_state(&r, |_| alive),
+            }));
+        }
+    }
+    // A receipt that recorded a reply but whose owner died afterwards.
+    let mut r = Receipt::accepted("example");
+    r.state = "accepted".into();
+    r.outcome = Some("completed".into());
+    states.push(json!({
+        "receipt_state": "accepted",
+        "owner_alive": false,
+        "reported_state": live_state(&r, |_| false),
+        "note": "a reply was recorded, so the request did complete",
+    }));
+
+    let mut sample = Receipt::accepted("example");
+    sample.created_at = 0;
+    sample.updated_at = 0;
+    sample.pid = 0;
+
+    json!({
+        "fields": serde_json::to_value(&sample).unwrap(),
+        "states": states,
+        "id_rules": {
+            "alphabet": "letters, digits, '.', '_', '-'",
+            "max_length": 128,
+            "must_not_start_with": ".",
+        },
+        "may_send_rule": "only a receipt with state `failed` and submitted `no` frees its id; \
+                          everything else is a duplicate and must not be sent again",
+        "submission_semantics": {
+            "no": "the prompt never reached ChatGPT — safe to retry",
+            "yes": "the prompt reached ChatGPT — never resend",
+            "unknown": "it may have reached ChatGPT — never resend",
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Delegation packets
+// ---------------------------------------------------------------------------
+
+/// The delegation packet and the prompt that asks for it.
+fn delegation() -> Value {
+    use crate::delegation::{Mode, Verdict};
+
+    let example = crate::delegation::DelegationPacket {
+        goal: "Add a --json flag to the status command.".into(),
+        summary: vec!["`status` prints one JSON line.".into()],
+        plan: vec![crate::delegation::PlanStep {
+            step: 1,
+            action: "Print the envelope as JSON".into(),
+            target: "src/cmd/status.rs".into(),
+            success_criteria: "the output parses as JSON".into(),
+        }],
+        risks: vec!["callers that parse the old text output break".into()],
+        tests: vec!["cargo test --test contract".into()],
+        acceptance: vec!["`status <id>` prints JSON".into()],
+        do_not_do: vec!["do not change the exit codes".into()],
+        verdict: Verdict::Proceed,
+    };
+
+    let mut prompts = serde_json::Map::new();
+    for mode in [
+        Mode::Ask,
+        Mode::Plan,
+        Mode::Review,
+        Mode::Debug,
+        Mode::Research,
+    ] {
+        let name = clap::ValueEnum::to_possible_value(&mode)
+            .expect("every mode is a value")
+            .get_name()
+            .to_string();
+        prompts.insert(
+            name,
+            json!(crate::delegation::build_prompt(
+                mode,
+                "Add a --json flag to the status command.",
+                ""
+            )),
+        );
+    }
+
+    json!({
+        "modes": ["ask", "plan", "review", "debug", "research"],
+        "verdicts": ["proceed", "revise", "blocked"],
+        "packet": serde_json::to_value(&example).unwrap(),
+        "packet_fields": {
+            "goal": "string, required",
+            "summary": "array of strings",
+            "plan": "array of {step, action, target, success_criteria}",
+            "risks": "array of strings",
+            "tests": "array of strings",
+            "acceptance": "array of strings",
+            "do_not_do": "array of strings",
+            "verdict": "proceed | revise | blocked",
+        },
+        "prompts": Value::Object(prompts),
+        "rules": [
+            "exactly one fenced ```json block, no prose around it",
+            "`ask` mode asks for plain text, not a packet",
+            "the parser tolerates surrounding prose and a fenced block",
+        ],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Local tools
+// ---------------------------------------------------------------------------
+
+/// The tool catalog, the read-only split, and the bash permission policy.
+fn tools() -> Value {
+    let specs = crate::tools::builtin_specs();
+    json!({
+        "catalog": specs
+            .iter()
+            .map(|s| json!({
+                "name": s.name,
+                "description": s.description,
+                "input_schema": s.input_schema,
+                "read_only": crate::tools::is_read_only(&s.name),
+            }))
+            .collect::<Vec<_>>(),
+        "profiles": {
+            "read-only": "read_file, list_dir, grep, git_status, git_diff, git_log, git_show, git_blame, list_skills, read_skill",
+            "full": "every tool in the catalog",
+        },
+        "permission_modes": ["safe", "trusted", "dangerous"],
+        "bash_policy": {
+            "destructive_patterns": crate::tools::DESTRUCTIVE_PATTERNS,
+            "network_commands": crate::tools::NETWORK_COMMANDS,
+            "secret_env_markers": crate::tools::SECRET_ENV_MARKERS,
+            "rules": [
+                "dangerous: no gating at all",
+                "trusted: destructive patterns are blocked",
+                "safe: destructive patterns, network commands and command substitution are blocked",
+                "every mode except dangerous: the child's environment is rebuilt without secret-looking names",
+                "only `bash` is permission-gated; write_file and edit_file ask for approval instead",
+            ],
+        },
+        "result": {
+            "shape": {"id": "string", "ok": "bool", "content": "string"},
+            "max_chars": 20000,
+            "truncation_note": "…[output truncated: N characters, showing the first 20000. Narrow it: grep -n a pattern, head / tail, sed -n 'a,bp', or read_file with offset/limit.]",
+        },
+        "mcp_result": {
+            "shape": {"content": [{"type": "text", "text": "string"}], "isError": "bool"},
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// MCP
+// ---------------------------------------------------------------------------
+
+fn mcp() -> Value {
+    json!({
+        "http_server": crate::cmd::mcp::contract(),
+        "stdio_server": crate::cmd::agent_mcp::contract(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The Anthropic-compatible endpoint
+// ---------------------------------------------------------------------------
+
+fn serve() -> Value {
+    json!({
+        "endpoint": crate::cmd::serve::contract(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OAuth
+// ---------------------------------------------------------------------------
+
+fn oauth() -> Value {
+    json!({
+        "discovery": crate::oauth::discovery_document("http://localhost:8788"),
+        "protected_resource": crate::oauth::protected_resource_document("http://localhost:8788"),
+        "registration": crate::oauth::contract_registration(),
+        "token_response": {
+            "access_token": "<opaque>",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "scope": "mcp",
+        },
+        "pkce": {
+            "method": "S256",
+            "example_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            "example_challenge": crate::oauth::pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        },
+        "lifetimes": {"authorization_code_secs": 600, "access_token_secs": 3600},
+        "note": "OAuth state is process-local: clients and codes do not survive a restart.",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Paths and environment
+// ---------------------------------------------------------------------------
+
+fn paths() -> Value {
+    json!({
+        "home": "$HOME on unix; $USERPROFILE or $HOMEDRIVE+$HOMEPATH on windows; \
+                 the current directory when no home directory can be found",
+        "state_dir": "~/.chatgpt-use",
+        "ledger": "~/.chatgpt-use/ledger.jsonl",
+        "receipts": "~/.chatgpt-use/requests/<id>.json",
+        "cancel_marker": "~/.chatgpt-use/requests/<id>.<token>.cancel",
+        "throttle": "~/.chatgpt-use/throttle.json",
+        "auth": "~/.chatgpt-use/auth.json",
+        "projects": "~/.chatgpt-use/projects.json",
+        "surface_lock": "~/.chatgpt-web.lock",
+        "update_check_cache": "${XDG_CACHE_HOME:-~/.cache}/chatgpt-use/update-check.json",
+        "note": "the surface lock deliberately lives outside the state directory: it guards the \
+                 shared ChatGPT surface, which other tools lock too.",
+    })
+}
+
+fn environment() -> Value {
+    json!({
+        "read": [
+            {"name": "HOME", "meaning": "the home directory the state dir and the lock live in"},
+            {"name": "USERPROFILE", "meaning": "the home directory on Windows"},
+            {"name": "HOMEDRIVE", "meaning": "the Windows home drive"},
+            {"name": "HOMEPATH", "meaning": "the Windows home path"},
+            {"name": "XDG_CACHE_HOME", "meaning": "where the update-check cache is kept"},
+            {"name": "PATH", "meaning": "where the chrome-use binary is looked for"},
+        ],
+        "read_for_update_check": [
+            {"name": "CI", "meaning": "suppresses the daily new-version line"},
+            {"name": "CHATGPT_USE_NO_UPDATE_CHECK", "meaning": "suppresses the daily new-version line"},
+            {"name": "USE_NO_UPDATE_CHECK", "meaning": "suppresses the daily new-version line"},
+        ],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The tests that keep the contract honest
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The checked-in contract, parsed.
+    fn checked_in() -> Value {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/contract/contract.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        serde_json::from_str(&text).expect("docs/contract/contract.json is valid JSON")
+    }
+
+    /// The contract file must match the code, byte for byte after parsing.
+    ///
+    /// When it does not, the surface changed and the contract has to change
+    /// with it: run `cargo test contract::tests::update_the_contract_files -- --ignored`.
+    #[test]
+    fn the_checked_in_contract_matches_the_code() {
+        let want = checked_in();
+        let got = snapshot();
+        if want != got {
+            let want_keys: Vec<&String> = want.as_object().unwrap().keys().collect();
+            let got_keys: Vec<&String> = got.as_object().unwrap().keys().collect();
+            assert_eq!(want_keys, got_keys, "the contract's sections changed");
+            for key in want_keys {
+                if want[key] != got[key] {
+                    panic!(
+                        "the contract section {key:?} no longer matches the code.\n\
+                         expected: {}\nfound:    {}\n\
+                         update it with: cargo test contract::tests::update_the_contract_files -- --ignored",
+                        serde_json::to_string_pretty(&want[key]).unwrap(),
+                        serde_json::to_string_pretty(&got[key]).unwrap(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rendered help must match the checked-in snapshot.
+    #[test]
+    fn the_checked_in_help_matches_the_code() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/contract/help.txt");
+        let want = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        assert_eq!(
+            want,
+            help_text(),
+            "the help output changed; update it with: \
+             cargo test contract::tests::update_the_contract_files -- --ignored"
+        );
+    }
+
+    /// Rewrite the checked-in contract files. Run it when the surface changed:
+    ///
+    /// ```text
+    /// cargo test contract::tests::update_the_contract_files -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "rewrites docs/contract/{contract.json,help.txt}"]
+    fn update_the_contract_files() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/contract");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("contract.json"),
+            format!("{}\n", serde_json::to_string_pretty(&snapshot()).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(dir.join("help.txt"), help_text()).unwrap();
+        eprintln!("wrote {}/contract.json and help.txt", dir.display());
+    }
+
+    /// Every status the error kinds map to must have an exit code.
+    #[test]
+    fn every_error_status_has_an_exit_code() {
+        for kind in crate::channel::ALL_KINDS {
+            let status = kind.status();
+            let code = crate::structured::exit_code(status);
+            assert!(
+                code > 0,
+                "status {status:?} (kind {:?}) has no exit code of its own",
+                kind.as_str()
+            );
+        }
+    }
+
+    /// The contract must name every kind of error the code can produce.
+    #[test]
+    fn the_contract_lists_every_error_kind() {
+        let kinds = &error_kinds()["kinds"];
+        let listed: Vec<&str> = kinds
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["kind"].as_str().unwrap())
+            .collect();
+        for kind in crate::channel::ALL_KINDS {
+            assert!(
+                listed.contains(&kind.as_str()),
+                "{} is missing",
+                kind.as_str()
+            );
+        }
+        assert_eq!(listed.len(), crate::channel::ALL_KINDS.len());
+    }
+}

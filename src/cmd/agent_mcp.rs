@@ -694,6 +694,52 @@ fn channel_options(c: &ChannelArgs) -> ChannelOptions {
     }
 }
 
+/// The contract's view of this server: the protocol versions, the tools it
+/// exposes, and the progress/cancellation rules.
+#[cfg(test)]
+pub(crate) fn contract() -> serde_json::Value {
+    serde_json::json!({
+        "transport": "newline-delimited JSON-RPC 2.0 on stdio; stdout carries JSON lines only",
+        "protocol_versions": PROTOCOL_VERSIONS,
+        "methods": {
+            "initialize": initialize_result(&serde_json::json!({})),
+            "ping": {"jsonrpc": "2.0", "id": 1, "result": {}},
+            "tools/list": tool_list(),
+            "tools/call": {
+                "result": tool_result(serde_json::json!({"status": "completed"}), true),
+                "error": {
+                    "jsonrpc": "2.0", "id": 1,
+                    "error": {"code": -32602, "message": "invalid arguments for ask: unknown argument \"promptx\""},
+                },
+            },
+        },
+        "progress": {
+            "request": "params._meta.progressToken (a string or a number)",
+            "interval_secs": PROGRESS_EVERY.as_secs(),
+            "notification": {
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": "<the token>", "progress": 1, "message": "waiting for ChatGPT (15s)"},
+            },
+        },
+        "cancellation": {
+            "request": "notifications/cancelled with params.requestId",
+            "effect": "the matching call is stopped and gets NO response",
+        },
+        "error_codes": {
+            "-32700": "parse error — the line is not JSON",
+            "-32600": "invalid request",
+            "-32601": "method not found",
+            "-32602": "invalid params (bad arguments, unknown tool, bad progress token)",
+        },
+        "notes": [
+            "one browser turn at a time: a second ask returns status busy",
+            "a panic in the work becomes a `failed` envelope with kind `internal`",
+            "every tool result carries the envelope as text AND as structuredContent",
+        ],
+    })
+}
+
 fn initialize_result(params: &Value) -> Value {
     let asked = params.get("protocolVersion").and_then(Value::as_str);
     let version = asked

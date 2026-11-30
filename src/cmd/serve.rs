@@ -255,7 +255,68 @@ fn build_prompt(req: &MessagesRequest) -> String {
 // Anthropic response construction
 // ---------------------------------------------------------------------------
 
-fn make_response_json(msg_id: &str, model: &str, reply: &Reply) -> Value {
+// ---------------------------------------------------------------------------
+// The contract's view of this endpoint
+// ---------------------------------------------------------------------------
+
+/// The contract's view of the Anthropic-compatible endpoint: the routes, the
+/// request it reads, the response it writes and the SSE event sequence.
+#[cfg(test)]
+pub(crate) fn contract() -> serde_json::Value {
+    let text_reply = Reply::Text("the answer".to_string());
+    let tool_reply = Reply::Tools(vec![crate::protocol::ToolCall {
+        id: "call_1".into(),
+        name: "read_file".into(),
+        input: json!({"path": "src/main.rs"}),
+    }]);
+    json!({
+        "routes": [
+            {"method": "GET", "path": "/v1/models", "status": 200, "body": models_response()},
+            {"method": "POST", "path": "/v1/messages", "status": 200,
+             "body": "an Anthropic message, or an SSE stream when `stream` is true"},
+            {"method": "*", "path": "*", "status": 404,
+             "body": {"type": "error", "error": {"type": "not_found_error", "message": "Unknown endpoint: GET /nope"}}},
+        ],
+        "request": {
+            "model": "string, required",
+            "system": "string or an array of {type, text} blocks, optional",
+            "messages": "array of {role, content}, required; content is a string or an array of blocks",
+            "tools": "array of {name, description, input_schema}, optional",
+            "stream": "bool, optional — false by default",
+            "unknown_fields": "ignored",
+        },
+        "response": {
+            "text": make_response_json("msg_0000000000000001", "claude-sonnet-4-5", &text_reply),
+            "tool_use": make_response_json("msg_0000000000000001", "claude-sonnet-4-5", &tool_reply),
+            "error": error_response(
+                "msg_0000000000000001",
+                "claude-sonnet-4-5",
+                &anyhow::anyhow!("the ChatGPT window is busy"),
+            ),
+            "bad_request": {
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": "Failed to parse request body: ..."},
+            },
+        },
+        "sse": {
+            "content_type": "text/event-stream",
+            "events": [
+                "message_start", "content_block_start", "ping", "content_block_delta",
+                "content_block_stop", "message_delta", "message_stop",
+            ],
+            "note": "the whole reply is computed first, then every event is written at once",
+            "body": build_sse_body("msg_0000000000000001", "claude-sonnet-4-5", &text_reply),
+        },
+        "notes": [
+            "a channel failure is reported as a 200 with an explanatory text block, so the caller \
+             sees it in the conversation instead of crashing",
+            "the request is turned into one prompt for the ChatGPT channel; the tools are \
+             advertised through the text tool protocol",
+        ],
+    })
+}
+
+pub(crate) fn make_response_json(msg_id: &str, model: &str, reply: &Reply) -> Value {
     match reply {
         Reply::Text(text) => {
             json!({
@@ -321,7 +382,7 @@ fn sse_frame(event_type: &str, data: &Value) -> String {
 ///
 /// For PoC simplicity all events are written at once after the full reply is
 /// computed — no real streaming from ChatGPT's side occurs here.
-fn build_sse_body(msg_id: &str, model: &str, reply: &Reply) -> String {
+pub(crate) fn build_sse_body(msg_id: &str, model: &str, reply: &Reply) -> String {
     let mut out = String::new();
 
     // Derive content array and stop_reason from the reply.
@@ -446,7 +507,7 @@ fn build_sse_body(msg_id: &str, model: &str, reply: &Reply) -> String {
 // ---------------------------------------------------------------------------
 
 /// Return an Anthropic-shaped error body so Claude Code surfaces the message.
-fn error_response(msg_id: &str, model: &str, err: &anyhow::Error) -> Value {
+pub(crate) fn error_response(msg_id: &str, model: &str, err: &anyhow::Error) -> Value {
     // We return a 200 with a text block explaining the failure; this way
     // Claude Code shows it in the conversation rather than crashing its loop.
     json!({
@@ -474,7 +535,7 @@ fn error_sse_body(msg_id: &str, model: &str, err: &anyhow::Error) -> String {
 // /v1/models stub
 // ---------------------------------------------------------------------------
 
-fn models_response() -> Value {
+pub(crate) fn models_response() -> Value {
     json!({
         "object": "list",
         "data": [

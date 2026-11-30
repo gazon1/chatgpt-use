@@ -157,6 +157,12 @@ pub fn run(args: &AskArgs) -> Result<()> {
     Err(anyhow::anyhow!(message))
 }
 
+/// The envelope of a plain ask that succeeded. One place, so the contract
+/// snapshot and the command cannot drift apart.
+pub(crate) fn plain_envelope(text: &str) -> serde_json::Value {
+    serde_json::json!({"status": "completed", "result": {"text": text}})
+}
+
 /// The ask core: one turn, one envelope. See the module docs for what it
 /// must never do.
 pub fn execute(input: &AskInput, mut opts: ChannelOptions) -> Value {
@@ -199,7 +205,7 @@ pub fn execute(input: &AskInput, mut opts: ChannelOptions) -> Value {
     });
     let mut envelope = match (&schema, reply) {
         (Some(s), reply) => structured::evaluate(reply, s),
-        (None, Ok(text)) => serde_json::json!({"status": "completed", "result": {"text": text}}),
+        (None, Ok(text)) => plain_envelope(&text),
         (None, Err(e)) => structured::failure(&e),
     };
     if let Some(id) = convo {

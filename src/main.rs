@@ -10,6 +10,8 @@
 mod channel; // chrome-use-driven transport to the ChatGPT web conversation
 mod cli; // clap argument definitions
 mod cmd; // subcommand entry points (ask / run / serve / mcp / handoff)
+#[cfg(test)]
+mod contract; // the frozen public behavior contract (docs/contract/contract.json)
 mod delegation; // structured delegation packets (the planner/reviewer main line)
 mod ledger; // append-only audit trail at ~/.chatgpt-use/ledger.jsonl
 mod oauth; // OAuth 2.1 + PKCE provider for the MCP server

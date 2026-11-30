@@ -41,7 +41,7 @@ const WEB_NEW_CHAT_URL: &str = "https://chatgpt.com/";
 /// rate-limits per account, not per tab. Both tools that drive this surface
 /// (chatgpt-use and chatgpt-imagegen) use this name, so there is one window.
 /// Pass `--session` to override when you deliberately want a separate tab.
-const DEFAULT_SESSION: &str = "chatgpt-web";
+pub(crate) const DEFAULT_SESSION: &str = "chatgpt-web";
 const WEB_PROJECT_URL_TPL: &str = "https://chatgpt.com/g/{gizmo_id}/project";
 // Reconnect target. The plain /c/<id> form resolves even for a chat filed under
 // a Project — ChatGPT redirects it to /g/<gizmo>/c/<id> — so the conversation id
@@ -111,6 +111,24 @@ pub enum ErrorKind {
     /// The prompt was sent but no complete reply arrived.
     Incomplete,
 }
+
+/// Every kind, in declaration order. The contract snapshot lists them all, so
+/// a new kind has to be added here too (the contract test fails otherwise).
+#[cfg(test)]
+pub const ALL_KINDS: &[ErrorKind] = &[
+    ErrorKind::LoginRequired,
+    ErrorKind::RateLimited,
+    ErrorKind::SessionUnavailable,
+    ErrorKind::PageBlocked,
+    ErrorKind::NotSubmitted,
+    ErrorKind::SubmitUnknown,
+    ErrorKind::Busy,
+    ErrorKind::Timeout,
+    ErrorKind::Duplicate,
+    ErrorKind::Cancelled,
+    ErrorKind::CancelRequested,
+    ErrorKind::Incomplete,
+];
 
 impl ErrorKind {
     pub fn as_str(self) -> &'static str {
@@ -2274,14 +2292,14 @@ impl Channel {
         let Some(ref pinned) = self.convo_id else {
             return Ok(());
         };
-        if convo_drift(pinned, self.current_convo_id(budget).as_deref()).is_none() {
+        if convo_drift(Some(pinned), self.current_convo_id(budget).as_deref()).is_none() {
             return Ok(());
         }
         // Drifted. Try once to steer back before giving up — a stray navigation
         // or a sidebar click is recoverable, and the conversation itself (with
         // all our accumulated context) is still there on the server.
         self.reopen_pinned(budget)?;
-        match convo_drift(pinned, self.current_convo_id(budget).as_deref()) {
+        match convo_drift(Some(pinned), self.current_convo_id(budget).as_deref()) {
             None => Ok(()),
             Some(msg) => bail!("{msg}"),
         }
@@ -2488,12 +2506,7 @@ impl Channel {
         let give_up = Instant::now() + Duration::from_secs(20);
         loop {
             let current = self.current_convo_id(10.0);
-            let on_ours = match &self.convo_id {
-                Some(pinned) => convo_drift(pinned, current.as_deref()).is_none(),
-                // Turn one, before ChatGPT has assigned an id: the session's
-                // tab is the fresh chat this channel opened.
-                None => true,
-            };
+            let on_ours = convo_drift(self.convo_id.as_deref(), current.as_deref()).is_none();
             if on_ours {
                 let _ = ab_eval(&self.ab, JS_CLICK_STOP, &self.session, 10.0);
             }
@@ -2733,7 +2746,6 @@ impl Channel {
 
         // Consecutive unreadable polls. ~3 misses (~6s) is well past a normal
         // navigation hiccup and reads as "the tab is gone".
-        const LOST_POLLS_BEFORE_REATTACH: u32 = 3;
         let mut lost_polls = 0u32;
         // Consecutive unpinned polls whose user-turn count fell back (see
         // `unpinned_page_lost`).
@@ -2846,7 +2858,7 @@ impl Channel {
                 // it was lost. Reattach and keep observing.
                 (Some(_), _) => {
                     lost_polls += 1;
-                    if lost_polls >= LOST_POLLS_BEFORE_REATTACH {
+                    if reattach_after(lost_polls) {
                         self.reopen_pinned(remaining_secs())
                             .context("lost the ChatGPT tab and could not reattach")?;
                         lost_polls = 0;
@@ -3502,6 +3514,16 @@ impl Channel {
 
 // ---- chrome-use helpers (mirrors _ab / _ab_eval in chatgpt-imagegen) --------
 
+/// Consecutive unreadable polls before the channel reattaches to its pinned
+/// conversation. One missed poll is a hiccup, not a lost tab.
+pub(crate) const LOST_POLLS_BEFORE_REATTACH: u32 = 3;
+
+/// Whether a run of lost polls is long enough to reattach to the pinned
+/// conversation. One missed poll is a hiccup, not a lost tab.
+pub(crate) fn reattach_after(lost_polls: u32) -> bool {
+    lost_polls >= LOST_POLLS_BEFORE_REATTACH
+}
+
 /// Locate the chrome-use binary: search PATH, then ~/.local/bin.
 /// Where a turn died, so the caller knows whether retrying could duplicate it.
 ///
@@ -3509,7 +3531,7 @@ impl Channel {
 /// only safe while nothing has been sent. Once Enter has been pressed we may be
 /// looking at a message that IS generating server-side but whose receipt we
 /// never saw — resending it would post the prompt twice.
-enum SubmitFailure {
+pub(crate) enum SubmitFailure {
     /// Failed before anything was submitted — safe to reconnect and retry.
     BeforeSubmit(anyhow::Error),
     /// Enter was pressed but no receipt appeared — never auto-retry.
@@ -3517,7 +3539,7 @@ enum SubmitFailure {
 }
 
 impl SubmitFailure {
-    fn into_error(self) -> anyhow::Error {
+    pub(crate) fn into_error(self) -> anyhow::Error {
         match self {
             SubmitFailure::BeforeSubmit(e) => e,
             // Whatever the proximate cause, the prompt may be on the server and
@@ -3540,13 +3562,13 @@ impl SubmitFailure {
 }
 
 /// One read of the conversation record for the current turn.
-struct ServerTurn {
+pub(crate) struct ServerTurn {
     /// `end_turn` on the turn's last assistant message.
-    done: bool,
-    text: String,
+    pub(crate) done: bool,
+    pub(crate) text: String,
     /// `finish_details.type`: "stop" for a real finish.
-    finish: Option<String>,
-    reason: Option<String>,
+    pub(crate) finish: Option<String>,
+    pub(crate) reason: Option<String>,
 }
 
 /// Judge a record read. A stopped turn is closed like a finished one
@@ -3556,7 +3578,7 @@ struct ServerTurn {
 /// so it is an incomplete turn, never a reply. Only KNOWN cut-offs count
 /// against a reply; an unrecognised finish type passes as a normal finish, so
 /// a model that labels its stop differently keeps working.
-fn judge_record(turn: ServerTurn) -> Result<Option<String>> {
+pub(crate) fn judge_record(turn: ServerTurn) -> Result<Option<String>> {
     match turn.finish.as_deref() {
         Some(kind @ ("interrupted" | "max_tokens")) => {
             let why = match (kind, turn.reason.as_deref()) {
@@ -3887,7 +3909,12 @@ mod lock_tests;
 /// turn must NOT proceed. Fail-closed by design: the multi-turn modes rely on
 /// context accumulated in the pinned chat, so answering from a different one —
 /// or from a blank new chat — is worse than erroring out.
-fn convo_drift(pinned: &str, current: Option<&str>) -> Option<String> {
+///
+/// A `None` pin means "not latched yet" (a fresh chat, turn one): ChatGPT only
+/// puts `/c/<id>` in the URL once the first turn is persisted, so there is
+/// nothing to be drifted from and the turn must go through.
+pub(crate) fn convo_drift(pinned: Option<&str>, current: Option<&str>) -> Option<String> {
+    let pinned = pinned?;
     match current {
         Some(cur) if cur == pinned => None,
         Some(cur) => Some(format!(
@@ -4380,19 +4407,27 @@ mod tests {
 
     #[test]
     fn convo_drift_allows_the_same_conversation() {
-        assert!(convo_drift("abc", Some("abc")).is_none());
+        assert!(convo_drift(Some("abc"), Some("abc")).is_none());
     }
 
     #[test]
     fn convo_drift_rejects_a_different_conversation() {
-        let msg = convo_drift("abc", Some("xyz")).expect("must fail closed");
+        let msg = convo_drift(Some("abc"), Some("xyz")).expect("must fail closed");
         assert!(msg.contains("abc") && msg.contains("xyz"), "{msg}");
     }
 
     #[test]
     fn convo_drift_rejects_a_blank_new_chat() {
-        let msg = convo_drift("abc", None).expect("must fail closed");
+        let msg = convo_drift(Some("abc"), None).expect("must fail closed");
         assert!(msg.contains("abc"), "{msg}");
+    }
+
+    #[test]
+    fn convo_drift_allows_a_conversation_that_is_not_pinned_yet() {
+        // Turn one: ChatGPT only puts `/c/<id>` in the URL once the first turn
+        // is persisted, so there is nothing to have drifted from.
+        assert!(convo_drift(None, None).is_none());
+        assert!(convo_drift(None, Some("abc")).is_none());
     }
 
     #[test]

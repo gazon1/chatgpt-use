@@ -23,7 +23,7 @@ use crate::cli::RefreshArgs;
 use anyhow::{bail, Result};
 
 // Deep-link that opens Settings → Apps (Connectors). Override with --url.
-const DEFAULT_SETTINGS_URL: &str = "https://chatgpt.com/#settings/Connectors";
+pub(crate) const DEFAULT_SETTINGS_URL: &str = "https://chatgpt.com/#settings/Connectors";
 
 pub fn run(args: &RefreshArgs) -> Result<()> {
     // No chat, no project, no model picker — just a logged-in page to drive.

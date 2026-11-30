@@ -32,6 +32,13 @@ const STATUS_LINE: &str =
     "End your reply with a line that is exactly `STATUS: DONE` if the task is fully \
      complete, or `STATUS: CONTINUE` if more tool steps remain.";
 
+/// The model level `work` uses when the caller did not pick one: the connector
+/// needs a non-Pro model.
+pub(crate) const WORK_MODEL: &str = "instant";
+
+/// The per-turn timeout floor for `work`: building and testing take minutes.
+pub(crate) const WORK_TIMEOUT_FLOOR: u64 = 1200;
+
 pub fn run(args: &WorkArgs) -> Result<()> {
     // The connector requires a non-Pro model; default to Instant unless the
     // caller explicitly picked a level.
@@ -39,10 +46,10 @@ pub fn run(args: &WorkArgs) -> Result<()> {
         .channel
         .model
         .clone()
-        .or_else(|| Some("instant".to_string()));
+        .or_else(|| Some(WORK_MODEL.to_string()));
 
     // Building/testing can take minutes; give it plenty of room.
-    let timeout_secs = args.channel.timeout.max(1200);
+    let timeout_secs = args.channel.timeout.max(WORK_TIMEOUT_FLOOR);
 
     let opts = ChannelOptions {
         profile: args.channel.profile.clone(),
