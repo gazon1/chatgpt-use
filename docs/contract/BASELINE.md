@@ -56,7 +56,8 @@ metadata: the `output` section (per-command stdout, stderr and writes), the
 `paths`, the `environment` and the `exit_codes`. Those are hand-maintained
 literals in `src/contract.rs`, not derived from the code, so a change to a real
 path or a runtime default must be made in both places. A test guards the shape
-(every command has an entry; `status` writes nothing), not the literal values.
+(every command has an entry and a stdout/stderr line; `status` declares no
+request-state write), not the literal values.
 
 That leaves a real limitation, stated plainly: if a default changes in the code,
 `contract.json` is regenerated, the golden test passes, and the prose may still
@@ -69,8 +70,9 @@ prose is a bug to fix. Three tests keep that honest within reach: every command
 in `contract.json` must appear in `CLI.md`; the defaults `CLI.md` quotes for the
 flags a caller copies most (`--max-steps`, the ports, `--bash-timeout`,
 `--max-turns`, and `work`'s `1200`/`instant`) are compared against the JSON by
-value; and `status`'s no-write promise has a test of its own. Free-text prose is
-still not compared — that is what "informative" means here.
+value; and `status` declaring no *request-state* write has a test of its own
+(the process-wide update check can still write its cache — see `process_wide`).
+Free-text prose is still not compared — that is what "informative" means here.
 
 ## Disposition vocabulary
 
