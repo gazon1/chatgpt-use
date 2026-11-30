@@ -134,7 +134,9 @@ chatgpt-use status pr-42-head-9f3c   # never touches the browser
   `detached` when the prompt was on the server, and `submission_unknown` when it can't tell.
   Neither of those is permission to resend.
 - `--busy fail` returns `busy` immediately instead of queueing behind another run of the shared
-  window. The default is to wait.
+  window. The default is to wait — but only for as long as the request's own `--timeout` budget:
+  when that runs out the request gives up with `busy` and the name of the holder. The lock file is
+  never deleted by hand; the OS releases the lock when the holder's process ends, however it ends.
 - `cancel <id>` stops that request's generation. If the owner is alive, it is sent SIGTERM and
   presses stop in its own tab, which only ever shows its own pinned conversation. If the owner is
   gone, `cancel` attaches to the recorded conversation and stops that one. The possible results:
@@ -150,6 +152,22 @@ chatgpt-use status pr-42-head-9f3c   # never touches the browser
   too). It refuses a request whose owner is still running (`busy`). A request with no recorded
   conversation (sent, or maybe sent, before ChatGPT assigned one) is `submission_unknown`: there
   is nothing to attach to, and it is never resent.
+
+#### Hangs, timeouts and the shared window
+
+The shared window is one tab and one account, so a run that hangs must not be able to hold the
+others hostage. Three rules keep that true:
+
+- **Every `chrome-use` call has a real deadline.** When it passes, the CLI is asked to stop
+  (SIGTERM), gets a short grace period, and is then killed; the turn fails with the error kind
+  `timeout`, which is distinct from an ordinary chrome-use failure. A wedged chrome-use can no
+  longer hold the turn open indefinitely.
+- **Only that call's own processes are killed.** The shared Chrome, the browser daemon and other
+  sessions' tabs are never signalled: the kill list is the call's own process tree, with browsers
+  and detached daemons excluded.
+- **The wait for the window is bounded.** A queued request waits at most its `--timeout` budget
+  and then gives up with `busy`; when the holder's process ends — normally, by timeout, or killed
+  outright — the OS releases the lock and the next request runs.
 
 ### Mode 2 · 大脑 / Brain — `chatgpt-use run`
 

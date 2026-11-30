@@ -100,7 +100,9 @@ pub(crate) fn agent_loop(
                     eprintln!(
                         "[step {step}] max-steps limit ({max_steps}) reached without a final answer; stopping."
                     );
-                    return Err(anyhow!("max-steps limit ({max_steps}) reached without a final answer"));
+                    return Err(anyhow!(
+                        "max-steps limit ({max_steps}) reached without a final answer"
+                    ));
                 }
 
                 // Print concise progress to stderr; keep stdout for the final answer only.

@@ -15,10 +15,16 @@ fn temp_home() -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     let state = d.join(".chatgpt-use");
     std::fs::create_dir_all(&state).unwrap();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     std::fs::write(
         state.join("throttle.json"),
-        format!(r#"{{"until": {}, "last_hit": {now}, "hits": 1}}"#, now + 600),
+        format!(
+            r#"{{"until": {}, "last_hit": {now}, "hits": 1}}"#,
+            now + 600
+        ),
     )
     .unwrap();
     d
@@ -48,22 +54,34 @@ fn agent_mcp_speaks_jsonrpc_on_stdout_and_shares_the_ask_envelope() {
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("non-JSON on stdout: {line:?} ({e})"))
     };
 
-    send(&mut stdin, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                           "clientInfo": {"name": "test", "version": "0"}}}));
+                           "clientInfo": {"name": "test", "version": "0"}}}),
+    );
     let init = recv();
     assert_eq!(init["id"], 1);
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(init["result"]["serverInfo"]["name"], "chatgpt-use");
-    send(&mut stdin, json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    );
 
-    send(&mut stdin, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    );
     let tools = recv();
     assert_eq!(tools["id"], 2, "the notification got no response");
     assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 4);
 
-    send(&mut stdin, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": {"name": "ask", "arguments": {"prompt": "hi", "request_id": "it-1"}}}));
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "ask", "arguments": {"prompt": "hi", "request_id": "it-1"}}}),
+    );
     let ask = recv();
     assert_eq!(ask["id"], 3);
     let env = &ask["result"]["structuredContent"];
@@ -73,8 +91,11 @@ fn agent_mcp_speaks_jsonrpc_on_stdout_and_shares_the_ask_envelope() {
     assert_eq!(env["request_id"], "it-1");
     assert_eq!(ask["result"]["isError"], true);
 
-    send(&mut stdin, json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                "params": {"name": "status", "arguments": {"request_id": "it-1"}}}));
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "status", "arguments": {"request_id": "it-1"}}}),
+    );
     let status = recv();
     let st = &status["result"]["structuredContent"];
     assert_eq!(st["state"], "failed", "{status}");
@@ -87,17 +108,26 @@ fn agent_mcp_speaks_jsonrpc_on_stdout_and_shares_the_ask_envelope() {
     )
     .unwrap();
     assert_eq!(receipt["owner"], "mcp");
-    assert!(receipt["owner_token"].as_str().is_some_and(|t| !t.is_empty()), "{receipt}");
+    assert!(
+        receipt["owner_token"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty()),
+        "{receipt}"
+    );
 
     drop(stdin);
     let status = child.wait().unwrap();
-    assert!(status.success(), "the server exits cleanly when its client hangs up");
+    assert!(
+        status.success(),
+        "the server exits cleanly when its client hangs up"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn unreadable_input_ends_the_session_through_shutdown() {
-    let home = std::env::temp_dir().join(format!("chatgpt-use-agent-mcp-bad-{}", std::process::id()));
+    let home =
+        std::env::temp_dir().join(format!("chatgpt-use-agent-mcp-bad-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_chatgpt-use"))

@@ -192,8 +192,14 @@ pub fn authorize_form_html(query: &str) -> String {
     let mut hidden = String::new();
     for (k, v) in &params {
         // Escape for HTML attribute context.
-        let k_esc = k.replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
-        let v_esc = v.replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+        let k_esc = k
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let v_esc = v
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
         hidden.push_str(&format!(
             r#"<input type="hidden" name="{k_esc}" value="{v_esc}">"#
         ));
@@ -310,13 +316,8 @@ pub fn authorize_submit(
 ///
 /// `params` is the parsed form (or JSON) body.
 /// Returns the token JSON on success, or an error string on failure.
-pub fn exchange_token(
-    params: &HashMap<String, String>,
-) -> Result<serde_json::Value, String> {
-    let grant_type = params
-        .get("grant_type")
-        .map(|s| s.as_str())
-        .unwrap_or("");
+pub fn exchange_token(params: &HashMap<String, String>) -> Result<serde_json::Value, String> {
+    let grant_type = params.get("grant_type").map(|s| s.as_str()).unwrap_or("");
     if grant_type != "authorization_code" {
         return Err(format!("unsupported grant_type: {grant_type:?}"));
     }
@@ -354,7 +355,9 @@ pub fn exchange_token(
     // PKCE S256 verification.
     let computed_challenge = pkce_s256_challenge(&verifier);
     if computed_challenge != entry.code_challenge {
-        return Err("PKCE verification failed: code_verifier does not match code_challenge".to_string());
+        return Err(
+            "PKCE verification failed: code_verifier does not match code_challenge".to_string(),
+        );
     }
 
     // Mint access token (1 hour TTL).
@@ -416,7 +419,10 @@ mod tests {
     fn discovery_document_has_required_fields() {
         let doc = discovery_document("https://example.com");
         assert_eq!(doc["issuer"], "https://example.com");
-        assert_eq!(doc["authorization_endpoint"], "https://example.com/authorize");
+        assert_eq!(
+            doc["authorization_endpoint"],
+            "https://example.com/authorize"
+        );
         assert_eq!(doc["token_endpoint"], "https://example.com/token");
         assert_eq!(doc["registration_endpoint"], "https://example.com/register");
 
@@ -452,7 +458,10 @@ mod tests {
             .expect("authorize_submit should succeed with correct password");
 
         // Extract the code from the redirect URL.
-        assert!(location.starts_with(redirect_uri), "redirect should point to redirect_uri");
+        assert!(
+            location.starts_with(redirect_uri),
+            "redirect should point to redirect_uri"
+        );
         let code = location
             .split('?')
             .nth(1)
@@ -461,7 +470,10 @@ mod tests {
             .expect("redirect URL must contain code=…")
             .to_string();
 
-        assert!(location.contains(&format!("state={state_val}")), "state must be preserved");
+        assert!(
+            location.contains(&format!("state={state_val}")),
+            "state must be preserved"
+        );
 
         // -- Token exchange step: correct verifier --
         let mut token_params = HashMap::new();
@@ -526,7 +538,10 @@ mod tests {
         let mut params = HashMap::new();
         params.insert("code_challenge".to_string(), "x".to_string());
         params.insert("code_challenge_method".to_string(), "S256".to_string());
-        params.insert("redirect_uri".to_string(), "https://example.com/cb".to_string());
+        params.insert(
+            "redirect_uri".to_string(),
+            "https://example.com/cb".to_string(),
+        );
         params.insert("password".to_string(), "wrong".to_string());
 
         let err = authorize_submit(&params, "correct");

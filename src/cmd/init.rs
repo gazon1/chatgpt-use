@@ -8,8 +8,7 @@ use anyhow::{Context, Result};
 
 /// The config directory: `~/.chatgpt-use`.
 pub fn config_dir() -> std::path::PathBuf {
-    let home = crate::platform::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let home = crate::platform::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     home.join(".chatgpt-use")
 }
 
@@ -71,6 +70,8 @@ pub fn run(args: &InitArgs) -> Result<()> {
     println!("  3. In ChatGPT → Settings → Apps → Add custom connector, use the");
     println!("     public URL with the token, e.g.  https://<host>/?token={token}");
     println!("     (or header  Authorization: Bearer {token}), No-Auth mode.");
-    println!("  Note: read-only profile by default; pass --profile full for write/bash (trusted only).");
+    println!(
+        "  Note: read-only profile by default; pass --profile full for write/bash (trusted only)."
+    );
     Ok(())
 }

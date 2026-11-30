@@ -226,8 +226,18 @@ fn is_thin_report(reply: &str) -> bool {
     // 被拦截=blocked, 无法=cannot, 没有权限/受限=no permission/restricted,
     // 需要你/请提供=need you to/please provide, 我会继续尝试=I'll keep trying.
     const HEDGE_CJK: &[&str] = &[
-        "被拦截", "拦截了", "无法访问", "无法执行", "没有权限", "受限",
-        "需要你", "请提供", "请告诉我", "我会继续尝试", "未能执行", "无法完成",
+        "被拦截",
+        "拦截了",
+        "无法访问",
+        "无法执行",
+        "没有权限",
+        "受限",
+        "需要你",
+        "请提供",
+        "请告诉我",
+        "我会继续尝试",
+        "未能执行",
+        "无法完成",
     ];
     HEDGE.iter().any(|h| lower.contains(h)) || HEDGE_CJK.iter().any(|h| r.contains(h))
 }
@@ -236,7 +246,9 @@ fn is_thin_report(reply: &str) -> bool {
 /// the regex crate at this layer.
 fn regex_like_git_hash(s: &str) -> bool {
     s.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
-        tok.len() >= 7 && tok.len() <= 40 && tok.chars().all(|c| c.is_ascii_hexdigit())
+        tok.len() >= 7
+            && tok.len() <= 40
+            && tok.chars().all(|c| c.is_ascii_hexdigit())
             && tok.chars().any(|c| c.is_ascii_digit())
             && tok.chars().any(|c| c.is_ascii_alphabetic())
     })
@@ -261,7 +273,9 @@ mod tests {
 
     #[test]
     fn thin_report_flags_hedging() {
-        assert!(is_thin_report("Sure, I can do that. Could you provide the file path?"));
+        assert!(is_thin_report(
+            "Sure, I can do that. Could you provide the file path?"
+        ));
         assert!(is_thin_report("ok")); // too short
         assert!(is_thin_report(
             "I would start by reading the README, then I'd run the tests. Let me know if that works."
@@ -273,7 +287,10 @@ mod tests {
         // A LONG (>8 line) refusal must still count as thin — length is not evidence.
         let long_refusal = "我无法执行你所描述的工具链。\n\n因此我不能真实运行:\n\nuname -a\nsw_vers\nwhoami\ndate\n\n也不能伪造原始输出。\n\n需要由控制器把工具结果返回。";
         assert!(long_refusal.lines().count() >= 8);
-        assert!(is_thin_report(long_refusal), "long CJK refusal should be thin");
+        assert!(
+            is_thin_report(long_refusal),
+            "long CJK refusal should be thin"
+        );
     }
 
     #[test]
@@ -285,7 +302,10 @@ mod tests {
             "git_status returned:\n modified: src/channel.rs\n modified: src/cli.rs"
         ));
         // A long structured report without hedging is substantive.
-        let long = (0..10).map(|i| format!("step {i}: did a thing")).collect::<Vec<_>>().join("\n");
+        let long = (0..10)
+            .map(|i| format!("step {i}: did a thing"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(!is_thin_report(&long));
     }
 

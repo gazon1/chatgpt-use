@@ -182,7 +182,13 @@ fn handle_tools_list(id: &Option<Value>, read_only: bool) -> Value {
 ///   "isError": false
 /// }
 /// ```
-fn handle_tools_call(id: &Option<Value>, params: &Value, cwd: &std::path::Path, read_only: bool, perm: PermissionMode) -> Value {
+fn handle_tools_call(
+    id: &Option<Value>,
+    params: &Value,
+    cwd: &std::path::Path,
+    read_only: bool,
+    perm: PermissionMode,
+) -> Value {
     let name = match params.get("name").and_then(|v| v.as_str()) {
         Some(n) => n.to_string(),
         None => {
@@ -213,7 +219,10 @@ fn handle_tools_call(id: &Option<Value>, params: &Value, cwd: &std::path::Path, 
         input: arguments,
     };
 
-    let result = crate::tools::execute(&call, cwd, true /* auto_approve — no human in this loop */, perm);
+    let result = crate::tools::execute(
+        &call, cwd, true, /* auto_approve — no human in this loop */
+        perm,
+    );
 
     ok_response(
         id,
@@ -228,14 +237,23 @@ fn handle_tools_call(id: &Option<Value>, params: &Value, cwd: &std::path::Path, 
 
 /// Dispatch a single JSON-RPC request and return the response body, or `None`
 /// for notifications (requests without an `id`).
-fn dispatch(req: &JsonRpcRequest, cwd: &std::path::Path, read_only: bool, perm: PermissionMode) -> Option<Value> {
+fn dispatch(
+    req: &JsonRpcRequest,
+    cwd: &std::path::Path,
+    read_only: bool,
+    perm: PermissionMode,
+) -> Option<Value> {
     let id = &req.id;
 
     // Log every incoming request so connector activity is visible in mcp.log —
     // for tools/call, include the tool name + a short arg preview. This is how
     // you confirm ChatGPT's connector calls actually reach the server.
     if req.method == "tools/call" {
-        let tool = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let tool = req
+            .params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
         let preview: String = req
             .params
             .get("arguments")
@@ -373,10 +391,7 @@ pub fn run(args: &McpArgs) -> Result<()> {
 
     let read_only = matches!(args.profile, crate::cli::ToolProfile::ReadOnly);
     // Effective token: --token wins, else the one saved by `chatgpt-use init`.
-    let token: Option<String> = args
-        .token
-        .clone()
-        .or_else(crate::cmd::init::load_token);
+    let token: Option<String> = args.token.clone().or_else(crate::cmd::init::load_token);
 
     let bind_addr = format!("{}:{}", args.host, args.port);
     let server = tiny_http::Server::http(&bind_addr)
@@ -430,7 +445,10 @@ pub fn run(args: &McpArgs) -> Result<()> {
             .map(|p| p.join(".claude").join("skills"))
             .unwrap_or_default();
         // configure_skills not called → tools fall back to ~/.claude/skills.
-        eprintln!("[mcp] skills: list_skills/read_skill → {} (default)", default.display());
+        eprintln!(
+            "[mcp] skills: list_skills/read_skill → {} (default)",
+            default.display()
+        );
     }
     if oauth_mode {
         // In OAuth mode, the server password = the resolved token.
@@ -444,7 +462,9 @@ pub fn run(args: &McpArgs) -> Result<()> {
         eprintln!("[mcp] auth: NONE — consider --token when tunneling");
     }
     eprintln!("[mcp] tunnel hint: expose with  cloudflared tunnel --url http://{bind_addr}");
-    eprintln!("[mcp]   then register the public URL in ChatGPT > Settings > Apps > Add custom connector");
+    eprintln!(
+        "[mcp]   then register the public URL in ChatGPT > Settings > Apps > Add custom connector"
+    );
 
     // Serve requests serially — fine for an operator-local single-user setup.
     loop {
@@ -514,7 +534,8 @@ pub fn run(args: &McpArgs) -> Result<()> {
                             respond_json(
                                 request,
                                 400,
-                                json!({"error": "access_denied", "error_description": e}).to_string(),
+                                json!({"error": "access_denied", "error_description": e})
+                                    .to_string(),
                             );
                         }
                     }
@@ -532,7 +553,8 @@ pub fn run(args: &McpArgs) -> Result<()> {
                             respond_json(
                                 request,
                                 400,
-                                json!({"error": "invalid_grant", "error_description": e}).to_string(),
+                                json!({"error": "invalid_grant", "error_description": e})
+                                    .to_string(),
                             );
                         }
                     }
@@ -547,9 +569,7 @@ pub fn run(args: &McpArgs) -> Result<()> {
         // -----------------------------------------------------------------
         // MCP JSON-RPC path — POST / or POST /mcp only.
         // -----------------------------------------------------------------
-        if method != tiny_http::Method::Post
-            || (url_path != "/" && url_path != "/mcp")
-        {
+        if method != tiny_http::Method::Post || (url_path != "/" && url_path != "/mcp") {
             respond_not_found(request);
             continue;
         }
@@ -560,7 +580,10 @@ pub fn run(args: &McpArgs) -> Result<()> {
             // Extract Bearer from Authorization header.
             let bearer = request.headers().iter().find_map(|h| {
                 if h.field.equiv("Authorization") {
-                    h.value.as_str().strip_prefix("Bearer ").map(|t| t.to_string())
+                    h.value
+                        .as_str()
+                        .strip_prefix("Bearer ")
+                        .map(|t| t.to_string())
                 } else {
                     None
                 }
@@ -666,11 +689,10 @@ mod tests {
     fn tools_list_contains_all_builtins() {
         let id = Some(json!("req-1"));
         let resp = handle_tools_list(&id, false);
-        let tools = resp["result"]["tools"].as_array().expect("tools should be array");
-        let names: Vec<&str> = tools
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
+        let tools = resp["result"]["tools"]
+            .as_array()
+            .expect("tools should be array");
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"write_file"));
         assert!(names.contains(&"list_dir"));
@@ -689,16 +711,30 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert!(names.contains(&"read_file") && names.contains(&"list_dir") && names.contains(&"grep"));
-        assert!(!names.contains(&"write_file"), "write_file must be hidden in read-only");
+        assert!(
+            names.contains(&"read_file") && names.contains(&"list_dir") && names.contains(&"grep")
+        );
+        assert!(
+            !names.contains(&"write_file"),
+            "write_file must be hidden in read-only"
+        );
         assert!(!names.contains(&"bash"), "bash must be hidden in read-only");
 
         // tools/call to a write tool under read-only is refused with isError.
         let params = json!({ "name": "bash", "arguments": { "command": "echo hi" } });
-        let resp = handle_tools_call(&id, &params, &std::env::temp_dir(), true, PermissionMode::Dangerous);
+        let resp = handle_tools_call(
+            &id,
+            &params,
+            &std::env::temp_dir(),
+            true,
+            PermissionMode::Dangerous,
+        );
         assert_eq!(resp["result"]["isError"], json!(true));
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("read-only"), "should explain the read-only profile: {text}");
+        assert!(
+            text.contains("read-only"),
+            "should explain the read-only profile: {text}"
+        );
     }
 
     #[test]
@@ -769,7 +805,12 @@ mod tests {
             method: "notifications/initialized".to_string(),
             params: Value::Null,
         };
-        let result = dispatch(&rpc, &std::env::temp_dir(), false, PermissionMode::Dangerous);
+        let result = dispatch(
+            &rpc,
+            &std::env::temp_dir(),
+            false,
+            PermissionMode::Dangerous,
+        );
         assert!(result.is_none(), "notifications should produce no response");
     }
 
@@ -780,7 +821,13 @@ mod tests {
             method: "bogus/method".to_string(),
             params: Value::Null,
         };
-        let result = dispatch(&rpc, &std::env::temp_dir(), false, PermissionMode::Dangerous).unwrap();
+        let result = dispatch(
+            &rpc,
+            &std::env::temp_dir(),
+            false,
+            PermissionMode::Dangerous,
+        )
+        .unwrap();
         assert_eq!(result["error"]["code"], -32601);
     }
 

@@ -38,7 +38,10 @@ pub fn configure_shell(state_dir: PathBuf, timeout_secs: u64) {
     // Fresh session: drop carried-over cwd/env from a previous server run.
     let _ = std::fs::remove_file(state_dir.join("cwd"));
     let _ = std::fs::remove_file(state_dir.join("env"));
-    let _ = SHELL_CFG.set(ShellConfig { state_dir, timeout_secs });
+    let _ = SHELL_CFG.set(ShellConfig {
+        state_dir,
+        timeout_secs,
+    });
 }
 
 /// Root directory for skill discovery (`list_skills`/`read_skill`). Each skill is
@@ -271,7 +274,12 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
 /// prompt on stderr/stdin for y/N before running; read-only tools never prompt.
 /// Paths are resolved under `cwd`; errors are returned as `ok: false` results
 /// rather than panicking.
-pub fn execute(call: &ToolCall, cwd: &Path, auto_approve: bool, perm: PermissionMode) -> ToolResult {
+pub fn execute(
+    call: &ToolCall,
+    cwd: &Path,
+    auto_approve: bool,
+    perm: PermissionMode,
+) -> ToolResult {
     let result = match call.name.as_str() {
         "read_file" => tool_read_file(&call.input, cwd),
         "write_file" => tool_write_file(&call.input, cwd, auto_approve),
@@ -325,7 +333,11 @@ fn tool_read_file(input: &Value, cwd: &Path) -> Result<String, String> {
     let path = resolve_path(cwd, &path_str)?;
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("read_file: {}: {e}", path.display()))?;
-    let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    let offset = input
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
     let limit = input
         .get("limit")
         .and_then(Value::as_u64)
@@ -337,11 +349,18 @@ fn tool_read_file(input: &Value, cwd: &Path) -> Result<String, String> {
 /// lines and `max_chars` characters, ending on a whole line. A file that fits
 /// in one window from line 1 comes back unchanged; otherwise a footer says
 /// which lines were shown and where to continue.
-fn read_window(text: &str, offset: usize, limit: usize, max_chars: usize) -> Result<String, String> {
+fn read_window(
+    text: &str,
+    offset: usize,
+    limit: usize,
+    max_chars: usize,
+) -> Result<String, String> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let total = lines.len();
     if offset > total.max(1) {
-        return Err(format!("read_file: offset {offset} is past the end of the file ({total} lines)"));
+        return Err(format!(
+            "read_file: offset {offset} is past the end of the file ({total} lines)"
+        ));
     }
     let mut out = String::new();
     let mut chars = 0;
@@ -407,17 +426,13 @@ fn tool_write_file(input: &Value, cwd: &Path, auto_approve: bool) -> Result<Stri
             .map_err(|e| format!("write_file: creating parent dirs: {e}"))?;
     }
 
-    std::fs::write(&path, content)
-        .map_err(|e| format!("write_file: {}: {e}", path.display()))?;
+    std::fs::write(&path, content).map_err(|e| format!("write_file: {}: {e}", path.display()))?;
 
     Ok(format!("written: {}", path.display()))
 }
 
 fn tool_list_dir(input: &Value, cwd: &Path) -> Result<String, String> {
-    let path_str = input
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or(".");
+    let path_str = input.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let path = resolve_path(cwd, path_str)?;
 
     if !path.is_dir() {
@@ -456,10 +471,7 @@ fn tool_grep(input: &Value, cwd: &Path) -> Result<String, String> {
     let re = Regex::new(&pattern_str)
         .map_err(|e| format!("grep: invalid regex {:?}: {e}", pattern_str))?;
 
-    let search_path_str = input
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or(".");
+    let search_path_str = input.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let search_path = resolve_path(cwd, search_path_str)?;
 
     let mut matches: Vec<String> = Vec::new();
@@ -513,18 +525,51 @@ fn tool_grep(input: &Value, cwd: &Path) -> Result<String, String> {
 fn destructive_reason(cmd: &str) -> Option<String> {
     let c = cmd.to_lowercase();
     let pats = [
-        "rm -rf /", "rm -rf /*", "rm -rf ~", "rm -fr /", "rm -rf --no-preserve-root",
-        "mkfs", "dd if=", ":(){", "> /dev/sd", "of=/dev/", "chmod -r 777 /", "chown -r",
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -rf ~",
+        "rm -fr /",
+        "rm -rf --no-preserve-root",
+        "mkfs",
+        "dd if=",
+        ":(){",
+        "> /dev/sd",
+        "of=/dev/",
+        "chmod -r 777 /",
+        "chown -r",
         // PowerShell / cmd.exe equivalents (Windows runs commands in PowerShell).
-        "format-volume", "clear-disk", "initialize-disk", "remove-partition",
-        "format c:", "rd /s /q c:\\", "rmdir /s /q c:\\", "del /s /q c:\\",
+        "format-volume",
+        "clear-disk",
+        "initialize-disk",
+        "remove-partition",
+        "format c:",
+        "rd /s /q c:\\",
+        "rmdir /s /q c:\\",
+        "del /s /q c:\\",
     ];
     if let Some(p) = pats.iter().find(|p| c.contains(**p)) {
         return Some(format!("destructive pattern {p:?}"));
     }
     // `Remove-Item -Recurse` (or its aliases) aimed at a drive root or home.
-    let removes = ["remove-item", "rm ", "ri ", "del ", "rmdir ", "rd ", "erase "];
-    let roots = [" c:\\", " c:/", " \\ ", " / ", " ~", " $home", " $env:userprofile", " $env:systemroot"];
+    let removes = [
+        "remove-item",
+        "rm ",
+        "ri ",
+        "del ",
+        "rmdir ",
+        "rd ",
+        "erase ",
+    ];
+    let roots = [
+        " c:\\",
+        " c:/",
+        " \\ ",
+        " / ",
+        " ~",
+        " $home",
+        " $env:userprofile",
+        " $env:systemroot",
+    ];
     if c.contains("-recurse")
         && removes.iter().any(|r| c.contains(r))
         && roots.iter().any(|r| format!("{c} ").contains(r))
@@ -537,20 +582,43 @@ fn destructive_reason(cmd: &str) -> Option<String> {
 /// Network-reaching commands, blocked in `safe` mode.
 fn network_reason(cmd: &str) -> Option<String> {
     let tools = [
-        "curl", "wget", "nc ", "ncat", "netcat", "ssh ", "scp ", "sftp", "telnet", "ftp ",
+        "curl",
+        "wget",
+        "nc ",
+        "ncat",
+        "netcat",
+        "ssh ",
+        "scp ",
+        "sftp",
+        "telnet",
+        "ftp ",
         // PowerShell cmdlets and aliases, plus Windows-native downloaders.
-        "invoke-webrequest", "invoke-restmethod", "iwr", "irm", "start-bitstransfer",
-        "test-netconnection", "bitsadmin", "certutil",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "iwr",
+        "irm",
+        "start-bitstransfer",
+        "test-netconnection",
+        "bitsadmin",
+        "certutil",
     ];
     let cmd = &cmd.to_lowercase();
-    if cmd.contains("net.webclient") || cmd.contains("net.http.httpclient") || cmd.contains("net.sockets.") {
+    if cmd.contains("net.webclient")
+        || cmd.contains("net.http.httpclient")
+        || cmd.contains("net.sockets.")
+    {
         return Some("network command \"System.Net\"".to_string());
     }
     // crude word-ish check on the command head + after pipes/&&/;
-    let segments: Vec<&str> = cmd.split(|ch| ch == '|' || ch == ';' || ch == '&').collect();
+    let segments: Vec<&str> = cmd
+        .split(|ch| ch == '|' || ch == ';' || ch == '&')
+        .collect();
     for seg in segments {
         let head = seg.trim_start();
-        if let Some(t) = tools.iter().find(|t| head.starts_with(t.trim()) && (head.len() == t.trim().len() || head[t.trim().len()..].starts_with(' '))) {
+        if let Some(t) = tools.iter().find(|t| {
+            head.starts_with(t.trim())
+                && (head.len() == t.trim().len() || head[t.trim().len()..].starts_with(' '))
+        }) {
             return Some(format!("network command {:?}", t.trim()));
         }
     }
@@ -577,13 +645,31 @@ fn gate_command(command: &str, perm: PermissionMode) -> Option<String> {
 /// Env var names that look secret — filtered out (except in `dangerous` mode).
 fn is_secret_env(name: &str) -> bool {
     let n = name.to_uppercase();
-    ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "APIKEY", "API_KEY", "CREDENTIAL",
-     "PRIVATE_KEY", "ACCESS_KEY", "SESSION", "OPENAI", "ANTHROPIC", "AWS_"]
-        .iter()
-        .any(|p| n.contains(p))
+    [
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "APIKEY",
+        "API_KEY",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "SESSION",
+        "OPENAI",
+        "ANTHROPIC",
+        "AWS_",
+    ]
+    .iter()
+    .any(|p| n.contains(p))
 }
 
-fn tool_bash(input: &Value, cwd: &Path, auto_approve: bool, perm: PermissionMode) -> Result<String, String> {
+fn tool_bash(
+    input: &Value,
+    cwd: &Path,
+    auto_approve: bool,
+    perm: PermissionMode,
+) -> Result<String, String> {
     let command = require_string(input, "command")?;
 
     if let Some(reason) = gate_command(&command, perm) {
@@ -654,19 +740,37 @@ fn run_oneshot(command: &str, cwd: &Path, perm: PermissionMode) -> Result<String
         .map_err(|e| format!("bash: failed to spawn shell: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Ok(format_output(&stdout, &stderr, output.status.code().unwrap_or(-1), None))
+    Ok(format_output(
+        &stdout,
+        &stderr,
+        output.status.code().unwrap_or(-1),
+        None,
+    ))
 }
 
 #[cfg(windows)]
 fn run_oneshot(command: &str, cwd: &Path, perm: PermissionMode) -> Result<String, String> {
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command])
-        .current_dir(cwd);
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        command,
+    ])
+    .current_dir(cwd);
     apply_env_filter(&mut cmd, perm);
-    let output = cmd.output().map_err(|e| format!("bash: failed to spawn PowerShell: {e}"))?;
+    let output = cmd
+        .output()
+        .map_err(|e| format!("bash: failed to spawn PowerShell: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Ok(format_output(&stdout, &stderr, output.status.code().unwrap_or(-1), None))
+    Ok(format_output(
+        &stdout,
+        &stderr,
+        output.status.code().unwrap_or(-1),
+        None,
+    ))
 }
 
 /// Persistent-terminal behavior: the working directory and exported env carry
@@ -781,27 +885,53 @@ fn run_persistent(
         cwd=q(&cwd_file), env=q(&env_file), out=q(&out_file), err=q(&err_file), def=q(default_cwd), cmd=command
     );
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
-        .current_dir(default_cwd);
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &script,
+    ])
+    .current_dir(default_cwd);
     apply_env_filter(&mut cmd, perm);
-    let mut child = cmd.spawn().map_err(|e| format!("bash: failed to spawn PowerShell: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("bash: failed to spawn PowerShell: {e}"))?;
     let mut timed_out = false;
-    let exit_code = if cfg.timeout_secs == 0 { child.wait().map_err(|e| format!("bash: wait failed: {e}"))?.code().unwrap_or(-1) } else {
+    let exit_code = if cfg.timeout_secs == 0 {
+        child
+            .wait()
+            .map_err(|e| format!("bash: wait failed: {e}"))?
+            .code()
+            .unwrap_or(-1)
+    } else {
         let deadline = Instant::now() + Duration::from_secs(cfg.timeout_secs);
-        loop { match child.try_wait() {
-            Ok(Some(s)) => break s.code().unwrap_or(-1),
-            Ok(None) if Instant::now() >= deadline => {
-                // Kill the whole tree: PowerShell's children outlive a plain kill.
-                let _ = Command::new("taskkill.exe").args(["/PID", &child.id().to_string(), "/T", "/F"]).status();
-                let _ = child.kill(); let _ = child.wait(); timed_out = true; break -1;
+        loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s.code().unwrap_or(-1),
+                Ok(None) if Instant::now() >= deadline => {
+                    // Kill the whole tree: PowerShell's children outlive a plain kill.
+                    let _ = Command::new("taskkill.exe")
+                        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                        .status();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break -1;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => return Err(format!("bash: wait failed: {e}")),
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(format!("bash: wait failed: {e}")),
-        }}
+        }
     };
     let stdout = std::fs::read_to_string(&out_file).unwrap_or_default();
     let stderr = std::fs::read_to_string(&err_file).unwrap_or_default();
-    let note = timed_out.then(|| format!("[timed out after {}s — process killed; output is partial]", cfg.timeout_secs));
+    let note = timed_out.then(|| {
+        format!(
+            "[timed out after {}s — process killed; output is partial]",
+            cfg.timeout_secs
+        )
+    });
     Ok(format_output(&stdout, &stderr, exit_code, note.as_deref()))
 }
 
@@ -832,7 +962,11 @@ fn parse_skill_frontmatter(md: &str, fallback_name: &str) -> (String, String) {
 fn tool_list_skills() -> Result<String, String> {
     let dir = match skills_dir() {
         Some(d) => d,
-        None => return Err("skill discovery is disabled on this server (--skills-dir \"\").".to_string()),
+        None => {
+            return Err(
+                "skill discovery is disabled on this server (--skills-dir \"\").".to_string(),
+            )
+        }
     };
     let entries = std::fs::read_dir(&dir)
         .map_err(|e| format!("list_skills: cannot read skills dir {}: {e}", dir.display()))?;
@@ -853,7 +987,10 @@ fn tool_list_skills() -> Result<String, String> {
     }
     skills.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut out = format!("{} skills available (call read_skill <name> to learn how to use one):\n\n", skills.len());
+    let mut out = format!(
+        "{} skills available (call read_skill <name> to learn how to use one):\n\n",
+        skills.len()
+    );
     for (name, desc) in skills {
         out.push_str(&format!("- {name}: {desc}\n"));
     }
@@ -865,7 +1002,11 @@ fn tool_list_skills() -> Result<String, String> {
 fn tool_read_skill(input: &Value) -> Result<String, String> {
     let dir = match skills_dir() {
         Some(d) => d,
-        None => return Err("skill discovery is disabled on this server (--skills-dir \"\").".to_string()),
+        None => {
+            return Err(
+                "skill discovery is disabled on this server (--skills-dir \"\").".to_string(),
+            )
+        }
     };
     let name = require_string(input, "name")?;
     // Guard against path escapes — skill names are single path segments.
@@ -886,11 +1027,7 @@ fn tool_read_skill(input: &Value) -> Result<String, String> {
     // List files in the skill dir (names + sizes) so the model knows what
     // scripts/resources it can run/read via bash.
     let mut files: Vec<String> = Vec::new();
-    for entry in WalkDir::new(&skill_root)
-        .max_depth(3)
-        .into_iter()
-        .flatten()
-    {
+    for entry in WalkDir::new(&skill_root).max_depth(3).into_iter().flatten() {
         if entry.file_type().is_file() {
             if let Ok(rel) = entry.path().strip_prefix(&skill_root) {
                 files.push(rel.to_string_lossy().to_string());
@@ -943,7 +1080,10 @@ fn tool_edit_file(input: &Value, cwd: &Path, auto_approve: bool) -> Result<Strin
         .map_err(|e| format!("edit_file: {}: {e}", path.display()))?;
     let count = content.matches(&old).count();
     if count == 0 {
-        return Err(format!("edit_file: old_string not found in {}", path.display()));
+        return Err(format!(
+            "edit_file: old_string not found in {}",
+            path.display()
+        ));
     }
     if count > 1 {
         return Err(format!(
@@ -1000,8 +1140,14 @@ fn tool_git_diff(input: &Value, cwd: &Path) -> Result<String, String> {
     }
     let rev = input.get("rev").and_then(|v| v.as_str()).unwrap_or("");
     if !rev.is_empty() {
-        if rev.starts_with('-') || !rev.chars().all(|c| c.is_ascii_alphanumeric() || "._-/~^".contains(c)) {
-            return Err("git_diff: invalid rev (allowed: alphanumerics and . _ - / ~ ^)".to_string());
+        if rev.starts_with('-')
+            || !rev
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-/~^".contains(c))
+        {
+            return Err(
+                "git_diff: invalid rev (allowed: alphanumerics and . _ - / ~ ^)".to_string(),
+            );
         }
         args.push(rev);
     }
@@ -1017,7 +1163,11 @@ fn tool_git_diff(input: &Value, cwd: &Path) -> Result<String, String> {
 
 fn tool_git_show(input: &Value, cwd: &Path) -> Result<String, String> {
     let rev = input.get("rev").and_then(|v| v.as_str()).unwrap_or("HEAD");
-    if rev.is_empty() || !rev.chars().all(|c| c.is_ascii_alphanumeric() || "._-/~^".contains(c)) {
+    if rev.is_empty()
+        || !rev
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/~^".contains(c))
+    {
         return Err("git_show: invalid rev (allowed: alphanumerics and . _ - / ~ ^)".to_string());
     }
     run_git(&["show", "--stat", rev], cwd)
@@ -1061,7 +1211,9 @@ fn resolve_path(cwd: &Path, path_str: &str) -> Result<PathBuf, String> {
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(format!("path traversal with '..' is not allowed: {path_str:?}"));
+        return Err(format!(
+            "path traversal with '..' is not allowed: {path_str:?}"
+        ));
     }
     let joined = cwd.join(req);
     let root = cwd
@@ -1105,12 +1257,26 @@ mod tests {
 
     #[test]
     fn gate_blocks_powershell_network_and_destructive() {
-        assert!(gate_command("Invoke-WebRequest https://x.test -OutFile a", PermissionMode::Safe).is_some());
+        assert!(gate_command(
+            "Invoke-WebRequest https://x.test -OutFile a",
+            PermissionMode::Safe
+        )
+        .is_some());
         assert!(gate_command("iwr https://x.test", PermissionMode::Safe).is_some());
-        assert!(gate_command("(New-Object Net.WebClient).DownloadString('u')", PermissionMode::Safe).is_some());
-        assert!(gate_command("Invoke-WebRequest https://x.test", PermissionMode::Trusted).is_none());
-        assert!(gate_command("Remove-Item -Recurse -Force C:\\", PermissionMode::Trusted).is_some());
-        assert!(gate_command("Remove-Item -Recurse -Force $HOME", PermissionMode::Trusted).is_some());
+        assert!(gate_command(
+            "(New-Object Net.WebClient).DownloadString('u')",
+            PermissionMode::Safe
+        )
+        .is_some());
+        assert!(
+            gate_command("Invoke-WebRequest https://x.test", PermissionMode::Trusted).is_none()
+        );
+        assert!(
+            gate_command("Remove-Item -Recurse -Force C:\\", PermissionMode::Trusted).is_some()
+        );
+        assert!(
+            gate_command("Remove-Item -Recurse -Force $HOME", PermissionMode::Trusted).is_some()
+        );
         assert!(gate_command("Format-Volume -DriveLetter D", PermissionMode::Trusted).is_some());
         assert!(gate_command("Remove-Item -Recurse .\\build", PermissionMode::Trusted).is_none());
         assert!(gate_command("Get-ChildItem", PermissionMode::Safe).is_none());
@@ -1150,7 +1316,10 @@ mod tests {
     #[test]
     fn a_small_file_comes_back_whole_and_unchanged() {
         assert_eq!(read_window("a\nb\n", 1, 600, 30_000).unwrap(), "a\nb\n");
-        assert_eq!(read_window("no newline", 1, 600, 30_000).unwrap(), "no newline");
+        assert_eq!(
+            read_window("no newline", 1, 600, 30_000).unwrap(),
+            "no newline"
+        );
     }
 
     #[test]
@@ -1158,11 +1327,19 @@ mod tests {
         let text: String = (1..=10).map(|i| format!("line{i}\n")).collect();
         let first = read_window(&text, 1, 4, 30_000).unwrap();
         assert!(first.starts_with("line1\nline2\nline3\nline4\n"), "{first}");
-        assert!(first.ends_with("[read_file: lines 1-4 of 10; read on with offset=5]"), "{first}");
+        assert!(
+            first.ends_with("[read_file: lines 1-4 of 10; read on with offset=5]"),
+            "{first}"
+        );
         let last = read_window(&text, 9, 4, 30_000).unwrap();
         assert!(last.starts_with("line9\nline10\n"));
-        assert!(last.ends_with("[read_file: lines 9-10 of 10]"), "no 'read on' at the end: {last}");
-        assert!(read_window(&text, 11, 4, 30_000).unwrap_err().contains("past the end"));
+        assert!(
+            last.ends_with("[read_file: lines 9-10 of 10]"),
+            "no 'read on' at the end: {last}"
+        );
+        assert!(read_window(&text, 11, 4, 30_000)
+            .unwrap_err()
+            .contains("past the end"));
     }
 
     #[test]
@@ -1181,19 +1358,56 @@ mod tests {
         let dir = tmpdir();
         let body: String = (1..=1000).map(|i| format!("{i}\n")).collect();
         fs::write(dir.join("big.txt"), &body).unwrap();
-        let default = execute(&make_call("c1", "read_file", json!({"path": "big.txt"})), &dir, true, PermissionMode::Safe);
-        assert!(default.content.contains("[read_file: lines 1-600 of 1000; read on with offset=601]"), "{}", &default.content[default.content.len() - 80..]);
-        let more = execute(&make_call("c2", "read_file", json!({"path": "big.txt", "offset": 601, "limit": 5})), &dir, true, PermissionMode::Safe);
-        assert!(more.content.starts_with("601\n602\n603\n604\n605\n"), "{}", more.content);
+        let default = execute(
+            &make_call("c1", "read_file", json!({"path": "big.txt"})),
+            &dir,
+            true,
+            PermissionMode::Safe,
+        );
+        assert!(
+            default
+                .content
+                .contains("[read_file: lines 1-600 of 1000; read on with offset=601]"),
+            "{}",
+            &default.content[default.content.len() - 80..]
+        );
+        let more = execute(
+            &make_call(
+                "c2",
+                "read_file",
+                json!({"path": "big.txt", "offset": 601, "limit": 5}),
+            ),
+            &dir,
+            true,
+            PermissionMode::Safe,
+        );
+        assert!(
+            more.content.starts_with("601\n602\n603\n604\n605\n"),
+            "{}",
+            more.content
+        );
     }
 
     #[test]
     fn git_diff_takes_a_rev_and_stat_and_refuses_option_injection() {
         let dir = tmpdir();
         let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git").arg("-C").arg(&dir)
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
-                .args(args).output().unwrap().status.success());
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false"
+                ])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
         };
         git(&["init", "-q"]);
         fs::write(dir.join("f.txt"), "one\n").unwrap();
@@ -1201,12 +1415,31 @@ mod tests {
         git(&["commit", "-q", "-m", "a"]);
         fs::write(dir.join("f.txt"), "one\ntwo\n").unwrap();
         git(&["commit", "-q", "-am", "b"]);
-        let diff = execute(&make_call("d", "git_diff", json!({"rev": "HEAD~1"})), &dir, true, PermissionMode::Safe);
+        let diff = execute(
+            &make_call("d", "git_diff", json!({"rev": "HEAD~1"})),
+            &dir,
+            true,
+            PermissionMode::Safe,
+        );
         assert!(diff.ok && diff.content.contains("+two"), "{}", diff.content);
-        let stat = execute(&make_call("s", "git_diff", json!({"rev": "HEAD~1", "stat": true})), &dir, true, PermissionMode::Safe);
-        assert!(stat.content.contains("f.txt") && !stat.content.contains("+two"), "{}", stat.content);
+        let stat = execute(
+            &make_call("s", "git_diff", json!({"rev": "HEAD~1", "stat": true})),
+            &dir,
+            true,
+            PermissionMode::Safe,
+        );
+        assert!(
+            stat.content.contains("f.txt") && !stat.content.contains("+two"),
+            "{}",
+            stat.content
+        );
         for bad in ["--output=/tmp/x", "HEAD;rm", "a b"] {
-            let r = execute(&make_call("b", "git_diff", json!({"rev": bad})), &dir, true, PermissionMode::Safe);
+            let r = execute(
+                &make_call("b", "git_diff", json!({"rev": bad})),
+                &dir,
+                true,
+                PermissionMode::Safe,
+            );
             assert!(!r.ok, "{bad}: {}", r.content);
         }
     }
@@ -1218,7 +1451,14 @@ mod tests {
         let big = "é".repeat(RESULT_MAX_CHARS + 5);
         let cut = cap_result(big);
         assert!(cut.starts_with(&"é".repeat(RESULT_MAX_CHARS)));
-        assert!(cut.contains(&format!("output truncated: {} characters", RESULT_MAX_CHARS + 5)), "{}", &cut[cut.len() - 200..]);
+        assert!(
+            cut.contains(&format!(
+                "output truncated: {} characters",
+                RESULT_MAX_CHARS + 5
+            )),
+            "{}",
+            &cut[cut.len() - 200..]
+        );
     }
 
     #[test]
@@ -1274,7 +1514,10 @@ mod tests {
         let result = execute(&call, &dir, true, PermissionMode::Dangerous);
         assert!(result.ok, "grep should succeed: {:?}", result.content);
         assert!(result.content.contains("hello"));
-        assert!(!result.content.contains("world"), "should not match 'world'");
+        assert!(
+            !result.content.contains("world"),
+            "should not match 'world'"
+        );
     }
 
     #[test]
@@ -1282,7 +1525,11 @@ mod tests {
         let dir = tmpdir();
         fs::write(dir.join("empty.rs"), "fn foo() {}").unwrap();
 
-        let call = make_call("c1", "grep", json!({"pattern": "XYZZY_NOT_FOUND", "path": "."}));
+        let call = make_call(
+            "c1",
+            "grep",
+            json!({"pattern": "XYZZY_NOT_FOUND", "path": "."}),
+        );
         let result = execute(&call, &dir, true, PermissionMode::Dangerous);
         assert!(result.ok);
         assert!(result.content.contains("no matches"));
@@ -1314,17 +1561,23 @@ mod tests {
         let call = make_call("c1", "bash", json!({"command": "exit 42"}));
         let result = execute(&call, &dir, true, PermissionMode::Dangerous);
         // ok can be true (we ran it) but the content should mention the exit code.
-        assert!(result.content.contains("42"), "should report non-zero exit code");
+        assert!(
+            result.content.contains("42"),
+            "should report non-zero exit code"
+        );
     }
 
     // --- persistent shell (terminal mode) ---
 
     fn shell_cfg(name: &str, timeout: u64) -> ShellConfig {
-        let dir = std::env::temp_dir()
-            .join(format!("chatgpt-use-shell-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("chatgpt-use-shell-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        ShellConfig { state_dir: dir, timeout_secs: timeout }
+        ShellConfig {
+            state_dir: dir,
+            timeout_secs: timeout,
+        }
     }
 
     #[test]
@@ -1332,24 +1585,42 @@ mod tests {
         let cfg = shell_cfg("cwd", 30);
         let def = std::env::temp_dir();
         // First command changes directory…
-        let first = if cfg!(windows) { "Set-Location $env:TEMP; Write-Output step1" } else { "cd /tmp && echo step1" };
+        let first = if cfg!(windows) {
+            "Set-Location $env:TEMP; Write-Output step1"
+        } else {
+            "cd /tmp && echo step1"
+        };
         let r1 = run_persistent(first, &def, PermissionMode::Trusted, &cfg).unwrap();
         assert!(r1.contains("step1"), "r1: {r1}");
         // …and the next command should already be there.
         let r2 = run_persistent("pwd", &def, PermissionMode::Trusted, &cfg).unwrap();
         let want = if cfg!(windows) { "temp" } else { "/tmp" };
-        assert!(r2.to_lowercase().contains(want), "cwd should persist to {want}, got: {r2}");
+        assert!(
+            r2.to_lowercase().contains(want),
+            "cwd should persist to {want}, got: {r2}"
+        );
     }
 
     #[test]
     fn persistent_shell_keeps_exported_env() {
         let cfg = shell_cfg("env", 30);
         let def = std::env::temp_dir();
-        let set = if cfg!(windows) { "$env:GREETING='hi_there_42'" } else { "export GREETING=hi_there_42" };
-        let get = if cfg!(windows) { "Write-Output $env:GREETING" } else { "echo $GREETING" };
+        let set = if cfg!(windows) {
+            "$env:GREETING='hi_there_42'"
+        } else {
+            "export GREETING=hi_there_42"
+        };
+        let get = if cfg!(windows) {
+            "Write-Output $env:GREETING"
+        } else {
+            "echo $GREETING"
+        };
         run_persistent(set, &def, PermissionMode::Trusted, &cfg).unwrap();
         let r = run_persistent(get, &def, PermissionMode::Trusted, &cfg).unwrap();
-        assert!(r.contains("hi_there_42"), "exported env should persist, got: {r}");
+        assert!(
+            r.contains("hi_there_42"),
+            "exported env should persist, got: {r}"
+        );
     }
 
     #[test]
@@ -1357,9 +1628,16 @@ mod tests {
         let cfg = shell_cfg("timeout", 1);
         let def = std::env::temp_dir();
         let start = Instant::now();
-        let hung = if cfg!(windows) { "Start-Sleep 10; Write-Output done" } else { "sleep 10 && echo done" };
+        let hung = if cfg!(windows) {
+            "Start-Sleep 10; Write-Output done"
+        } else {
+            "sleep 10 && echo done"
+        };
         let r = run_persistent(hung, &def, PermissionMode::Trusted, &cfg).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(6), "should be killed near the 1s timeout");
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "should be killed near the 1s timeout"
+        );
         assert!(r.contains("timed out"), "should report a timeout, got: {r}");
         assert!(!r.contains("done"), "the command should not have completed");
     }
@@ -1385,7 +1663,11 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let s = root.join("demo-skill");
         fs::create_dir_all(&s).unwrap();
-        fs::write(s.join("SKILL.md"), "---\nname: demo-skill\ndescription: A demo.\n---\n\nRun `demo --go`.").unwrap();
+        fs::write(
+            s.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: A demo.\n---\n\nRun `demo --go`.",
+        )
+        .unwrap();
         fs::write(s.join("run.sh"), "echo hi").unwrap();
         let _ = SKILLS_DIR.set(root.clone());
 

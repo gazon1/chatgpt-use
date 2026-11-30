@@ -82,13 +82,20 @@ impl Backend for Live {
         owner_token: &str,
         cancel: Arc<AtomicBool>,
     ) -> Value {
-        let args = ResumeArgs { request_id: request_id.into(), output_schema: None, channel };
+        let args = ResumeArgs {
+            request_id: request_id.into(),
+            output_schema: None,
+            channel,
+        };
         with_cancel_flag(cancel, || {
             crate::cmd::resume::resume(&args, Some((receipt::OWNER_MCP, owner_token)), schema)
         })
     }
     fn cancel(&self, request_id: &str, channel: ChannelArgs) -> Value {
-        crate::cmd::cancel::cancel(&CancelArgs { request_id: request_id.into(), channel })
+        crate::cmd::cancel::cancel(&CancelArgs {
+            request_id: request_id.into(),
+            channel,
+        })
     }
 }
 
@@ -173,7 +180,9 @@ impl<B: Backend> Server<B> {
     }
 
     fn error(&self, id: &Value, code: i64, message: impl Into<String>) {
-        self.send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}}));
+        self.send(
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}}),
+        );
     }
 
     /// Handle one inbound line. Returns the worker thread when the call was
@@ -223,7 +232,9 @@ impl<B: Backend> Server<B> {
 
     fn notification(&self, method: &str, params: &Value) {
         if method == "notifications/cancelled" {
-            let Some(rpc) = params.get("requestId") else { return };
+            let Some(rpc) = params.get("requestId") else {
+                return;
+            };
             let state = self.state.lock().unwrap();
             for task in state.tasks.values().filter(|t| &t.rpc_id == rpc) {
                 task.silent.store(true, Ordering::SeqCst);
@@ -255,7 +266,11 @@ impl<B: Backend> Server<B> {
             None => None,
             Some(t) if t.is_string() || t.is_number() => Some(t.clone()),
             Some(_) => {
-                self.error(&id, -32602, "_meta.progressToken must be a string or a number");
+                self.error(
+                    &id,
+                    -32602,
+                    "_meta.progressToken must be a string or a number",
+                );
                 return None;
             }
         };
@@ -272,7 +287,11 @@ impl<B: Backend> Server<B> {
     }
 
     /// Claim the browser slot for `request_id`, or say why not.
-    fn claim(&self, request_id: &str, rpc_id: &Value) -> Result<(Arc<AtomicBool>, Arc<AtomicBool>), Value> {
+    fn claim(
+        &self,
+        request_id: &str,
+        rpc_id: &Value,
+    ) -> Result<(Arc<AtomicBool>, Arc<AtomicBool>), Value> {
         let mut state = self.state.lock().unwrap();
         if state.tasks.contains_key(request_id) {
             return Err(json!({
@@ -294,7 +313,11 @@ impl<B: Backend> Server<B> {
         state.slot = Some(request_id.to_string());
         state.tasks.insert(
             request_id.to_string(),
-            Task { flag: flag.clone(), rpc_id: rpc_id.clone(), silent: silent.clone() },
+            Task {
+                flag: flag.clone(),
+                rpc_id: rpc_id.clone(),
+                silent: silent.clone(),
+            },
         );
         Ok((flag, silent))
     }
@@ -326,7 +349,8 @@ impl<B: Backend> Server<B> {
             // A panic in the work must still free the slot and answer the
             // call; otherwise the server reads as busy for good.
             let backend = me.backend.clone();
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&backend, flag)));
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&backend, flag)));
             done.store(true, Ordering::SeqCst);
             let _ = watcher.join();
             if let Some(t) = ticker {
@@ -386,7 +410,12 @@ impl<B: Backend> Server<B> {
         })
     }
 
-    fn ask(self: &Arc<Self>, id: Value, args: Map<String, Value>, progress: Option<Value>) -> Option<JoinHandle<()>> {
+    fn ask(
+        self: &Arc<Self>,
+        id: Value,
+        args: Map<String, Value>,
+        progress: Option<Value>,
+    ) -> Option<JoinHandle<()>> {
         let request_id = self.request_id(&id, &args)?;
         let mut channel = self.defaults.clone();
         if let Some(m) = args.get("model").and_then(Value::as_str) {
@@ -405,23 +434,43 @@ impl<B: Backend> Server<B> {
             files: args
                 .get("files")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
                 .unwrap_or_default(),
             images: args
                 .get("images")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
                 .unwrap_or_default(),
-            context: args.get("context").and_then(Value::as_str).map(str::to_string),
+            context: args
+                .get("context")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             schema: args.get("output_schema").cloned().map(SchemaSource::Inline),
             request_id: Some(request_id.clone()),
             owner: Some(receipt::OWNER_MCP),
             owner_token: Some(token.clone()),
         };
-        self.spawn_turn(id, progress, request_id, token, move |backend, flag| backend.ask(input, opts, flag))
+        self.spawn_turn(id, progress, request_id, token, move |backend, flag| {
+            backend.ask(input, opts, flag)
+        })
     }
 
-    fn resume(self: &Arc<Self>, id: Value, args: Map<String, Value>, progress: Option<Value>) -> Option<JoinHandle<()>> {
+    fn resume(
+        self: &Arc<Self>,
+        id: Value,
+        args: Map<String, Value>,
+        progress: Option<Value>,
+    ) -> Option<JoinHandle<()>> {
         let request_id = args["request_id"].as_str().unwrap_or_default().to_string();
         if !receipt::valid_id(&request_id) {
             self.error(&id, -32602, format!("invalid request_id {request_id:?}"));
@@ -443,7 +492,8 @@ impl<B: Backend> Server<B> {
         let running_here = self.state.lock().unwrap().tasks.contains_key(request_id);
         if running_here && envelope.get("state").is_none() {
             // Running here, before its receipt exists.
-            envelope = json!({"request_id": request_id, "state": "running", "submitted": "unknown"});
+            envelope =
+                json!({"request_id": request_id, "state": "running", "submitted": "unknown"});
         }
         let ok = envelope.get("state").is_some();
         self.reply(&id, tool_result(envelope, ok));
@@ -451,7 +501,13 @@ impl<B: Backend> Server<B> {
 
     fn cancel(self: &Arc<Self>, id: Value, args: &Map<String, Value>) -> Option<JoinHandle<()>> {
         let request_id = args["request_id"].as_str().unwrap_or_default().to_string();
-        let flag = self.state.lock().unwrap().tasks.get(&request_id).map(|t| t.flag.clone());
+        let flag = self
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .get(&request_id)
+            .map(|t| t.flag.clone());
         let me = self.clone();
         Some(std::thread::spawn(move || {
             let mut envelope = match flag {
@@ -482,7 +538,10 @@ impl<B: Backend> Server<B> {
                 None => me.backend.cancel(&request_id, me.defaults.clone()),
             };
             envelope["request_id"] = request_id.as_str().into();
-            let ok = matches!(envelope["status"].as_str(), Some("cancelled" | "already_finished"));
+            let ok = matches!(
+                envelope["status"].as_str(),
+                Some("cancelled" | "already_finished")
+            );
             me.reply(&id, tool_result(envelope, ok));
         }))
     }
@@ -493,12 +552,22 @@ impl<B: Backend> Server<B> {
         match args.get("request_id").and_then(Value::as_str) {
             Some(r) if receipt::valid_id(r) => Some(r.to_string()),
             Some(r) => {
-                self.error(id, -32602, format!("invalid request_id {r:?}: letters, digits, '.', '_' or '-' (up to 128)"));
+                self.error(
+                    id,
+                    -32602,
+                    format!(
+                        "invalid request_id {r:?}: letters, digits, '.', '_' or '-' (up to 128)"
+                    ),
+                );
                 None
             }
             None => {
                 let n = self.seq.fetch_add(1, Ordering::SeqCst);
-                Some(format!("mcp-{}-{}-{n}", std::process::id(), crate::throttle::now_secs()))
+                Some(format!(
+                    "mcp-{}-{}-{n}",
+                    std::process::id(),
+                    crate::throttle::now_secs()
+                ))
             }
         }
     }
@@ -518,11 +587,21 @@ impl<B: Backend> Server<B> {
 /// One inbound JSON-RPC message, checked before anything acts on it.
 #[derive(Debug, PartialEq)]
 enum Inbound {
-    Request { id: Value, method: String, params: Value },
-    Notification { method: String, params: Value },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
     Response,
     /// Answered with -32600, under `id` when it was usable, else null.
-    Invalid { id: Value, why: &'static str },
+    Invalid {
+        id: Value,
+        why: &'static str,
+    },
 }
 
 fn classify(msg: &Value) -> Inbound {
@@ -548,17 +627,30 @@ fn classify(msg: &Value) -> Inbound {
         Some(_) => return invalid(id.unwrap_or(Value::Null), "params must be an object"),
     };
     match (obj.get("method"), id) {
-        (Some(Value::String(m)), Some(id)) => Inbound::Request { id, method: m.clone(), params },
-        (Some(Value::String(m)), None) => Inbound::Notification { method: m.clone(), params },
+        (Some(Value::String(m)), Some(id)) => Inbound::Request {
+            id,
+            method: m.clone(),
+            params,
+        },
+        (Some(Value::String(m)), None) => Inbound::Notification {
+            method: m.clone(),
+            params,
+        },
         (Some(_), id) => invalid(id.unwrap_or(Value::Null), "method must be a string"),
-        (None, Some(_)) if obj.contains_key("result") || obj.contains_key("error") => Inbound::Response,
+        (None, Some(_)) if obj.contains_key("result") || obj.contains_key("error") => {
+            Inbound::Response
+        }
         (None, id) => invalid(id.unwrap_or(Value::Null), "no method"),
     }
 }
 
 /// Raise `flag` when this run's own marker appears (a shell's `chatgpt-use
 /// cancel` aimed at it), until `done`.
-fn watch_marker(path: std::path::PathBuf, flag: Arc<AtomicBool>, done: Arc<AtomicBool>) -> JoinHandle<()> {
+fn watch_marker(
+    path: std::path::PathBuf,
+    flag: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+) -> JoinHandle<()> {
     std::thread::spawn(move || {
         while !done.load(Ordering::SeqCst) {
             if path.exists() {
@@ -677,13 +769,21 @@ fn tool_list() -> Vec<Value> {
 /// Strict argument check against a tool's input schema: required keys, no
 /// unknown keys, and each value's JSON type and bounds.
 fn check_args(schema: &Value, args: &Map<String, Value>) -> Result<(), String> {
-    let props = schema["properties"].as_object().cloned().unwrap_or_default();
+    let props = schema["properties"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     for key in args.keys() {
         if !props.contains_key(key) {
             return Err(format!("unknown argument {key:?}"));
         }
     }
-    for req in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+    for req in schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
         if !args.contains_key(req) {
             return Err(format!("missing required argument {req:?}"));
         }
@@ -691,14 +791,16 @@ fn check_args(schema: &Value, args: &Map<String, Value>) -> Result<(), String> {
     for (key, value) in args {
         let spec = &props[key];
         let ok = match spec["type"].as_str() {
-            Some("string") => value
-                .as_str()
-                .is_some_and(|s| s.chars().count() as u64 >= spec["minLength"].as_u64().unwrap_or(0)),
+            Some("string") => value.as_str().is_some_and(|s| {
+                s.chars().count() as u64 >= spec["minLength"].as_u64().unwrap_or(0)
+            }),
             Some("integer") => value.as_u64().is_some_and(|n| {
                 n >= spec["minimum"].as_u64().unwrap_or(0)
                     && n <= spec["maximum"].as_u64().unwrap_or(u64::MAX)
             }),
-            Some("array") => value.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+            Some("array") => value
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string)),
             Some("object") => value.is_object(),
             _ => true,
         };
@@ -743,7 +845,12 @@ mod tests {
             self.asks.fetch_add(1, Ordering::SeqCst);
             assert!(opts.busy_fail, "tool calls never queue behind another run");
             assert_eq!(input.owner, Some(receipt::OWNER_MCP));
-            self.tokens.lock().unwrap().push(input.owner_token.clone().expect("every run carries its own token"));
+            self.tokens.lock().unwrap().push(
+                input
+                    .owner_token
+                    .clone()
+                    .expect("every run carries its own token"),
+            );
             if input.prompt == "panic" {
                 panic!("boom");
             }
@@ -763,14 +870,24 @@ mod tests {
                 }
                 return json!({"status": "incomplete"});
             }
-            assert!(!cancel.load(Ordering::SeqCst), "a fresh request starts uncancelled");
+            assert!(
+                !cancel.load(Ordering::SeqCst),
+                "a fresh request starts uncancelled"
+            );
             json!({"status": "completed", "result": {"text": format!("echo:{}", input.prompt)},
                    "context": input.context})
         }
         fn status(&self, _: &str) -> Value {
             json!({"status": "failed", "error": {"kind": "unknown_request", "message": "no receipt", "submitted": "no"}})
         }
-        fn resume(&self, _: &str, _: Option<Value>, _: ChannelArgs, token: &str, _: Arc<AtomicBool>) -> Value {
+        fn resume(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: ChannelArgs,
+            token: &str,
+            _: Arc<AtomicBool>,
+        ) -> Value {
             assert!(!token.is_empty());
             json!({"status": "completed", "result": {"text": "resumed"}})
         }
@@ -825,7 +942,8 @@ mod tests {
     }
 
     fn test_marker(id: &str, token: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("cgu-agent-mcp-markers-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("cgu-agent-mcp-markers-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(format!("{id}.{token}.cancel"))
     }
@@ -836,8 +954,20 @@ mod tests {
 
     fn server_with(progress_every: Duration) -> (Arc<Server<Fake>>, Buf) {
         let buf = Buf::default();
-        let base = Arc::into_inner(Server::new(Fake::default(), Box::new(buf.clone()), defaults())).unwrap();
-        (Arc::new(Server { progress_every, marker_path: test_marker, ..base }), buf)
+        let base = Arc::into_inner(Server::new(
+            Fake::default(),
+            Box::new(buf.clone()),
+            defaults(),
+        ))
+        .unwrap();
+        (
+            Arc::new(Server {
+                progress_every,
+                marker_path: test_marker,
+                ..base
+            }),
+            buf,
+        )
     }
 
     fn call(id: i64, name: &str, args: Value) -> String {
@@ -856,8 +986,14 @@ mod tests {
         s.handle(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#);
         s.handle(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#);
         assert_eq!(out.wait(1)["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(out.wait(2)["result"]["protocolVersion"], PROTOCOL_VERSIONS[0]);
-        assert_eq!(out.wait(1)["result"]["capabilities"]["tools"]["listChanged"], false);
+        assert_eq!(
+            out.wait(2)["result"]["protocolVersion"],
+            PROTOCOL_VERSIONS[0]
+        );
+        assert_eq!(
+            out.wait(1)["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
     }
 
     #[test]
@@ -902,12 +1038,21 @@ mod tests {
         s.handle(&call(8, "ask", json!({})));
         s.handle(&call(9, "ask", json!({"prompt": ""})));
         s.handle(&call(10, "ask", json!({"prompt": "q", "timeout_secs": 0})));
-        s.handle(&call(11, "ask", json!({"prompt": "q", "request_id": "../etc"})));
+        s.handle(&call(
+            11,
+            "ask",
+            json!({"prompt": "q", "request_id": "../etc"}),
+        ));
         s.handle(&call(12, "status", json!({"request_id": 5})));
         s.handle(&call(13, "nope", json!({})));
         s.handle(r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ask","arguments":[1]}}"#);
         for id in 7..=14 {
-            assert_eq!(out.wait(id)["error"]["code"], -32602, "id {id}: {:?}", out.response(id));
+            assert_eq!(
+                out.wait(id)["error"]["code"],
+                -32602,
+                "id {id}: {:?}",
+                out.response(id)
+            );
         }
         assert_eq!(s.backend.asks.load(Ordering::SeqCst), 0);
     }
@@ -915,10 +1060,14 @@ mod tests {
     #[test]
     fn ask_returns_the_envelope_as_structured_and_text_content() {
         let (s, out) = server();
-        s.handle(&call(20, "ask", json!({"prompt": "hi", "context": "ctx", "request_id": "r-hi"})))
-            .unwrap()
-            .join()
-            .unwrap();
+        s.handle(&call(
+            20,
+            "ask",
+            json!({"prompt": "hi", "context": "ctx", "request_id": "r-hi"}),
+        ))
+        .unwrap()
+        .join()
+        .unwrap();
         let msg = out.wait(20);
         let env = envelope(&msg);
         assert_eq!(env["status"], "completed");
@@ -926,38 +1075,62 @@ mod tests {
         assert_eq!(env["context"], "ctx", "MCP input comes from arguments");
         assert_eq!(env["request_id"], "r-hi");
         assert_eq!(msg["result"]["isError"], false);
-        let text: Value = serde_json::from_str(msg["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let text: Value =
+            serde_json::from_str(msg["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(&text, env);
     }
 
     #[test]
     fn an_ask_without_an_id_gets_one_to_follow_up_with() {
         let (s, out) = server();
-        s.handle(&call(21, "ask", json!({"prompt": "hi"}))).unwrap().join().unwrap();
-        let id = envelope(&out.wait(21))["request_id"].as_str().unwrap().to_string();
+        s.handle(&call(21, "ask", json!({"prompt": "hi"})))
+            .unwrap()
+            .join()
+            .unwrap();
+        let id = envelope(&out.wait(21))["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(id.starts_with("mcp-") && receipt::valid_id(&id), "{id}");
     }
 
     #[test]
     fn a_long_ask_leaves_status_and_cancel_answerable_and_the_server_alive() {
         let (s, out) = server();
-        let long = s.handle(&call(30, "ask", json!({"prompt": "long", "request_id": "r-long"}))).unwrap();
+        let long = s
+            .handle(&call(
+                30,
+                "ask",
+                json!({"prompt": "long", "request_id": "r-long"}),
+            ))
+            .unwrap();
 
         // While it runs: status answers at once, a second turn is refused.
         s.handle(&call(31, "status", json!({"request_id": "r-long"})));
         let st = out.wait(31);
         assert_eq!(envelope(&st)["state"], "running");
-        s.handle(&call(32, "ask", json!({"prompt": "other", "request_id": "r-other"})));
+        s.handle(&call(
+            32,
+            "ask",
+            json!({"prompt": "other", "request_id": "r-other"}),
+        ));
         let busy = out.wait(32);
         assert_eq!(envelope(&busy)["status"], "busy");
         assert_eq!(envelope(&busy)["error"]["submitted"], "no");
         assert_eq!(busy["result"]["isError"], true);
-        s.handle(&call(33, "ask", json!({"prompt": "long", "request_id": "r-long"})));
+        s.handle(&call(
+            33,
+            "ask",
+            json!({"prompt": "long", "request_id": "r-long"}),
+        ));
         assert_eq!(envelope(&out.wait(33))["status"], "duplicate");
         assert!(out.response(30).is_none(), "the long ask is still running");
 
         // Cancel it: only it stops, and the cancel reports the confirmed end.
-        s.handle(&call(34, "cancel", json!({"request_id": "r-long"}))).unwrap().join().unwrap();
+        s.handle(&call(34, "cancel", json!({"request_id": "r-long"})))
+            .unwrap()
+            .join()
+            .unwrap();
         long.join().unwrap();
         let ask = out.wait(30);
         assert_eq!(envelope(&ask)["status"], "cancelled");
@@ -967,7 +1140,10 @@ mod tests {
         assert_eq!(cancel["result"]["isError"], false);
 
         // The server lives on, and the next request starts uncancelled.
-        s.handle(&call(35, "ask", json!({"prompt": "next"}))).unwrap().join().unwrap();
+        s.handle(&call(35, "ask", json!({"prompt": "next"})))
+            .unwrap()
+            .join()
+            .unwrap();
         assert_eq!(envelope(&out.wait(35))["result"]["text"], "echo:next");
         s.handle(r#"{"jsonrpc":"2.0","id":36,"method":"ping"}"#);
         assert_eq!(out.wait(36)["result"], json!({}));
@@ -976,7 +1152,10 @@ mod tests {
     #[test]
     fn cancelling_a_request_held_elsewhere_goes_to_the_cli_cancel() {
         let (s, out) = server();
-        s.handle(&call(40, "cancel", json!({"request_id": "r-elsewhere"}))).unwrap().join().unwrap();
+        s.handle(&call(40, "cancel", json!({"request_id": "r-elsewhere"})))
+            .unwrap()
+            .join()
+            .unwrap();
         let msg = out.wait(40);
         assert_eq!(envelope(&msg)["error"]["kind"], "no_conversation");
         assert_eq!(envelope(&msg)["request_id"], "r-elsewhere");
@@ -986,23 +1165,46 @@ mod tests {
     #[test]
     fn a_protocol_cancel_stops_the_call_and_suppresses_its_response() {
         let (s, out) = server();
-        let long = s.handle(&call(50, "ask", json!({"prompt": "long", "request_id": "r-quiet"}))).unwrap();
-        s.handle(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":50}}"#);
+        let long = s
+            .handle(&call(
+                50,
+                "ask",
+                json!({"prompt": "long", "request_id": "r-quiet"}),
+            ))
+            .unwrap();
+        s.handle(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":50}}"#,
+        );
         long.join().unwrap();
         assert!(out.response(50).is_none(), "{:?}", out.messages());
-        s.handle(&call(51, "ask", json!({"prompt": "after"}))).unwrap().join().unwrap();
+        s.handle(&call(51, "ask", json!({"prompt": "after"})))
+            .unwrap()
+            .join()
+            .unwrap();
         assert_eq!(envelope(&out.wait(51))["result"]["text"], "echo:after");
     }
 
     #[test]
     fn resume_runs_in_the_browser_slot_too() {
         let (s, out) = server();
-        let long = s.handle(&call(60, "ask", json!({"prompt": "long", "request_id": "r-slot"}))).unwrap();
+        let long = s
+            .handle(&call(
+                60,
+                "ask",
+                json!({"prompt": "long", "request_id": "r-slot"}),
+            ))
+            .unwrap();
         s.handle(&call(61, "resume", json!({"request_id": "r-old"})));
         assert_eq!(envelope(&out.wait(61))["status"], "busy");
-        s.handle(&call(62, "cancel", json!({"request_id": "r-slot"}))).unwrap().join().unwrap();
+        s.handle(&call(62, "cancel", json!({"request_id": "r-slot"})))
+            .unwrap()
+            .join()
+            .unwrap();
         long.join().unwrap();
-        s.handle(&call(63, "resume", json!({"request_id": "r-old"}))).unwrap().join().unwrap();
+        s.handle(&call(63, "resume", json!({"request_id": "r-old"})))
+            .unwrap()
+            .join()
+            .unwrap();
         assert_eq!(envelope(&out.wait(63))["result"]["text"], "resumed");
     }
 
@@ -1014,49 +1216,118 @@ mod tests {
                                     "_meta": {"progressToken": "tok-1"}}});
         let long = s.handle(&msg.to_string()).unwrap();
         std::thread::sleep(Duration::from_millis(200));
-        s.handle(&call(71, "cancel", json!({"request_id": "r-prog"}))).unwrap().join().unwrap();
+        s.handle(&call(71, "cancel", json!({"request_id": "r-prog"})))
+            .unwrap()
+            .join()
+            .unwrap();
         long.join().unwrap();
-        let progress: Vec<Value> = buf.messages().into_iter()
-            .filter(|m| m["method"] == "notifications/progress").collect();
+        let progress: Vec<Value> = buf
+            .messages()
+            .into_iter()
+            .filter(|m| m["method"] == "notifications/progress")
+            .collect();
         assert!(progress.len() >= 2, "{progress:?}");
-        assert!(progress.iter().all(|p| p["params"]["progressToken"] == "tok-1" && p.get("id").is_none()));
-        let counts: Vec<u64> = progress.iter().map(|p| p["params"]["progress"].as_u64().unwrap()).collect();
-        assert!(counts.windows(2).all(|w| w[0] < w[1]), "progress increases: {counts:?}");
+        assert!(progress
+            .iter()
+            .all(|p| p["params"]["progressToken"] == "tok-1" && p.get("id").is_none()));
+        let counts: Vec<u64> = progress
+            .iter()
+            .map(|p| p["params"]["progress"].as_u64().unwrap())
+            .collect();
+        assert!(
+            counts.windows(2).all(|w| w[0] < w[1]),
+            "progress increases: {counts:?}"
+        );
         // Nothing after the response.
         let msgs = buf.messages();
         let reply_at = msgs.iter().position(|m| m["id"] == 70).unwrap();
-        assert!(msgs[reply_at..].iter().all(|m| m["method"] != "notifications/progress"));
+        assert!(msgs[reply_at..]
+            .iter()
+            .all(|m| m["method"] != "notifications/progress"));
 
         // Without a token, no progress at all.
         let (quiet, out) = server();
-        quiet.handle(&call(72, "ask", json!({"prompt": "hi"}))).unwrap().join().unwrap();
-        assert!(out.messages().iter().all(|m| m["method"] != "notifications/progress"));
+        quiet
+            .handle(&call(72, "ask", json!({"prompt": "hi"})))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(out
+            .messages()
+            .iter()
+            .all(|m| m["method"] != "notifications/progress"));
     }
 
     #[test]
     fn malformed_messages_are_invalid_requests_before_anything_acts() {
-        for bad in [json!(null), json!([]), json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]),
-                    json!(1), json!("ping"), json!(true)] {
-            assert_eq!(classify(&bad), Inbound::Invalid { id: Value::Null, why: "a message must be one JSON object" }, "{bad}");
+        for bad in [
+            json!(null),
+            json!([]),
+            json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]),
+            json!(1),
+            json!("ping"),
+            json!(true),
+        ] {
+            assert_eq!(
+                classify(&bad),
+                Inbound::Invalid {
+                    id: Value::Null,
+                    why: "a message must be one JSON object"
+                },
+                "{bad}"
+            );
         }
         for id in [json!(null), json!({}), json!([]), json!(1.5), json!(true)] {
             let msg = json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
-            assert!(matches!(classify(&msg), Inbound::Invalid { id: Value::Null, .. }), "{msg}");
+            assert!(
+                matches!(
+                    classify(&msg),
+                    Inbound::Invalid {
+                        id: Value::Null,
+                        ..
+                    }
+                ),
+                "{msg}"
+            );
         }
         let wrong = json!({"jsonrpc": "1.0", "id": 5, "method": "ping"});
         assert!(matches!(classify(&wrong), Inbound::Invalid { id, .. } if id == 5));
         let note = json!({"jsonrpc": "1.0", "method": "notifications/cancelled", "params": {"requestId": 1}});
-        assert!(matches!(classify(&note), Inbound::Invalid { id: Value::Null, .. }), "notifications are checked too");
+        assert!(
+            matches!(
+                classify(&note),
+                Inbound::Invalid {
+                    id: Value::Null,
+                    ..
+                }
+            ),
+            "notifications are checked too"
+        );
         let params = json!({"jsonrpc": "2.0", "id": 6, "method": "ping", "params": [1]});
         assert!(matches!(classify(&params), Inbound::Invalid { id, .. } if id == 6));
         let null_params = json!({"jsonrpc": "2.0", "id": 9, "method": "ping", "params": null});
-        assert!(matches!(classify(&null_params), Inbound::Invalid { id, .. } if id == 9), "present null is not omitted");
-        assert!(matches!(classify(&json!({"jsonrpc": "2.0", "id": 10, "method": "ping"})), Inbound::Request { .. }));
+        assert!(
+            matches!(classify(&null_params), Inbound::Invalid { id, .. } if id == 9),
+            "present null is not omitted"
+        );
+        assert!(matches!(
+            classify(&json!({"jsonrpc": "2.0", "id": 10, "method": "ping"})),
+            Inbound::Request { .. }
+        ));
         let method = json!({"jsonrpc": "2.0", "id": 7, "method": 3});
         assert!(matches!(classify(&method), Inbound::Invalid { id, .. } if id == 7));
-        assert_eq!(classify(&json!({"jsonrpc": "2.0", "id": 8, "result": {}})), Inbound::Response);
-        assert!(matches!(classify(&json!({"jsonrpc": "2.0", "id": "a", "method": "ping"})), Inbound::Request { .. }));
-        assert!(matches!(classify(&json!({"jsonrpc": "2.0", "method": "x"})), Inbound::Notification { .. }));
+        assert_eq!(
+            classify(&json!({"jsonrpc": "2.0", "id": 8, "result": {}})),
+            Inbound::Response
+        );
+        assert!(matches!(
+            classify(&json!({"jsonrpc": "2.0", "id": "a", "method": "ping"})),
+            Inbound::Request { .. }
+        ));
+        assert!(matches!(
+            classify(&json!({"jsonrpc": "2.0", "method": "x"})),
+            Inbound::Notification { .. }
+        ));
     }
 
     #[test]
@@ -1077,13 +1348,24 @@ mod tests {
     #[test]
     fn a_wrong_version_cancel_notification_cancels_nothing() {
         let (s, out) = server();
-        let long = s.handle(&call(80, "ask", json!({"prompt": "long", "request_id": "r-ver"}))).unwrap();
-        s.handle(r#"{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":80}}"#);
+        let long = s
+            .handle(&call(
+                80,
+                "ask",
+                json!({"prompt": "long", "request_id": "r-ver"}),
+            ))
+            .unwrap();
+        s.handle(
+            r#"{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":80}}"#,
+        );
         s.handle(r#"{"method":"notifications/cancelled","params":{"requestId":80}}"#);
         s.handle(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":[80]}"#);
         std::thread::sleep(Duration::from_millis(150));
         assert!(out.response(80).is_none(), "still running");
-        s.handle(&call(81, "cancel", json!({"request_id": "r-ver"}))).unwrap().join().unwrap();
+        s.handle(&call(81, "cancel", json!({"request_id": "r-ver"})))
+            .unwrap()
+            .join()
+            .unwrap();
         long.join().unwrap();
         assert_eq!(envelope(&out.wait(80))["status"], "cancelled");
     }
@@ -1101,15 +1383,32 @@ mod tests {
     #[test]
     fn a_panicking_worker_answers_frees_the_slot_and_claims_nothing_was_known() {
         let (s, out) = server();
-        s.handle(&call(90, "ask", json!({"prompt": "panic", "request_id": "r-panic"}))).unwrap().join().unwrap();
+        s.handle(&call(
+            90,
+            "ask",
+            json!({"prompt": "panic", "request_id": "r-panic"}),
+        ))
+        .unwrap()
+        .join()
+        .unwrap();
         let msg = out.wait(90);
         let env = envelope(&msg);
         assert_eq!(env["status"], "failed");
         assert_eq!(env["error"]["kind"], "internal");
-        assert_eq!(env["error"]["submitted"], "unknown", "a panic proves nothing about sending");
+        assert_eq!(
+            env["error"]["submitted"], "unknown",
+            "a panic proves nothing about sending"
+        );
         assert_eq!(msg["result"]["isError"], true);
-        s.handle(&call(91, "ask", json!({"prompt": "after"}))).unwrap().join().unwrap();
-        assert_eq!(envelope(&out.wait(91))["result"]["text"], "echo:after", "not stuck busy");
+        s.handle(&call(91, "ask", json!({"prompt": "after"})))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            envelope(&out.wait(91))["result"]["text"],
+            "echo:after",
+            "not stuck busy"
+        );
     }
 
     #[test]
@@ -1121,12 +1420,28 @@ mod tests {
         let stranger = test_marker("r-shared", "someone-else");
         std::fs::write(&stranger, b"").unwrap();
 
-        let long = a.handle(&call(100, "ask", json!({"prompt": "long", "request_id": "r-shared"}))).unwrap();
-        b.handle(&call(101, "ask", json!({"prompt": "dup", "request_id": "r-shared"}))).unwrap().join().unwrap();
+        let long = a
+            .handle(&call(
+                100,
+                "ask",
+                json!({"prompt": "long", "request_id": "r-shared"}),
+            ))
+            .unwrap();
+        b.handle(&call(
+            101,
+            "ask",
+            json!({"prompt": "dup", "request_id": "r-shared"}),
+        ))
+        .unwrap()
+        .join()
+        .unwrap();
         assert_eq!(envelope(&out_b.wait(101))["status"], "duplicate");
         assert!(stranger.exists(), "B left a marker that is not its own");
         std::thread::sleep(Duration::from_millis(400));
-        assert!(out_a.response(100).is_none(), "nothing aimed at A's run, so A still runs");
+        assert!(
+            out_a.response(100).is_none(),
+            "nothing aimed at A's run, so A still runs"
+        );
 
         // The shell's cancel addresses A's run by its token: only A stops.
         let token_a = a.backend.tokens.lock().unwrap()[0].clone();
@@ -1145,13 +1460,22 @@ mod tests {
     fn owner_tokens_tell_servers_and_retries_apart() {
         let t: std::collections::HashSet<_> = (0..50).map(new_owner_token).collect();
         assert_eq!(t.len(), 50);
-        assert!(t.iter().all(|t| t.starts_with(&format!("{}-", std::process::id()))));
-        assert!(t.iter().all(|t| t.bytes().all(|b| b.is_ascii_digit() || b == b'-')), "safe in a file name");
+        assert!(t
+            .iter()
+            .all(|t| t.starts_with(&format!("{}-", std::process::id()))));
+        assert!(
+            t.iter()
+                .all(|t| t.bytes().all(|b| b.is_ascii_digit() || b == b'-')),
+            "safe in a file name"
+        );
     }
 
     #[test]
     fn tool_calls_never_queue_behind_another_process() {
         assert!(channel_options(&defaults()).busy_fail);
-        assert!(matches!(defaults().busy, BusyPolicy::Wait), "even when the CLI default is to wait");
+        assert!(
+            matches!(defaults().busy, BusyPolicy::Wait),
+            "even when the CLI default is to wait"
+        );
     }
 }

@@ -59,12 +59,18 @@ pub fn after_hit(prev: Option<Cooldown>, now: u64) -> Cooldown {
     let step = COOLDOWNS[(hits as usize - 1).min(COOLDOWNS.len() - 1)];
     // Never shorten a cooldown already running.
     let until = (now + step).max(prev.map_or(0, |p| p.until));
-    Cooldown { until, last_hit: now, hits }
+    Cooldown {
+        until,
+        last_hit: now,
+        hits,
+    }
 }
 
 /// Seconds of cooldown left at `now`, if any.
 pub fn remaining(state: Option<Cooldown>, now: u64) -> Option<u64> {
-    state.map(|s| s.until.saturating_sub(now)).filter(|&left| left > 0)
+    state
+        .map(|s| s.until.saturating_sub(now))
+        .filter(|&left| left > 0)
 }
 
 pub fn now_secs() -> u64 {
@@ -128,7 +134,10 @@ fn env_flag(name: &str) -> bool {
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn human(secs: u64) -> String {
@@ -158,7 +167,11 @@ pub fn pace_warning(kind: &str, count: u64, limit: u64) -> Option<String> {
     if limit == 0 || count < limit {
         return None;
     }
-    let what = if kind == EVENT_PAGE_LOAD { "ChatGPT page loads" } else { "prompts sent" };
+    let what = if kind == EVENT_PAGE_LOAD {
+        "ChatGPT page loads"
+    } else {
+        "prompts sent"
+    };
     Some(format!(
         "warning: {count} {what} in the last hour on this machine — near the pace that has \
          tripped chatgpt.com's 'Too many requests' throttle before. Consider pausing."
@@ -204,7 +217,14 @@ mod tests {
 
     #[test]
     fn first_hit_cools_down_five_minutes() {
-        assert_eq!(after_hit(None, 1000), Cooldown { until: 1300, last_hit: 1000, hits: 1 });
+        assert_eq!(
+            after_hit(None, 1000),
+            Cooldown {
+                until: 1300,
+                last_hit: 1000,
+                hits: 1
+            }
+        );
     }
 
     #[test]
@@ -220,22 +240,38 @@ mod tests {
 
     #[test]
     fn a_hit_after_a_quiet_hour_starts_over() {
-        let a = Cooldown { until: 1800, last_hit: 0, hits: 3 };
+        let a = Cooldown {
+            until: 1800,
+            last_hit: 0,
+            hits: 3,
+        };
         assert_eq!(after_hit(Some(a), REPEAT_WINDOW).hits, 1);
     }
 
     #[test]
     fn a_hit_never_shortens_a_running_cooldown() {
-        let long = Cooldown { until: 10_000, last_hit: 9_000, hits: 3 };
+        let long = Cooldown {
+            until: 10_000,
+            last_hit: 9_000,
+            hits: 3,
+        };
         // 2h later the escalation restarts at 5 min, but `until` was later still.
-        let quiet = Cooldown { until: 20_000, last_hit: 0, hits: 1 };
+        let quiet = Cooldown {
+            until: 20_000,
+            last_hit: 0,
+            hits: 1,
+        };
         assert_eq!(after_hit(Some(quiet), REPEAT_WINDOW + 1).until, 20_000);
         assert!(after_hit(Some(long), 9_100).until >= 10_000);
     }
 
     #[test]
     fn remaining_is_none_once_expired() {
-        let c = Cooldown { until: 500, last_hit: 200, hits: 1 };
+        let c = Cooldown {
+            until: 500,
+            last_hit: 200,
+            hits: 1,
+        };
         assert_eq!(remaining(Some(c), 400), Some(100));
         assert_eq!(remaining(Some(c), 500), None);
         assert_eq!(remaining(None, 0), None);
@@ -262,16 +298,30 @@ mod tests {
             r#"{"v":1,"ts":4200,"kind":"page_load","data":{}}"#,
             "ad\":1,\"kind\":\"page_load\"}", // a torn first line from a mid-file seek
         ];
-        assert_eq!(count_recent(lines.iter().copied(), EVENT_PAGE_LOAD, 4300, 3600), 2);
-        assert_eq!(count_recent(lines.iter().copied(), EVENT_SEND, 4300, 3600), 1);
+        assert_eq!(
+            count_recent(lines.iter().copied(), EVENT_PAGE_LOAD, 4300, 3600),
+            2
+        );
+        assert_eq!(
+            count_recent(lines.iter().copied(), EVENT_SEND, 4300, 3600),
+            1
+        );
     }
 
     #[test]
     fn pace_warning_fires_at_the_limit() {
         assert_eq!(pace_warning(EVENT_PAGE_LOAD, 14, 15), None);
-        assert!(pace_warning(EVENT_PAGE_LOAD, 15, 15).unwrap().contains("page loads"));
-        assert!(pace_warning(EVENT_SEND, 40, 40).unwrap().contains("prompts sent"));
-        assert_eq!(pace_warning(EVENT_SEND, 99, 0), None, "0 disables the warning");
+        assert!(pace_warning(EVENT_PAGE_LOAD, 15, 15)
+            .unwrap()
+            .contains("page loads"));
+        assert!(pace_warning(EVENT_SEND, 40, 40)
+            .unwrap()
+            .contains("prompts sent"));
+        assert_eq!(
+            pace_warning(EVENT_SEND, 99, 0),
+            None,
+            "0 disables the warning"
+        );
     }
 
     #[test]
