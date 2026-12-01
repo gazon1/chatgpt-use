@@ -24,7 +24,6 @@ from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.reduction import (
     REDUCTION_SCHEDULE,
     Message,
-    PromptRejectedTooLong,
     Segment,
     SegmentKind,
     reduce_message,
@@ -79,15 +78,32 @@ class AskInput:
 
 
 class PromptPort(Protocol):
-    """The page, as `ask` needs it: send one attempt, and know where it landed."""
+    """The page, as `ask` needs it.
 
-    async def send(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
-        """Send one message and return the reply.
+    One operation, not two: a request is sent by handing the port the whole
+    sequence of attempts, because only the port can hold the shared tab across
+    them. A port that offered only "send one attempt" could not, and the
+    concurrency invariant would silently depend on which adapter was wired
+    (PR #48 review, finding 2).
+    """
 
-        Raises `PromptRejectedTooLong` when ChatGPT visibly refused *this*
-        message for its size, and any other `AppError` for every other
-        failure — the kind of the error is what decides whether a retry is
-        allowed.
+    async def send_attempts(
+        self,
+        messages: AsyncIterator[str],
+        *,
+        deadline: Deadline | None = None,
+        images: Sequence[str] = (),
+    ) -> str:
+        """Send the attempts of one logical request, under one hold on the tab.
+
+        The port reads attempts from `messages` until one is accepted. It must
+        ask for the next attempt only after `PromptRejectedTooLong`, which is
+        the sole permission to resend, and it must keep the shared surface for
+        the whole sequence: between the refusal and the retry the tab is still
+        showing the conversation the rejected prompt was typed into.
+
+        Raises `PromptRejectedTooLong` only if the attempts run out; any other
+        failure ends the request and is never a reason to resend.
         """
         ...
 
@@ -261,22 +277,10 @@ async def send_with_reduction(
     """
     attempts = _attempts(message, ports, request_id=request_id)
     try:
-        send_attempts = getattr(ports.prompt, "send_attempts", None)
-        if send_attempts is not None:
-            # The channel keeps the surface for the whole logical request, so
-            # another run cannot move the shared tab between the rejection and
-            # the retry (PR #48 review, finding 4).
-            return await send_attempts(attempts, deadline=deadline, images=images)
-        # A prompt port without the whole-request hold (a fake, or an older
-        # adapter): drive the policy here, one attempt at a time.
-        payload = await attempts.__anext__()
-        while True:
-            try:
-                return await ports.prompt.send(
-                    payload, budget=deadline.remaining("sending the message"), images=images
-                )
-            except PromptRejectedTooLong:
-                payload = await attempts.__anext__()
+        # The port holds the shared tab for the whole sequence (PR #48 review,
+        # finding 4); this layer owns only which attempts are offered, and the
+        # deadline that all of them share (finding 2 of the second round).
+        return await ports.prompt.send_attempts(attempts, deadline=deadline, images=images)
     except StopAsyncIteration:
         raise AssertionError("the reduction schedule is empty") from None
 
@@ -323,26 +327,6 @@ def _exhausted_from_schedule() -> AppError:
         "ChatGPT rejected this message as too long, and it cannot be made smaller by "
         "trimming context. Shorten the prompt, or pass less with --file / stdin. "
         "Nothing was sent.",
-        submitted=Submitted.no,
-    )
-
-
-def _exhausted(rejected: PromptRejectedTooLong, *, no_context_left: bool) -> AppError:
-    """A rejection that survived every attempt: terminal, and it says what to do.
-
-    Nothing was accepted for generation, so `submitted` stays `no`: the caller
-    may shorten the prompt or pass less context and send it again themselves.
-    What this never does is loop, or send the same too-large prompt once more.
-    """
-    why = (
-        "the prompt itself is larger than ChatGPT accepts, and there is no reducible "
-        "context left to trim"
-        if no_context_left
-        else "the prompt is still too large after every reducible part was trimmed"
-    )
-    return AppError(
-        ErrorKind.not_submitted,
-        f"{why}. Shorten the prompt, or pass less with --file / stdin. Nothing was sent.",
         submitted=Submitted.no,
     )
 

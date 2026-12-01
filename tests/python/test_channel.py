@@ -589,3 +589,118 @@ def test_a_clear_cooldown_after_the_wait_still_opens() -> None:
     )
     assert asyncio.run(channel.send("hello")) == "the reply"
     assert opener.opened == 1
+
+
+# ---------------------------------------------------------------------------
+# PR #48 review, fourth round: one opening policy, no bypasses
+# ---------------------------------------------------------------------------
+
+
+class _RecordingPacing:
+    """A pacing port that records page loads and reports a cooldown."""
+
+    def __init__(self, cooling: bool = False) -> None:
+        self.cooling = cooling
+        self.loads = 0
+        self.reads = 0
+
+    def refuse_message(self) -> str | None:
+        self.reads += 1
+        return "rate-limited: cooling down" if self.cooling else None
+
+    def page_load(self) -> None:
+        self.loads += 1
+
+    def sent(self) -> None:
+        return None
+
+    def rate_limited(self) -> None:
+        self.cooling = True
+
+
+def _channel_with(
+    pacing: _RecordingPacing, *, turn: FakeTurn | None = None
+) -> tuple[Channel, FakeOpener]:
+    opener = FakeOpener(FakeSession(turn or FakeTurn("the reply")))
+    channel = Channel(
+        surface=FakeSurface(),  # type: ignore[arg-type]
+        opener=opener,  # type: ignore[arg-type]
+        timeout=30.0,
+        pacing=pacing,  # type: ignore[arg-type]
+    )
+    return channel, opener
+
+
+def test_resume_refuses_to_open_the_browser_during_a_cooldown() -> None:
+    """#48/1: `resume` used to open the page during a known cooldown."""
+    pacing = _RecordingPacing(cooling=True)
+    channel, opener = _channel_with(pacing)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.await_reply("c-1", budget=10.0))
+
+    assert caught.value.kind is ErrorKind.rate_limited
+    assert opener.opened == 0
+    assert pacing.loads == 0, "a refused run is not a page load"
+
+
+def test_refresh_refuses_to_open_the_browser_during_a_cooldown() -> None:
+    """The same policy, because a refresh also loads a page."""
+    pacing = _RecordingPacing(cooling=True)
+    channel, opener = _channel_with(pacing)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.refresh("connector", "https://chatgpt.com/#settings/Connectors"))
+
+    assert caught.value.kind is ErrorKind.rate_limited
+    assert opener.opened == 0
+    assert pacing.loads == 0
+
+
+def test_cancel_still_runs_during_a_cooldown_and_counts_the_load() -> None:
+    """A stop ends traffic instead of adding it.
+
+    Refusing it would leave a generation running with nobody able to stop it,
+    which is worse than the page load it costs. The load is still counted.
+    """
+    pacing = _RecordingPacing(cooling=True)
+    channel, opener = _channel_with(pacing)
+
+    asyncio.run(channel.cancel_pinned("c-1", budget=10.0))
+
+    assert opener.opened == 1, "a safety stop is not blocked by the cooldown"
+    assert pacing.loads == 1, "but its page load is part of the account's traffic"
+
+
+@pytest.mark.parametrize("command", ["send", "send_attempts", "await_reply", "refresh", "cancel"])
+def test_every_browser_open_is_counted_as_a_page_load(command: str) -> None:
+    """Pacing is about the requests the account sees, not about one command."""
+    pacing = _RecordingPacing()
+    channel, opener = _channel_with(pacing)
+
+    async def run() -> object:
+        if command == "send":
+            return await channel.send("hello")
+        if command == "send_attempts":
+
+            async def attempts() -> object:
+                yield "hello"
+
+            return await channel.send_attempts(attempts())  # type: ignore[arg-type]
+        if command == "await_reply":
+            return await channel.await_reply("c-1", budget=10.0)
+        if command == "refresh":
+            return await channel.refresh("connector", "https://chatgpt.com/#settings/Connectors")
+        return await channel.cancel_pinned("c-1", budget=10.0)
+
+    asyncio.run(run())
+    assert opener.opened == 1, command
+    assert pacing.loads == 1, f"{command} must be counted in the pacing ledger"
+
+
+def test_the_cooldown_is_only_read_once_per_open_when_there_is_no_contention() -> None:
+    """The pre-lock refusal is a cheap check; the open reads it once more."""
+    pacing = _RecordingPacing()
+    channel, _opener = _channel_with(pacing)
+    asyncio.run(channel.send("hello"))
+    assert pacing.reads == 2, "one cheap refusal, one read inside the lock"

@@ -12,7 +12,7 @@ each case below is named after it.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from itertools import pairwise
 
 import pytest
@@ -57,6 +57,25 @@ class FakePrompt:
         if isinstance(step, BaseException):
             raise step
         return step
+
+    async def send_attempts(
+        self,
+        messages: AsyncIterator[str],
+        *,
+        deadline: Deadline | None = None,
+        images: Sequence[str] = (),
+    ) -> str:
+        """The port's contract: one hold, one attempt at a time.
+
+        A fake answers from its script; the real channel holds the shared tab
+        across the same sequence.
+        """
+        payload = await messages.__anext__()
+        while True:
+            try:
+                return await self.send(payload, budget=30.0, images=images)
+            except PromptRejectedTooLong:
+                payload = await messages.__anext__()
 
 
 def too_long() -> PromptRejectedTooLong:

@@ -152,11 +152,11 @@ class Channel:
         `--timeout` is spent, which is the Rust reference's behaviour for a
         single-turn command.
         """
+        # The cheap refusal first, so a run in cooldown never even queues.
         self._refuse_if_cooling()
         async with self.surface:
-            # Again, now that the wait is over: the run that held the surface
-            # before us may have been the one that tripped the throttle.
-            self._refuse_if_cooling()
+            # `_open_session` reads the cooldown again, inside the lock: the
+            # run we waited for is the one that may have recorded it.
             await self._open()
             return await self._attempt(message, images=images, budget=budget)
 
@@ -187,9 +187,8 @@ class Channel:
         """
         self._refuse_if_cooling()
         async with self.surface:
-            # The run we waited for is exactly the one that could have been
-            # throttled, so the cooldown is read again inside the lock.
-            self._refuse_if_cooling()
+            # The re-check inside the lock belongs to `_open_session`, so every
+            # door to the browser has it rather than just this one.
             await self._open()
             attempt = await anext(messages)
             while True:
@@ -212,9 +211,30 @@ class Channel:
 
     async def _open(self) -> None:
         """Open the session for this logical request, once."""
+        self.last_turn = (await self._open_session()).turn
+
+    async def _open_session(self, *, honour_cooldown: bool = True) -> Session:
+        """Open the browser — the one place that does.
+
+        Every command that touches the browser comes through here, so the
+        account policy cannot be satisfied for `ask` and quietly bypassed by
+        `resume` or `refresh` (PR #48 review, finding 1):
+
+        - the cooldown is read here, which is inside the surface lock, so the
+          run we just waited for cannot have tripped it unseen;
+        - the page load is counted, because pacing is about the requests the
+          account actually sees, not about one command.
+
+        `honour_cooldown=False` is for `cancel` alone: stopping a generation
+        that is already running ends traffic rather than adding it, and
+        refusing it would leave the account generating with nobody able to
+        stop it. It still counts the page load.
+        """
+        if honour_cooldown:
+            self._refuse_if_cooling()
         if self.pacing is not None:
             self.pacing.page_load()
-        self.last_turn = (await self.opener.open()).turn
+        return await self.opener.open()
 
     async def _attempt(self, message: str, *, images: Sequence[str], budget: float | None) -> str:
         """One turn in the session this logical request already holds."""
@@ -268,7 +288,10 @@ class Channel:
         otherwise would be a guess.
         """
         async with self.surface:
-            session = await self.opener.open()
+            # A stop is a safety operation: it ends traffic instead of adding
+            # it, so a cooldown must not be able to leave a generation running
+            # with nobody allowed to stop it. The page load is still counted.
+            session = await self._open_session(honour_cooldown=False)
             try:
                 await session.stop(conversation_id, budget=budget)
             except AppError as exc:
@@ -297,7 +320,7 @@ class Channel:
         else's turn.
         """
         async with self.surface:
-            session = await self.opener.open()
+            session = await self._open_session()
             try:
                 return await session.await_reply(conversation_id, budget=budget)
             except AppError as exc:
@@ -310,7 +333,7 @@ class Channel:
         requests per run and trips the account's throttle.
         """
         async with self.surface:
-            session = await self.opener.open()
+            session = await self._open_session()
             return await session.refresh(connector, url, timeout=self.timeout)
 
     @property

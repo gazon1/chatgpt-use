@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -36,6 +36,8 @@ from chatgpt_use.application.ask import (
 )
 from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from chatgpt_use.domain.models import CommandOutcome, Receipt, ReceiptState
+from chatgpt_use.domain.reduction import PromptRejectedTooLong
+from chatgpt_use.domain.turn import Deadline
 from chatgpt_use.infrastructure.paths import Paths
 from chatgpt_use.infrastructure.receipts import ReceiptStore
 
@@ -68,6 +70,25 @@ class FakePrompt:
         if isinstance(step, BaseException):
             raise step
         return step
+
+    async def send_attempts(
+        self,
+        messages: AsyncIterator[str],
+        *,
+        deadline: Deadline | None = None,
+        images: Sequence[str] = (),
+    ) -> str:
+        """The port's contract: one hold, one attempt at a time.
+
+        A fake answers from its script; the real channel holds the shared tab
+        across the same sequence.
+        """
+        payload = await messages.__anext__()
+        while True:
+            try:
+                return await self.send(payload, budget=30.0, images=images)
+            except PromptRejectedTooLong:
+                payload = await messages.__anext__()
 
 
 class FakeChannel:
