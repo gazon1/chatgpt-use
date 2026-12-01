@@ -173,7 +173,7 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 | I16 | A second cancellation, arriving during the cleanup, does not skip the reaping. | the shielded cleanup in `_shielded` | `test_a_second_cancellation_does_not_skip_the_cleanup` |
 | I17 | A lock error that is not contention fails closed; only contention is `busy`, and a deadlock is not contention. | `_is_contention` in the surface lock | `test_a_lock_that_cannot_be_taken_fails_closed`, `test_a_deadlock_is_not_contention` |
 | I18 | A cancelled child is reported as `submitted: unknown` — the adapter does not guess whether the prompt landed. | `ProcessCancelled` | `test_the_cancel_flag_stops_a_running_child` |
-| I19 | The cleanup stops the child this call started and nothing below it: a descendant of that child is still running after the deadline. | `proc.terminate()` on the direct child only, in `_reap` | `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone` (the descendant is asserted alive after the timeout) |
+| I19 | The cleanup stops the child this call started and nothing below it: a descendant of that child is still running after the deadline. | `proc.terminate()` on the direct child only, in `_reap` | `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone` (the descendant's heartbeat keeps advancing after the timeout) |
 
 I13 is the one guarantee without a Python test yet: `status` and `cancel` are
 not ported (#16). It is listed here because the design depends on it, and

@@ -49,6 +49,11 @@ import time
 
 mode = sys.argv[1]
 
+#: The heartbeat of a descendant: it keeps a file growing, for as long as it
+#: runs. A heartbeat that advances proves execution; the mere existence of a
+#: pid does not, because a zombie is a pid without a life.
+BEAT = "import sys,time\nwhile True:\n    open(sys.argv[1],'a').write('x')\n    time.sleep(0.05)\n"
+
 
 def stamp():
     """Write our pid, so the test can look for us."""
@@ -90,9 +95,12 @@ elif mode == "leave-pipe":
             handle.write(str(child.pid))
     sys.exit(0)
 elif mode == "hang-with-descendant":
-    # We hang, and we leave a descendant behind. The deadline stops us; the
-    # descendant is not ours to stop.
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    # We hang, and we leave a descendant behind. The descendant keeps a
+    # heartbeat file growing: a heartbeat that advances proves the process is
+    # running, which a zombie cannot do.
+    child = subprocess.Popen(
+        [sys.executable, "-c", BEAT, sys.argv[3]],
+    )
     if len(sys.argv) > 2:
         with open(sys.argv[2], "w") as handle:
             handle.write(str(child.pid))
@@ -140,8 +148,8 @@ def _still_running(pid: int) -> bool:
     exit code — `os.kill(pid, 0)` is not a query on Windows, it terminates
     the process, which is the opposite of what this function is for.
 
-    A zombie is not running: it is already dead and only waiting to be
-    collected.
+    This is a question about existence, not about life: a zombie answers
+    "yes". Where a life has to be proved, the test watches a heartbeat.
     """
     if os.name == "nt":
         return _still_running_windows(pid)
@@ -151,30 +159,7 @@ def _still_running(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return not _is_zombie(pid)
-
-
-def _is_zombie(pid: int) -> bool:
-    """Is this process a zombie? Only Linux says in a file we can read."""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        # No /proc (macOS, Windows): init collects a zombie at once.
-        return False
-    # "<pid> (<command>) <state> ..." — the state is the field after the
-    # command, and the command may itself contain brackets.
-    fields = stat.rsplit(")", 1)[-1].split()
-    return bool(fields) and fields[0] == "Z"
-
-
-def _wait_for_exit(pid: int, seconds: float = 20) -> None:
-    """Wait until the process is gone. The wait is bounded."""
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if not _still_running(pid):
-            return
-        time.sleep(0.02)
-    raise AssertionError(f"the process {pid} is still running")
+    return True
 
 
 def _still_running_windows(pid: int) -> bool:
@@ -364,27 +349,57 @@ def test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone(tmp_path: P
 
     The descendant is in the same process group as the child, so a cleanup
     that signalled the group instead of the child would take it with it — and
-    with it the browser daemon, if `chrome-use` had started one. It has to
-    survive the deadline.
+    with it the browser daemon, if `chrome-use` had started one.
+
+    The proof is the descendant's heartbeat, not its pid: a heartbeat that
+    keeps advancing means the process is running, and a pid that is merely
+    there means nothing — a zombie has a pid and no life.
     """
     script = _script(tmp_path)
     pid_file = tmp_path / "grandchild.pid"
+    beat = tmp_path / "beat"
     try:
         with pytest.raises(ProcessTimeout):
             _run(
                 run_process(
-                    [sys.executable, str(script), "hang-with-descendant", str(pid_file)],
+                    [sys.executable, str(script), "hang-with-descendant", str(pid_file), str(beat)],
                     timeout=1.0,
                 )
             )
-        _wait_for_file(pid_file)
-        descendant = int(pid_file.read_text())
-        assert _still_running(descendant), "the descendant of our child was killed"
+        # The heartbeat keeps advancing after the deadline: the descendant
+        # is still running.
+        _wait_for_growth(beat)
     finally:
         if pid_file.exists():
-            descendant = int(pid_file.read_text())
-            _kill(descendant)
-            _wait_for_exit(descendant)
+            _kill(int(pid_file.read_text()))
+            _wait_for_stop(beat)
+
+
+def _wait_for_growth(path: Path, seconds: float = 20) -> None:
+    """Wait until the file grows. The wait is bounded."""
+    size = path.stat().st_size if path.exists() else 0
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and path.stat().st_size > size:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{path} never grew")
+
+
+def _wait_for_stop(path: Path, seconds: float = 20) -> None:
+    """Wait until the file stops growing. The wait is bounded."""
+    deadline = time.monotonic() + seconds
+    last = path.stat().st_size if path.exists() else 0
+    stable = time.monotonic()
+    while time.monotonic() < deadline:
+        size = path.stat().st_size if path.exists() else 0
+        if size != last:
+            last = size
+            stable = time.monotonic()
+        elif time.monotonic() - stable > 0.5:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"{path} kept growing")
 
 
 def test_a_deadline_that_is_not_a_number_of_seconds_is_refused() -> None:
