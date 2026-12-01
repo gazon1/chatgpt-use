@@ -61,3 +61,30 @@ def test_the_probes_agree_with_the_dom_fixtures(tmp_path: Path, jsdom: Path) -> 
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "FAIL" not in result.stdout, result.stdout
+
+
+def test_the_probes_are_the_rust_reference_probes_byte_for_byte(tmp_path: Path) -> None:
+    """The port's probes are the reference's probes, not a rewrite of them.
+
+    The Rust side dumps its probes with `cargo test dump_probe_js -- --ignored`
+    (`scripts/check-dom.sh` does it); where that dump is there, the two sets
+    must match byte for byte.
+    """
+    reference = REPO / "target" / "probe-js"
+    if not reference.is_dir():
+        pytest.skip("the Rust probes are not dumped; run scripts/check-dom.sh")
+
+    probes = tmp_path / "probes"
+    dumped = subprocess.run(
+        [sys.executable, str(DUMP), str(probes)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dumped.returncode == 0, dumped.stdout + dumped.stderr
+
+    for rust_probe in sorted(reference.glob("*.js")):
+        port_probe = probes / rust_probe.name
+        if not port_probe.exists():
+            continue  # a probe the port does not have (picker, upload, mention)
+        assert port_probe.read_bytes() == rust_probe.read_bytes(), rust_probe.name

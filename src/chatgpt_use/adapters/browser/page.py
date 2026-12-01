@@ -488,7 +488,7 @@ def js_insert_text(text: str) -> str:
     typed newline in the ProseMirror editor is a submit.
     """
     return (
-        "(() => {\n"
+        "(() => {"
         + JS_COMPOSER_HELPER
         + "\n  const c = __cguComposer();\n"
         + "  if (!c) return JSON.stringify({ok: false, error: 'composer not found'});\n"
