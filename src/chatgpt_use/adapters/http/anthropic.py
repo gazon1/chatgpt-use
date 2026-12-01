@@ -20,9 +20,15 @@ import itertools
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainValidator,
+    ValidationError,
+)
 
 from . import tool_protocol
 
@@ -78,9 +84,7 @@ def next_message_id() -> str:
     return f"{MESSAGE_ID_PREFIX}{next(_message_counter):016x}"
 
 
-def tool_use_blocks(
-    answer: str, *, tools: Sequence[Mapping[str, Any]] = ()
-) -> list[ToolUse] | None:
+def tool_use_blocks(answer: str, *, tools: Sequence[Any] = ()) -> list[ToolUse] | None:
     """The `tool_use` blocks of a reply that carries the protocol envelope.
 
     `None` means the reply is a plain answer — including when the envelope was
@@ -98,7 +102,7 @@ def tool_use_blocks(
 def blocks(
     answer: str | Sequence[Mapping[str, Any]],
     *,
-    tools: Sequence[Mapping[str, Any]] = (),
+    tools: Sequence[Any] = (),
 ) -> list[dict[str, Any]]:
     """The content blocks of an answer.
 
@@ -243,13 +247,115 @@ def sse_body(
 # -- the request shapes ------------------------------------------------------
 
 
+class TextBlock(BaseModel):
+    """A text block: the one kind every caller sends."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    type: Literal["text"]
+    text: str
+
+
+class ToolUseBlock(BaseModel):
+    """A tool call the caller's agent made, replayed back to us."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    type: Literal["tool_use"]
+    id: str
+    name: str
+    input: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolResultBlock(BaseModel):
+    """The result of a tool call, as the caller reports it."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    type: Literal["tool_result"]
+    tool_use_id: str
+    content: str | list[TextBlock] = ""
+    is_error: bool = False
+
+
+#: The kinds of content block this endpoint can carry to the model.
+SUPPORTED_BLOCKS: tuple[str, ...] = ("text", "tool_use", "tool_result")
+
+
+def _parse_block(value: Any) -> TextBlock | ToolUseBlock | ToolResultBlock:
+    """Pick the block model for one content block, or say why it is refused.
+
+    A block this endpoint cannot carry — an image, a document, a thinking
+    block — is refused HERE rather than dropped. A block that vanished between
+    the request and the prompt would have the model answer as if the caller had
+    never attached it: a wrong answer that looks like a right one.
+    """
+    if isinstance(value, BaseModel):
+        value = value.model_dump()
+    if not isinstance(value, Mapping):
+        raise ValueError("a content block must be an object")
+    kind = value.get("type")
+    model = _BLOCKS.get(kind) if isinstance(kind, str) else None
+    if model is None:
+        raise ValueError(
+            f"unsupported content block type {kind!r}: this endpoint carries "
+            f"{', '.join(SUPPORTED_BLOCKS)} blocks, and silently dropping one "
+            "would answer a different question"
+        )
+    return model.model_validate(value)  # type: ignore[return-value]
+
+
+_BLOCKS: dict[str, type[BaseModel]] = {
+    "text": TextBlock,
+    "tool_use": ToolUseBlock,
+    "tool_result": ToolResultBlock,
+}
+
+#: A content block this endpoint can carry to the model.
+#:
+#: The validator is the whole parse: it picks the model for the block's `type`
+#: and returns it, so an unsupported kind is refused with a message that names
+#: the problem instead of one from an unrelated union branch.
+Block = Annotated[
+    TextBlock | ToolUseBlock | ToolResultBlock,
+    PlainValidator(_parse_block),
+]
+
+
+def _parse_content(value: Any) -> str | list[Any]:
+    """A message's content: a plain string, or a list of supported blocks.
+
+    One function rather than a `str | list[Block]` annotation, so a refused
+    block reports its own reason instead of the union's "should be a string".
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return [_parse_block(item) for item in value]
+    raise ValueError("content must be a string or an array of content blocks")
+
+
+#: The content of a message: a plain string, or the supported blocks.
+Content = Annotated[str | list[Any], PlainValidator(_parse_content)]
+
+
 class Message(BaseModel):
     """One message of a request."""
 
     model_config = ConfigDict(extra="ignore", strict=True)
 
-    role: str
-    content: str | list[dict[str, Any]]
+    role: Literal["user", "assistant"]
+    content: Content
+
+
+class Tool(BaseModel):
+    """A tool the caller advertises, with the schema its arguments must fit."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    name: str
+    description: str = ""
+    input_schema: dict[str, Any] = Field(default_factory=dict)
 
 
 class MessagesRequest(BaseModel):
@@ -259,19 +365,26 @@ class MessagesRequest(BaseModel):
     required, the content of a message is a string or an array of blocks, and
     the unknown fields are ignored.
 
-    The model is strict: the wire says what the fields are, so a value of
-    another type is a bad request instead of a silent coercion. The unknown
-    fields are still ignored — the contract says so, and a client is free to
-    send the fields of `UNSUPPORTED` without being refused.
+    The models are strict, and they check what the endpoint actually supports
+    rather than only the outer shape: a role is `user` or `assistant` (not any
+    string that happens to serialize), at least one message is required, a
+    block is one of the three kinds that survive the trip to the prompt, and a
+    tool carries the `input_schema` its calls are checked against. Everything
+    else is the contract's 400 — an accepted request is a promise that nothing
+    was quietly dropped.
+
+    Unknown fields are still ignored: a client may send the sampling controls
+    of `UNSUPPORTED` without being refused, because they do not change what the
+    endpoint answers.
     """
 
     model_config = ConfigDict(extra="ignore", strict=True)
 
     model: str
-    messages: list[Message]
+    messages: Annotated[list[Message], Field(min_length=1)]
     stream: bool = False
-    system: str | list[dict[str, Any]] | None = None
-    tools: list[dict[str, Any]] | None = None
+    system: str | list[TextBlock] | None = None
+    tools: list[Tool] | None = None
 
 
 def invalid(error: ValidationError) -> str:
@@ -313,7 +426,9 @@ def prompt(request: MessagesRequest) -> str:
     if isinstance(system, str):
         parts.append(system)
     elif isinstance(system, list):
-        parts.extend(str(block.get("text", "")) for block in system if isinstance(block, Mapping))
+        # Typed text blocks: a block of another kind was refused at the
+        # boundary, so there is nothing here to skip.
+        parts.extend(block.text for block in system if block.text)
     for message in request.messages:
         body = message_text(message)
         if body:
@@ -324,41 +439,32 @@ def prompt(request: MessagesRequest) -> str:
 def message_text(message: Message) -> str:
     """The text of a message: the string itself, or its blocks.
 
-    A block that is not a text block is still rendered as text, the way the
-    Rust reference does it (`src/cmd/serve.rs`): a tool call and a tool result
-    are part of the transcript and must not disappear from it.
+    Every supported block renders as text, the way the Rust reference does it
+    (`src/cmd/serve.rs`): a tool call and a tool result are part of the
+    transcript and must not disappear from it. Blocks are typed, so there is no
+    unhandled kind left to skip.
     """
     content = message.content
     if isinstance(content, str):
         return content
     parts: list[str] = []
     for block in content:
-        if not isinstance(block, Mapping):
-            continue
-        kind = block.get("type")
-        if kind == "text":
-            parts.append(str(block.get("text", "")))
-        elif kind == "tool_use":
+        if isinstance(block, TextBlock):
+            parts.append(block.text)
+        elif isinstance(block, ToolUseBlock):
             parts.append(
-                f"[assistant called tool {block.get('name', '')} (id={block.get('id', '')})]\n"
-                f"Input: {json.dumps(block.get('input', {}), sort_keys=True)}"
+                f"[assistant called tool {block.name} (id={block.id})]\n"
+                f"Input: {json.dumps(block.input, sort_keys=True)}"
             )
-        elif kind == "tool_result":
+        elif isinstance(block, ToolResultBlock):
             parts.append(
-                f"[tool result for id={block.get('tool_use_id', '')}]\n"
-                f"{tool_result_text(block.get('content', ''))}"
+                f"[tool result for id={block.tool_use_id}]\n{tool_result_text(block.content)}"
             )
     return "\n\n".join(part for part in parts if part)
 
 
-def tool_result_text(content: Any) -> str:
+def tool_result_text(content: str | list[TextBlock]) -> str:
     """The text of a tool result: a string, or the text of its blocks."""
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        return "\n".join(
-            str(block.get("text", ""))
-            for block in content
-            if isinstance(block, Mapping) and block.get("type") == "text"
-        )
-    return ""
+    return "\n".join(block.text for block in content)

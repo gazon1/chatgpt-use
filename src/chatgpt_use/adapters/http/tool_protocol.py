@@ -20,9 +20,12 @@ block. Without the parse, the endpoint advertises a workflow it cannot perform.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+import jsonschema
 
 __all__ = ["Reply", "ToolCall", "parse_reply", "system_prompt", "validate_calls"]
 
@@ -89,17 +92,36 @@ _TAIL = """
 Emit your first tool_calls block now. Do not greet, explain, or ask for files."""
 
 
-def _spec(tool: Mapping[str, Any]) -> dict[str, Any]:
+def _field(tool: Any, name: str) -> Any:
+    """One field of a tool, whether it arrives typed or as a plain mapping."""
+    if isinstance(tool, Mapping):
+        return tool.get(name)
+    return getattr(tool, name, None)
+
+
+def name_of(tool: Any) -> str:
+    """The advertised name of one tool."""
+    value = _field(tool, "name")
+    return value if isinstance(value, str) else ""
+
+
+def schema_of(tool: Any) -> Mapping[str, Any]:
+    """The advertised input schema of one tool — empty when it has none."""
+    value = _field(tool, "input_schema")
+    return value if isinstance(value, Mapping) else {}
+
+
+def _spec(tool: Any) -> dict[str, Any]:
     """One tool of the catalog: the name, the description, the input schema."""
-    schema = tool.get("input_schema")
+    description = _field(tool, "description")
     return {
-        "name": str(tool.get("name", "")),
-        "description": str(tool.get("description", "")),
-        "input_schema": schema if isinstance(schema, Mapping) else {},
+        "name": name_of(tool),
+        "description": description if isinstance(description, str) else "",
+        "input_schema": dict(schema_of(tool)),
     }
 
 
-def system_prompt(tools: Sequence[Mapping[str, Any]], task: str) -> str:
+def system_prompt(tools: Sequence[Any], task: str) -> str:
     """The prompt that teaches the model the tool protocol.
 
     `tools` are the tools of the request; `task` is what the user wants. The
@@ -180,14 +202,15 @@ def parse_reply(assistant_text: str, *, tools: Sequence[Mapping[str, Any]] = ())
 
 
 def validate_calls(
-    raw_calls: Sequence[Mapping[str, Any]], *, tools: Sequence[Mapping[str, Any]] = ()
+    raw_calls: Sequence[Mapping[str, Any]], *, tools: Sequence[Any] = ()
 ) -> tuple[ToolCall, ...] | None:
     """The calls of an envelope, or `None` when any of them is malformed.
 
     All or nothing on purpose: a partially valid batch would have the caller
     run some calls and drop others, with no way to tell that happened.
     """
-    offered = {_text(tool.get("name")) for tool in tools if isinstance(tool, Mapping)}
+    advertised = {name_of(tool): schema_of(tool) for tool in tools}
+    advertised.pop("", None)
     seen_ids: set[str] = set()
     calls: list[ToolCall] = []
     for index, raw in enumerate(raw_calls):
@@ -196,7 +219,7 @@ def validate_calls(
         name = _text(raw.get("name"))
         if not name:
             return None
-        if offered and name not in offered:
+        if advertised and name not in advertised:
             # The model named something this request never advertised.
             return None
         # An id is optional in the protocol (a single call often has none); a
@@ -214,35 +237,79 @@ def validate_calls(
         if not isinstance(arguments, Mapping):
             # Anthropic's `input` is an object by definition.
             return None
+        schema = advertised.get(name)
+        if schema and not _fits(dict(arguments), schema):
+            # The arguments do not fit the schema the caller advertised for
+            # this tool. Passing it on would have the client's tool fail on
+            # input the model was told to produce.
+            return None
         calls.append(ToolCall(id=call_id, name=name, input=dict(arguments)))
     return tuple(calls)
 
 
 def find_envelope(text: str) -> list[dict[str, Any]] | None:
-    """The first balanced `{...}` in `text` that is a non-empty tool-call envelope."""
-    for start, char in enumerate(text):
-        if char != "{":
-            continue
-        end = balanced_object_end(text, start)
-        if end is None:
-            continue
-        candidate = text[start:end]
-        # Cheap prefilter: skip objects that cannot be an envelope.
-        if "tool_calls" not in candidate:
-            continue
-        try:
-            parsed = json.loads(candidate)
-        except ValueError:
-            continue
-        if not isinstance(parsed, Mapping):
-            continue
-        calls = parsed.get("tool_calls")
-        if not isinstance(calls, list) or not calls:
-            continue
-        if not all(isinstance(call, Mapping) for call in calls):
-            continue
-        return [dict(call) for call in calls]
-    return None
+    """The calls of the envelope, when the WHOLE reply is that envelope.
+
+    Strict on purpose. The reply must be one JSON object and nothing else —
+    optionally under the language label the page renders in place of a fence
+    (`JSON` on its own line), which is the shape a real reply has.
+
+    What is deliberately NOT accepted is an object buried in prose. The model
+    is discussing the protocol, quoting an example, or showing a previous call;
+    treating that as an instruction is how a client runs a tool the model never
+    meant to invoke. `Bash` makes that difference dangerous rather than
+    annoying, so an envelope with anything around it stays text.
+
+    This is stricter than the Rust reference, which tolerates prose before and
+    after an envelope (`parses_an_envelope_surrounded_by_prose`) because its
+    own agent loop treats a text reply as "the task is done". Here the reply is
+    relayed to another agentic loop, which acts on what it is given.
+    """
+    body = _unwrap(text)
+    if body is None or not body.startswith("{"):
+        return None
+    end = balanced_object_end(body, 0)
+    if end is None or body[end:].strip():
+        # Trailing content means this object was not the whole answer.
+        return None
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    calls = parsed.get("tool_calls")
+    if not isinstance(calls, list) or not calls:
+        return None
+    if not all(isinstance(call, Mapping) for call in calls):
+        return None
+    return [dict(call) for call in calls]
+
+
+#: A rendered code block still carrying its fence: ```json ... ``` or ``` ... ```.
+_FENCE = re.compile(r"^```[A-Za-z0-9_-]*\s*\n(.*?)\n?```$", re.DOTALL)
+
+#: The language label the page renders in place of a fence, on its own line.
+_LABEL = re.compile(r"^[ \t]*(?:json|JSON)[ \t]*\n")
+
+
+def _unwrap(text: str) -> str | None:
+    """The envelope text of a reply, once its fence or label is peeled off.
+
+    `None` means the reply is not shaped like an envelope at all — which is the
+    common case, and the caller treats it as prose.
+    """
+    body = text.strip()
+    if not body:
+        return None
+    fenced = _FENCE.match(body)
+    if fenced is not None:
+        # A fence has to be the whole reply, not a snippet inside it.
+        return fenced.group(1).strip()
+    labelled = _LABEL.match(body)
+    if labelled is not None:
+        return body[labelled.end() :].strip()
+    return body
 
 
 def balanced_object_end(text: str, start: int) -> int | None:
@@ -274,6 +341,22 @@ def balanced_object_end(text: str, start: int) -> int | None:
             if depth == 0:
                 return index + 1
     return None
+
+
+def _fits(arguments: dict[str, Any], schema: Mapping[str, Any]) -> bool:
+    """Do these arguments satisfy the tool's declared `input_schema`?
+
+    A schema that cannot be used is not a reason to accept everything: it is
+    the caller's bug, and checking it here is the only place it can be told.
+    """
+    try:
+        jsonschema.validate(instance=arguments, schema=dict(schema))
+    except jsonschema.ValidationError:
+        return False
+    except jsonschema.SchemaError:
+        # An unusable schema means the call cannot be shown to fit it.
+        return False
+    return True
 
 
 def _input_of(raw: Mapping[str, Any]) -> Any:

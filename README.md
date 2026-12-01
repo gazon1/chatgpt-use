@@ -281,8 +281,15 @@ What it *does* serve: `POST /v1/messages` with `stream` true or false, text bloc
 through the text tool-call protocol, `tool_result` inputs, `stop_reason`, message ids and the `usage`
 fields (always zero — the browser channel does not meter tokens), and `GET /v1/models`. A `tool_use`
 block is only emitted for a call the protocol accepted whole: the id is a non-empty string, the name
-is one the request advertised, the arguments are a JSON object, and ids are unique — a malformed
-envelope stays plain text rather than becoming a partly-valid call.
+is one the request advertised, ids are unique, and the arguments fit the `input_schema` the caller
+declared for that tool — a malformed envelope stays plain text rather than becoming a partly-valid
+call. And a call is only decoded when the *whole* reply is the `tool_calls` envelope: a reply that
+discusses, quotes or demonstrates the protocol is the model talking, not acting.
+
+The request body is checked against what the endpoint actually carries: `role` is `user` or
+`assistant`, `messages` is non-empty, and a content block is `text`, `tool_use` or `tool_result`. An
+image or document block is a **400**, not a silent drop — a block that vanished before the prompt
+would have the model answer a different question, and you could not tell.
 
 `/v1/models` advertises `chatgpt-use-web` — the endpoint itself — while a reply echoes the `model` the
 caller sent, so a client can match a response to the model it asked for. Every reply also gets its own

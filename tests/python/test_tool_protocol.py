@@ -141,15 +141,47 @@ def test_no_catalog_means_no_name_check_but_the_shape_still_holds() -> None:
 # -- the envelope in prose ---------------------------------------------------
 
 
-def test_an_envelope_inside_a_fenced_block_and_prose_is_found() -> None:
+def test_a_fence_that_is_the_whole_reply_is_a_call() -> None:
+    """A lone fenced envelope — what the protocol asks for — is a call."""
     text = (
-        "I'll read it.\n\n"
         "```json\n"
         '{"tool_calls": [{"id": "call_1", "name": "Read", "input": {"file_path": "a"}}]}\n'
-        "```\n\nThat should be enough."
+        "```"
     )
 
     assert parse_reply(text, tools=TOOLS).is_tool_use
+
+
+@pytest.mark.parametrize(
+    ("label", "text"),
+    [
+        (
+            "prose before and after",
+            "I'll read it.\n\n```json\n"
+            '{"tool_calls": [{"id": "call_1", "name": "Read", "input": {}}]}\n'
+            "```\n\nThat should be enough.",
+        ),
+        (
+            "a quoted example",
+            'The format is {"tool_calls": [{"name": "Read", "input": {}}]} — use it.',
+        ),
+        (
+            "two objects",
+            '{"note": 1}\n{"tool_calls": [{"name": "Read", "input": {}}]}',
+        ),
+        (
+            "trailing question",
+            '{"tool_calls": [{"name": "Read", "input": {}}]}\nShall I go ahead?',
+        ),
+    ],
+)
+def test_an_envelope_surrounded_by_anything_stays_text(label: str, text: str) -> None:
+    """The review's finding #1: a reply that DISCUSSES the protocol must not be
+    executed as one. Only a reply that is the envelope, whole, is a call."""
+    reply = parse_reply(text, tools=TOOLS)
+
+    assert not reply.is_tool_use, label
+    assert reply.text == text, "the caller still sees what the model wrote"
 
 
 def test_a_brace_inside_an_argument_does_not_break_the_scan() -> None:
@@ -191,3 +223,79 @@ def test_the_prompt_carries_the_catalog_and_the_rules() -> None:
     assert '"name": "Read"' in prompt
     assert "read the file" in prompt
     assert "tool_calls" in prompt
+
+
+# -- the arguments are checked against the advertised schema -----------------
+
+
+SCHEMA_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "Read",
+        "input_schema": {
+            "type": "object",
+            "required": ["file_path"],
+            "properties": {"file_path": {"type": "string"}},
+        },
+    }
+]
+
+
+def _one(name: str, arguments: Any) -> str:
+    import json
+
+    return json.dumps({"tool_calls": [{"id": "c", "name": name, "input": arguments}]})
+
+
+def test_arguments_that_fit_the_schema_are_accepted() -> None:
+    reply = parse_reply(_one("Read", {"file_path": "a.txt"}), tools=SCHEMA_TOOLS)
+
+    assert reply.calls[0].input == {"file_path": "a.txt"}
+
+
+@pytest.mark.parametrize(
+    ("label", "arguments"),
+    [
+        ("wrong type", {"file_path": 123}),
+        ("required missing", {}),
+    ],
+)
+def test_arguments_that_break_the_schema_keep_the_reply_as_text(
+    label: str, arguments: dict[str, Any]
+) -> None:
+    """The client's own tool would reject this call; the boundary is where that
+    has to be caught, not inside the tool."""
+    assert not parse_reply(_one("Read", arguments), tools=SCHEMA_TOOLS).is_tool_use, label
+
+
+def test_an_extra_property_is_allowed_unless_the_schema_forbids_it() -> None:
+    """JSON Schema allows extra properties by default; the check follows the
+    caller's schema rather than inventing a stricter rule."""
+    assert parse_reply(_one("Read", {"file_path": "a", "extra": 1}), tools=SCHEMA_TOOLS).is_tool_use
+
+    closed = [
+        {
+            "name": "Read",
+            "input_schema": {
+                "type": "object",
+                "required": ["file_path"],
+                "properties": {"file_path": {"type": "string"}},
+                "additionalProperties": False,
+            },
+        }
+    ]
+    assert not parse_reply(_one("Read", {"file_path": "a", "extra": 1}), tools=closed).is_tool_use
+
+
+def test_a_tool_without_a_schema_is_checked_for_shape_only() -> None:
+    tools = [{"name": "Anything"}]
+
+    assert parse_reply(_one("Anything", {"a": 1}), tools=tools).is_tool_use
+    assert not parse_reply(_one("Anything", "not an object"), tools=tools).is_tool_use
+
+
+def test_an_unusable_schema_never_accepts_the_call() -> None:
+    """A schema that cannot be applied proves nothing about the arguments, so
+    the call is not shown to fit it."""
+    tools = [{"name": "Read", "input_schema": {"type": "not-a-type"}}]
+
+    assert not parse_reply(_one("Read", {"a": 1}), tools=tools).is_tool_use

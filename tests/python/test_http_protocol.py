@@ -779,3 +779,110 @@ def test_one_reply_uses_one_id_throughout_its_stream() -> None:
 
     assert len(ids) == 1
     assert ID_PATTERN.fullmatch(ids[0])
+
+
+# -- the request body is checked against what this endpoint really supports ---
+
+
+@pytest.mark.parametrize(
+    ("label", "body"),
+    [
+        (
+            "an image block",
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "look"},
+                            {"type": "image", "source": {"type": "base64", "data": "x"}},
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "a document block",
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": [{"type": "document", "source": {}}]}],
+            },
+        ),
+        (
+            "an unknown role",
+            {"model": MODEL_ID, "messages": [{"role": "system", "content": "x"}]},
+        ),
+        ("no messages", {"model": MODEL_ID, "messages": []}),
+        (
+            "a text block that is not text",
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": 42}]}],
+            },
+        ),
+        (
+            "content that is not a string or blocks",
+            {"model": MODEL_ID, "messages": [{"role": "user", "content": 42}]},
+        ),
+    ],
+)
+def test_a_request_outside_the_supported_subset_is_a_bad_request(
+    label: str, body: dict[str, Any]
+) -> None:
+    """A block this endpoint cannot carry is REFUSED, not dropped: an image
+    that vanished before the prompt would have the model answer a different
+    question, and the caller could not tell."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(lambda: _call(body, turn=turn))
+
+    assert response.status_code == 400, label
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert seen == [], "nothing reached the channel"
+
+
+def test_the_refusal_says_which_block_type_is_unsupported() -> None:
+    """The caller has to be able to fix the request, so the message names the
+    kind it could not carry."""
+    body = {
+        "model": MODEL_ID,
+        "messages": [{"role": "user", "content": [{"type": "image", "source": {}}]}],
+    }
+
+    response = _run(lambda: _call(body))
+
+    message = response.json()["error"]["message"]
+    assert "image" in message
+    assert "text" in message and "tool_use" in message and "tool_result" in message
+
+
+def test_a_tool_schema_that_does_not_fit_the_arguments_keeps_the_reply_as_text() -> None:
+    """Through the whole endpoint: the model asks for a call the caller's own
+    tool would reject, so the caller gets the model's words instead."""
+    tools = [
+        {
+            "name": "Read",
+            "description": "Read a file.",
+            "input_schema": {
+                "type": "object",
+                "required": ["file_path"],
+                "properties": {"file_path": {"type": "string"}},
+            },
+        }
+    ]
+    reply = 'JSON\n{"tool_calls":[{"id":"c1","name":"Read","input":{"file_path":123}}]}'
+
+    async def turn(prompt: str) -> str:
+        return reply
+
+    response = _run(lambda: _call({**REQUEST, "tools": tools}, turn=turn))
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["stop_reason"] == "end_turn"
+    assert payload["content"] == [{"type": "text", "text": reply}]
