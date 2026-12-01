@@ -709,7 +709,65 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
     # is a crash, and a timeout above would have caught a hang.
     assert process.returncode in (0, 130, -signal.SIGINT), f"exit {process.returncode}"
 
-    # The port is free again: the next run can bind it.
-    with socket.socket() as rebound:
-        rebound.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        rebound.bind(("127.0.0.1", port))
+    # The port is free again: a real second server can serve on it.
+    again = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "chatgpt_use",
+            "serve",
+            "--port",
+            str(port),
+            "--profile",
+            "relay",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 30.0
+        served_again = False
+        while time.monotonic() < deadline:
+            if again.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(url, timeout=1.0) as response:
+                    served_again = response.status == 200
+                    break
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.2)
+        assert served_again, "the port was not free for a second run"
+    finally:
+        if again.poll() is None:
+            with __import__("contextlib").suppress(ProcessLookupError):
+                __import__("os").killpg(again.pid, signal.SIGINT)
+            try:
+                again.wait(timeout=15.0)
+            except subprocess.TimeoutExpired:
+                again.kill()
+                again.wait(timeout=10.0)
+
+
+def test_the_server_limits_how_many_requests_it_holds_at_once() -> None:
+    """One turn at a time is the channel's rule; this is the queue in front of
+    it. Uvicorn's own limit refuses the excess instead of buffering everyone."""
+    import ast
+    import inspect
+    import textwrap
+
+    from chatgpt_use import composition
+
+    source = textwrap.dedent(inspect.getsource(composition._HttpServer.serve))
+    tree = ast.parse(source)
+
+    values = [
+        keyword.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "Config"
+        for keyword in node.keywords
+        if keyword.arg == "limit_concurrency"
+    ]
+
+    assert values, "uvicorn.Config is built without limit_concurrency"
+    assert composition.MAX_CONCURRENT_REQUESTS >= 1

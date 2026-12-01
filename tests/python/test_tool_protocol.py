@@ -241,11 +241,17 @@ def test_validate_calls_is_the_single_decision_point() -> None:
 
 
 def test_the_prompt_carries_the_catalog_and_the_rules() -> None:
-    prompt = system_prompt(TOOLS, "read the file")
+    """`system_prompt` takes the compiled catalog, and shows each tool's real
+    schema — reading it from `Advertised.schema`, never an empty object."""
+    prompt = system_prompt(list(_tools(*SCHEMA_TOOLS).values()), "read the file")
 
     assert '"name": "Read"' in prompt
     assert "read the file" in prompt
     assert "tool_calls" in prompt
+    # The schema itself, not a placeholder.
+    assert '"required"' in prompt
+    assert '"file_path"' in prompt
+    assert '"input_schema": {}' not in prompt
 
 
 # -- the arguments are checked against the advertised schema -----------------
@@ -396,3 +402,46 @@ def test_duplicated_tool_names_refuse_the_request() -> None:
 def test_a_nameless_tool_refuses_the_request() -> None:
     with pytest.raises(CatalogError):
         _tools({"name": "", "input_schema": {"type": "object"}})
+
+
+# -- strict JSON, and references that are not references ---------------------
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_a_non_json_constant_in_the_reply_keeps_it_text(constant: str) -> None:
+    """The reply parser is as strict as the request parser: a constant JSON does
+    not have cannot reach a tool argument."""
+    reply = f'{{"tool_calls":[{{"name":"Read","input":{{"x": {constant}}}}}]}}'
+
+    assert not parse_reply(reply, tools=_tools(*TOOLS)).is_tool_use
+
+
+def test_a_ref_inside_data_is_not_a_reference() -> None:
+    """`examples`, `default`, `const` and `enum` hold arbitrary JSON. A `$ref`
+    key there is a value the caller wrote, not an instruction to a resolver."""
+    schema = {
+        "type": "object",
+        "examples": [{"$ref": "just an example"}],
+        "default": {"$ref": "also data"},
+        "properties": {"a": {"type": "string"}},
+    }
+
+    tools = _tools({"name": "Read", "input_schema": schema})
+
+    assert tools["Read"].validator is not None
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "object", "properties": {"a": {"$ref": "http://x/y.json"}}},
+        {"type": "object", "allOf": [{"$ref": "http://x/y.json"}]},
+        {"type": "object", "items": {"$dynamicRef": "#meta"}},
+        {"$ref": "#/definitions/a"},
+    ],
+)
+def test_a_ref_in_a_schema_position_is_refused(schema: dict[str, Any]) -> None:
+    """A real reference could be resolved over the network, which turns a
+    request body into an outbound request."""
+    with pytest.raises(CatalogError):
+        _tools({"name": "Read", "input_schema": schema})

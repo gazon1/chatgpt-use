@@ -1031,3 +1031,46 @@ def test_a_non_json_constant_in_the_body_is_a_bad_request(constant: str) -> None
 
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_the_prompt_carries_the_full_schema_the_calls_are_checked_against() -> None:
+    """The model must SEE the constraints it will be judged by.
+
+    A previous version showed `input_schema: {}` in the prompt while validating
+    against the real schema — the model could not know the required fields, so
+    it produced calls the endpoint then refused. Checking the tool NAME is not
+    enough: this asserts `required` and `properties` reach the prompt.
+    """
+    schema = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "depth": {"type": "integer", "enum": [1, 2, 3]},
+        },
+        "required": ["path"],
+    }
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(
+        lambda: _call(
+            {
+                **REQUEST,
+                "tools": [{"name": "Read", "description": "Read a file.", "input_schema": schema}],
+            },
+            turn=turn,
+        )
+    )
+
+    assert response.status_code == 200
+    prompt = seen[0]
+    # The whole schema, not its name.
+    assert '"required"' in prompt
+    assert '"path"' in prompt
+    assert '"depth"' in prompt
+    assert '"enum"' in prompt
+    # And it is the schema itself, not an empty object.
+    assert '"input_schema": {}' not in prompt

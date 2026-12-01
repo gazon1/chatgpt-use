@@ -410,9 +410,11 @@ def prompt(
     was refused before this ran, not silently dropped here.
     """
     parts: list[str] = []
-    advertising = list(tools.values()) if tools is not None else list(request.tools or ())
-    if advertising:
-        parts.append(tool_protocol.system_prompt(advertising, task(request)))
+    # Only the compiled catalog is advertised. A tool that was refused at the
+    # boundary — duplicated, nameless, unusable schema — must not reach the
+    # model, because a call to it could never be validated.
+    if tools:
+        parts.append(tool_protocol.system_prompt(list(tools.values()), task(request)))
     system = request.system
     if isinstance(system, str):
         parts.append(system)

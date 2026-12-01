@@ -11,10 +11,17 @@ and the JSON Schema of the input. A prompt that names the tools without
 their schemas cannot produce a valid call: the model does not know what the
 arguments are.
 
-The parse side is here too (`parse_reply`, `find_envelope`): a port of the Rust
-reference's round trip. It has to be, because the channel returns TEXT — the
-reply as ChatGPT wrote it — and an Anthropic client only acts on a `tool_use`
-block. Without the parse, the endpoint advertises a workflow it cannot perform.
+The parse side is here too (`parse_reply`, `find_envelope`). The channel returns
+TEXT — the reply as ChatGPT wrote it — and an Anthropic client only acts on a
+`tool_use` block, so without the parse the endpoint advertises a workflow it
+cannot perform.
+
+The parse is STRICTER than the Rust reference's: the reply must BE the envelope
+(optionally under the whole-reply fence or the page's `JSON` label). The
+reference scans for a balanced object "wherever it sits", which is safe in its
+own loop — a text reply there means "done" — but not here, where the reply is
+relayed to another agent that acts on it. A reply that merely discusses or
+quotes the protocol must stay text.
 """
 
 from __future__ import annotations
@@ -35,6 +42,7 @@ __all__ = [
     "ToolCall",
     "catalog",
     "parse_reply",
+    "strict_json",
     "system_prompt",
     "validate_calls",
 ]
@@ -100,6 +108,22 @@ _TAIL = """
 ## Begin
 
 Emit your first tool_calls block now. Do not greet, explain, or ask for files."""
+
+
+def strict_json(text: str) -> Any:
+    """`json.loads`, refusing the constants JSON does not have.
+
+    Python's `json` accepts `NaN`, `Infinity` and `-Infinity`; JSON does not,
+    and a value that slipped in would reach a tool argument and then a reply a
+    strict client cannot parse. Both parsers here — the request body and the
+    model's reply — go through this, so neither can disagree about what JSON is.
+    """
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def _reject_constant(name: str) -> Any:
+    """Refuse one of the three non-JSON constants, wherever it is found."""
+    raise ValueError(f"{name} is not valid JSON")
 
 
 def _field(tool: Any, name: str) -> Any:
@@ -172,26 +196,28 @@ class Advertised:
             return False
 
 
-def _spec(tool: Any) -> dict[str, Any]:
-    """One tool of the catalog: the name, the description, the input schema.
+def _spec(tool: Advertised) -> dict[str, Any]:
+    """One tool of the catalog, as the prompt shows it to the model.
 
-    A compiled `Advertised` already holds all three; a raw mapping is read the
-    same way, so the prompt builder takes either.
+    Reads `Advertised` directly — its field is `schema`, not `input_schema`.
+    Going through a "read either shape" accessor is what silently dropped the
+    schema from the prompt while the validator kept using it: the model was
+    shown `{}` and then judged against the real thing.
     """
-    description = _field(tool, "description")
     return {
-        "name": name_of(tool),
-        "description": description if isinstance(description, str) else "",
-        "input_schema": dict(schema_of(tool)),
+        "name": tool.name,
+        "description": tool.description,
+        "input_schema": dict(tool.schema),
     }
 
 
-def system_prompt(tools: Sequence[Any], task: str) -> str:
+def system_prompt(tools: Sequence[Advertised], task: str) -> str:
     """The prompt that teaches the model the tool protocol.
 
-    `tools` are the tools of the request, as the caller sent them; `task` is
-    what the user wants. The catalog carries the input schema of every tool —
-    the model cannot call a tool whose arguments it cannot see.
+    `tools` is the compiled catalog (`Sequence[Advertised]`); `task` is what
+    the user wants. Each tool's FULL schema is shown — the model cannot call a
+    tool whose arguments it cannot see, and a call it cannot predict is one the
+    validator will then refuse.
 
     The endpoint passes the SAME compiled catalog to this and to the reply
     check, so the tools the model is shown are exactly the tools a call is
@@ -269,16 +295,36 @@ def _compile(schema: Mapping[str, Any]) -> Any:
 #: network through the default registry, so all are refused.
 _REF_KEYS = frozenset({"$ref", "$dynamicRef", "$recursiveRef"})
 
+#: Keywords whose value is plain DATA, not a subschema. A `$ref` inside one is
+#: a value the caller chose, not an instruction to the resolver — refusing it
+#: would reject a valid schema for no reason.
+_DATA_KEYS = frozenset({"default", "examples", "const", "enum"})
 
-def _has_ref(value: Any) -> bool:
-    """Does this schema carry a reference keyword anywhere in it?"""
-    if isinstance(value, Mapping):
-        return any(
-            (isinstance(key, str) and key in _REF_KEYS) or _has_ref(item)
-            for key, item in value.items()
-        )
-    if isinstance(value, list):
-        return any(_has_ref(item) for item in value)
+
+def _has_ref(schema: Any) -> bool:
+    """Does this SCHEMA carry a reference keyword in a schema position?
+
+    Only schema-bearing positions are walked. `default`, `examples`, `const`
+    and `enum` hold arbitrary JSON, where a `$ref` key is data — an example the
+    caller wrote — and refusing it would be a false positive.
+    """
+    if not isinstance(schema, Mapping):
+        return False
+    for key, value in schema.items():
+        if isinstance(key, str) and key in _REF_KEYS:
+            return True
+        if key in _DATA_KEYS:
+            # Data, not a subschema: nothing below it is a reference.
+            continue
+        if key == "properties" and isinstance(value, Mapping):
+            # The KEYS here are property names, the values are subschemas.
+            if any(_has_ref(item) for item in value.values()):
+                return True
+            continue
+        if isinstance(value, Mapping) and _has_ref(value):
+            return True
+        if isinstance(value, list) and any(_has_ref(item) for item in value):
+            return True
     return False
 
 
@@ -327,11 +373,14 @@ def parse_reply(assistant_text: str, *, tools: Mapping[str, Advertised] | None =
     """Parse one assistant message into a `Reply`.
 
     This runs on RENDERED text — the `innerText` scraped from the page — not on
-    markdown source. By the time a reply reaches us the ```json fence has been
+    markdown source: by the time a reply reaches us the ```json fence has been
     rendered away into a code block whose text is the JSON itself, so a
-    fence-matching regex never matched a real reply and every tool call was
-    misread as a plain final answer. So: scan for a balanced JSON object that
-    actually carries `tool_calls`, wherever it sits.
+    fence-matching regex never matches a real reply,
+
+    What makes a reply a call is that the WHOLE reply is the envelope — one JSON
+    object and nothing else, optionally under the whole-reply fence or the
+    page's rendered `JSON` label. An object inside prose is NOT extracted: a
+    reply that demonstrates or quotes the protocol must not run a tool.
 
     A malformed would-be envelope is a plain text answer, the way the reference
     decides it: the caller can re-ask, and nothing crashes.
@@ -426,7 +475,7 @@ def find_envelope(text: str) -> list[dict[str, Any]] | None:
     if body is None:
         return None
     try:
-        parsed = json.loads(body)
+        parsed = strict_json(body)
     except ValueError:
         return None
     if not isinstance(parsed, Mapping):
