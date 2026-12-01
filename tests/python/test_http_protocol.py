@@ -14,6 +14,7 @@ Nothing here touches chatgpt.com: the turn answers with a fixed reply.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, cast
 
@@ -30,6 +31,9 @@ from chatgpt_use.adapters.http.app import (
     sse_body,
 )
 from chatgpt_use.domain.errors import AppError, ErrorKind
+
+#: What a message id looks like: the prefix plus the response's own counter.
+ID_PATTERN = re.compile(r"msg_[0-9a-f]{16}")
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = json.loads((ROOT / "docs" / "contract" / "contract.json").read_text(encoding="utf-8"))
@@ -78,6 +82,24 @@ async def _call(
         return await client.request(method, path, json=body)
 
 
+def _pinned(value: Any) -> Any:
+    """The contract's example with its message id replaced by the pinned one.
+
+    `contract.json` shows the FIRST id, `msg_0000000000000001`; every response
+    carries its own, so a comparison against the contract is about the shape
+    and never about that literal.
+    """
+    if isinstance(value, dict):
+        return {key: _pinned(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_pinned(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_pinned(item) for item in value)
+    if isinstance(value, str) and ID_PATTERN.fullmatch(value):
+        return MESSAGE_ID
+    return value
+
+
 def _run(body: Any) -> Any:
     """Run an async test body: no async plugin, just anyio."""
     return anyio.run(body)
@@ -98,7 +120,7 @@ def test_the_messages_route_answers_with_the_contract_message() -> None:
 
     response = _run(body)
     assert response.status_code == 200
-    assert response.json() == SERVE["response"]["text"]
+    assert _pinned(response.json()) == SERVE["response"]["text"]
 
 
 def test_the_system_text_and_the_messages_become_one_prompt() -> None:
@@ -380,7 +402,7 @@ def test_an_unknown_field_is_ignored() -> None:
         )
     )
     assert response.status_code == 200
-    assert response.json() == SERVE["response"]["text"]
+    assert _pinned(response.json()) == SERVE["response"]["text"]
 
 
 # -- the types of the wire ---------------------------------------------------
@@ -440,7 +462,7 @@ def test_a_channel_failure_is_a_message_with_the_error_text() -> None:
 
     response = _run(body)
     assert response.status_code == 200
-    assert response.json() == SERVE["response"]["error"]
+    assert _pinned(response.json()) == SERVE["response"]["error"]
 
 
 def test_a_tool_use_answer_is_a_tool_use_message() -> None:
@@ -464,7 +486,7 @@ def test_a_tool_use_answer_is_a_tool_use_message() -> None:
     payload = response.json()
     assert payload["stop_reason"] == "tool_use"
     assert payload["content"] == SERVE["response"]["tool_use"]["content"]
-    assert payload["id"] == MESSAGE_ID
+    assert ID_PATTERN.fullmatch(payload["id"]), payload["id"]
 
 
 def _events(body: str) -> list[tuple[str, Any]]:
@@ -495,7 +517,7 @@ def test_the_sse_stream_has_the_events_of_the_contract_in_order() -> None:
     assert response.headers["content-type"] == "text/event-stream"
     names = [name for name, _ in _events(response.text)]
     assert names == SERVE["sse"]["events"]
-    assert _events(response.text) == _events(SERVE["sse"]["body"])
+    assert _pinned(_events(response.text)) == _events(SERVE["sse"]["body"])
 
 
 def test_the_sse_stream_carries_a_tool_use() -> None:
@@ -621,7 +643,7 @@ def test_a_claude_code_body_is_accepted_and_becomes_one_prompt() -> None:
     response = _run(body)
 
     assert response.status_code == 200
-    assert response.json() == SERVE["response"]["text"]
+    assert _pinned(response.json()) == SERVE["response"]["text"]
     prompt = seen[0]
     # The system blocks, in order.
     assert "You are Claude Code" in prompt
@@ -678,5 +700,82 @@ def test_the_streamed_claude_code_body_is_still_the_contract_stream() -> None:
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "text/event-stream"
-    assert _events(response.text) == _events(SERVE["sse"]["body"])
+    assert _pinned(_events(response.text)) == _events(SERVE["sse"]["body"])
     assert seen, "the channel ran before the events were written"
+
+
+# -- one gate over the whole surface, and one identity per reply -------------
+
+
+def _get_models(app: Any, headers: dict[str, str] | None = None) -> httpx.Response:
+    async def call() -> httpx.Response:
+        transport = httpx.ASGITransport(app=cast(Any, app))
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            return await client.get("/v1/models", headers=headers or {})
+
+    return anyio.run(call)
+
+
+def test_a_protected_endpoint_protects_its_catalogue_too() -> None:
+    """`/v1/models` is part of the protected surface: a client whose token is
+    wrong must not get a success from one route and a 401 from another."""
+    app = create_app(_turn("the answer"), token="s3cret")
+
+    assert _get_models(app).status_code == 401
+    assert _get_models(app, {"authorization": "Bearer wrong"}).status_code == 401
+    assert _get_models(app, {"authorization": "Basic s3cret"}).status_code == 401
+    ok = _get_models(app, {"authorization": "Bearer s3cret"})
+    assert ok.status_code == 200
+    assert ok.json()["data"][0]["id"] == SERVE["routes"][0]["body"]["data"][0]["id"]
+
+
+def test_the_catalogue_is_open_on_an_unprotected_endpoint() -> None:
+    app = create_app(_turn("the answer"), token="")
+
+    assert _get_models(app).status_code == 200
+
+
+def test_the_reply_echoes_the_model_the_caller_asked_for() -> None:
+    """A client matches a reply to its request by `model`; answering with a
+    different name is how it decides it was served by something else."""
+    asked = "chatgpt-use-web"
+
+    async def body() -> httpx.Response:
+        return await _call({**REQUEST, "model": asked})
+
+    payload = _run(body).json()
+
+    assert payload["model"] == asked
+    assert _pinned(payload)["content"] == SERVE["response"]["text"]["content"]
+
+
+def test_the_streamed_reply_echoes_the_model_too() -> None:
+    async def body() -> httpx.Response:
+        return await _call({**REQUEST, "model": "chatgpt-use-web", "stream": True})
+
+    events = _events(_run(body).text)
+
+    assert events[0][1]["message"]["model"] == "chatgpt-use-web"
+
+
+def test_every_reply_carries_its_own_message_id() -> None:
+    """Two requests must never be one message to a client, a log or a trace."""
+    first = _run(lambda: _call(REQUEST, turn=_turn("the answer")))
+    second = _run(lambda: _call(REQUEST, turn=_turn("the answer")))
+
+    assert ID_PATTERN.fullmatch(first.json()["id"])
+    assert first.json()["id"] != second.json()["id"]
+
+
+def test_one_reply_uses_one_id_throughout_its_stream() -> None:
+    """The id in `message_start` is the id the client tracks for the whole
+    stream, so it cannot change between events."""
+
+    async def body() -> httpx.Response:
+        return await _call({**REQUEST, "stream": True})
+
+    events = _events(_run(body).text)
+    ids = [data["message"]["id"] for name, data in events if name == "message_start"]
+
+    assert len(ids) == 1
+    assert ID_PATTERN.fullmatch(ids[0])

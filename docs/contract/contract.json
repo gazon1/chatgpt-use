@@ -2550,7 +2550,9 @@
     "endpoint": {
       "notes": [
         "a channel failure is reported as a 200 with an explanatory text block, so the caller sees it in the conversation instead of crashing",
-        "the request is turned into one prompt for the ChatGPT channel; the tools are advertised through the text tool protocol"
+        "the request is turned into one prompt for the ChatGPT channel; the tools are advertised through the text tool protocol",
+        "the message id is `msg_` + a per-response counter (`msg_<16 hex>`): the examples show the first one, but every response carries its own — two requests are never one message id",
+        "`model` is echoed back from the request, so a client can match a reply to the model it asked for; `/v1/models` advertises `chatgpt-use-web`, which is the endpoint itself"
       ],
       "request": {
         "messages": "array of {role, content}, required; content is a string or an array of blocks",

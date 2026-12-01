@@ -279,7 +279,14 @@ ignored, not honoured:
 
 What it *does* serve: `POST /v1/messages` with `stream` true or false, text blocks, `tool_use` blocks
 through the text tool-call protocol, `tool_result` inputs, `stop_reason`, message ids and the `usage`
-fields (always zero — the browser channel does not meter tokens), and `GET /v1/models`. One ChatGPT
+fields (always zero — the browser channel does not meter tokens), and `GET /v1/models`. A `tool_use`
+block is only emitted for a call the protocol accepted whole: the id is a non-empty string, the name
+is one the request advertised, the arguments are a JSON object, and ids are unique — a malformed
+envelope stays plain text rather than becoming a partly-valid call.
+
+`/v1/models` advertises `chatgpt-use-web` — the endpoint itself — while a reply echoes the `model` the
+caller sent, so a client can match a response to the model it asked for. Every reply also gets its own
+message id (`msg_<16 hex>`); two requests are never one message. One ChatGPT
 turn runs at a time, globally: a second request queues for the same cross-process lock `ask` uses,
 so two prompts never interleave into one chat.
 

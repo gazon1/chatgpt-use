@@ -15,6 +15,7 @@ socket, without a browser and without chatgpt.com:
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
@@ -550,3 +551,81 @@ def test_two_requests_share_the_one_lock_instead_of_interleaving() -> None:
     assert peak[0] == 1, f"a second turn ran while one was in flight: {order}"
     # Each turn started and finished before the next began.
     assert order == ["start:a", "end:a", "start:b", "end:b"], order
+
+
+def test_a_streamed_tool_call_has_the_same_blocks_and_stop_reason_as_a_plain_one() -> None:
+    """A client that streams must end up with exactly what a client that does
+    not stream gets — same block, same stop reason — or the two paths are two
+    dialects of one API."""
+    channel, _turn = _channel_over(TOOL_REPLY)
+    app = create_app(channel.send)
+
+    plain = _post(app, TOOLS_REQUEST).json()
+    streamed = _events_of(_post(app, {**TOOLS_REQUEST, "stream": True}).text)
+
+    assert plain["content"] == [
+        {"type": "tool_use", "id": "call_1", "name": "Read", "input": {"file_path": "/w/a.txt"}}
+    ]
+    assert plain["stop_reason"] == "tool_use"
+
+    # The stream carries the same block: the start opens it, the delta carries
+    # the input, and the message_delta reports the same stop reason.
+    start = next(data["content_block"] for name, data in streamed if name == "content_block_start")
+    assert start == {
+        "type": "tool_use",
+        "id": "call_1",
+        "name": "Read",
+        "input": {},
+    }
+    delta = next(data["delta"] for name, data in streamed if name == "content_block_delta")
+    assert json.loads(delta["partial_json"]) == plain["content"][0]["input"]
+    stop = next(data["delta"]["stop_reason"] for name, data in streamed if name == "message_delta")
+    assert stop == plain["stop_reason"]
+
+
+def _events_of(body: str) -> list[tuple[str, Any]]:
+    """The SSE stream as (event, data) pairs."""
+    events: list[tuple[str, Any]] = []
+    for chunk in body.split("\n\n"):
+        if not chunk.strip():
+            continue
+        name, data = "", None
+        for line in chunk.splitlines():
+            if line.startswith("event: "):
+                name = line[len("event: ") :]
+            elif line.startswith("data: "):
+                data = json.loads(line[len("data: ") :])
+        events.append((name, data))
+    return events
+
+
+def test_a_client_that_disconnects_cancels_the_turn() -> None:
+    """A client that hangs up mid-turn must not leave the turn running against
+    the shared browser, holding the surface lock for nobody."""
+    state: dict[str, Any] = {"started": 0, "cancelled": False}
+
+    async def turn(prompt: str) -> str:
+        state["started"] += 1
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            state["cancelled"] = True
+            raise
+        return "too late"
+
+    app = create_app(turn)
+
+    async def body() -> None:
+        transport = httpx.ASGITransport(app=cast(Any, app))
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            with anyio.move_on_after(0.1):
+                await client.post(
+                    "/v1/messages",
+                    json={"model": MODEL_ID, "messages": [{"role": "user", "content": "hi"}]},
+                )
+
+    anyio.run(body)
+    anyio.run(lambda: anyio.sleep(0.2))
+
+    assert state["started"] == 1, "the turn ran"
+    assert state["cancelled"] is True, "and it was cancelled when the caller left"

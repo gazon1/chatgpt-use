@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["Reply", "ToolCall", "parse_reply", "system_prompt"]
+__all__ = ["Reply", "ToolCall", "parse_reply", "system_prompt", "validate_calls"]
 
 #: The head of the protocol: what the model is and what it must not do.
 _HEAD = """You are the reasoning core of an automated coding system. The text below is a
@@ -115,11 +115,18 @@ def system_prompt(tools: Sequence[Mapping[str, Any]], task: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ToolCall:
-    """One tool call the model asked for."""
+    """One VALIDATED tool call the model asked for.
+
+    A `ToolCall` only exists once `validate_calls` has checked it: the id is a
+    non-empty string, the name is one the request advertised, and the arguments
+    are a JSON object. Downstream code can therefore build a `tool_use` block
+    from it without re-checking — that is the point of the type, and the reason
+    `input` is not `Any`.
+    """
 
     id: str
     name: str
-    input: Any
+    input: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +151,7 @@ class Reply:
 _INPUT_KEYS = ("input", "arguments", "parameters", "args")
 
 
-def parse_reply(assistant_text: str) -> Reply:
+def parse_reply(assistant_text: str, *, tools: Sequence[Mapping[str, Any]] = ()) -> Reply:
     """Parse one assistant message into a `Reply`.
 
     This runs on RENDERED text — the `innerText` scraped from the page — not on
@@ -156,19 +163,59 @@ def parse_reply(assistant_text: str) -> Reply:
 
     A malformed would-be envelope is a plain text answer, the way the reference
     decides it: the caller can re-ask, and nothing crashes.
+
+    `tools` is the catalog the request advertised: a call naming a tool that
+    was never offered is a protocol failure, not an instruction to run, so the
+    whole envelope is rejected and the reply stays text. Half-validated calls
+    are worse than none — the client would run something the model never
+    meant.
     """
     envelope = find_envelope(assistant_text)
     if envelope is None:
         return Reply(text=assistant_text)
-    calls = tuple(
-        ToolCall(
-            id=_text(raw.get("id")) or f"call_{index}",
-            name=_text(raw.get("name")),
-            input=_input_of(raw),
-        )
-        for index, raw in enumerate(envelope)
-    )
+    calls = validate_calls(envelope, tools=tools)
+    if calls is None:
+        return Reply(text=assistant_text)
     return Reply(calls=calls)
+
+
+def validate_calls(
+    raw_calls: Sequence[Mapping[str, Any]], *, tools: Sequence[Mapping[str, Any]] = ()
+) -> tuple[ToolCall, ...] | None:
+    """The calls of an envelope, or `None` when any of them is malformed.
+
+    All or nothing on purpose: a partially valid batch would have the caller
+    run some calls and drop others, with no way to tell that happened.
+    """
+    offered = {_text(tool.get("name")) for tool in tools if isinstance(tool, Mapping)}
+    seen_ids: set[str] = set()
+    calls: list[ToolCall] = []
+    for index, raw in enumerate(raw_calls):
+        if not isinstance(raw, Mapping):
+            return None
+        name = _text(raw.get("name"))
+        if not name:
+            return None
+        if offered and name not in offered:
+            # The model named something this request never advertised.
+            return None
+        # An id is optional in the protocol (a single call often has none); a
+        # present one must be a non-empty string, and ids must be unique so the
+        # client can match each tool_result to its call.
+        call_id = raw.get("id")
+        if call_id is None:
+            call_id = f"call_{index}"
+        elif not isinstance(call_id, str) or not call_id:
+            return None
+        if call_id in seen_ids:
+            return None
+        seen_ids.add(call_id)
+        arguments = _input_of(raw)
+        if not isinstance(arguments, Mapping):
+            # Anthropic's `input` is an object by definition.
+            return None
+        calls.append(ToolCall(id=call_id, name=name, input=dict(arguments)))
+    return tuple(calls)
 
 
 def find_envelope(text: str) -> list[dict[str, Any]] | None:

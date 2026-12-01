@@ -28,30 +28,41 @@
       .sort((a, b) => (a.textContent || '').length - (b.textContent || '').length);
     const holder = holders[0];
     if (!holder) return { panel: null, button: null };
-    const usable = (panel) =>
-      [...panel.querySelectorAll('button, [role="button"]')].find(
+    // Exactly one usable Retry, or none: two controls that both look like the
+    // error's own make the choice a guess, and a guess here is a click the
+    // user did not ask for.
+    const usable = (panel) => {
+      const found = [...panel.querySelectorAll('button, [role="button"]')].filter(
         (b) => __cguRetryText.test((b.textContent || '').trim()) && __cguUsableButton(b),
       );
-    // The error container is the nearest ancestor that DECLARES itself an
-    // error surface. `section` and `article` are deliberately not in this list:
-    // they are ordinary layout, often the whole page or the conversation, so
-    // treating one as the boundary would let an unrelated Retry inside it be
-    // pressed — the exact thing this probe exists to prevent.
+      return found.length === 1 ? found[0] : null;
+    };
+    // The declared surface is a BOUND on the search, never the answer: a
+    // dialog can hold several actions, a nested component, or another
+    // function's Retry, and pressing the wrong one is worse than not
+    // recovering at all. `section` and `article` are not even a bound — they
+    // are ordinary layout, often the whole conversation.
     const declared = holder.closest(
       '[role="alert"],[role="alertdialog"],[role="dialog"],[role="status"]',
     );
-    if (declared) return { panel: declared, button: usable(declared) || null };
-    // No declared container: walk out only while nothing but the message and
-    // its own controls is in the box, and never past the layout elements that
-    // could hold a different function's buttons.
-    for (let panel = holder, depth = 0; panel && depth < 4; panel = panel.parentElement, depth++) {
-      if (panel.matches('body, main, section, article, form')) break;
+    // Walk out from the message itself, and accept a box only while it holds
+    // NOTHING but the message and its own controls. The first box that carries
+    // a usable Retry under that rule is the panel; anything else is ambiguous
+    // and is refused.
+    for (let panel = holder, depth = 0; panel && depth < 6; panel = panel.parentElement, depth++) {
+      if (panel === document.body || panel === document.documentElement) break;
+      if (panel.matches('main, section, article, form') && panel !== declared) break;
       const rest = (panel.textContent || '').replace(__cguLimitMessage, '');
       const labels = [...panel.querySelectorAll('button, [role="button"]')]
         .map((b) => b.textContent || '')
         .join('');
-      if (rest.replace(labels, '').trim()) break;
+      const other = rest.replace(labels, '').trim();
       const button = usable(panel);
+      if (other) {
+        // Something else lives in this box. A Retry here belongs to whatever
+        // that is, or to nothing identifiable — either way it is not ours.
+        return { panel: holder, button: null };
+      }
       if (button) return { panel, button };
     }
     return { panel: holder, button: null };

@@ -146,6 +146,21 @@ async def _read_body(request: Request) -> bytes:
     return b"".join(chunks)
 
 
+def _denied(request: Request, token: str) -> Response[dict[str, Any]] | None:
+    """The 401 for a caller that may not come in, or `None` when it may.
+
+    One gate for every route: a protected endpoint where only part of the
+    surface checks the secret is a protected endpoint with a hole in it.
+    """
+    if not token or _authorised(request, token):
+        return None
+    return Response(
+        anthropic.error_body("missing or invalid bearer token", "authentication_error"),
+        status_code=401,
+        headers={"www-authenticate": "Bearer"},
+    )
+
+
 def _bad_request(message: str) -> Response[dict[str, Any]]:
     """The contract's 400: the error envelope, `invalid_request_error`."""
     return Response(
@@ -167,19 +182,24 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
     """
 
     @get("/v1/models")
-    async def models() -> dict[str, Any]:
-        """The one model this endpoint is."""
-        return {"object": "list", "data": [MODEL_ENTRY]}
+    async def models(request: Request) -> Response[Any]:
+        """The one model this endpoint is.
+
+        The same gate as `messages`: a protected endpoint that answers part of
+        its surface without credentials hides a misconfigured client instead of
+        failing it.
+        """
+        denied = _denied(request, token)
+        if denied is not None:
+            return denied
+        return Response({"object": "list", "data": [MODEL_ENTRY]})
 
     @post("/v1/messages", status_code=200)
     async def messages(request: Request) -> Response[Any]:
         """Translate, answer, translate back — or say why not."""
-        if token and not _authorised(request, token):
-            return Response(
-                anthropic.error_body("missing or invalid bearer token", "authentication_error"),
-                status_code=401,
-                headers={"www-authenticate": "Bearer"},
-            )
+        denied = _denied(request, token)
+        if denied is not None:
+            return denied
         try:
             raw = await _read_body(request)
         except _BodyTooLarge:
@@ -208,20 +228,28 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
             # caller sees it in the conversation instead of crashing.
             answer = f"[chatgpt-use serve error] {error.message}"
 
-        blocks = anthropic.blocks(answer, tools=bool(body.tools))
+        blocks = anthropic.blocks(answer, tools=body.tools or ())
+        # One id per response, and the caller's own model echoed back.
+        message_id = anthropic.next_message_id()
         if body.stream:
             # Buffered on purpose: `answer` is already complete, because the
             # channel returns a finished reply. The events are handed over as a
             # stream so Litestar owns the response lifecycle, but nothing is
             # incremental here — `STREAMING_NOTE` says so, and the contract's
             # own note states it too.
-            events = [chunk for chunk in anthropic.sse_body(blocks).split("\n\n") if chunk]
+            events = [
+                chunk
+                for chunk in anthropic.sse_body(
+                    blocks, message_id=message_id, model=body.model
+                ).split("\n\n")
+                if chunk
+            ]
             return Stream(
                 (f"{event}\n\n" for event in events),
                 media_type="text/event-stream",
                 headers={"content-type": "text/event-stream"},
             )
-        return Response(anthropic.message(blocks))
+        return Response(anthropic.message(blocks, message_id=message_id, model=body.model))
 
     def not_found(request: Request, _exc: Exception) -> Response[dict[str, Any]]:
         """The contract's 404: the body names the method and the path."""

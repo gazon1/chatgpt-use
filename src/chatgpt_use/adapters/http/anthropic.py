@@ -16,20 +16,43 @@ Nothing here knows about routes, headers or status codes.
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from . import tool_protocol
 
+
+@dataclass(frozen=True, slots=True)
+class ToolUse:
+    """One Anthropic `tool_use` content block, as a typed object.
+
+    The wire shape is `{"type": "tool_use", "id": ..., "name": ..., "input": ...}`;
+    it is a type here so a caller cannot build one from an unvalidated call.
+    """
+
+    id: str
+    name: str
+    input: dict[str, Any]
+
+    def to_wire(self) -> dict[str, Any]:
+        """The block as the API spells it."""
+        return {"type": "tool_use", "id": self.id, "name": self.name, "input": self.input}
+
+
 __all__ = [
     "MESSAGE_ID",
+    "MESSAGE_ID_PREFIX",
     "MODEL_ID",
     "MessagesRequest",
+    "ToolUse",
     "blocks",
     "message",
+    "next_message_id",
     "prompt",
     "sse_body",
     "stop_reason",
@@ -40,25 +63,42 @@ __all__ = [
 MODEL_ID = "claude-sonnet-4-5"
 MESSAGE_ID = "msg_0000000000000001"
 
+#: The id every message the endpoint hands out starts with. The rest is the
+#: request's own counter, so two turns are never one message to a client, a log
+#: or a trace (the Rust reference does the same: `next_msg_id`).
+MESSAGE_ID_PREFIX = "msg_"
 
-def tool_use_blocks(answer: str) -> list[dict[str, Any]] | None:
+#: The counter behind `next_message_id`. Process-wide and monotonic: ids only
+#: have to be unique, not predictable.
+_message_counter = itertools.count(1)
+
+
+def next_message_id() -> str:
+    """A fresh message id, for one response."""
+    return f"{MESSAGE_ID_PREFIX}{next(_message_counter):016x}"
+
+
+def tool_use_blocks(
+    answer: str, *, tools: Sequence[Mapping[str, Any]] = ()
+) -> list[ToolUse] | None:
     """The `tool_use` blocks of a reply that carries the protocol envelope.
 
-    `None` means the reply is a plain answer. This is the half that makes the
-    advertised tool workflow real: the channel returns TEXT, and an Anthropic
-    client only acts on a `tool_use` block.
+    `None` means the reply is a plain answer — including when the envelope was
+    malformed or named a tool this request never advertised: nothing partially
+    valid is ever handed on. This is the half that makes the advertised tool
+    workflow real: the channel returns TEXT, and an Anthropic client only acts
+    on a `tool_use` block.
     """
-    reply_obj = tool_protocol.parse_reply(answer)
+    reply_obj = tool_protocol.parse_reply(answer, tools=tools)
     if not reply_obj.calls:
         return None
-    return [
-        {"type": "tool_use", "id": call.id, "name": call.name, "input": call.input}
-        for call in reply_obj.calls
-    ]
+    return [ToolUse(id=call.id, name=call.name, input=call.input) for call in reply_obj.calls]
 
 
 def blocks(
-    answer: str | Sequence[Mapping[str, Any]], *, tools: bool = False
+    answer: str | Sequence[Mapping[str, Any]],
+    *,
+    tools: Sequence[Mapping[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """The content blocks of an answer.
 
@@ -72,7 +112,10 @@ def blocks(
     if isinstance(answer, str):
         if not tools:
             return [{"type": "text", "text": answer}]
-        return tool_use_blocks(answer) or [{"type": "text", "text": answer}]
+        uses = tool_use_blocks(answer, tools=tools)
+        if uses is None:
+            return [{"type": "text", "text": answer}]
+        return [use.to_wire() for use in uses]
     return [dict(block) for block in answer]
 
 
@@ -81,13 +124,24 @@ def stop_reason(blocks: list[dict[str, Any]]) -> str:
     return "tool_use" if any(b.get("type") == "tool_use" for b in blocks) else "end_turn"
 
 
-def message(blocks: list[dict[str, Any]]) -> dict[str, Any]:
-    """The Anthropic message the endpoint answers with."""
+def message(
+    blocks: list[dict[str, Any]],
+    *,
+    message_id: str = MESSAGE_ID,
+    model: str = MODEL_ID,
+) -> dict[str, Any]:
+    """The Anthropic message the endpoint answers with.
+
+    `model` is the model the CALLER asked for, echoed back the way the Rust
+    reference does (`req_body.model`): a client matches a reply to its request
+    by that field, and answering with a different name than the one requested
+    is how a client decides it was served by something else.
+    """
     return {
-        "id": MESSAGE_ID,
+        "id": message_id,
         "type": "message",
         "role": "assistant",
-        "model": MODEL_ID,
+        "model": model,
         "content": blocks,
         "stop_reason": stop_reason(blocks),
         "stop_sequence": None,
@@ -104,7 +158,12 @@ def _event(name: str, data: Mapping[str, Any]) -> str:
     return f"event: {name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
 
 
-def sse_body(answer: str | Sequence[Mapping[str, Any]]) -> str:
+def sse_body(
+    answer: str | Sequence[Mapping[str, Any]],
+    *,
+    message_id: str = MESSAGE_ID,
+    model: str = MODEL_ID,
+) -> str:
     """The SSE stream of a message, in the order the contract fixes.
 
     The whole reply is computed first, then every event is written at once.
@@ -114,9 +173,9 @@ def sse_body(answer: str | Sequence[Mapping[str, Any]]) -> str:
         "type": "message_start",
         "message": {
             "type": "message",
-            "id": MESSAGE_ID,
+            "id": message_id,
             "role": "assistant",
-            "model": MODEL_ID,
+            "model": model,
             "content": [],
             "stop_reason": None,
             "stop_sequence": None,

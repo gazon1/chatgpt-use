@@ -798,6 +798,32 @@ test("chat loading: a control with no rendered box is not clickable", () => {
   }
 });
 
+test("chat loading: a dialog holding another action does not lend its Retry", () => {
+  // The message and an unrelated control share one dialog. The dialog is a
+  // BOUND on the search, not proof that every button in it is the error's.
+  const stray = withLayout(page(`<div role="dialog">
+    <div><p>${LIMIT}</p></div>
+    <button type="button">Retry</button>
+    <button type="button">Buy more credits</button></div>`));
+  assert.equal(stray("chat_loading").loading, true);
+  assert.equal(stray("chat_loading").retry, false, "another action in the dialog is not ours");
+  assert.equal(stray("click_retry").clicked, false);
+
+  // Two Retry buttons in one dialog: which one is the error's cannot be known.
+  const ambiguous = withLayout(page(`<div role="dialog"><p>${LIMIT}</p>
+    <button type="button">Retry</button><button type="button">Retry</button></div>`));
+  assert.equal(ambiguous("chat_loading").loading, true);
+  assert.equal(ambiguous("click_retry").clicked, false, "ambiguous: nothing is pressed");
+
+  // The same message, wrapped in a nested component inside the dialog, with
+  // the Retry beside it: that is the real shape and it still works.
+  const nested = withLayout(page(`<div role="dialog">
+    <div class="body"><div class="error"><p>${LIMIT}</p>
+      <button type="button">Retry</button></div></div></div>`));
+  assert.equal(nested("chat_loading").retry, true);
+  assert.equal(nested("click_retry").clicked, true);
+});
+
 let failed = 0;
 let skipped = 0;
 for (const [name, fn] of cases) {
