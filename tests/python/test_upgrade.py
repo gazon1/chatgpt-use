@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -410,6 +411,98 @@ def test_a_git_hook_environment_does_not_make_a_plain_folder_a_clone(
     channels = {skill.channel for skill in find_skill_installs(tmp_path / "home")}
 
     assert channels == {"copy"}
+
+
+def test_a_git_hook_environment_cannot_make_a_refresh_pull_another_repository(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, git: Callable[..., str]
+) -> None:
+    """The refresh must not pull a checkout the skill path does not name.
+
+    With the caller's `GIT_DIR` inherited, `git -C <folder> pull` pulls the
+    caller's repository with that folder as its work tree: a write to a
+    checkout the user never asked to touch.
+    """
+    other = tmp_path / "other"
+    other.mkdir()
+    git("init", "-q", str(other))
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
+
+    def runner(command, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append((command, kwargs))
+        return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    upgrade = SystemUpgrade(
+        home=Path("/nonexistent"), installed=Path("/nonexistent"), runner=runner
+    )
+    refreshed, message = upgrade.refresh(
+        SkillInstall(channel="git", path=str(skill), update=f"git -C {skill} pull --ff-only")
+    )
+
+    assert not refreshed
+    assert calls == []
+    assert "not a git checkout" in message
+
+
+def test_the_refresh_pulls_the_checkout_the_skill_path_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, git: Callable[..., str]
+) -> None:
+    """The pull runs against the path's own checkout, without the caller's git."""
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    git("init", "-q", str(clone))
+    other = tmp_path / "other"
+    other.mkdir()
+    git("init", "-q", str(other))
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
+
+    def runner(command, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append((command, kwargs))
+        return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    upgrade = SystemUpgrade(
+        home=Path("/nonexistent"), installed=Path("/nonexistent"), runner=runner
+    )
+    refreshed, _ = upgrade.refresh(
+        SkillInstall(channel="git", path=str(clone), update=f"git -C {clone} pull --ff-only")
+    )
+
+    assert refreshed
+    command, kwargs = calls[0]
+    assert command == ("git", "-C", str(clone), "pull", "--ff-only")
+    env = kwargs["env"]
+    assert isinstance(env, dict)
+    assert not [key for key in env if key.startswith("GIT_")]
+
+
+def test_a_refresh_refuses_a_skill_that_is_not_the_top_level_of_its_checkout(
+    tmp_path: Path, git: Callable[..., str]
+) -> None:
+    """A path inside somebody else's checkout is never pulled (issue #42)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-q", str(repo))
+    skill = repo / "skills" / "chatgpt-use"
+    skill.mkdir(parents=True)
+    calls: list[tuple[str, ...]] = []
+
+    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+        calls.append(command)
+        return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    upgrade = SystemUpgrade(
+        home=Path("/nonexistent"), installed=Path("/nonexistent"), runner=runner
+    )
+    refreshed, message = upgrade.refresh(
+        SkillInstall(channel="git", path=str(skill), update=f"git -C {skill} pull --ff-only")
+    )
+
+    assert not refreshed
+    assert calls == []
+    assert "not its top level" in message
 
 
 def test_a_copy_without_a_packaged_skill_is_not_refreshed(
