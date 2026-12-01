@@ -234,6 +234,13 @@ class FakePage:
         self.server_final_sleeps = False
         #: The same for the blocking-dialog probe.
         self.blocking_dialog_sleeps = False
+        #: Set to make the record read fail (a cancel, a timeout, a broken
+        #: page).
+        self.server_final_error: AppError | None = None
+        #: The same for the blocking-dialog probe.
+        self.blocking_dialog_error: AppError | None = None
+        #: Set to make the navigation to a conversation fail.
+        self.open_error: AppError | None = None
         self._reads = 0
         self._user_reads = 0
         self._sent = False
@@ -306,6 +313,8 @@ class FakePage:
         return LoginProbe()
 
     async def blocking_dialog(self, timeout: float) -> str:
+        if self.blocking_dialog_error is not None:
+            raise self.blocking_dialog_error
         if self.blocking_dialog_sleeps:
             # The probe burns the whole window it was given.
             await asyncio.sleep(timeout)
@@ -394,6 +403,8 @@ class FakePage:
         return True
 
     async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
+        if self.server_final_error is not None:
+            raise self.server_final_error
         if self.server_final_sleeps:
             # The record burns the whole window it was given and answers
             # nothing: the recovery grace of an expired turn, at full cost.
@@ -407,6 +418,8 @@ class FakePage:
     async def open(self, url: str, timeout: float, *, profile: str | None = None) -> None:
         self.opened.append(url)
         self.opened_profiles.append(profile)
+        if self.open_error is not None:
+            raise self.open_error
         if "/c/" in url and self.navigation_switches and not self.navigation_lands_blank:
             # A navigation to a conversation shows that conversation.
             self.convo = url.rsplit("/c/", 1)[1]
@@ -1224,3 +1237,120 @@ def test_case_5_3_a_browser_closed_after_the_submit_is_reattached() -> None:
     # The prompt was sent once, and never sent again.
     assert page.prompts_sent == 1
     assert page.presses == 1
+
+
+# ---------------------------------------------------------------------------
+# The recovery does not swallow a cancel or a timeout
+# ---------------------------------------------------------------------------
+
+
+def test_a_cancel_during_the_recovery_is_a_cancel_and_not_a_lost_tab() -> None:
+    """The recovery is an operation of its own: a cancel that arrives while
+    the tab is being reopened is the reason the recovery stopped.
+
+    The detached-tab error it was recovering from must not be what the caller
+    hears — and the prompt may still be on the server, so the submission
+    stays unknown.
+    """
+    page = FakePage(convo="chat-1")
+    page.detached_user_reads = 1
+    page.open_error = AppError(ErrorKind.cancelled, "the run was cancelled")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert caught.value.submitted is Submitted.unknown
+    # And the prompt was never sent again.
+    assert page.prompts_sent == 1
+
+
+def test_a_timeout_during_the_recovery_is_a_timeout_and_not_a_lost_tab() -> None:
+    """The budget running out during the recovery is a timeout, not the
+    detached-tab error the recovery was answering."""
+    page = FakePage(convo="chat-1")
+    page.detached_user_reads = 1
+    page.open_error = AppError(ErrorKind.timeout, "chrome-use open timed out")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert caught.value.submitted is Submitted.unknown
+    assert "tab this command was driving is gone" not in caught.value.message
+
+
+def test_a_cancel_during_the_server_verdict_is_not_an_incomplete_turn() -> None:
+    """The recovery grace asks the conversation record once. A cancel during
+    that read must not be reported as a turn that did not complete."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    page.server_final_error = AppError(ErrorKind.cancelled, "the run was cancelled")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        expired_verdict_window=0.2,
+        expired_dialog_window=0.1,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.2))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    reported = classify(caught.value, True)
+    assert reported.submitted is Submitted.yes
+
+
+def test_a_cancel_during_the_dialog_probe_is_not_an_incomplete_turn() -> None:
+    """The same for the blocking-dialog probe: a cancel there is not a turn
+    that did not complete, and not a blocked page."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    page.blocking_dialog_error = AppError(ErrorKind.cancelled, "the run was cancelled")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        expired_verdict_window=0.2,
+        expired_dialog_window=0.1,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.2))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert caught.value.kind is not ErrorKind.page_blocked
+
+
+def test_a_broken_read_is_still_only_the_absence_of_a_verdict() -> None:
+    """A record that cannot be read is best effort: there is no verdict, and
+    the grace goes on to the dialog. Only a CANCEL is not that."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    page.server_final_error = AppError(ErrorKind.error, "the record could not be read")
+    page.blocking_dialog_error = AppError(ErrorKind.error, "the page could not be read")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        expired_verdict_window=0.2,
+        expired_dialog_window=0.1,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.2))
+
+    assert caught.value.kind is ErrorKind.incomplete

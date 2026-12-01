@@ -319,7 +319,21 @@ class TurnRunner:
         try:
             await self.conversation.reopen_pinned(deadline)
             users_now = await self._user_turns(deadline)
-        except AppError:
+        except AppError as exc:
+            if exc.kind in (ErrorKind.cancelled, ErrorKind.timeout):
+                # The recovery is an operation of its own, with its own cancel
+                # and its own budget. A cancel that arrives during it — or a
+                # budget that runs out during it — is the reason the recovery
+                # stopped, not the lost tab: the caller must hear that, and
+                # not the detached-tab error it was recovering from.
+                #
+                # The prompt may or may not be on the server, so the
+                # submission stays unknown: nothing may downgrade it.
+                raise AppError(
+                    exc.kind,
+                    exc.message,
+                    submitted=Submitted.unknown,
+                ) from None
             return None
         if not user_turn_rose(baseline_users, users_now):
             # The prompt is not on the server after all: nothing was sent, but
@@ -830,7 +844,10 @@ class TurnRunner:
                     submitted=Submitted.yes,
                 )
             await self._ignore(self.page.click_stop(10.0))
-            turn = await self._server_final(10.0)
+            # The confirmation is best effort: the cancel is already being
+            # handled here, and a cancelled read is only a read that did not
+            # confirm anything.
+            turn = await self._server_final(10.0, propagate_cancel=False)
             if turn is not None:
                 if turn.finish == "interrupted":
                     raise AppError(
@@ -888,13 +905,25 @@ class TurnRunner:
 
     # -- the record ---------------------------------------------------------
 
-    async def _server_final(self, timeout: float) -> ServerTurn | None:
-        """What the conversation record holds about the last turn."""
+    async def _server_final(
+        self, timeout: float, *, propagate_cancel: bool = True
+    ) -> ServerTurn | None:
+        """What the conversation record holds about the last turn.
+
+        A read that fails is best effort: there is simply no record to report,
+        and the turn goes on without it. A CANCELLATION is not that — the user
+        asked to stop, and a recovery that carries on as if the record were
+        merely unreadable reports the wrong outcome. So the cancel is raised,
+        and only the caller that is already handling a cancel (the stop
+        confirmation) asks for it to be swallowed.
+        """
         if self.conversation.convo_id is None:
             return None
         try:
             turn = await self.page.server_final(self.conversation.convo_id, timeout)
-        except AppError:
+        except AppError as exc:
+            if propagate_cancel and exc.kind is ErrorKind.cancelled:
+                raise
             return None
         return None if turn is None else _scrubbed(turn)
 
@@ -906,10 +935,17 @@ class TurnRunner:
         return judge_record(turn)
 
     async def _blocking_dialog(self) -> str:
-        """The text of a visible dialog, if there is one."""
+        """The text of a visible dialog, if there is one.
+
+        A read that fails means "no dialog to report" — except when the run was
+        cancelled: then the grace must stop, and the turn must say it was
+        cancelled rather than that the reply did not complete.
+        """
         try:
             return await self.page.blocking_dialog(self.expired_dialog_window)
-        except AppError:
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                raise
             return ""
 
     # -- helpers ------------------------------------------------------------
