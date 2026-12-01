@@ -185,6 +185,17 @@ class FakePage:
         #: Set to make the page's state unreadable — the page answers, but
         #: with nothing usable.
         self.unreadable_state = False
+        #: What the chat-specific load-limit probe answers (corpus section 7).
+        self.limit = ChatLoading()
+        #: Whether the limit's own Retry makes the chat load.
+        self.retry_works = False
+        #: How often the limit was probed, and how often its Retry was pressed.
+        self.limit_probes = 0
+        self.retries = 0
+        #: Set to make the page report the account-wide "Too many requests".
+        self.rate_limited = False
+        #: What happens when the app's own sidebar link switches conversations.
+        self.on_in_place_open: Callable[[], None] | None = None
         #: The state the page shows from the moment the prompt was sent; the
         #: argument counts the reads since then.
         self.after_submit: Callable[[int], PageState] | None = None
@@ -249,7 +260,7 @@ class FakePage:
 
     async def composer(self, timeout: float) -> ComposerState:
         self.timeouts.append(timeout)
-        return ComposerState(composer=self.composer_present)
+        return ComposerState(composer=self.composer_present, limited=self.rate_limited)
 
     async def state(self, timeout: float) -> PageReading:
         self.timeouts.append(timeout)
@@ -282,7 +293,17 @@ class FakePage:
         )
 
     async def chat_loading(self, timeout: float) -> ChatLoading:
-        return ChatLoading()
+        self.limit_probes += 1
+        return self.limit
+
+    async def click_retry(self, timeout: float) -> ChatLoading:
+        self.retries += 1
+        probe = self.limit
+        if self.retry_works:
+            # The click clears the limit and the page becomes usable.
+            self.limit = ChatLoading()
+            self.composer_present = True
+        return ChatLoading(loading=probe.loading, message=probe.message, retry=True)
 
     async def user_turns(self, timeout: float) -> UserTurns:
         self.timeouts.append(timeout)
@@ -391,6 +412,8 @@ class FakePage:
         self.in_place_opens.append(convo_id)
         if self.in_place_open:
             self.convo = convo_id
+            if self.on_in_place_open is not None:
+                self.on_in_place_open()
         return self.in_place_open
 
     async def open_project_in_place(self, gizmo_id: str, timeout: float) -> bool:
@@ -1354,3 +1377,229 @@ def test_a_broken_read_is_still_only_the_absence_of_a_verdict() -> None:
         asyncio.run(runner.run("hello", budget=0.2))
 
     assert caught.value.kind is ErrorKind.incomplete
+
+
+# ---------------------------------------------------------------------------
+# Browser/page recovery, corpus section 7 (#32)
+# ---------------------------------------------------------------------------
+
+
+def _limited(*, retry: bool = True) -> ChatLoading:
+    """The chat-specific temporary load limit, as the page shows it."""
+    return ChatLoading(
+        loading=True,
+        message="A temporary limit is preventing this chat from loading. Try again later.",
+        retry=retry,
+    )
+
+
+def _ready_composer(page: FakePage) -> None:
+    """The page stops showing the limit and offers its composer again."""
+    page.limit = ChatLoading()
+    page.composer_present = True
+
+
+def test_case_7_1_the_load_limits_own_retry_is_pressed_once_and_the_chat_comes_back() -> None:
+    """7.1 — the chat is refusing to load and its panel has a usable Retry:
+    the Retry is pressed, once, and the same pinned conversation becomes
+    ready. No fresh chat is opened."""
+    page = FakePage(convo="chat-1")
+    page.limit = _limited()
+    page.composer_present = False
+    page.retry_works = True
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(
+        page,  # type: ignore[arg-type]
+        conversation,
+        poll_interval=0.01,
+        recovery_backoff=(0.01,),
+        recovery_retry_settle=0.05,
+        recovery_settle_poll=0.01,
+    )
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.retries == 1, "the Retry is pressed exactly once"
+    assert page.prompts_sent == 1
+    # The pinned conversation is the one recovered, and no other chat is made.
+    assert page.new_chats == 0
+    assert page.in_place_opens == [] and page.opened == [], "no navigation was needed"
+    assert conversation.convo_id == "chat-1"
+
+
+def test_case_7_2_without_a_retry_the_page_reattaches_to_the_pinned_chat() -> None:
+    """7.2 — the limit is there and there is no Retry to press: a bounded
+    in-place reattach brings the same conversation back, once."""
+    page = FakePage(convo="chat-1")
+    page.limit = _limited(retry=False)
+    page.composer_present = False
+    page.in_place_open = True
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+
+    def reattached() -> None:
+        # Reattaching is what clears the limit here: the app's own sidebar
+        # link re-renders the conversation.
+        page.limit = ChatLoading()
+        page.composer_present = True
+
+    page.on_in_place_open = reattached
+    runner = TurnRunner(
+        page,  # type: ignore[arg-type]
+        conversation,
+        poll_interval=0.01,
+        recovery_backoff=(0.01,),
+        recovery_retry_settle=0.05,
+        recovery_settle_poll=0.01,
+    )
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.retries == 0, "there was no Retry to press"
+    assert page.in_place_opens == ["chat-1"], "the pinned chat, through the sidebar"
+    assert page.new_chats == 0, "never a fresh chat"
+    assert page.prompts_sent == 1
+
+
+def test_case_7_3_a_limit_that_survives_the_retry_navigates_once_back_to_the_pinned_chat() -> None:
+    """7.3 — the retry did not clear the limit: the recovery falls back to one
+    navigation back to the pinned conversation, never to a fresh chat."""
+    page = FakePage(convo="chat-1")
+    page.limit = _limited()
+    page.composer_present = False
+    page.retry_works = False
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    opened: list[str] = []
+
+    async def still_limited_after_open(url: str, timeout: float, **_: object) -> None:
+        opened.append(url)
+
+    page.open = still_limited_after_open  # type: ignore[method-assign]
+    runner = TurnRunner(
+        page,  # type: ignore[arg-type]
+        conversation,
+        poll_interval=0.01,
+        recovery_backoff=(0.01,),
+        recovery_retry_settle=0.05,
+        recovery_settle_poll=0.01,
+    )
+
+    # The budget is small on purpose: the reattach waits for a composer that
+    # never comes, and the point of the test is that the wait is bounded by the
+    # turn rather than by a fresh budget of its own.
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=3.0))
+
+    assert page.new_chats == 0, "a fresh chat is never the fallback"
+    # The ladder does not loop: the turn fails and says the page would not load.
+    assert page.retries <= 1
+    assert page.prompts_sent == 0
+    assert caught.value.kind is ErrorKind.page_blocked, caught.value.message
+    assert "not sent" in caught.value.message
+
+
+def test_case_7_4_the_account_throttle_is_not_a_chat_loading_limit() -> None:
+    """7.4 — an account-wide "Too many requests" is a cooldown, and it is not
+    retried as if one chat were refusing to load."""
+    page = FakePage(convo="chat-1")
+    page.limit = ChatLoading()  # not the chat-specific limit
+    page.composer_present = False
+    page.rate_limited = True
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.rate_limited
+    assert page.retries == 0, "the throttle is never retried"
+    assert page.new_chats == 0
+
+
+def test_case_7_5_a_finished_turn_behind_a_stale_tab_is_recovered_from_the_record() -> None:
+    """7.5 — the record says the turn is over while the tab still shows the
+    generation: the reply comes from the record, instead of the turn timing
+    out on a stale page — and the stale tab is not reloaded to get it."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = True
+    # The page keeps claiming it is generating, forever.
+    page.after_submit = lambda _reads: PageState(convo="chat-1", user_count=1, stop=True)
+    page.final_turn = ServerTurn(done=True, text="the record's reply", finish="stop")
+    page.in_place_open = True
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(
+        page,  # type: ignore[arg-type]
+        conversation,
+        poll_interval=0.01,
+        recovery_backoff=(0.01,),
+    )
+
+    reply = asyncio.run(runner.run("hello", budget=5.0))
+
+    assert reply == "the record's reply"
+    assert page.prompts_sent == 1
+    # The record is authoritative; the tab is a keyboard, and reloading it
+    # while the reply could be running is what 7.6 forbids.
+    assert page.in_place_opens == []
+
+
+def test_case_7_6_an_open_turn_behind_a_quiet_dom_keeps_observing() -> None:
+    """7.6 — the record says the turn is still open: the turn keeps observing
+    with a heartbeat, and the quiet DOM is not read as a hang."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = True
+    generating_until = [0.0]
+
+    def after_submit(_reads: int) -> PageState:
+        if generating_until[0] == 0.0:
+            generating_until[0] = time.monotonic() + 0.25
+        if time.monotonic() < generating_until[0]:
+            return PageState(convo="chat-1", user_count=1, stop=True)
+        return PageState(convo="chat-1", user_count=1, assistant_count=1, atext=page.reply)
+
+    page.after_submit = after_submit
+    # The record says the turn is open for the whole wait.
+    page.final_turn = ServerTurn(done=False, text="")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(
+        page,  # type: ignore[arg-type]
+        conversation,
+        poll_interval=0.01,
+        recovery_backoff=(0.01,),
+    )
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    # An open turn is never "stale": the tab is left alone.
+    assert page.in_place_opens == []
+    assert page.opened == []
+
+
+def test_case_7_7_a_recovered_turn_never_resubmits_the_prompt() -> None:
+    """7.7 — the turn was submitted, and the tab went away: the recovery
+    reconnects and observes. The prompt is not typed or sent again."""
+    page = FakePage(convo="chat-1")
+    page.in_place_open = True
+    page.reply_on_submit = False
+    page.detached_reads = 4
+    page.after_submit = lambda _reads: PageState(
+        convo="chat-1", user_count=1, assistant_count=1, atext="the reply"
+    )
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.prompts_sent == 1, "submitted once"
+    assert page.inserts == 1, "typed once: the recovery does not refill the composer"
+    assert page.presses == 1, "pressed once: the recovery does not resubmit"

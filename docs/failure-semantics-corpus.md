@@ -66,21 +66,27 @@ bookkeeping across transports.
 | 6.2 | Byte integrity of uploaded/downloaded files | n/a — image bytes are the browser's to move; nothing is downloaded |
 | 6.3 | Persistent message identity across transports | n/a — text in, text out; no envelope |
 
-## 7. Browser/page recovery (owned by #32)
+## 7. Browser/page recovery (decided by #32)
 
 The turn did not fail — the *page* did. A chat that is still loading, a stale
 tab, a limit that is not yours: the recovery has to get back to the pinned
 conversation, and it has to get there without inventing a new one.
 
+`src/chatgpt_use/adapters/browser/recovery.py` is the policy and
+`domain.turn.observe` is the classification it decides on. Every case below is
+decided offline, by a fake page, in `tests/python/test_turn_state_machine.py`
+(the ladder end to end) and `tests/python/test_page_recovery.py` (each rung and
+each bound).
+
 | # | Precondition | Action | Required outcome | Forbidden outcome | chatgpt-use |
 |---|---|---|---|---|---|
-| 7.1 | Pinned `/c/A`; the page shows a temporary chat-loading limit with a visible Retry | The recovery runs | Retry is clicked once; the same pinned conversation becomes ready | A fresh chat; an unbounded retry loop | pending (#32) |
-| 7.2 | Pinned `/c/A`; the page shows the limit and no Retry control | The recovery runs | A bounded in-place reattach; the conversation id is still `/c/A` | A reload loop without a bound; a different conversation id | pending (#32) |
-| 7.3 | Pinned `/c/A`; the limit is still there after the retry | The recovery runs | One bounded navigation back to the pinned `/c/A` | Opening a fresh chat and continuing there | pending (#32) |
-| 7.4 | The page shows an account-wide "Too many requests" | The recovery runs | A cooldown outcome, reported as a cooldown | Treating it as a chat-loading limit and retrying it | pending (#32) |
-| 7.5 | The turn completed server-side; the tab still shows the old page | The recovery runs | Reattach, then recover the composer and the result | Reporting the turn as failed | pending (#32) |
-| 7.6 | The turn is still open server-side; the DOM does not change | The recovery runs | Keep observing, with a heartbeat | A blind reload loop; a false timeout | pending (#32) |
-| 7.7 | The turn was submitted, or its fate is unknown; the tab or the process is gone | The recovery runs | Reconnect and observe | Resubmitting the prompt | pending (#32) |
+| 7.1 | Pinned `/c/A`; the page shows a temporary chat-loading limit with a visible Retry | The recovery runs | Retry is clicked once; the same pinned conversation becomes ready | A fresh chat; an unbounded retry loop | pass (`ChatLoadRecovery` presses the panel's own Retry once) |
+| 7.2 | Pinned `/c/A`; the page shows the limit and no Retry control | The recovery runs | A bounded in-place reattach; the conversation id is still `/c/A` | A reload loop without a bound; a different conversation id | pass (`reopen_pinned`, bounded backoff, pinned only) |
+| 7.3 | Pinned `/c/A`; the limit is still there after the retry | The recovery runs | One bounded navigation back to the pinned `/c/A` | Opening a fresh chat and continuing there | pass (the ladder stops; the turn fails as `page_blocked`) |
+| 7.4 | The page shows an account-wide "Too many requests" | The recovery runs | A cooldown outcome, reported as a cooldown | Treating it as a chat-loading limit and retrying it | pass (the cooldown path, untouched by the page recovery) |
+| 7.5 | The turn completed server-side; the tab still shows the old page | The recovery runs | Reattach, then recover the composer and the result | Reporting the turn as failed | pass (the record is asked first; the reply comes from it) |
+| 7.6 | The turn is still open server-side; the DOM does not change | The recovery runs | Keep observing, with a heartbeat | A blind reload loop; a false timeout | pass (the record's open turn keeps the observation going) |
+| 7.7 | The turn was submitted, or its fate is unknown; the tab or the process is gone | The recovery runs | Reconnect and observe | Resubmitting the prompt | pass (the prompt is never reinserted or resubmitted) |
 
 ## 8. Oversized prompt recovery (owned by #33)
 

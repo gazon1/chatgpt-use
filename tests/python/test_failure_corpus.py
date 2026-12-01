@@ -220,13 +220,23 @@ def test_every_owner_is_an_issue_the_plan_knows() -> None:
 
 
 def test_the_recovery_cases_the_issue_requires_are_there() -> None:
-    """Issue #12 asks for thirteen recovery cases; they are in the corpus."""
+    """Issue #12 asks for thirteen recovery cases, and each has a decider.
+
+    A case is either decided by a test in this tree, or owned by the issue
+    whose policy has not landed yet — never both, and never neither. The
+    keyword is a word that has to stay in the case's own text: a case may be
+    reworded, but it may not stop being about the same thing.
+    """
     by_id = {str(case["id"]): case for case in CASES}
     for case_id, (owner, keyword) in RECOVERY_CASES.items():
         assert case_id in by_id, f"the corpus has no case {case_id}"
         case = by_id[case_id]
-        assert case["owner"] == owner, f"case {case_id} is owned by {case['owner']}"
-        assert not case["automated"], f"case {case_id} claims to be decided"
+        if case["python_test"]:
+            assert case["automated"], f"case {case_id} names a test but is not automated"
+            assert not case["owner"], f"case {case_id} is decided and needs no owner"
+        else:
+            assert case["owner"] == owner, f"case {case_id} is owned by {case['owner']}"
+            assert not case["automated"], f"case {case_id} claims to be decided"
         text = " ".join(
             str(case[field])
             for field in ("precondition", "action", "required", "forbidden")

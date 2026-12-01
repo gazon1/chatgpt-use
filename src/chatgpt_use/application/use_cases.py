@@ -7,7 +7,6 @@ issues the migration plan names.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
@@ -16,7 +15,15 @@ from ..domain.errors import AppError, ErrorKind, RequestStatus
 from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.turn import RefreshOutcome
 from .channel import Channel
-from .requests import ChannelOptions, CommandRequest, RefreshRequest, UpgradeRequest
+from .requests import (
+    ChannelOptions,
+    CommandRequest,
+    RefreshRequest,
+    ServeRequest,
+    UpgradeRequest,
+)
+from .serve import ServePorts
+from .serve import run as run_serve
 from .upgrade import UpgradePorts
 from .upgrade import run as run_upgrade
 
@@ -41,6 +48,9 @@ class Ports:
     """
 
     upgrade: UpgradePorts
+    #: The HTTP server the `serve` endpoint runs on. It arrives as a port so
+    #: the application layer never imports the adapter that owns Litestar.
+    serve: ServePorts
 
 
 #: The issue that owns each command's behaviour (docs/migration-plan.md).
@@ -62,16 +72,26 @@ _OWNER_ISSUES = {
 }
 
 
-def execute(
+async def execute(
     request: CommandRequest, *, channel: ChannelFactory, ports: Ports | None = None
 ) -> CommandOutcome:
-    """Run one command request."""
+    """Run one command request.
+
+    Async because the caller already owns an event loop — the CLI takes the
+    lifecycle hold inside `asyncio.run`, and a signal has to be able to stop
+    the child a turn started (#36, #38). A command that looped its own on top
+    of that one (`asyncio.run` inside `asyncio.run`) could not run at all.
+    """
     if isinstance(request, UpgradeRequest):
         if ports is None:
             raise PendingPortError("upgrade is not wired to its ports yet")
         return run_upgrade(request, ports.upgrade)
+    if isinstance(request, ServeRequest):
+        if ports is None:
+            raise PendingPortError("serve is not wired to its ports yet")
+        return await run_serve(request, ports.serve)
     if isinstance(request, RefreshRequest):
-        return asyncio.run(_refresh(request, channel))
+        return await _refresh(request, channel)
     issue = _OWNER_ISSUES.get(request.command)
     raise PendingPortError(
         f"{request.command} is not ported to Python yet" + (f" (issue #{issue})" if issue else "")

@@ -11,11 +11,12 @@ and the other infrastructure services arrive with the port that uses them
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from .adapters.browser.chrome_use import find_binary
 from .adapters.browser.session import BrowserOpener
+from .adapters.http.app import create_app
 from .application.channel import Channel
 from .application.requests import ChannelOptions, CommandRequest
 from .application.use_cases import Ports, execute
@@ -39,7 +40,7 @@ MISSING_BINARY = (
 class Runtime:
     """Everything a command handler is allowed to reach."""
 
-    execute: Callable[[CommandRequest], CommandOutcome]
+    execute: Callable[[CommandRequest], Awaitable[CommandOutcome]]
 
 
 def build_channel(options: ChannelOptions) -> Channel:
@@ -68,9 +69,70 @@ def build_channel(options: ChannelOptions) -> Channel:
     return Channel(surface=lock, opener=opener, timeout=float(options.timeout))
 
 
+class _ServePorts:
+    """The `serve` command's ports: this root's channels, and the HTTP server."""
+
+    def __init__(self) -> None:
+        self._http = _HttpServer()
+
+    def channel(self, options: ChannelOptions) -> Channel:
+        """The channel every command uses, so `serve` shares the one lock."""
+        return build_channel(options)
+
+    async def run_server(
+        self,
+        *,
+        host: str,
+        port: int,
+        endpoint: Callable[[str], Awaitable[str]],
+        say: Callable[[str], None],
+    ) -> None:
+        await self._http.serve(host=host, port=port, endpoint=endpoint, say=say)
+
+
+class _HttpServer:
+    """The Litestar application, served by uvicorn until the process stops.
+
+    Litestar owns the application and the routing; uvicorn is the ASGI server
+    that gives it a socket. Both live here because this is the one layer that
+    may know which framework is in use.
+    """
+
+    async def serve(
+        self,
+        *,
+        host: str,
+        port: int,
+        endpoint: Callable[[str], Awaitable[str]],
+        say: Callable[[str], None],
+    ) -> None:
+        import uvicorn
+
+        say(f"anthropic-compatible endpoint ready on http://{host}:{port}")
+        # `log_level="warning"`: the endpoint's own stderr is the turn's
+        # progress; uvicorn's per-request access log would drown it, and one
+        # request per model call is a lot of lines.
+        config = uvicorn.Config(
+            create_app(endpoint),
+            host=host,
+            port=port,
+            log_level="warning",
+            access_log=False,
+        )
+        # `Server.serve` is awaited, not `uvicorn.run`: the CLI already owns
+        # the event loop (it takes the lifecycle hold inside `asyncio.run`, so
+        # a signal stops the child a turn started), and a server cannot start a
+        # second one inside it. The server still handles its own SIGTERM.
+        await uvicorn.Server(config).serve()
+
+
 def build_runtime() -> Runtime:
     # The channel factory is handed in rather than imported: the application
     # layer never builds a browser itself, and the composition root is the
     # only place that knows how.
-    ports = Ports(upgrade=SystemUpgrade())
-    return Runtime(execute=lambda request: execute(request, channel=build_channel, ports=ports))
+    ports = Ports(upgrade=SystemUpgrade(), serve=_ServePorts())
+
+    async def run(request: CommandRequest) -> CommandOutcome:
+        return await execute(request, channel=build_channel, ports=ports)
+
+    return Runtime(execute=run)

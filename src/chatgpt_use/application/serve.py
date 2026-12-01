@@ -1,0 +1,107 @@
+"""`serve` — the Anthropic-compatible endpoint, on Litestar (issue #19).
+
+The use case owns what the endpoint answers; the framework and the socket come
+in through `ServePorts`, because the application layer never imports an
+adapter. The composition root supplies the Litestar application and the server
+that runs it.
+
+The concurrency rule is the whole reason the command lives here and not in the
+adapter: **one ChatGPT turn at a time, globally.** A `serve` process is a
+client of the same browser surface as `ask`, so its turns go through the same
+channel and the same cross-process lock. A second request while a turn runs
+queues for the lock instead of interleaving two prompts into one chat.
+
+What the endpoint serves is a *supported subset* of the Anthropic API; the
+adapter's `UNSUPPORTED` says what it cannot do, and the startup banner says the
+same thing to the user.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Protocol
+
+from ..domain.errors import AppError, ErrorKind, RequestStatus
+from ..domain.models import CommandOutcome, ErrorInfo
+from .requests import ChannelOptions, ServeRequest
+
+__all__ = ["Answers", "ServePorts", "run"]
+
+#: What the endpoint is, in one line — printed when it starts, because a user
+#: pointing a client at it needs to know what they are getting.
+BANNER = (
+    "chatgpt-use serve: an Anthropic-compatible endpoint over your ChatGPT "
+    "subscription — the supported subset only (see README, Mode 3)"
+)
+
+
+class Answers(Protocol):
+    """What the endpoint needs of a channel: one prompt in, one reply out."""
+
+    async def send(self, message: str) -> str:
+        """Send `message` and return the reply."""
+        ...
+
+
+class ServePorts(Protocol):
+    """What a `serve` is handed: a channel factory, and the server."""
+
+    def channel(self, options: ChannelOptions) -> Answers:
+        """The channel the endpoint answers through."""
+        ...
+
+    async def run_server(
+        self,
+        *,
+        host: str,
+        port: int,
+        endpoint: Callable[[str], Awaitable[str]],
+        say: Callable[[str], None],
+    ) -> None:
+        """Serve the endpoint on `host:port` until the process is stopped.
+
+        Async because the command already runs inside an event loop: a server
+        driven by `asyncio.run` or `uvicorn.run` would start a second one, and
+        a loop cannot be started inside another.
+        """
+        ...
+
+
+async def run(request: ServeRequest, ports: ServePorts) -> CommandOutcome:
+    """Serve the endpoint until the process is stopped.
+
+    A server that cannot start is a typed failure, not a traceback: the caller
+    is a tool, and it wants the same envelope every other command produces.
+
+    The channel is built once. The lock is taken per turn inside it, so a
+    running server does not hold the browser between messages — it holds it
+    while a turn runs, which is the rule.
+    """
+    say: Callable[[str], None] = print
+    try:
+        # Building the channel is the first thing that can fail — no
+        # `chrome-use`, a lock it cannot take, a profile it cannot find — and
+        # its message is the one the caller needs.
+        channel = ports.channel(request.channel)
+        say(f"{BANNER}\nserving on http://{request.host}:{request.port}")
+        await ports.run_server(host=request.host, port=request.port, endpoint=channel.send, say=say)
+    except AppError as exc:
+        return CommandOutcome(
+            status=exc.status,
+            error=ErrorInfo(kind=exc.kind, message=exc.message, submitted=exc.submitted),
+        )
+    except OSError as exc:
+        # A taken port, a host this user may not bind: the socket's own message
+        # is the useful one, so it is carried through.
+        return CommandOutcome(
+            status=RequestStatus.failed,
+            error=ErrorInfo(
+                kind=ErrorKind.error,
+                message=f"could not serve on {request.host}:{request.port}: {exc}",
+                submitted=None,
+            ),
+        )
+    return CommandOutcome(
+        status=RequestStatus.completed,
+        text=f"the endpoint stopped (it was serving {request.host}:{request.port})",
+    )

@@ -1,0 +1,252 @@
+"""The page recovery policy: get back to the pinned chat, and never resend.
+
+The turn did not fail — the *page* did (corpus section 7). A chat that refuses
+to load, a tab that went away, a page stuck showing a turn the server has
+already finished: in every one of those the conversation is still on the
+server, so the answer is to go back to it — never to start another chat, and
+never to type the prompt again.
+
+This module decides the policy; the page adapter only observes and acts. The
+ladder is the issue's, and every rung is bounded:
+
+1. the temporary chat-loading limit's own **Retry**, pressed at most once per
+   turn — and only when the panel that shows the limit holds a visible,
+   enabled button (corpus 7.1);
+2. otherwise a **bounded in-place reattach** to the pinned conversation, with
+   a finite backoff (corpus 7.2);
+3. and at most one full navigation to `/c/<id>`, which `reopen_pinned`
+   already does as its own fallback (corpus 7.3).
+
+There is no fresh chat anywhere in here. A pinned request that cannot be
+recovered fails and names the conversation, which is the honest answer: the
+context lives in that chat, and answering from another one is worse than an
+error (corpus 1.3).
+
+The account-wide throttle is deliberately not in this ladder (corpus 7.4): it
+is the account cooling down, not one page misbehaving, and retrying it only
+digs deeper. It is handed back to the caller, which keeps the existing cooldown
+path — the mode decides what to do about a throttle, and it does not do it
+here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable
+
+from ...domain.errors import AppError, ErrorKind
+from ...domain.turn import (
+    ChatLoading,
+    Deadline,
+    Observation,
+    PageReading,
+    ReadingKind,
+    is_transient,
+    observe,
+)
+from .conversation import Conversation
+from .page import Page
+
+__all__ = [
+    "MAX_ATTEMPTS",
+    "PROBE_WINDOW",
+    "RECOVERY_WINDOW",
+    "RETRY_BACKOFF",
+    "RETRY_SETTLE",
+    "SETTLE_POLL",
+    "ChatLoadRecovery",
+]
+
+#: How many recovery episodes a turn may run. An episode is one pass down the
+#: ladder; a page that still refuses after this many has stopped being
+#: transient for this turn, and the turn says so instead of looping.
+MAX_ATTEMPTS = 2
+
+#: The pause before each in-place attempt, in seconds. Corpus 7.2 forbids an
+#: unbounded reload loop, so the ladder is a finite tuple and each entry is
+#: spent at most once.
+RETRY_BACKOFF = (2.0, 5.0)
+
+#: How long the page is given to settle after the limit's own Retry was
+#: pressed. A press whose outcome cannot be read is not evidence the recovery
+#: worked (corpus 7.3 wants the navigation as the fallback for exactly this).
+RETRY_SETTLE = 15.0
+
+#: How often the page is re-read while waiting for the limit to clear.
+SETTLE_POLL = 1.0
+
+#: The window every probe of this module may take. A recovery is a small
+#: side step of a turn, not a turn of its own, so it never asks the browser
+#: for more than this.
+PROBE_WINDOW = 20.0
+
+#: The whole window a recovery may spend, however much of the turn is left. A
+#: recovery that ate the turn's budget would leave nothing to report the
+#: failure with, and the caller would hear a bare timeout instead of "the page
+#: would not load" — which is the one thing it needs to know (corpus 7.3).
+RECOVERY_WINDOW = 45.0
+
+
+class ChatLoadRecovery:
+    """Recover a page that is refusing to load, or say that it could not."""
+
+    def __init__(
+        self,
+        page: Page,
+        conversation: Conversation,
+        *,
+        progress: Callable[[str], None] | None = None,
+        max_attempts: int = MAX_ATTEMPTS,
+        backoff: tuple[float, ...] = RETRY_BACKOFF,
+        retry_settle: float = RETRY_SETTLE,
+        settle_poll: float = SETTLE_POLL,
+        window: float = RECOVERY_WINDOW,
+    ) -> None:
+        self.page = page
+        self.conversation = conversation
+        self.progress = progress or (lambda _message: None)
+        self.max_attempts = max(1, max_attempts)
+        self.backoff = tuple(backoff)
+        self.retry_settle = retry_settle
+        self.settle_poll = settle_poll
+        self.window = window
+        #: Set once this turn has pressed a Retry. The issue allows one per
+        #: recovery episode; one per turn is the stricter reading, and it is
+        #: the safe one — a page that ignored the first press will ignore the
+        #: second, and every press is a click in the user's browser.
+        self.retried = False
+
+    async def ensure_ready(
+        self, deadline: Deadline, *, first: Observation | None = None
+    ) -> Observation:
+        """What the page is showing, recovering it while the state is transient.
+
+        The single entry point the turn needs. A `rate_limited` observation is
+        returned as it is: the cooldown belongs to the caller (corpus 7.4).
+
+        `first` is a reading the caller already took: every probe is a
+        `chrome-use` process, and the page surface is throttled on requests, so
+        a caller that just observed the page does not make it observe again.
+        """
+        # One read always happens, on the caller's budget: it is the answer the
+        # caller needs whatever happens next, and it costs one probe.
+        observation = first if first is not None else await self.observe(deadline)
+        # The ladder below spends the recovery's OWN budget — never more than
+        # `window`, and never more than the turn has left — so an unrecoverable
+        # page fails here instead of draining the turn (corpus 7.3).
+        capped = Deadline(
+            at=min(deadline.at, time.monotonic() + self.window),
+            budget=min(self.window, deadline.left()),
+        )
+        episodes = 0
+        while is_transient(observation) and episodes < self.max_attempts:
+            if capped.expired():
+                break
+            episodes += 1
+            if not await self._episode(capped, observation):
+                break
+            observation = await self.observe(capped)
+        return observation
+
+    async def observe(self, deadline: Deadline) -> Observation:
+        """What the page is showing, in the vocabulary the policy is written in."""
+        reading = await self.page.state(deadline.bounded(PROBE_WINDOW, "reading the page"))
+        loading = None
+        if _worth_limit_probe(reading):
+            # Only asked when the state does not already explain the page:
+            # every probe is a `chrome-use` process, and the throttle is
+            # decided from the cheaper read.
+            loading = await self.page.chat_loading(
+                deadline.bounded(PROBE_WINDOW, "probing the load limit")
+            )
+        observation, _detail = observe(reading, loading=loading)
+        return observation
+
+    # -- the ladder ---------------------------------------------------------
+
+    async def _episode(self, deadline: Deadline, observation: Observation) -> bool:
+        """One pass down the ladder. True when the page became usable."""
+        if observation is Observation.chat_loading and await self._retry_once(deadline):
+            return True
+        return await self._reattach(deadline)
+
+    async def _retry_once(self, deadline: Deadline) -> bool:
+        """Press the limit panel's own Retry, at most once, and verify it worked.
+
+        The press happens only when the panel that shows the limit holds a
+        visible, enabled Retry: the probe reports the message and the control
+        together, so the decision cannot be made on a stale read of either.
+        """
+        if self.retried:
+            self.progress("the load limit's Retry was already pressed once; not pressing it again")
+            return False
+        probe: ChatLoading = await self.page.chat_loading(
+            deadline.bounded(PROBE_WINDOW, "reading the load limit")
+        )
+        if not probe.loading or not probe.retry:
+            return False
+        # The settle window has to fit in what the turn has left, or the press
+        # cannot be judged — and an unjudged press is what corpus 7.3 exists
+        # to avoid.
+        if deadline.left() <= self.retry_settle + self.settle_poll:
+            return False
+        self.retried = True
+        pressed = await self.page.click_retry(deadline.bounded(PROBE_WINDOW, "pressing Retry"))
+        if not pressed.retry:
+            self.progress(
+                "the load limit panel offered no usable Retry control; reattaching instead"
+            )
+            return False
+        self.progress(
+            "the chat hit its own temporary load limit; pressed its Retry, and am "
+            f"waiting up to {self.retry_settle:.0f}s for the chat to load"
+        )
+        return await self._settled(deadline, self.retry_settle)
+
+    async def _reattach(self, deadline: Deadline) -> bool:
+        """Go back to the pinned conversation, in place, with a bounded backoff."""
+        if self.conversation.convo_id is None:
+            # Nothing to go back to — the id only exists once a turn has been
+            # persisted — and a pinned request is never recovered into another
+            # chat. The caller reports what it saw.
+            return False
+        self.progress("recovering the page: reattaching to the pinned conversation")
+        for pause in self.backoff:
+            if deadline.left() <= pause:
+                break
+            await asyncio.sleep(pause)
+            try:
+                await self.conversation.reopen_pinned(deadline)
+            except AppError as exc:
+                if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+                    # A cancel is the user's, and a spent budget is the
+                    # turn's: neither is the page's fault, and neither is
+                    # swallowed into "the recovery did not work".
+                    raise
+                self.progress(f"reattaching did not work: {exc.message}")
+                continue
+            if await self.observe(deadline) is Observation.ready:
+                return True
+        return False
+
+    async def _settled(self, deadline: Deadline, seconds: float) -> bool:
+        """Wait up to `seconds` for the page to stop showing the limit."""
+        until = min(deadline.at, time.monotonic() + seconds)
+        while time.monotonic() < until:
+            if await self.observe(deadline) is Observation.ready:
+                return True
+            await asyncio.sleep(self.settle_poll)
+        return False
+
+
+def _worth_limit_probe(reading: PageReading) -> bool:
+    """Is the chat-loading probe worth a `chrome-use` process?
+
+    A lost tab has no page to ask, and a rate-limited page has already said so;
+    neither can be showing the limit. Everything else might be — and the limit
+    is precisely the case where the state looks like "no composer yet".
+    """
+    if reading.kind is ReadingKind.detached:
+        return False
+    return not (reading.state is not None and reading.state.limited)

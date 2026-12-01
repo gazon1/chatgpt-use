@@ -21,11 +21,10 @@ CORPUS_PATH = ROOT / "docs" / "contract" / "failure-corpus.json"
 CORPUS: dict[str, object] = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
 CASES: list[dict[str, object]] = CORPUS["cases"]  # type: ignore[assignment]
 
-#: The issues that own the recovery cases (sections 7 and 8 of the corpus).
-#: Their implementation has not landed, so their cases are honestly
-#: undecided; every other in-scope case is the port's own and has to be
-#: decided here.
-RECOVERY_OWNERS = frozenset({"#32", "#33"})
+#: The issues that may still own an undecided recovery case. #32 has landed,
+#: so its cases of section 7 are decided in this tree; #33 (the oversized
+#: prompt recovery) has not, and its cases say so instead of claiming a test.
+RECOVERY_OWNERS = frozenset({"#33"})
 
 
 def _test_names(path: Path) -> set[str]:

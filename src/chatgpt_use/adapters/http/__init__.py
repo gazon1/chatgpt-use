@@ -2,10 +2,32 @@
 
 The endpoint is an incoming adapter: it serves the application layer, so it may
 import the application and the domain, and it never imports the CLI, the
-composition root, the browser adapter or the tools adapter. The endpoint
-itself lands with issue #19; the import direction it obeys is fixed here.
+composition root, the browser adapter or the tools adapter.
+
+`app.create_app` is the Litestar application (issue #19); `tool_protocol` is
+the text tool-call protocol that turns a request's tools into a prompt.
 """
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from .app import (
+    MAX_BODY_BYTES,
+    MESSAGE_ID,
+    MODEL_ENTRY,
+    MODEL_ID,
+    UNSUPPORTED,
+    WhatAnswers,
+    create_app,
+    sse_body,
+)
+
+__all__ = [
+    "MAX_BODY_BYTES",
+    "MESSAGE_ID",
+    "MODEL_ENTRY",
+    "MODEL_ID",
+    "UNSUPPORTED",
+    "WhatAnswers",
+    "create_app",
+    "sse_body",
+]

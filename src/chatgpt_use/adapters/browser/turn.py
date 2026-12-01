@@ -29,7 +29,9 @@ from enum import StrEnum
 
 from ...domain.errors import AppError, ErrorKind, Submitted
 from ...domain.turn import (
+    ComposerState,
     Deadline,
+    Observation,
     PageReading,
     PageState,
     ReadingKind,
@@ -39,6 +41,7 @@ from ...domain.turn import (
     SubmitFailureKind,
     UserTurns,
     composer_fingerprint,
+    is_transient,
     judge_record,
     reattach_after,
     strip_private_markers,
@@ -47,6 +50,7 @@ from ...domain.turn import (
 )
 from .conversation import RATE_LIMIT_MSG, Conversation
 from .page import SEND_BUTTON_SELECTOR, Page
+from .recovery import ChatLoadRecovery
 
 __all__ = [
     "EXPIRED_DIALOG_WINDOW",
@@ -54,6 +58,10 @@ __all__ = [
     "EXPIRED_VERDICT_WINDOW",
     "INSERT_CHUNK_CHARS",
     "POLL_INTERVAL",
+    "RECOVERY_ATTEMPTS",
+    "RECOVERY_BACKOFF",
+    "RECOVERY_RETRY_SETTLE",
+    "RECOVERY_SETTLE_POLL",
     "SERVER_CHECK_EVERY",
     "SUBMIT_WINDOWS",
     "TurnRunner",
@@ -76,6 +84,14 @@ SUBMIT_WINDOWS = (3.0, 5.0, 5.0)
 
 #: The backoff ladder for a page that is rate-limiting mid-turn.
 _RATE_LIMIT_BACKOFF = (20.0, 45.0, 90.0)
+
+#: The bounds of the page-load recovery (corpus section 7). The defaults are
+#: the policy's own; a test gives them small values so the ladder runs in
+#: milliseconds instead of in seconds.
+RECOVERY_ATTEMPTS = 2
+RECOVERY_BACKOFF = (2.0, 5.0)
+RECOVERY_RETRY_SETTLE = 15.0
+RECOVERY_SETTLE_POLL = 1.0
 
 #: How long the composer may be busy before the page is reloaded.
 _IDLE_WAIT = 10.0
@@ -153,6 +169,10 @@ class TurnRunner:
         idle_wait: float = _IDLE_WAIT,
         expired_verdict_window: float = EXPIRED_VERDICT_WINDOW,
         expired_dialog_window: float = EXPIRED_DIALOG_WINDOW,
+        recovery_attempts: int = RECOVERY_ATTEMPTS,
+        recovery_backoff: tuple[float, ...] = RECOVERY_BACKOFF,
+        recovery_retry_settle: float = RECOVERY_RETRY_SETTLE,
+        recovery_settle_poll: float = RECOVERY_SETTLE_POLL,
     ) -> None:
         self.page = page
         self.conversation = conversation
@@ -171,6 +191,18 @@ class TurnRunner:
         #: Whether the prompt reached ChatGPT. Set the moment the submit is
         #: accepted; every later failure is "incomplete", never "not sent".
         self.submitted = False
+        #: The page-load recovery. It shares this runner's progress sink and
+        #: its bounds, so a recovery is a bounded side step of the turn and
+        #: never a turn of its own (corpus section 7).
+        self.recovery = ChatLoadRecovery(
+            page,
+            conversation,
+            progress=self.progress,
+            max_attempts=recovery_attempts,
+            backoff=recovery_backoff,
+            retry_settle=recovery_retry_settle,
+            settle_poll=recovery_settle_poll,
+        )
 
     async def run(self, message: str, *, budget: float) -> str:
         """Send `message` and return the reply.
@@ -380,6 +412,12 @@ class TurnRunner:
                 )
         state = await self.page.composer(deadline.remaining("reading the composer"))
         if not state.composer:
+            # No composer, and the idle wait did not explain it: the page may
+            # be refusing to load this chat, which is recoverable (corpus 7.1
+            # through 7.3). The recovery is bounded and never opens a fresh
+            # chat; if it fails, the page really is unusable for this turn.
+            state = await self._recover_before_typing(deadline) or state
+        if not state.composer:
             raise AppError(
                 ErrorKind.error,
                 "no single visible ChatGPT composer to type into",
@@ -388,6 +426,43 @@ class TurnRunner:
         await self._clear_composer(deadline)
         await self._insert_text(message, deadline)
         await self._check_fingerprint(message, deadline)
+
+    async def _recover_before_typing(self, deadline: Deadline) -> ComposerState | None:
+        """Get the page back before anything is typed into it.
+
+        Nothing has been sent at this point, so this is the one place a page
+        failure is cheap: the recovery may press the limit's Retry, and it may
+        reattach to the pinned conversation. It never opens a fresh chat — a
+        pinned request belongs to its conversation, and the turn fails instead
+        (corpus 1.3, 7.2, 7.3).
+        """
+        before = await self.recovery.observe(deadline)
+        if before is Observation.rate_limited:
+            # The account is cooling down. That is the caller's path, and one
+            # Retry here would only dig deeper (corpus 7.4).
+            raise AppError(ErrorKind.rate_limited, RATE_LIMIT_MSG)
+        if before is Observation.login_required:
+            raise AppError(
+                ErrorKind.login_required,
+                "the ChatGPT page is signed out, so the conversation cannot be loaded; "
+                "sign in to chatgpt.com in Chrome",
+            )
+        if not is_transient(before):
+            return None
+        self.progress(f"the page is showing {before.value}; trying to recover it before typing")
+        after = await self.recovery.ensure_ready(deadline, first=before)
+        if after is not Observation.ready:
+            # The ladder is spent and the page still will not load. This is the
+            # one thing the caller has to hear — a bare timeout would hide it,
+            # and nothing was sent, so it is safe to report as such.
+            raise _FatalPreparationError(
+                ErrorKind.page_blocked,
+                f"the ChatGPT page is still showing {after.value.replace('_', ' ')} "
+                "after a bounded recovery (the load limit's own Retry, then a reattach to "
+                "the pinned conversation), so the message was not sent. The conversation "
+                "is unchanged on the server; rerun the command in a few minutes.",
+            )
+        return await self.page.composer(deadline.remaining("reading the recovered composer"))
 
     async def _wait_idle(self, deadline: Deadline) -> _Idle:
         """Wait until the page is not generating anything.
@@ -623,7 +698,7 @@ class TurnRunner:
                     )
                 lost_polls += 1
                 if reattach_after(lost_polls):
-                    await self.conversation.reopen_pinned(deadline)
+                    await self._reattach(deadline)
                     lost_polls = 0
                 continue
             state = _state_of(read)
@@ -644,7 +719,7 @@ class TurnRunner:
                 # it was lost.
                 lost_polls += 1
                 if reattach_after(lost_polls):
-                    await self.conversation.reopen_pinned(deadline)
+                    await self._reattach(deadline)
                     lost_polls = 0
                 continue
 
@@ -725,7 +800,10 @@ class TurnRunner:
                 last_atext = atext
 
             if state.stop or state.tool_active:
-                # Streaming, or a connector tool call is mid-flight.
+                # Streaming, or a connector tool call is mid-flight. The server
+                # check above is what recovers a tab left stuck on a turn that
+                # finished server-side (corpus 7.5): the reply comes from the
+                # record, and the tab is not reloaded on a hunch (7.6).
                 idle_count = 0
                 stable_polls = 0
                 continue
@@ -757,6 +835,21 @@ class TurnRunner:
         except AppError:
             scraped = ""
         return await self._finish(scraped or last_atext, deadline)
+
+    async def _reattach(self, deadline: Deadline) -> None:
+        """Get the pinned conversation back into view mid-turn.
+
+        The page lost its view of a generation that is still running
+        server-side, so the view is what is recovered — never the prompt
+        (corpus 2.1, 5.3, 7.7). The load limit gets its Retry first, because a
+        page refusing to render this chat needs no navigation at all if that
+        works; the reattach is the fallback, and it is the pinned one
+        (corpus 7.1 through 7.3).
+        """
+        if await self.recovery.observe(deadline) is Observation.chat_loading:
+            await self.recovery.ensure_ready(deadline)
+            return
+        await self.conversation.reopen_pinned(deadline)
 
     async def _expired_turn(self, deadline: Deadline) -> str:
         """The turn ran out of time: ask the server, then say what is in the way.

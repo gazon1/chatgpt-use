@@ -1,0 +1,50 @@
+
+  // The chat-specific temporary load limit, and the Retry control that belongs
+  // to it (issue #32). Both probes need the same answer to "where is the
+  // panel, and is its Retry clickable", so the rule lives here once: a Retry
+  // is only ever the button INSIDE the panel that shows the exact message —
+  // never a retry elsewhere on the page, which would reload something else.
+  const __cguLimitMessage =
+    'A temporary limit is preventing this chat from loading. Try again later.';
+  const __cguHidden = (n) => !!n.closest('[hidden], [aria-hidden="true"], [inert]');
+  // "Visible" is the box, not the presence: both the real page and the offline
+  // fixtures answer `getBoundingClientRect`, so a control that is there but not
+  // rendered — a collapsed or display:none Retry — is not counted.
+  const __cguShown = (n) => {
+    const box = n.getBoundingClientRect();
+    return box.width > 0 || box.height > 0;
+  };
+  const __cguRetryText = /^(retry|try again|retry loading|重试|重試|再試行|다시 시도)$/i;
+  const __cguUsableButton = (b) =>
+    !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !__cguHidden(b) && __cguShown(b);
+  const __cguLimitPanel = () => {
+    // The deepest element carrying the message is the message itself; the
+    // panel is the container around it, and only that container is searched —
+    // a Retry that belongs to some other failure on the page is never ours.
+    const holders = [...document.querySelectorAll('body *')]
+      .filter((n) => (n.innerText || n.textContent || '').includes(__cguLimitMessage))
+      .sort((a, b) => (a.textContent || '').length - (b.textContent || '').length);
+    const holder = holders[0];
+    if (!holder) return { panel: null, button: null };
+    const usable = (panel) =>
+      [...panel.querySelectorAll('button, [role="button"]')].find(
+        (b) => __cguRetryText.test((b.textContent || '').trim()) && __cguUsableButton(b),
+      );
+    // The error container is the nearest thing that declares itself one. The
+    // fallback is the tightest ancestor that holds nothing but the message and
+    // its own controls, which stops the search before it reaches the page.
+    const declared = holder.closest(
+      '[role="alert"],[role="alertdialog"],[role="dialog"],[role="status"],section,article',
+    );
+    if (declared) return { panel: declared, button: usable(declared) || null };
+    for (let panel = holder, depth = 0; panel && depth < 4; panel = panel.parentElement, depth++) {
+      const rest = (panel.textContent || '').replace(__cguLimitMessage, '');
+      const labels = [...panel.querySelectorAll('button, [role="button"]')]
+        .map((b) => b.textContent || '')
+        .join('');
+      if (rest.replace(labels, '').trim()) break;
+      const button = usable(panel);
+      if (button) return { panel, button };
+    }
+    return { panel: holder, button: null };
+  };

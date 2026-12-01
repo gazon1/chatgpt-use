@@ -179,41 +179,34 @@ const META: &[Meta] = &[
     Meta::out_of_scope("6.1", "out of scope: no attachment path exists"),
     Meta::out_of_scope("6.2", "out of scope: no upload or download path exists"),
     Meta::out_of_scope("6.3", "out of scope: the transport is text in, text out"),
-    // -- the browser/page recovery, owned by #32 -----------------------------
-    Meta::owned(
+    // -- the browser/page recovery, decided by the Python tree (#32) ---------
+    Meta::in_python(
         "7.1",
-        "#32",
-        "no offline decision yet: the chat-loading recovery lands with #32",
+        "tests/python/test_turn_state_machine.py::test_case_7_1_the_load_limits_own_retry_is_pressed_once_and_the_chat_comes_back",
     ),
-    Meta::owned(
+    Meta::in_python(
         "7.2",
-        "#32",
-        "no offline decision yet: the chat-loading recovery lands with #32",
+        "tests/python/test_turn_state_machine.py::test_case_7_2_without_a_retry_the_page_reattaches_to_the_pinned_chat",
     ),
-    Meta::owned(
+    Meta::in_python(
         "7.3",
-        "#32",
-        "no offline decision yet: the chat-loading recovery lands with #32",
+        "tests/python/test_turn_state_machine.py::test_case_7_3_a_limit_that_survives_the_retry_navigates_once_back_to_the_pinned_chat",
     ),
-    Meta::owned(
+    Meta::in_python(
         "7.4",
-        "#32",
-        "no offline decision yet: the cooldown classification lands with #32",
+        "tests/python/test_turn_state_machine.py::test_case_7_4_the_account_throttle_is_not_a_chat_loading_limit",
     ),
-    Meta::owned(
+    Meta::in_python(
         "7.5",
-        "#32",
-        "no offline decision yet: the stale-page recovery lands with #32",
+        "tests/python/test_turn_state_machine.py::test_case_7_5_a_finished_turn_behind_a_stale_tab_is_recovered_from_the_record",
     ),
-    Meta::owned(
+    Meta::in_python(
         "7.6",
-        "#32",
-        "no offline decision yet: the stale-page recovery lands with #32",
+        "tests/python/test_turn_state_machine.py::test_case_7_6_an_open_turn_behind_a_quiet_dom_keeps_observing",
     ),
-    Meta::owned(
+    Meta::in_python(
         "7.7",
-        "#32",
-        "no offline decision yet: the lost-tab recovery lands with #32",
+        "tests/python/test_turn_state_machine.py::test_case_7_7_a_recovered_turn_never_resubmits_the_prompt",
     ),
     // -- the oversized prompt recovery, owned by #33 -------------------------
     Meta::owned(

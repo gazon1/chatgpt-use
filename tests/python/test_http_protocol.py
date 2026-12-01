@@ -15,15 +15,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import httpx
+import pytest
 
 from chatgpt_use.adapters.http.app import (
     MAX_BODY_BYTES,
     MESSAGE_ID,
     MODEL_ID,
+    UNSUPPORTED,
     create_app,
     sse_body,
 )
@@ -55,12 +57,23 @@ def _failing_turn(message: str) -> Any:
     return turn
 
 
+def _transport(app: Any) -> httpx.ASGITransport:
+    """An in-process transport for the application.
+
+    The cast is for httpx: its `ASGITransport` is annotated against its own
+    private ASGI protocol, and a Litestar application satisfies ASGI without
+    satisfying that annotation. The cast is about the annotation only — the
+    object really is an ASGI callable, and the server below proves it.
+    """
+    return httpx.ASGITransport(app=cast(Any, app))
+
+
 async def _call(
     body: Any, *, turn: Any = None, method: str = "POST", path: str = "/v1/messages"
 ) -> httpx.Response:
     """Send one request to the endpoint and return the response."""
     app = create_app(turn if turn is not None else _turn("the answer"))
-    transport = httpx.ASGITransport(app=app)
+    transport = _transport(app)
     async with httpx.AsyncClient(transport=transport, base_url="http://chatgpt-use.test") as client:
         return await client.request(method, path, json=body)
 
@@ -299,7 +312,7 @@ def test_the_protocol_prompt_names_the_task_of_the_request() -> None:
 def test_a_body_that_is_not_json_is_a_bad_request() -> None:
     """A body the endpoint cannot parse is the bad request of the contract."""
     app = create_app(_turn("the answer"))
-    transport = httpx.ASGITransport(app=app)
+    transport = _transport(app)
 
     async def body() -> httpx.Response:
         async with httpx.AsyncClient(
@@ -524,3 +537,146 @@ def test_the_sse_stream_carries_a_tool_use() -> None:
 def test_the_sse_body_is_the_body_of_the_contract() -> None:
     """The stream the endpoint writes is the one the contract spells out."""
     assert _events(sse_body("the answer")) == _events(SERVE["sse"]["body"])
+
+
+# -- the shapes a real Claude Code sends (#19) -------------------------------
+
+#: A Claude Code request body, reduced to the fields the endpoint reads: the
+#: system prompt as blocks, a tool schema, and the transcript with an assistant
+#: tool call and its result. This is the shape the adapter must survive — not
+#: an Anthropic API conformance suite, and deliberately not one: only the
+#: supported subset is advertised.
+CLAUDE_CODE_REQUEST = {
+    "model": MODEL_ID,
+    "max_tokens": 32000,
+    "temperature": 1,
+    "system": [
+        {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+        {
+            "type": "text",
+            "text": "Today's date is 2026-12-01.",
+            "cache_control": {"type": "ephemeral"},
+        },
+    ],
+    "tools": [
+        {
+            "name": "Read",
+            "description": "Reads a file from the local filesystem.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "The absolute path"},
+                    "limit": {"type": "number"},
+                },
+                "required": ["file_path"],
+            },
+        },
+        {
+            "name": "Bash",
+            "description": "Runs a shell command.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    ],
+    "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "read src/main.rs"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "I'll read it."},
+                {
+                    "type": "tool_use",
+                    "id": "call_1",
+                    "name": "Read",
+                    "input": {"file_path": "/w/src/main.rs"},
+                },
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "call_1", "content": "fn main() {}"}
+            ],
+        },
+    ],
+    "stream": False,
+}
+
+
+def test_a_claude_code_body_is_accepted_and_becomes_one_prompt() -> None:
+    """The body a real client sends is read, and its whole transcript reaches
+    the channel — the tool call and its result included."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(CLAUDE_CODE_REQUEST, turn=turn)
+
+    response = _run(body)
+
+    assert response.status_code == 200
+    assert response.json() == SERVE["response"]["text"]
+    prompt = seen[0]
+    # The system blocks, in order.
+    assert "You are Claude Code" in prompt
+    assert "Today's date is 2026-12-01." in prompt
+    # The transcript, with the roles kept and the tool blocks preserved.
+    assert "[USER]\nread src/main.rs" in prompt
+    assert "[ASSISTANT]" in prompt
+    assert "Read" in prompt and "call_1" in prompt
+    assert "fn main() {}" in prompt
+    # The tool schemas, so a call can be produced at all.
+    assert '"file_path"' in prompt
+
+
+def test_the_sampling_controls_of_a_claude_code_body_are_not_forwarded() -> None:
+    """`max_tokens`, `temperature` and the rest cannot be honoured behind a
+    browser chat, so they are ignored and documented — not silently applied to
+    a prompt they do not belong to."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call({**CLAUDE_CODE_REQUEST, "temperature": 0.2, "max_tokens": 7}, turn=turn)
+
+    assert _run(body).status_code == 200
+    assert "0.2" not in seen[0]
+    assert "max_tokens" not in seen[0]
+
+
+@pytest.mark.parametrize("field", sorted(UNSUPPORTED))
+def test_every_unsupported_field_is_ignored_rather_than_refused(field: str) -> None:
+    """A client may send a field the endpoint cannot honour: it is accepted and
+    ignored, and `UNSUPPORTED` says why it is meaningless here."""
+    response = _run(lambda: _call({**REQUEST, field: [1, 2, 3]}))
+    assert response.status_code == 200, UNSUPPORTED[field]
+    assert UNSUPPORTED[field].strip(), field
+
+
+def test_the_streamed_claude_code_body_is_still_the_contract_stream() -> None:
+    """`stream: true` on a real body answers with the same events as the
+    contract — the adapter's stream is not a second dialect."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call({**CLAUDE_CODE_REQUEST, "stream": True}, turn=turn)
+
+    response = _run(body)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/event-stream"
+    assert _events(response.text) == _events(SERVE["sse"]["body"])
+    assert seen, "the channel ran before the events were written"

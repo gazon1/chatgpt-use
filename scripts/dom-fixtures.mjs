@@ -672,6 +672,80 @@ test("fingerprint: a connector pill is not message text", () => {
   assert.equal(run("composer_fingerprint").h, bare("composer_fingerprint").h, "same hash as the text alone");
 });
 
+// Issue #32: the chat-specific temporary load limit, the account-wide
+// throttle, a login page and an unknown dialog are four different pages, and
+// the recovery policy is decided by telling them apart. No DOM capture of the
+// retry panel exists in the repo: the markup below is the shape the issue
+// describes (the message and a button inside the same panel).
+const LIMIT = "A temporary limit is preventing this chat from loading. Try again later.";
+
+test("chat loading: the limit is seen, and separated from the account throttle", () => {
+  const limited = withLayout(page(`<main><div role="alert"><p>${LIMIT}</p>
+    <button type="button">Retry</button></div></main>`));
+  const probe = limited("chat_loading");
+  assert.equal(probe.loading, true, JSON.stringify(probe));
+  assert.equal(probe.message, LIMIT);
+  assert.equal(probe.retry, true, "the panel's own Retry is usable");
+  // The account-wide throttle is a different message and must not match.
+  const throttled = withLayout(page(`<main><div role="alert">Too many requests. Try again later.</div></main>`));
+  assert.equal(throttled("chat_loading").loading, false);
+  // A clean, ready page says nothing.
+  const ready = withLayout(page(`<form data-chatgpt-composer>
+    <div contenteditable="true" data-lexical-editor="true" role="textbox"></div></form>`));
+  assert.equal(ready("chat_loading").loading, false);
+  assert.equal(ready("chat_loading").retry, false);
+});
+
+test("chat loading: Retry is only usable when it is inside the limit's own panel", () => {
+  // A Retry elsewhere on the page belongs to something else and is refused.
+  const elsewhere = withLayout(page(`<main><div role="alert"><p>${LIMIT}</p></div>
+    <footer><button type="button">Retry</button></footer></main>`));
+  assert.equal(elsewhere("chat_loading").loading, true);
+  assert.equal(elsewhere("chat_loading").retry, false, "a Retry outside the panel is not ours");
+
+  // An absent, disabled or hidden control is not a control.
+  for (const [label, button] of [
+    ["no button", ""],
+    ["disabled", '<button type="button" disabled>Retry</button>'],
+    ["aria-disabled", '<button type="button" aria-disabled="true">Retry</button>'],
+    ["hidden", '<div hidden><button type="button">Retry</button></div>'],
+    ["another action", '<button type="button">Reload</button>'],
+  ]) {
+    const run = withLayout(page(`<main><div role="alert"><p>${LIMIT}</p>${button}</div></main>`));
+    assert.equal(run("chat_loading").loading, true, label);
+    assert.equal(run("chat_loading").retry, false, label);
+    assert.equal(run("click_retry").clicked, false, label);
+  }
+});
+
+test("chat loading: the Retry is clicked once, and only the panel's own", () => {
+  const run = withLayout(page(`<main><div role="alert"><p>${LIMIT}</p>
+    <button type="button">Retry</button></div></main>`));
+  let panelClicks = 0;
+  let otherClicks = 0;
+  run.doc.querySelector('[role="alert"] button').addEventListener("click", () => panelClicks++);
+  run.doc.body.insertAdjacentHTML("beforeend", '<button type="button">Retry</button>');
+  run.doc.querySelectorAll("body > button").forEach((b) => b.addEventListener("click", () => otherClicks++));
+  const clicked = run("click_retry");
+  assert.equal(clicked.clicked, true);
+  assert.equal(panelClicks, 1, "the panel's Retry was pressed");
+  assert.equal(otherClicks, 0, "the page's other Retry was not");
+});
+
+test("chat loading: the panel is reported after the retry was pressed, clicked false", () => {
+  // The page drops the Retry the moment it is used: the probe still says what
+  // it saw, so the caller knows the click landed on something.
+  const run = withLayout(page(`<main><div role="alert"><p>${LIMIT}</p>
+    <button type="button">Retry</button></div></main>`));
+  run.doc.querySelector('[role="alert"] button').addEventListener("click", (e) => e.target.remove());
+  const clicked = run("click_retry");
+  assert.equal(clicked.clicked, true);
+  assert.equal(clicked.message, LIMIT);
+  // And now the button is gone, so a second press is refused.
+  assert.equal(run("chat_loading").retry, false);
+  assert.equal(run("click_retry").clicked, false);
+});
+
 let failed = 0;
 let skipped = 0;
 for (const [name, fn] of cases) {

@@ -264,6 +264,25 @@ working). Claude Code never knows its brain was swapped.
 - The most ambitious and most fragile mode (see caveats): Claude Code's prompts are large, tool-call
   fidelity over a text protocol is imperfect, and the web surface rate-limits. **Experimental².**
 
+**What the endpoint serves is a subset of the Anthropic API, not the API.** It is an adapter over a
+browser chat, and the fields below are read by Anthropic and meaningless here — they are accepted and
+ignored, not honoured:
+
+| field | why it cannot be honoured |
+|---|---|
+| `max_tokens` | the length is whatever ChatGPT produces; nothing caps it |
+| `temperature`, `top_p`, `top_k` | a browser chat exposes no sampling controls |
+| `stop_sequences` | the channel does not stop on a sequence |
+| `metadata` | there is no request metadata to carry |
+| `thinking` | ChatGPT's reasoning is not exposed through the page |
+| `tool_choice` | whether to call a tool is ChatGPT's decision, not the caller's |
+
+What it *does* serve: `POST /v1/messages` with `stream` true or false, text blocks, `tool_use` blocks
+through the text tool-call protocol, `tool_result` inputs, `stop_reason`, message ids and the `usage`
+fields (always zero — the browser channel does not meter tokens), and `GET /v1/models`. One ChatGPT
+turn runs at a time, globally: a second request queues for the same cross-process lock `ask` uses,
+so two prompts never interleave into one chat.
+
 All three modes share one engine: **Mode 1** is Mode 2 with tools off; **Mode 3** is Mode 2's tool
 protocol re-dressed as an Anthropic API so an *existing* harness can wear ChatGPT as its model.
 

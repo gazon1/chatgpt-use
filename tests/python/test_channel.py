@@ -278,9 +278,11 @@ def test_a_finished_refresh_reports_what_it_did() -> None:
         async def refresh(self, connector: str, url: str) -> RefreshOutcome:
             return outcome
 
-    result = execute(
-        RefreshRequest(connector="chatgpt-use"),
-        channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+    result = asyncio.run(
+        execute(
+            RefreshRequest(connector="chatgpt-use"),
+            channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+        )
     )
 
     assert result.status is RequestStatus.completed
@@ -295,9 +297,11 @@ def test_a_missed_refresh_says_how_to_finish_it_by_hand() -> None:
         async def refresh(self, connector: str, url: str) -> RefreshOutcome:
             return outcome
 
-    result = execute(
-        RefreshRequest(connector="chatgpt-use"),
-        channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+    result = asyncio.run(
+        execute(
+            RefreshRequest(connector="chatgpt-use"),
+            channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+        )
     )
 
     assert result.status is RequestStatus.failed

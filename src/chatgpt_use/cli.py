@@ -146,7 +146,7 @@ async def _execute(runtime: Runtime, request: CommandRequest) -> CommandOutcome:
     parent exit over a child that is still being created (#36, #38).
     """
     async with coordinator.running():
-        return runtime.execute(request)
+        return await runtime.execute(request)
 
 
 def _channel(
