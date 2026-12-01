@@ -391,6 +391,27 @@ def test_a_copy_and_a_clone_are_both_found(tmp_path: Path) -> None:
     assert "copy" in channels
 
 
+def test_a_git_hook_environment_does_not_make_a_plain_folder_a_clone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The caller's `GIT_DIR` must not decide what this folder is.
+
+    `git -C <dir>` still obeys an inherited `GIT_DIR`, so a run inside a git
+    hook (the pre-push gate is exactly that) answered `--show-toplevel` with the
+    directory it was asked about and read an unversioned skill folder as a
+    clone of it. Only `GIT_DIR` is set here: that is the one a hook exports,
+    and the pair with `GIT_WORK_TREE` happens to mask the bug.
+    """
+    monkeypatch.setenv("GIT_DIR", str(Path(__file__).resolve().parents[2] / ".git"))
+    copy = tmp_path / "home" / ".agents" / "skills" / "chatgpt-use"
+    copy.mkdir(parents=True)
+    (copy / "SKILL.md").write_text("---\nname: chatgpt-use\n---\n", encoding="utf-8")
+
+    channels = {skill.channel for skill in find_skill_installs(tmp_path / "home")}
+
+    assert channels == {"copy"}
+
+
 def test_a_copy_without_a_packaged_skill_is_not_refreshed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
