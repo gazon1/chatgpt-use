@@ -141,6 +141,37 @@ asyncio.run(main())
 '''
 
 
+#: A parent process that runs two children at once: one that finishes right
+#: away, and one that hangs. The short one gives the signal handler back
+#: while the other still owns a child — the handler belongs to the process,
+#: not to a run.
+PARENT_TWO = r'''
+"""A parent process that runs two children at once."""
+import asyncio
+import sys
+
+from chatgpt_use.adapters.browser.process import run_process
+
+
+async def main():
+    short = asyncio.create_task(
+        run_process([sys.executable, sys.argv[1], "speak"], timeout=60)
+    )
+    hanging = asyncio.create_task(
+        run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
+    )
+    await short
+    # The short run is over. The hanging run still owns a child, and the
+    # signal handler is still ours: it belongs to the process.
+    with open(sys.argv[3], "w") as handle:
+        handle.write("done")
+    await hanging
+
+
+asyncio.run(main())
+'''
+
+
 def _run[T](coro: Coroutine[Any, Any, T], seconds: float = 30) -> T:
     """Run a coroutine under an outer timeout, so a regression cannot hang CI."""
     return asyncio.run(asyncio.wait_for(coro, seconds))
@@ -759,6 +790,45 @@ def test_the_shutdown_bridge_is_up_before_the_child_is_created(
 
     assert seen, "the child was never created"
     assert seen[0] is not signal.SIG_DFL, "the bridge was not up while the child was created"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+def test_two_concurrent_runs_share_the_signal_handler(tmp_path: Path) -> None:
+    """A run that finishes early cannot take the bridge away from a sibling.
+
+    The signal handler belongs to the process, not to a run: two runs in the
+    same process share one registration. The short run here finishes first
+    and gives the handler back — if the ownership were per run, the hanging
+    run would lose its bridge, and the SIGTERM that follows would stop the
+    parent without stopping the child it owns.
+    """
+    script = _script(tmp_path)
+    parent_script = tmp_path / "parent_two.py"
+    parent_script.write_text(PARENT_TWO)
+    pid_file = tmp_path / "child.pid"
+    marker = tmp_path / "short.done"
+    parent = subprocess.Popen(
+        [sys.executable, str(parent_script), str(script), str(pid_file), str(marker)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        # The short run is over; the hanging one still owns a child.
+        _wait_for_file(marker)
+        _wait_for_file(pid_file)
+        child_pid = int(pid_file.read_text())
+
+        parent.send_signal(signal.SIGTERM)
+
+        assert parent.wait(timeout=30) == -signal.SIGTERM
+        assert not _still_running(child_pid)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait(timeout=20)
+        # A failed test must not leave a child behind either.
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")

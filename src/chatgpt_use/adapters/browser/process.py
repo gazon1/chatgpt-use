@@ -21,7 +21,9 @@ The rules, in one place:
   reaped before the parent dies; the child sits in its own session, so a
   signal aimed at the parent's process group never reaches it. The bridge
   goes up *before* the child is created, and the creation itself survives a
-  cancellation: a child that exists is a child we stop.
+  cancellation: a child that exists is a child we stop. The handler is the
+  process's, so concurrent runs share it: one that finishes early cannot
+  take the bridge away from a run that still owns a child.
 - **The promise has a boundary, and it is the same on every platform.** The
   child is stopped when the parent is stopped in a way the parent can
   observe: a SIGTERM on POSIX, a Ctrl-C anywhere. A stop the process cannot
@@ -192,6 +194,94 @@ class _CancelFlag(Exception):
     """The caller asked for the run to stop."""
 
 
+#: The signal handler belongs to the process, not to one run: a handler is
+#: process-wide, so two concurrent runs would fight over it. The ownership is
+#: therefore process-wide too — one registration, counted. Every run that owns
+#: a child registers its task here; a SIGTERM cancels all of them, and the last
+#: one out gives the handler back and dies of the signal.
+_SHUTDOWN_TASKS: list[asyncio.Task[Any] | None] = []
+
+#: The handler that was installed before the first run took over.
+_SHUTDOWN_PREVIOUS: Any = None
+
+#: Whether the parent was told to stop.
+_SHUTDOWN_SIGNALLED = False
+
+
+def _on_term(_signum: int, _frame: object) -> None:
+    """A SIGTERM to the parent: stop every child we own, then die.
+
+    The handler cancels the runs that own a child, so each of them cleans
+    up the child it started. The parent dies of the signal once the last of
+    them is done — not before, or a sibling's child would be left running.
+    """
+    global _SHUTDOWN_SIGNALLED
+    _SHUTDOWN_SIGNALLED = True
+    for task in list(_SHUTDOWN_TASKS):
+        if task is not None:
+            task.cancel()
+
+
+def _install_shutdown(task: asyncio.Task[Any] | None) -> bool:
+    """Register the run that owns a child, and take the signal handler.
+
+    The first run installs the handler and remembers what was there before;
+    every later run joins the one that is already installed. The handler is
+    given back only when the last run is done, so a run that finishes early
+    cannot take the bridge away from a run that still owns a child.
+
+    Returns whether the handler is ours.
+    """
+    global _SHUTDOWN_PREVIOUS
+    if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+        # shortcut: on Windows a hard-killed parent leaves the child
+        # behind — TerminateProcess runs no handler, and the only Windows
+        # mechanism that would stop it (a job object with kill-on-close)
+        # would take the session daemon with it; upgrade when the channel
+        # (#15) owns the signal wiring and the daemon's ownership is settled
+        return False
+    _SHUTDOWN_TASKS.append(task)
+    if len(_SHUTDOWN_TASKS) > 1:
+        # The handler is installed already, and it is ours.
+        return True
+    try:
+        _SHUTDOWN_PREVIOUS = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_term)
+    except (OSError, ValueError):
+        _SHUTDOWN_PREVIOUS = None
+        _SHUTDOWN_TASKS.clear()
+        return False
+    return True
+
+
+def _release_shutdown(task: asyncio.Task[Any] | None) -> None:
+    """Give the signal handler back when the last child-owning run is done."""
+    global _SHUTDOWN_PREVIOUS
+    if task in _SHUTDOWN_TASKS:
+        _SHUTDOWN_TASKS.remove(task)
+    if _SHUTDOWN_TASKS:
+        # Another run still owns a child: the handler stays ours.
+        return
+    if _SHUTDOWN_PREVIOUS is not None:
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signal.SIGTERM, _SHUTDOWN_PREVIOUS)
+        _SHUTDOWN_PREVIOUS = None
+    _die_of_the_signal()
+
+
+def _die_of_the_signal() -> None:
+    """Exit the way the signal asked: the default disposition, then the signal.
+
+    Only when the signal is what stopped us. A cancellation from anywhere
+    else is the caller's business, not ours.
+    """
+    if not _SHUTDOWN_SIGNALLED:
+        return
+    with contextlib.suppress(OSError, ValueError):
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 class _ParentShutdown:
     """A SIGTERM to the parent stops the child instead of orphaning it.
 
@@ -210,6 +300,9 @@ class _ParentShutdown:
     is shielded against a cancellation: a child that was created is a child
     we own, so it is stopped before the cancellation is re-raised.
 
+    The handler is the process's, not this run's: concurrent runs share one
+    registration and one handler (`_install_shutdown`).
+
     A stop the process cannot observe is out of reach on every platform: a
     POSIX SIGKILL runs no handler, and on Windows `TerminateProcess` runs no
     handler either — Windows has no signal delivery to Python at all. The
@@ -219,55 +312,20 @@ class _ParentShutdown:
 
     def __init__(self, task: asyncio.Task[Any] | None) -> None:
         self._task = task
-        self._previous: Any = None
         self._installed = False
-        self.signalled = False
 
     def __enter__(self) -> _ParentShutdown:
-        self._install()
+        self._installed = _install_shutdown(self._task)
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        if self._installed:
-            with contextlib.suppress(OSError, ValueError):
-                signal.signal(signal.SIGTERM, self._previous)
-            self._installed = False
-        # The parent was told to stop: it dies of the signal, on every exit
-        # path, so the exit status says why it stopped.
-        self.die_of_the_signal()
-
-    def die_of_the_signal(self) -> None:
-        """Exit the way the signal asked: the default disposition, then the signal.
-
-        Only when the signal is what stopped us. A cancellation from anywhere
-        else is the caller's business, not ours.
-        """
-        if not self.signalled:
+        if not self._installed:
             return
-        with contextlib.suppress(OSError, ValueError):
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    def _install(self) -> None:
-        if os.name == "nt" or threading.current_thread() is not threading.main_thread():
-            # shortcut: on Windows a hard-killed parent leaves the child
-            # behind — TerminateProcess runs no handler, and the only Windows
-            # mechanism that would stop it (a job object with kill-on-close)
-            # would take the session daemon with it; upgrade when the channel
-            # (#15) owns the signal wiring and the daemon's ownership is settled
-            return
-        try:
-            self._previous = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGTERM, self._on_term)
-        except (OSError, ValueError):
-            self._previous = None
-            return
-        self._installed = True
-
-    def _on_term(self, _signum: int, _frame: object) -> None:
-        self.signalled = True
-        if self._task is not None:
-            self._task.cancel()
+        self._installed = False
+        # The run is done with the handler: the last one out gives it back,
+        # and the parent dies of the signal — on every exit path, so the
+        # exit status says why it stopped.
+        _release_shutdown(self._task)
 
 
 async def run_process(

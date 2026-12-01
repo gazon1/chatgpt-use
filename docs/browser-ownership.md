@@ -115,6 +115,12 @@ thread — a run started from another thread has no signal bridge. The signal
 wiring belongs to the channel (#15) once that layer owns the process
 lifecycle; until then the adapter is the only place that can keep the promise.
 
+The handler is the **process's**, not a run's: a signal handler is
+process-wide, so concurrent runs share one registration. A run that finishes
+early gives nothing back while another run still owns a child, a SIGTERM
+cancels all of them, and the parent dies of the signal once the last of them
+is done — not before, or a sibling's child would be left running.
+
 ## 2. The one lock
 
 | Property | Value | Where |
@@ -250,7 +256,7 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 | I22 | The deadline covers the whole invocation, the creation of the process included: a child that is started late does not get a fresh budget, and a child that is up after the budget is gone is stopped at once. | the deadline in `run_process`, before `_spawn` | `test_the_deadline_covers_the_creation_of_the_process` |
 | I23 | The tree below the `chrome-use` CLI is not ours: the session daemon outlives the invocation and belongs to the session. The cleanup stops the child it started and nothing else — no group kill, no name matching, no descendant sweep (§1.1). | `proc.terminate()` on the direct child only, in `_reap` | `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone`, `test_an_independent_invocation_survives_another_ones_timeout` |
 | I28 | The cleanup is idempotent: a second pass finds nothing left to signal, and it does not hang. | `_reap` is guarded by `proc.returncode is None` | `test_the_cleanup_can_run_twice` |
-| I24 | A parent that is shut down **observably** does not orphan its child: a SIGTERM to the parent cancels the run, so the child is stopped and reaped before the parent dies — and the parent still dies of the signal it was sent. A stop the parent cannot observe (SIGKILL, Windows `TerminateProcess`) leaves the child behind on **every** platform — that is the boundary of the guarantee, not a gap in it (§1.2). | the shutdown bridge in `run_process` (`_ParentShutdown`), installed before the spawn | `test_a_sigterm_to_the_parent_stops_the_child_it_started`, `test_the_shutdown_bridge_is_up_before_the_child_is_created` |
+| I24 | A parent that is shut down **observably** does not orphan its child: a SIGTERM to the parent cancels the run, so the child is stopped and reaped before the parent dies — and the parent still dies of the signal it was sent. A stop the parent cannot observe (SIGKILL, Windows `TerminateProcess`) leaves the child behind on **every** platform — that is the boundary of the guarantee, not a gap in it (§1.2). Concurrent runs share one handler, so one that finishes early cannot take the bridge away from the other. | the shutdown bridge in `run_process` (`_ParentShutdown`), installed before the spawn, registered process-wide | `test_a_sigterm_to_the_parent_stops_the_child_it_started`, `test_the_shutdown_bridge_is_up_before_the_child_is_created`, `test_two_concurrent_runs_share_the_signal_handler` |
 | I25 | An interrupt is not an `Exception`: a Ctrl-C that reaches the run stops the child too, instead of leaving it on the shared browser after the parent unwound. | the `BaseException` cleanup branch in `run_process` | `test_a_keyboard_interrupt_stops_the_child` |
 | I26 | `--busy fail` never waits: it reports `busy` at once, whatever the wait limit is. | the `busy_fail` branch in `SurfaceLock.acquire` | `test_the_busy_policy_fails_at_once_and_never_waits` |
 | I27 | A run that raises inside the guarded section gives the lock back: the surface is not left busy for a reason nobody can see. | `SurfaceLock.__aexit__` | `test_the_lock_is_released_when_the_run_it_guards_raises` |
@@ -282,6 +288,7 @@ because the port has to keep the split.
 | R17 | Another invocation is running its own `chrome-use` at the same time | its child is untouched: the cleanup is by process handle, never by name and never by group | I23 |
 | R18 | A SIGTERM arrives **while the child is being created** | the creation is shielded: it finishes, the child it produced is stopped and reaped, and the parent dies of the signal as usual | I24 |
 | R19 | The parent is killed with SIGKILL, or with `TerminateProcess` on Windows | the child is left running: no handler can run. The same on every platform — an unobservable stop leaves the child behind (§1.2) | I24 |
+| R20 | Two runs own a child at the same time | they share one signal handler: a SIGTERM cancels both, each stops the child it started, and the parent dies of the signal once the last of them is done | I24 |
 
 ## 8. The recommendation on the lock's scope
 
@@ -324,6 +331,7 @@ lock is moved, narrowed or dropped:
 | Piece | Where | State |
 |---|---|---|
 | The subprocess deadline, the cleanup and the typed outcomes | `src/chatgpt_use/adapters/browser/process.py` | done (#2) |
+| The parent-shutdown bridge (a SIGTERM to the parent stops the child it started) | `_ParentShutdown` in the same module, §1.2 | done for the stops a process can observe (#3); an unobservable stop (SIGKILL, Windows `TerminateProcess`) leaves the child behind on every platform, and the signal wiring moves to the channel (#15) |
 | The cross-process lock and its waiting policy | `src/chatgpt_use/infrastructure/surface_lock.py` | the primitive and the policy are in (#4, #5); the semantics of #4 refine them |
 | The OS-level process and lock tests | `tests/python/test_process_lifecycle.py`, `tests/python/test_surface_lock.py` | done (#5) |
 | The cross-implementation check (the real Python lock against the real Rust lock) | `src/channel.rs`, `the_rust_lock_and_the_python_lock_exclude_each_other` | done (#5) |
@@ -364,6 +372,7 @@ reference this document describes.
 | The guarantee is the same on every platform: an **unobservable** stop (SIGKILL, `TerminateProcess`) leaves the child behind | intended decision (§1.2) — the promise is made about observable stops, not about kills no handler can see | no platform claims the child is stopped after a hard kill | a hard kill still orphans the child everywhere | not needed |
 | The shutdown bridge lives in the **process adapter**, not in a lifecycle layer | implicit decision — the channel (#15) owns the process lifecycle, but this branch has no async entry point that could own the signal; the adapter is the only place the promise can be kept | the channel layer owns the SIGTERM wiring and the adapter only cleans up its child when the task is cancelled | the adapter replaces the application's SIGTERM disposition for the length of the run and restores it afterwards | needed — #15 takes the wiring over |
 | The bridge is installed on POSIX **and on the main thread only** | implicit decision — `signal.signal` may only be called from the main thread | a run started from another thread has no signal bridge | a SIGTERM in that case stops the parent without stopping the child | needed — #15 owns the signal wiring |
+| The signal handler is **process-scoped and counted**, not per run | implicit decision — a handler is process-wide, so two runs would otherwise fight over it and restore a stale one | concurrent runs share one registration: a SIGTERM cancels all of them, and the handler is given back only when the last child-owning run is done | a run in a process that embeds the adapter must accept that the handler belongs to the process | needed — #15 owns the signal wiring |
 
 ## 10. Running the tests
 
