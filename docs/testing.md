@@ -19,8 +19,9 @@ mise run test-dom  # the page probes against the DOM fixtures (node + npm)
 ```
 
 `mise run check` is what CI runs, so a green local run is a green CI run.
-The suite runs on every declared platform: Linux, macOS (both architectures)
-and Windows.
+CI runs the suite on Linux with the minimum supported Python (3.12): the
+suite itself is platform-aware, and a matrix of every OS and every Python
+version cost more time than it found.
 
 ## The layers
 
