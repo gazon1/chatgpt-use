@@ -109,6 +109,12 @@ custom MCP/JSON-RPC implementation where a maintained library covers it, and
 the SDK is the maintained library. `fastmcp` — a wrapper over the same SDK
 whose extra layer we would have to learn anyway.
 
+The stdio server already runs on the SDK (#12): what stays in the adapter is
+what the contract fixes and the SDK does not have — the tool catalog, the
+argument validation (Pydantic, one source for the advertised schema and for
+the validation) and the stdio framing that answers a line that is not JSON
+with the contract's parse error. The MCP HTTP server arrives with #18.
+
 ### HTTP
 
 **Litestar** for the Anthropic-compatible `/v1/messages` adapter — routing,

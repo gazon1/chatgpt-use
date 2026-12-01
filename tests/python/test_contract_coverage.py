@@ -1,0 +1,327 @@
+"""What the suite decides of the contract, and who owns the rest (issue #12).
+
+`docs/contract/contract.json` is the inventory of the public contract (issue
+#13). Every part of it is either decided by a test in this tree, or owned by an
+issue that has not landed yet. This file is that map, and the tests at the
+bottom keep it honest: a new part of the contract fails the suite until
+someone says who decides it, a decided part has to name a test that exists,
+and an owned part has to name an issue the repository knows.
+
+The map is the answer to the acceptance criterion "the pytest suite covers all
+public contracts listed in the migration contract inventory": the suite covers
+what it says it covers, and the rest is named, with its owner.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+from pathlib import Path
+
+from chatgpt_use.domain.enums import DelegationMode
+from chatgpt_use.domain.errors import Submitted
+from chatgpt_use.domain.models import ReceiptState, valid_request_id
+from chatgpt_use.domain.packets import DelegationPacket, DelegationVerdict
+
+ROOT = Path(__file__).resolve().parents[2]
+TESTS = ROOT / "tests" / "python"
+CONTRACT_PATH = ROOT / "docs" / "contract" / "contract.json"
+RUST_CONTRACT_PATH = ROOT / "src" / "contract.rs"
+PLAN_PATH = ROOT / "docs" / "migration-plan.md"
+CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+
+#: The parts of the contract the Python suite decides today, and the tests
+#: that decide them. Every entry names a test that has to exist: a `file.py`
+#: and a `test_name`, the way pytest addresses a test. A key may be a node of
+#: the contract tree: it covers every leaf below it.
+COVERED: dict[str, tuple[str, ...]] = {
+    "cli.about": ("test_cli_contract.py::test_root_about_is_the_contract_about",),
+    "cli.commands": (
+        "test_cli_contract.py::test_every_contract_command_exists",
+        "test_cli_contract.py::test_the_cli_has_no_command_the_contract_lacks",
+    ),
+    "cli.name": ("test_contract_coverage.py::test_the_cli_and_the_package_are_the_contract_names",),
+    "cli.version": ("test_cli_contract.py::test_version_matches_the_contract",),
+    "contract_version": (
+        "test_contract_coverage.py::test_the_contract_version_is_the_one_the_rust_code_declares",
+    ),
+    "delegation.modes": (
+        "test_contract_coverage.py::test_the_delegation_modes_are_the_contract_modes",
+    ),
+    "delegation.packet_fields": (
+        "test_contract_coverage.py::test_the_packet_carries_exactly_the_contract_fields",
+        "test_contract_envelopes.py::test_the_delegation_packet_fields_are_the_contract_fields",
+        "test_property_domain.py::test_a_delegation_packet_survives_the_json_round_trip",
+    ),
+    "delegation.verdicts": (
+        "test_contract_coverage.py::test_the_delegation_verdicts_are_the_contract_verdicts",
+    ),
+    "envelopes.ask_json": (
+        "test_contract_envelopes.py::test_the_ask_envelopes_are_the_contract_envelopes",
+    ),
+    "errors.kinds": (
+        "test_contract_envelopes.py::test_every_contract_error_kind_carries_its_status",
+    ),
+    "errors.submitted": (
+        "test_contract_coverage.py::test_the_submitted_values_are_the_contract_values",
+    ),
+    "exit_codes.by_status": (
+        "test_domain.py::test_exit_codes_are_the_contract_exit_codes",
+        "test_property_domain.py::test_every_error_kind_is_a_status_and_an_exit_code",
+    ),
+    "exit_codes.reserved": (
+        "test_cli_contract.py::test_a_usage_error_exits_with_the_reserved_code",
+    ),
+    "package.name": (
+        "test_contract_coverage.py::test_the_cli_and_the_package_are_the_contract_names",
+    ),
+    "package.version": ("test_cli_contract.py::test_version_matches_the_contract",),
+    "mcp.stdio_server": (
+        "test_mcp_protocol.py::test_the_sdk_client_completes_the_handshake",
+        "test_mcp_protocol.py::test_the_sdk_client_reads_the_tool_catalog",
+        "test_mcp_protocol.py::test_the_sdk_client_calls_a_tool_and_gets_the_envelope",
+        "test_mcp_protocol.py::test_the_sdk_client_sees_the_invalid_arguments_error",
+        "test_mcp_protocol.py::test_the_sdk_client_pings_the_server",
+        "test_mcp_protocol.py::test_the_tool_catalog_is_the_catalog_of_the_contract",
+        "test_mcp_protocol.py::test_the_protocol_versions_are_the_ones_the_contract_fixes",
+        "test_mcp_protocol.py::test_the_handshake_is_the_handshake_of_the_contract",
+        "test_mcp_protocol.py::test_the_handshake_falls_back_to_the_version_the_contract_fixes",
+        "test_mcp_protocol.py::test_the_handshake_answers_with_the_version_the_client_asked_for",
+        "test_mcp_protocol.py::test_a_ping_is_the_ping_of_the_contract",
+        "test_mcp_protocol.py::test_a_tool_result_is_the_result_of_the_contract",
+        "test_mcp_protocol.py::test_a_bad_argument_is_the_error_of_the_contract",
+        "test_mcp_protocol.py::test_an_empty_prompt_is_rejected",
+        "test_mcp_protocol.py::test_too_many_images_are_rejected",
+        "test_mcp_protocol.py::test_a_timeout_below_the_minimum_is_rejected",
+        "test_mcp_protocol.py::test_a_timeout_above_the_maximum_is_rejected",
+        "test_mcp_protocol.py::test_a_missing_required_argument_is_rejected",
+        "test_mcp_protocol.py::test_an_unknown_tool_is_rejected",
+        "test_mcp_protocol.py::test_a_line_that_is_not_json_is_a_parse_error",
+        "test_mcp_protocol.py::test_a_notification_is_never_answered",
+        "test_mcp_protocol.py::test_an_unknown_notification_is_not_answered",
+        "test_mcp_protocol.py::test_an_unknown_method_is_a_method_not_found",
+        "test_mcp_protocol.py::test_a_wrong_jsonrpc_version_is_an_invalid_request",
+        "test_mcp_protocol.py::test_a_cancelled_call_gets_no_response",
+        "test_mcp_protocol.py::test_a_cancelled_call_does_not_stop_the_next_one",
+        "test_mcp_protocol.py::test_a_call_with_a_progress_token_reports_the_progress",
+        "test_mcp_protocol.py::test_a_call_without_a_progress_token_reports_no_progress",
+        "test_mcp_protocol.py::test_a_progress_token_that_is_not_a_string_or_a_number_is_invalid",
+        "test_mcp_protocol.py::test_the_progress_interval_is_the_one_the_contract_fixes",
+        "test_mcp_protocol.py::test_a_string_timeout_is_rejected",
+        "test_mcp_protocol.py::test_the_runner_receives_the_validated_arguments",
+        "test_mcp_protocol.py::test_an_argument_the_caller_omitted_is_not_passed_to_the_runner",
+    ),
+    "paths.auth": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
+    "paths.home": (
+        "test_paths.py::test_the_home_directory_comes_from_the_environment",
+        "test_paths.py::test_unix_uses_home_and_ignores_userprofile",
+        "test_paths.py::test_windows_prefers_userprofile_over_home",
+    ),
+    "paths.ledger": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
+    "paths.projects": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
+    "paths.receipts": (
+        "test_paths.py::test_a_receipt_stays_inside_the_requests_directory",
+        "test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",
+    ),
+    "paths.state_dir": ("test_paths.py::test_the_state_dir_follows_the_home_directory",),
+    "paths.surface_lock": ("test_paths.py::test_the_surface_lock_follows_home_on_every_platform",),
+    "paths.throttle": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
+    "paths.update_check_cache": (
+        "test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",
+    ),
+    "receipts.fields": (
+        "test_contract_envelopes.py::test_the_receipt_is_the_contract_receipt",
+        "test_property_domain.py::test_a_receipt_keeps_its_own_fields",
+    ),
+    "receipts.id_rules": (
+        "test_domain.py::test_the_request_id_rules_are_the_contract_rules",
+        "test_property_domain.py::test_only_the_contract_alphabet_is_accepted",
+        "test_contract_coverage.py::test_the_request_id_length_is_the_contract_length",
+    ),
+    "receipts.may_send_rule": (
+        "test_property_domain.py::test_only_a_proven_unsent_request_frees_its_id",
+        "test_property_domain.py::test_a_submitted_request_is_never_resendable_again",
+        "test_failure_corpus.py::test_an_ambiguous_submit_is_typed_and_never_resent",
+    ),
+    "receipts.states": (
+        "test_domain.py::test_the_reported_states_are_the_contract_states",
+        "test_property_domain.py::test_the_reported_state_is_always_a_contract_state",
+    ),
+    "receipts.submission_semantics": (
+        "test_property_domain.py::test_a_submission_is_never_downgraded",
+    ),
+    "serve": (
+        "test_http_protocol.py::test_the_models_route_answers_with_the_contract_body",
+        "test_http_protocol.py::test_the_messages_route_answers_with_the_contract_message",
+        "test_http_protocol.py::test_the_system_text_and_the_messages_become_one_prompt",
+        "test_http_protocol.py::test_the_tools_are_advertised_in_the_prompt",
+        "test_http_protocol.py::test_a_body_that_is_not_json_is_a_bad_request",
+        "test_http_protocol.py::test_a_request_without_a_model_is_a_bad_request",
+        "test_http_protocol.py::test_a_request_with_malformed_messages_is_a_bad_request",
+        "test_http_protocol.py::test_a_message_without_a_role_is_a_bad_request",
+        "test_http_protocol.py::test_a_message_with_a_content_that_is_not_text_is_a_bad_request",
+        "test_http_protocol.py::test_an_unknown_field_is_ignored",
+        "test_http_protocol.py::test_an_unknown_endpoint_is_a_not_found",
+        "test_http_protocol.py::test_a_channel_failure_is_a_message_with_the_error_text",
+        "test_http_protocol.py::test_a_tool_use_answer_is_a_tool_use_message",
+        "test_http_protocol.py::test_the_sse_stream_has_the_events_of_the_contract_in_order",
+        "test_http_protocol.py::test_a_coerced_field_is_a_bad_request",
+        "test_http_protocol.py::test_a_model_that_is_not_a_string_is_a_bad_request",
+        "test_http_protocol.py::test_a_message_with_content_blocks_is_accepted",
+        "test_http_protocol.py::test_the_transcript_keeps_the_roles_of_the_messages",
+        "test_http_protocol.py::test_a_tool_block_of_a_message_reaches_the_channel",
+        "test_http_protocol.py::test_a_body_that_is_too_large_is_a_bad_request",
+        "test_http_protocol.py::test_the_prompt_carries_the_whole_tool_protocol",
+        "test_http_protocol.py::test_the_protocol_prompt_names_the_task_of_the_request",
+    ),
+}
+
+#: The parts that need a command that has not been ported yet, and the issue
+#: that owns them.
+#:
+#: The protocol layers are the split of the acceptance criteria: the stdio
+#: MCP server and the Anthropic-compatible endpoint are in the tree and are
+#: decided by their protocol tests (`test_mcp_protocol.py`,
+#: `test_http_protocol.py`), while the MCP HTTP server still arrives with
+#: #18. What is behind the protocol — the browser channel — is #15's business
+#: and is not part of the wire the contract fixes.
+PENDING = {
+    "delegation.packet": "#15 — the packet parser",
+    "delegation.prompts": "#15 — the prompt builder",
+    "delegation.rules": "#15 — the packet parser",
+    "envelopes.ask_output_schema": "#16 — the structured output",
+    "envelopes.cancel": "#16 — the cancellation routes",
+    "envelopes.resume": "#16 — the resume route",
+    "envelopes.status": "#16 — the receipt lifecycle",
+    "environment": "#15 — the runtime environment",
+    "mcp.http_server": "#18 — the MCP HTTP server",
+    "oauth": "#16 — the auth store",
+    "output": "#16 — the per-command output shapes",
+    "paths.cancel_marker": "#16 — the cancellation routes",
+    "tools": "#17 — the tool families",
+}
+
+#: The leaves that are prose about the contract, not behavior.
+PROSE = {"note", "notes"}
+
+
+def _leaves(node: object, prefix: str = "") -> list[str]:
+    """Every leaf of the contract tree, as a dotted path."""
+    if isinstance(node, dict):
+        paths: list[str] = []
+        for key, value in node.items():
+            paths.extend(_leaves(value, f"{prefix}{key}."))
+        return paths
+    return [prefix.rstrip(".")]
+
+
+def _nodes() -> set[str]:
+    """Every node of the contract tree, as a dotted path."""
+    nodes: set[str] = set()
+    for leaf in _leaves(CONTRACT):
+        parts = leaf.split(".")
+        for index in range(1, len(parts) + 1):
+            nodes.add(".".join(parts[:index]))
+    return nodes
+
+
+def _covers(key: str, leaf: str) -> bool:
+    """Does `key` decide (or own) `leaf`?"""
+    return leaf == key or leaf.startswith(f"{key}.")
+
+
+def _test_names(path: Path) -> set[str]:
+    """The names of the test functions a file defines."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return {
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("test_")
+    }
+
+
+def test_every_part_of_the_contract_is_decided_or_owned() -> None:
+    for leaf in _leaves(CONTRACT):
+        if leaf.rsplit(".", 1)[-1] in PROSE:
+            continue
+        decided = any(_covers(key, leaf) for key in COVERED)
+        owned = any(_covers(key, leaf) for key in PENDING)
+        assert decided or owned, f"{leaf} is neither decided by a test nor owned by an issue"
+
+
+def test_the_map_does_not_contradict_itself() -> None:
+    """A part cannot be decided by a test and owned by an issue at once."""
+    for covered in COVERED:
+        for pending in PENDING:
+            assert not _covers(pending, covered), f"{covered} is also owned: {pending}"
+            assert not _covers(covered, pending), f"{pending} is also decided: {covered}"
+
+
+def test_the_map_names_nothing_the_contract_does_not_have() -> None:
+    nodes = _nodes()
+    for key in (*COVERED, *PENDING):
+        assert key in nodes, key
+
+
+def test_every_decided_part_points_to_a_test_that_exists() -> None:
+    """A decided part is only decided if the test it names is really there."""
+    for key, node_ids in COVERED.items():
+        assert node_ids, f"{key} names no test"
+        for node_id in node_ids:
+            file_name, _, test_name = node_id.partition("::")
+            assert test_name, f"{key}: {node_id} names no test"
+            path = TESTS / file_name
+            assert path.is_file(), f"{key}: {file_name} does not exist"
+            assert test_name in _test_names(path), f"{key}: {node_id} does not exist"
+
+
+def test_every_pending_part_names_the_issue_that_owns_it() -> None:
+    """An owned part names an issue the repository knows."""
+    known = {int(number) for number in re.findall(r"#(\d+)", PLAN_PATH.read_text(encoding="utf-8"))}
+    for key, owner in PENDING.items():
+        match = re.match(r"#(\d+)\b", owner)
+        assert match is not None, f"{key} names no issue: {owner}"
+        assert int(match.group(1)) in known, f"{key} names an issue the plan does not know: {owner}"
+
+
+def test_the_cli_and_the_package_are_the_contract_names() -> None:
+    assert CONTRACT["cli"]["name"] == CONTRACT["package"]["name"] == "chatgpt-use"
+
+
+def test_the_contract_version_is_the_one_the_rust_code_declares() -> None:
+    """The JSON inventory and the Rust source must bump together."""
+    source = RUST_CONTRACT_PATH.read_text(encoding="utf-8")
+    declared = re.search(r"CONTRACT_VERSION:\s*u32\s*=\s*(\d+)", source)
+    assert declared is not None, "src/contract.rs does not declare CONTRACT_VERSION"
+    assert CONTRACT["contract_version"] == int(declared.group(1))
+
+
+def test_the_delegation_modes_are_the_contract_modes() -> None:
+    assert [mode.value for mode in DelegationMode] == CONTRACT["delegation"]["modes"]
+
+
+def test_the_delegation_verdicts_are_the_contract_verdicts() -> None:
+    assert [verdict.value for verdict in DelegationVerdict] == CONTRACT["delegation"]["verdicts"]
+
+
+def test_the_packet_carries_exactly_the_contract_fields() -> None:
+    assert set(DelegationPacket.model_fields) == set(CONTRACT["delegation"]["packet_fields"])
+
+
+def test_the_submitted_values_are_the_contract_values() -> None:
+    assert [submitted.value for submitted in Submitted] == CONTRACT["errors"]["submitted"]
+
+
+def test_the_receipt_states_are_the_contract_states() -> None:
+    """The receipt states the contract names are the ones the domain knows."""
+    contract_states = {entry["receipt_state"] for entry in CONTRACT["receipts"]["states"]}
+    assert {state.value for state in ReceiptState} == contract_states
+
+
+def test_the_request_id_length_is_the_contract_length() -> None:
+    rules = CONTRACT["receipts"]["id_rules"]
+    assert valid_request_id("a" * rules["max_length"])
+    assert not valid_request_id("a" * (rules["max_length"] + 1))
+    assert not valid_request_id(rules["must_not_start_with"] + "a")

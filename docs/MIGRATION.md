@@ -75,4 +75,6 @@ prevent.
 
 - [`migration-plan.md`](migration-plan.md) — phases, dependencies, P1–P14.
 - [`adr/0001-python-migration.md`](adr/0001-python-migration.md) — the architecture.
+- [`architecture.md`](architecture.md) — the layers, the import direction, the resource ownership.
+- [`testing.md`](testing.md) — the test suite and what it does not prove yet.
 - [`contract/BASELINE.md`](contract/BASELINE.md) — dispositions and the pinned tree.

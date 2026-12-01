@@ -1,0 +1,526 @@
+"""The Anthropic-compatible endpoint, driven by a real HTTP client (issue #12).
+
+The protocol-level tests of issue #12 are not assertions about a fixture:
+they send real requests to the endpoint and read real responses. The client
+is `httpx`, so the endpoint has to speak the wire a real Anthropic client
+speaks — the routes, the message body, the error bodies and the SSE stream.
+
+The client talks to the ASGI application in process: that is the endpoint
+without a socket, which is what the adapter ships as.
+
+Nothing here touches chatgpt.com: the turn answers with a fixed reply.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import anyio
+import httpx
+
+from chatgpt_use.adapters.http.app import (
+    MAX_BODY_BYTES,
+    MESSAGE_ID,
+    MODEL_ID,
+    create_app,
+    sse_body,
+)
+from chatgpt_use.domain.errors import AppError, ErrorKind
+
+ROOT = Path(__file__).resolve().parents[2]
+CONTRACT = json.loads((ROOT / "docs" / "contract" / "contract.json").read_text(encoding="utf-8"))
+SERVE = CONTRACT["serve"]["endpoint"]
+
+#: The request the Anthropic clients send.
+REQUEST = {"model": MODEL_ID, "messages": [{"role": "user", "content": "hello"}]}
+
+
+def _turn(reply: str) -> Any:
+    """A turn that always answers the same thing."""
+
+    async def turn(prompt: str) -> str:
+        return reply
+
+    return turn
+
+
+def _failing_turn(message: str) -> Any:
+    """A turn whose channel fails."""
+
+    async def turn(prompt: str) -> str:
+        raise AppError(ErrorKind.busy, message)
+
+    return turn
+
+
+async def _call(
+    body: Any, *, turn: Any = None, method: str = "POST", path: str = "/v1/messages"
+) -> httpx.Response:
+    """Send one request to the endpoint and return the response."""
+    app = create_app(turn if turn is not None else _turn("the answer"))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://chatgpt-use.test") as client:
+        return await client.request(method, path, json=body)
+
+
+def _run(body: Any) -> Any:
+    """Run an async test body: no async plugin, just anyio."""
+    return anyio.run(body)
+
+
+def test_the_models_route_answers_with_the_contract_body() -> None:
+    """`GET /v1/models` is the route the contract fixes."""
+    response = _run(lambda: _call(None, method="GET", path="/v1/models"))
+    assert response.status_code == 200
+    assert response.json() == SERVE["routes"][0]["body"]
+
+
+def test_the_messages_route_answers_with_the_contract_message() -> None:
+    """`POST /v1/messages` answers with the Anthropic message of the contract."""
+
+    async def body() -> httpx.Response:
+        return await _call(REQUEST)
+
+    response = _run(body)
+    assert response.status_code == 200
+    assert response.json() == SERVE["response"]["text"]
+
+
+def test_the_system_text_and_the_messages_become_one_prompt() -> None:
+    """The request is turned into one prompt for the channel."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "system": "be brief",
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+            turn=turn,
+        )
+
+    _run(body)
+    assert seen == ["be brief\n\n[USER]\nhello"]
+
+
+def test_the_transcript_keeps_the_roles_of_the_messages() -> None:
+    """A multi-turn request stays a transcript: who said what is visible.
+
+    Without the roles the assistant's answer and the next instruction of the
+    user are the same kind of text, and the channel cannot tell them apart.
+    """
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {"role": "user", "content": "the question"},
+                    {"role": "assistant", "content": "the answer"},
+                    {"role": "user", "content": "the next question"},
+                ],
+            },
+            turn=turn,
+        )
+
+    _run(body)
+    assert seen == ["[USER]\nthe question\n\n[ASSISTANT]\nthe answer\n\n[USER]\nthe next question"]
+
+
+def test_a_tool_block_of_a_message_reaches_the_channel() -> None:
+    """A tool call and its result are part of the transcript."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "call_1",
+                                "name": "read_file",
+                                "input": {"path": "a.txt"},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "call_1", "content": "the file"}
+                        ],
+                    },
+                ],
+            },
+            turn=turn,
+        )
+
+    _run(body)
+    assert "read_file" in seen[0]
+    assert "the file" in seen[0]
+
+
+def test_a_body_that_is_too_large_is_a_bad_request() -> None:
+    """The endpoint does not buffer a body without a limit."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": "x" * (MAX_BODY_BYTES + 1)}],
+            },
+            turn=turn,
+        )
+
+    response = _run(body)
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert seen == []
+
+
+def test_the_tools_are_advertised_in_the_prompt() -> None:
+    """The tools reach the channel through the text tool protocol."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"name": "read_file", "description": "Read a file."}],
+            },
+            turn=turn,
+        )
+
+    _run(body)
+    assert "read_file" in seen[0]
+    assert "Read a file." in seen[0]
+
+
+def test_the_prompt_carries_the_whole_tool_protocol() -> None:
+    """The prompt names the schemas and the rules, not only the tool names.
+
+    A catalog without the input schema cannot produce a valid call: the model
+    does not know what the arguments are. And without the rules the answer is
+    prose, not the fenced JSON block the controller parses.
+    """
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": "read the file"}],
+                "tools": [
+                    {
+                        "name": "read_file",
+                        "description": "Read a file.",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "required": ["path"],
+                        },
+                    }
+                ],
+            },
+            turn=turn,
+        )
+
+    _run(body)
+    prompt = seen[0]
+    # The catalog: the name, the description and the schema of the input.
+    assert '"name": "read_file"' in prompt
+    assert '"description": "Read a file."' in prompt
+    assert '"input_schema"' in prompt
+    assert '"path"' in prompt
+    # The rules: the envelope and how it is written.
+    assert '"tool_calls"' in prompt
+    assert "```json" in prompt
+
+
+def test_the_protocol_prompt_names_the_task_of_the_request() -> None:
+    """The protocol is built around the last message of the user."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {"role": "user", "content": "the first question"},
+                    {"role": "assistant", "content": "the answer"},
+                    {"role": "user", "content": "the task to accomplish"},
+                ],
+                "tools": [{"name": "read_file", "description": "Read a file."}],
+            },
+            turn=turn,
+        )
+
+    _run(body)
+    assert "Task to accomplish:\n\nthe task to accomplish" in seen[0]
+
+
+def test_a_body_that_is_not_json_is_a_bad_request() -> None:
+    """A body the endpoint cannot parse is the bad request of the contract."""
+    app = create_app(_turn("the answer"))
+    transport = httpx.ASGITransport(app=app)
+
+    async def body() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://chatgpt-use.test"
+        ) as client:
+            return await client.post(
+                "/v1/messages",
+                content=b"this is not json",
+                headers={"content-type": "application/json"},
+            )
+
+    response = _run(body)
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["type"] == "error"
+    assert payload["error"]["type"] == "invalid_request_error"
+    assert payload["error"]["message"].startswith("Failed to parse request body: ")
+
+
+def test_a_request_without_a_model_is_a_bad_request() -> None:
+    """`model` is required by the contract."""
+    response = _run(lambda: _call({"messages": [{"role": "user", "content": "hello"}]}))
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def _bad_request(body: Any) -> httpx.Response:
+    """Send a body the endpoint has to refuse."""
+    return _run(lambda: _call(body))
+
+
+def test_a_request_with_malformed_messages_is_a_bad_request() -> None:
+    """`messages` is an array of messages: a string is not one."""
+    response = _bad_request({"model": MODEL_ID, "messages": "invalid"})
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["type"] == "error"
+    assert payload["error"]["type"] == "invalid_request_error"
+    assert payload["error"]["message"].startswith("Failed to parse request body: ")
+
+
+def test_a_message_without_a_role_is_a_bad_request() -> None:
+    """Every message carries a role and a content."""
+    response = _bad_request({"model": MODEL_ID, "messages": [{"content": "hello"}]})
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_a_message_with_a_content_that_is_not_text_is_a_bad_request() -> None:
+    """The content of a message is a string or an array of blocks."""
+    response = _bad_request({"model": MODEL_ID, "messages": [{"role": "user", "content": 42}]})
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_an_unknown_field_is_ignored() -> None:
+    """`contract.json` → `serve.endpoint.request.unknown_fields`: ignored."""
+    response = _run(
+        lambda: _call(
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": "hello"}],
+                "unknown_field": "ignored",
+            }
+        )
+    )
+    assert response.status_code == 200
+    assert response.json() == SERVE["response"]["text"]
+
+
+# -- the types of the wire ---------------------------------------------------
+
+
+def test_a_coerced_field_is_a_bad_request() -> None:
+    """The types the wire names are the types the endpoint accepts.
+
+    `stream` is a bool: the string "true" is not one, and the endpoint does
+    not guess what the caller meant.
+    """
+    response = _bad_request({**REQUEST, "stream": "true"})
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_a_model_that_is_not_a_string_is_a_bad_request() -> None:
+    """`model` is a string: a number is not one."""
+    response = _bad_request({**REQUEST, "model": 42})
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_a_message_with_content_blocks_is_accepted() -> None:
+    """The content of a message is a string or an array of blocks."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(
+        lambda: _call(
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            },
+            turn=turn,
+        )
+    )
+    assert response.status_code == 200
+    assert seen == ["[USER]\nhello"]
+
+
+def test_an_unknown_endpoint_is_a_not_found() -> None:
+    """The 404 route of the contract."""
+    response = _run(lambda: _call(None, method="GET", path="/nope"))
+    assert response.status_code == 404
+    assert response.json() == SERVE["routes"][2]["body"]
+
+
+def test_a_channel_failure_is_a_message_with_the_error_text() -> None:
+    """A channel failure is a 200 with an explanatory text block."""
+
+    async def body() -> httpx.Response:
+        return await _call(REQUEST, turn=_failing_turn("the ChatGPT window is busy"))
+
+    response = _run(body)
+    assert response.status_code == 200
+    assert response.json() == SERVE["response"]["error"]
+
+
+def test_a_tool_use_answer_is_a_tool_use_message() -> None:
+    """A tool use among the content blocks is the tool-use shape."""
+
+    async def turn(prompt: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "tool_use",
+                "id": "call_1",
+                "name": "read_file",
+                "input": {"path": "src/main.rs"},
+            }
+        ]
+
+    async def body() -> httpx.Response:
+        return await _call(REQUEST, turn=turn)
+
+    response = _run(body)
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["stop_reason"] == "tool_use"
+    assert payload["content"] == SERVE["response"]["tool_use"]["content"]
+    assert payload["id"] == MESSAGE_ID
+
+
+def _events(body: str) -> list[tuple[str, Any]]:
+    """The SSE stream as a list of (event, data) pairs."""
+    events: list[tuple[str, Any]] = []
+    for chunk in body.split("\n\n"):
+        if not chunk.strip():
+            continue
+        name = ""
+        data: Any = None
+        for line in chunk.splitlines():
+            if line.startswith("event: "):
+                name = line[len("event: ") :]
+            elif line.startswith("data: "):
+                data = json.loads(line[len("data: ") :])
+        events.append((name, data))
+    return events
+
+
+def test_the_sse_stream_has_the_events_of_the_contract_in_order() -> None:
+    """`stream: true` answers with the SSE stream of the contract."""
+
+    async def body() -> httpx.Response:
+        return await _call({**REQUEST, "stream": True})
+
+    response = _run(body)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/event-stream"
+    names = [name for name, _ in _events(response.text)]
+    assert names == SERVE["sse"]["events"]
+    assert _events(response.text) == _events(SERVE["sse"]["body"])
+
+
+def test_the_sse_stream_carries_a_tool_use() -> None:
+    """A streamed tool use carries its input as JSON pieces."""
+
+    async def turn(prompt: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "tool_use",
+                "id": "call_1",
+                "name": "read_file",
+                "input": {"path": "src/main.rs"},
+            }
+        ]
+
+    async def body() -> httpx.Response:
+        return await _call({**REQUEST, "stream": True}, turn=turn)
+
+    response = _run(body)
+    assert response.status_code == 200
+    events = _events(response.text)
+    assert [name for name, _ in events] == [
+        "message_start",
+        "content_block_start",
+        "ping",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    start = events[1][1]["content_block"]
+    assert start == {"type": "tool_use", "id": "call_1", "name": "read_file", "input": {}}
+    delta = events[3][1]["delta"]
+    assert delta["type"] == "input_json_delta"
+    assert json.loads(delta["partial_json"]) == {"path": "src/main.rs"}
+    assert events[5][1]["delta"]["stop_reason"] == "tool_use"
+
+
+def test_the_sse_body_is_the_body_of_the_contract() -> None:
+    """The stream the endpoint writes is the one the contract spells out."""
+    assert _events(sse_body("the answer")) == _events(SERVE["sse"]["body"])

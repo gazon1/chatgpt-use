@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -9,6 +10,8 @@ import pytest
 
 from chatgpt_use.infrastructure.paths import Paths, _home, _home_env
 
+ROOT = Path(__file__).resolve().parents[2]
+CONTRACT = json.loads((ROOT / "docs" / "contract" / "contract.json").read_text(encoding="utf-8"))
 ENV_VARS = ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
 
 
@@ -74,3 +77,25 @@ def test_the_home_directory_comes_from_the_environment(env: pytest.MonkeyPatch) 
     env.setenv("USERPROFILE", r"C:\Users\dev")
     expected = r"C:\Users\dev" if os.name == "nt" else "/home/dev"
     assert Paths.from_environment().home == Path(expected)
+
+
+def test_every_contract_path_is_the_path_the_tool_uses(env: pytest.MonkeyPatch) -> None:
+    """The paths of the contract are the paths the code builds."""
+    env.setenv("HOME", "/home/dev")
+    env.delenv("XDG_CACHE_HOME", raising=False)
+    contract = CONTRACT["paths"]
+    paths = Paths(home=Path("/home/dev"))
+
+    def under_home(template: str) -> str:
+        return template.replace("~", "/home/dev")
+
+    assert str(paths.state_dir) == under_home(contract["state_dir"])
+    assert str(paths.auth_file) == under_home(contract["auth"])
+    assert str(paths.projects_file) == under_home(contract["projects"])
+    assert str(paths.ledger_file) == under_home(contract["ledger"])
+    assert str(paths.throttle_file) == under_home(contract["throttle"])
+    assert str(paths.surface_lock) == under_home(contract["surface_lock"])
+    assert str(paths.receipt("req-1")) == under_home(contract["receipts"]).replace("<id>", "req-1")
+    assert str(paths.update_check_cache) == under_home(
+        contract["update_check_cache"].replace("${XDG_CACHE_HOME:-~/.cache}", "~/.cache")
+    )

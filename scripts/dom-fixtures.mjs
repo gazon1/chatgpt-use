@@ -1,6 +1,7 @@
-// Runs the page probes from src/channel.rs against DOM fixtures of each ChatGPT
-// renderer we know of. Offline: jsdom, no browser, no chatgpt.com.
-// Run through scripts/check-dom.sh, which dumps the probes first.
+// Runs the page probes against DOM fixtures of each ChatGPT renderer we know
+// of. Offline: jsdom, no browser, no chatgpt.com.
+// Run through scripts/check-dom.sh, which points this at the checked-in probes
+// (scripts/probe-js). scripts/update-probes.sh refreshes them from the source.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
