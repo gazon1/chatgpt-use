@@ -111,3 +111,13 @@ def test_the_request_defaults_are_the_contract_defaults(command: str) -> None:
 
 def test_every_contract_command_has_a_request() -> None:
     assert set(REQUESTS) == set(CONTRACT_COMMANDS)
+
+
+def test_a_default_applies_when_the_flag_is_omitted_not_when_it_is_empty() -> None:
+    """Rust's `Option::or_else` keeps `Some("")`, so an explicitly empty value
+    survives: the `effective_default` is what applies "when the flag is
+    omitted"."""
+    assert reqs.WorkRequest(task="t").channel.model == "instant"
+    assert reqs.WorkRequest(task="t", channel=reqs.ChannelOptions(model="")).channel.model == ""
+    assert reqs.RefreshRequest().url == "https://chatgpt.com/#settings/Connectors"
+    assert reqs.RefreshRequest(url="").url == ""

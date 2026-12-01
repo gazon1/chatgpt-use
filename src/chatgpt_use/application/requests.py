@@ -192,13 +192,19 @@ class WorkRequest(CommandRequest):
     def __post_init__(self) -> None:
         # `work` needs minutes per turn and a non-Pro model
         # (`contract.json` → `effective_default`).
+        #
+        # The default applies when the flag was OMITTED, not when it was
+        # given an empty value: Rust's `Option::or_else` keeps `Some("")`, so
+        # `--model ""` stays `""` here too. The contract's `effective_default`
+        # is what applies "when the flag is omitted"; an explicit value wins.
+        model = self.channel.model
         object.__setattr__(
             self,
             "channel",
             replace(
                 self.channel,
                 timeout=max(self.channel.timeout, WORK_TIMEOUT_FLOOR),
-                model=self.channel.model or WORK_MODEL,
+                model=WORK_MODEL if model is None else model,
             ),
         )
 
