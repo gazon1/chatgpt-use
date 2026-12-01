@@ -70,7 +70,9 @@ class Deadline:
     deadline is an error rather than a fresh budget. The Rust reference floors
     the remainder at two seconds, so a turn that ran out of time still got two
     more seconds for every operation it had left to do — and could overrun its
-    budget several times over. This port does not: the budget is the budget.
+    budget several times over. This port does not: the budget is the budget,
+    with one named exception — the recovery grace an expired turn gets
+    (`EXPIRED_RECOVERY_GRACE`), which the CLI contract states.
     """
 
     at: float

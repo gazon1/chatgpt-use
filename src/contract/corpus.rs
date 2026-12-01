@@ -13,7 +13,7 @@
 use serde_json::{json, Value};
 
 /// Bumped when the SHAPE of the corpus file changes (not when a case does).
-pub const CORPUS_VERSION: u32 = 1;
+pub const CORPUS_VERSION: u32 = 2;
 
 /// The markdown the corpus is derived from.
 const SOURCE: &str = "docs/failure-semantics-corpus.md";
@@ -25,8 +25,11 @@ const SOURCE: &str = "docs/failure-semantics-corpus.md";
 /// One corpus case: the prose, plus how (or whether) it is checked.
 struct Meta {
     id: &'static str,
-    /// The test that decides this case offline.
+    /// The Rust test that decides this case offline.
     test: Option<&'static str>,
+    /// The test in the Python tree that decides this case, the way pytest
+    /// addresses it (`path/to/file.py::test_name`).
+    python_test: Option<&'static str>,
     /// Why the case cannot be decided offline.
     reason: Option<&'static str>,
 }
@@ -36,6 +39,29 @@ impl Meta {
         Meta {
             id,
             test: Some(test),
+            python_test: None,
+            reason: None,
+        }
+    }
+
+    /// A case both trees decide: the Rust reference today, the Python port
+    /// too.
+    const fn in_both(id: &'static str, test: &'static str, python_test: &'static str) -> Self {
+        Meta {
+            id,
+            test: Some(test),
+            python_test: Some(python_test),
+            reason: None,
+        }
+    }
+
+    /// A case only the Python tree decides: the port is the implementation
+    /// the corpus is about, and the Rust reference has no test for it.
+    const fn in_python(id: &'static str, python_test: &'static str) -> Self {
+        Meta {
+            id,
+            test: None,
+            python_test: Some(python_test),
             reason: None,
         }
     }
@@ -44,6 +70,7 @@ impl Meta {
         Meta {
             id,
             test: None,
+            python_test: None,
             reason: Some(reason),
         }
     }
@@ -54,74 +81,85 @@ impl Meta {
 /// The case TEXT lives in the markdown; only this table is hand-maintained
 /// here. A case that becomes decidable offline moves from `browser` to
 /// `automated` — that is the whole point of the conversion.
+///
+/// A case may name a test in the Rust tree, a test in the Python tree, or
+/// both. The Python tree is the port, so a case the port decides names the
+/// pytest test that decides it; `tests/python/test_corpus_coverage.py`
+/// checks from the Python side that the name is real.
 const META: &[Meta] = &[
-    Meta::automated(
+    Meta::in_both(
         "1.1",
         "contract::corpus::tests::case_1_1_an_unpinned_turn_is_not_blocked",
+        "tests/python/test_turn_state_machine.py::test_case_1_1_an_unpinned_turn_is_not_blocked",
     ),
-    Meta::browser(
+    Meta::in_python(
         "1.2",
-        "needs a browser: the tab must show `/c/A` and then be navigated to `/c/B` by hand",
+        "tests/python/test_turn_state_machine.py::test_case_1_2_a_drifted_tab_is_steered_back_before_the_send",
     ),
-    Meta::automated(
+    Meta::in_both(
         "1.3",
         "contract::corpus::tests::case_1_3_a_drifted_conversation_fails_closed",
+        "tests/python/test_turn_state_machine.py::test_case_1_3_a_drifted_conversation_fails_closed",
     ),
-    Meta::browser(
+    Meta::in_python(
         "1.4",
-        "needs a browser: the conversation must be deleted server-side",
+        "tests/python/test_turn_state_machine.py::test_case_1_4_a_deleted_conversation_is_an_error_and_not_a_new_chat",
     ),
-    Meta::browser(
+    Meta::in_python(
         "2.1",
-        "needs a browser: the tab has to be closed while the assistant is generating",
+        "tests/python/test_turn_state_machine.py::test_case_2_1_a_tab_closed_mid_generation_is_reattached",
     ),
-    Meta::browser(
+    Meta::in_python(
         "2.2",
-        "needs a browser: the tab has to be closed before the first turn is persisted",
+        "tests/python/test_turn_state_machine.py::test_case_2_2_a_lost_tab_without_an_id_says_there_is_nothing_to_reattach",
     ),
-    Meta::automated(
+    Meta::in_both(
         "2.3",
         "contract::corpus::tests::case_2_3_one_miss_does_not_reattach",
+        "tests/python/test_turn_state_machine.py::test_case_2_3_one_miss_does_not_reattach",
     ),
-    Meta::automated(
+    Meta::in_both(
         "3.1",
         "contract::corpus::tests::case_3_1_an_ambiguous_submit_is_typed_and_never_resent",
+        "tests/python/test_turn_state_machine.py::test_case_3_1_an_ambiguous_submit_is_typed_and_never_resent",
     ),
-    Meta::browser(
+    Meta::in_python(
         "3.2",
-        "needs a browser: Enter has to be swallowed and the composer left filled",
+        "tests/python/test_turn_state_machine.py::test_case_3_2_a_swallowed_enter_falls_back_to_the_send_button",
     ),
-    Meta::browser(
+    Meta::in_python(
         "3.3",
-        "needs a browser: the send button has to be clicked while it is already a stop button",
+        "tests/python/test_turn_state_machine.py::test_case_3_3_the_send_button_is_inert_once_the_prompt_is_on_the_server",
     ),
-    Meta::browser(
+    Meta::in_python(
         "3.4",
-        "needs a browser: the tab has to die between the submit and the receipt",
+        "tests/python/test_turn_state_machine.py::test_case_3_4_a_tab_that_dies_before_the_receipt_is_reattached",
     ),
-    Meta::automated(
+    Meta::in_both(
         "4.1",
         "contract::corpus::tests::case_4_1_an_unfinished_turn_yields_no_reply",
+        "tests/python/test_turn_state_machine.py::test_case_4_1_an_unfinished_turn_yields_no_reply",
     ),
-    Meta::browser(
+    Meta::in_python(
         "4.2",
-        "needs a browser: React has to clear the composer slowly after a real submit",
+        "tests/python/test_turn_state_machine.py::test_case_4_2_a_slow_react_clear_is_not_a_failed_submit",
     ),
-    Meta::browser(
+    Meta::in_python(
         "4.3",
-        "needs a browser: the reply has to stream for minutes without a DOM change",
+        "tests/python/test_turn_state_machine.py::test_case_4_3_a_quiet_but_generating_reply_is_not_a_timeout",
     ),
-    Meta::automated(
+    Meta::in_both(
         "5.1",
         "channel::lock_tests::explicit_home_preserves_shared_lock_location",
+        "tests/python/test_surface_lock.py::test_two_sessions_serialize_globally",
     ),
-    Meta::browser(
+    Meta::in_python(
         "5.2",
-        "needs a browser: another process has to close the shared browser",
+        "tests/python/test_turn_state_machine.py::test_case_5_2_a_browser_closed_before_the_first_turn_opens_a_fresh_chat",
     ),
-    Meta::browser(
+    Meta::in_python(
         "5.3",
-        "needs a browser: another process has to close the shared browser mid-turn",
+        "tests/python/test_turn_state_machine.py::test_case_5_3_a_browser_closed_after_the_submit_is_reattached",
     ),
     Meta::browser("6.1", "out of scope: no attachment path exists"),
     Meta::browser("6.2", "out of scope: no upload or download path exists"),
@@ -306,8 +344,9 @@ fn case_json(row: &Row, meta: &Meta) -> Value {
         "required": required,
         "forbidden": forbidden,
         "implementation": implementation,
-        "automated": meta.test.is_some(),
+        "automated": meta.test.is_some() || meta.python_test.is_some(),
         "test": meta.test,
+        "python_test": meta.python_test,
         "reason": meta.reason,
     })
 }
@@ -435,39 +474,81 @@ mod tests {
             if !case["automated"].as_bool().unwrap() {
                 continue;
             }
-            let test = case["test"]
-                .as_str()
-                .expect("an automated case names a test");
-            let name = test.rsplit("::").next().unwrap();
-            // A name that merely appears in the source is not a test: only a
-            // `#[test]` actually decides the case.
+            // A case may be decided by the Rust tree, by the Python tree, or
+            // by both. At least one of them has to exist.
+            let rust_test = case["test"].as_str();
+            let python_test = case["python_test"].as_str();
             assert!(
-                tests.iter().any(|t| t == name),
-                "case {} names the test {test}, but no `#[test] fn {name}` exists — \
-                 a case may only claim automated coverage by a real test",
+                rust_test.is_some() || python_test.is_some(),
+                "case {} claims to be automated, but names no test at all",
                 case["id"]
             );
-            // The name alone is not enough: the same name in another module
-            // would satisfy it. Resolve the module path to a file and require
-            // the named test to be declared there.
-            if let Some((module, _)) = test.rsplit_once("::") {
-                let expected = module_path_to_file(module);
-                let all = tests_with_files();
-                let declared_in: Vec<&std::path::PathBuf> = all
-                    .iter()
-                    .filter(|(n, _)| n == name)
-                    .map(|(_, f)| f)
-                    .collect();
-                if let Some(expected) = expected {
-                    assert!(
-                        declared_in.iter().any(|f| f.ends_with(&expected)),
-                        "case {} names {test}, but no `#[test] fn {name}` is declared in \
-                         a file ending {expected:?}; found in {declared_in:?}",
-                        case["id"]
-                    );
+            if let Some(test) = rust_test {
+                let name = test.rsplit("::").next().unwrap();
+                // A name that merely appears in the source is not a test: only a
+                // `#[test]` actually decides the case.
+                assert!(
+                    tests.iter().any(|t| t == name),
+                    "case {} names the test {test}, but no `#[test] fn {name}` exists — \
+                     a case may only claim automated coverage by a real test",
+                    case["id"]
+                );
+                // The name alone is not enough: the same name in another module
+                // would satisfy it. Resolve the module path to a file and require
+                // the named test to be declared there.
+                if let Some((module, _)) = test.rsplit_once("::") {
+                    let expected = module_path_to_file(module);
+                    let all = tests_with_files();
+                    let declared_in: Vec<&std::path::PathBuf> = all
+                        .iter()
+                        .filter(|(n, _)| n == name)
+                        .map(|(_, f)| f)
+                        .collect();
+                    if let Some(expected) = expected {
+                        assert!(
+                            declared_in.iter().any(|f| f.ends_with(&expected)),
+                            "case {} names {test}, but no `#[test] fn {name}` is declared in \
+                             a file ending {expected:?}; found in {declared_in:?}",
+                            case["id"]
+                        );
+                    }
                 }
             }
+            if let Some(test) = python_test {
+                let (path, name) = test
+                    .rsplit_once("::")
+                    .expect("a python test is named `path/to/file.py::test_name`");
+                let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+                assert!(
+                    file.exists(),
+                    "case {} names the python test {test}, but {path} does not exist",
+                    case["id"]
+                );
+                assert!(
+                    python_test_names(&file).iter().any(|n| n == name),
+                    "case {} names the python test {test}, but no `def {name}` is declared in \
+                     {path}",
+                    case["id"]
+                );
+            }
         }
+    }
+
+    /// The Python test functions a file declares.
+    ///
+    /// The Python side checks this with the `ast` module; this side reads the
+    /// source, so the two gates cannot disagree about a file that does not
+    /// parse.
+    fn python_test_names(path: &std::path::Path) -> Vec<String> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| line.trim().strip_prefix("def "))
+            .map(|rest| {
+                rest.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .collect()
     }
 
     /// Turn a module path into the file that should hold it.

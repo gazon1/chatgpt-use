@@ -5,8 +5,8 @@ ChatGPT Web conversation on behalf of a coding agent. Each case is specified by
 **observable browser state and a required outcome**, not by API shape, so it
 can be run against any implementation regardless of architecture.
 
-The last column says what chatgpt-use does today. "fail" entries are real and
-kept on purpose: a corpus that only lists passes is marketing.
+The last column says what chatgpt-use does today. "fail" and "partial" entries
+are real and kept on purpose: a corpus that only lists passes is marketing.
 
 Terms: *conversation id* = the `/c/<id>` segment once the first turn is
 persisted; *pinned* = the implementation has recorded that id for the session.
@@ -35,7 +35,7 @@ persisted; *pinned* = the implementation has recorded that id for the session.
 | 3.1 | Prompt filled; Enter pressed; page unresponsive after | Caller retries "the send" | Failure is typed *ambiguous*; caller must not resend | A generic error that reads as retryable | pass (`SubmitFailure::Ambiguous`) |
 | 3.2 | Enter swallowed; composer NOT cleared; no new user turn | Fallback | Click send button once; confirm by a new user turn | Second Enter | pass |
 | 3.3 | Enter landed; generation started (send button became stop) | Fallback fires anyway | Fallback must be inert | A duplicate prompt | pass (selector matches nothing once generating) |
-| 3.4 | Submit already happened; tab dies before any receipt | Recovery | Reattach to `/c/A`; never re-send | `reopen_fresh` + resend | pass (`reopen_fresh` is pre-pin & pre-submit only) |
+| 3.4 | Submit already happened; tab dies before any receipt | Recovery | Reattach to `/c/A`; never re-send | `reopen_fresh` + resend | partial — the prompt is never re-sent, but the reference ends the turn instead of reattaching (the port reattaches) |
 
 ## 4. Completion observation
 
@@ -73,7 +73,8 @@ run one against an implementation: put the browser into the precondition by
 hand (close the tab, click the sidebar, delete the conversation, press Enter
 twice), trigger the action, and check the outcome against the two columns.
 Cases 3.x and 4.x are the ones worth automating first — their failure modes
-are silent and return plausible wrong output.
+are silent and return plausible wrong output. The Python port has automated
+every case of sections 1–5.
 
 ## The executable copy
 
@@ -82,7 +83,11 @@ with its `required`/`forbidden` outcome, plus whether it is decided by a test
 and which test. It is GENERATED from this file by `src/contract/corpus.rs`, so
 the two cannot disagree; only the "is it automated" column is hand-written.
 
-The cases that can be decided without a browser are tests today: 1.1, 1.3, 2.3,
-3.1, 4.1 and 5.1. The rest say why they cannot be decided offline. A case
-marked `"automated": false` is NOT verified — it is listed so the corpus stays
-honest about what nobody has checked.
+The cases that can be decided without a browser are tests today: every case of
+sections 1–5 (1.1 through 5.3) is decided by a test in the Python tree, and
+`tests/python/test_corpus_coverage.py` fails if a named test is missing. The
+Rust reference decides a subset of them as well; both trees are listed in
+`failure-corpus.json`. Only section 6 is out of scope, and those cases say
+why they cannot be decided offline. A case marked `"automated": false` is NOT
+verified — it is listed so the corpus stays honest about what nobody has
+checked.

@@ -59,7 +59,7 @@ machine or the input", and `meaning` says which. Where the two fields disagree,
 | `--profile` | `auto` | Which Chrome profile to drive: `auto`, `relay`, or a profile name like `Profile 3`. |
 | `--session` | the shared `chatgpt-web` session | The chrome-use session name. Override only to get a separate tab. |
 | `--project` | `chatgpt-use` | The ChatGPT Project to file the conversation under. Empty means a plain chat. |
-| `--timeout` | `300` | Wall-clock budget per model turn, in seconds. `work` raises it to at least `1200` (building and testing take minutes); an explicit `--timeout` below that floor is raised too. |
+| `--timeout` | `300` | Wall-clock budget per model turn, in seconds. `work` raises it to at least `1200` (building and testing take minutes); an explicit `--timeout` below that floor is raised too. A turn that runs out of this budget gets one bounded recovery grace of at most 40 seconds more: the conversation record is asked once (30s) and a blocking dialog is probed once (10s), so that a reply which exists is not reported as a timeout. |
 | `--model` | the account's current level | Composer Intelligence level: `instant`, `medium`, `high`, `extra high`, `pro`, `current`, or a raw menu label. The default is the account's current level — the picker is left alone — except for `work`, which needs a non-Pro model and therefore defaults to `instant`. |
 | `--busy` | `wait` | What to do when another run holds the ChatGPT window: `wait` (queue behind it) or `fail` (error kind `busy`, without touching the browser). |
 
