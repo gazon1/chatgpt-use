@@ -15,10 +15,17 @@ import pytest
 from chatgpt_use.adapters.http.tool_protocol import (
     Reply,
     ToolCall,
+    catalog,
     parse_reply,
     system_prompt,
     validate_calls,
 )
+
+
+def _tools(*tools: Any) -> dict[str, Any]:
+    """The compiled catalog of a request — what `parse_reply` now takes."""
+    return catalog(list(tools))
+
 
 #: The catalog a request advertises.
 TOOLS: list[dict[str, Any]] = [
@@ -35,7 +42,7 @@ def _envelope(*calls: Any) -> str:
 
 
 def test_a_plain_answer_is_text_and_has_no_calls() -> None:
-    reply = parse_reply("The answer is 42.", tools=TOOLS)
+    reply = parse_reply("The answer is 42.", tools=_tools(*TOOLS))
 
     assert reply == Reply(text="The answer is 42.")
     assert not reply.is_tool_use
@@ -44,7 +51,7 @@ def test_a_plain_answer_is_text_and_has_no_calls() -> None:
 def test_a_valid_envelope_becomes_calls() -> None:
     reply = parse_reply(
         _envelope({"id": "call_1", "name": "Read", "input": {"file_path": "/w/a.txt"}}),
-        tools=TOOLS,
+        tools=_tools(*TOOLS),
     )
 
     assert reply.calls == (ToolCall(id="call_1", name="Read", input={"file_path": "/w/a.txt"}),)
@@ -54,20 +61,20 @@ def test_a_valid_envelope_becomes_calls() -> None:
 def test_a_missing_id_gets_a_positional_one() -> None:
     """Models drop the id for a single call; the client still needs one to
     correlate the result."""
-    reply = parse_reply(_envelope({"name": "Read", "input": {}}), tools=TOOLS)
+    reply = parse_reply(_envelope({"name": "Read", "input": {}}), tools=_tools(*TOOLS))
 
     assert [call.id for call in reply.calls] == ["call_0"]
 
 
 @pytest.mark.parametrize("key", ["input", "arguments", "parameters", "args"])
 def test_the_argument_bag_is_read_under_any_of_its_names(key: str) -> None:
-    reply = parse_reply(_envelope({"name": "Read", key: {"a": 1}}), tools=TOOLS)
+    reply = parse_reply(_envelope({"name": "Read", key: {"a": 1}}), tools=_tools(*TOOLS))
 
     assert reply.calls[0].input == {"a": 1}
 
 
 def test_a_no_argument_tool_may_omit_the_bag() -> None:
-    reply = parse_reply(_envelope({"name": "Read"}), tools=TOOLS)
+    reply = parse_reply(_envelope({"name": "Read"}), tools=_tools(*TOOLS))
 
     assert reply.calls[0].input == {}
 
@@ -92,7 +99,7 @@ def test_a_no_argument_tool_may_omit_the_bag() -> None:
 def test_a_malformed_call_keeps_the_whole_reply_as_text(
     label: str, envelope: dict[str, Any]
 ) -> None:
-    reply = parse_reply(_envelope(envelope), tools=TOOLS)
+    reply = parse_reply(_envelope(envelope), tools=_tools(*TOOLS))
 
     assert not reply.is_tool_use, label
     assert reply.text, "nothing is dropped: the caller still gets the model's words"
@@ -105,7 +112,7 @@ def test_duplicate_ids_are_rejected() -> None:
             {"id": "call_1", "name": "Read", "input": {}},
             {"id": "call_1", "name": "Bash", "input": {}},
         ),
-        tools=TOOLS,
+        tools=_tools(*TOOLS),
     )
 
     assert not reply.is_tool_use
@@ -119,14 +126,14 @@ def test_one_bad_call_rejects_the_batch() -> None:
             {"id": "call_1", "name": "Read", "input": {}},
             {"id": "call_2", "name": "Unknown", "input": {}},
         ),
-        tools=TOOLS,
+        tools=_tools(*TOOLS),
     )
 
     assert not reply.is_tool_use
 
 
 def test_an_empty_envelope_is_a_plain_answer() -> None:
-    reply = parse_reply('{"tool_calls": []}', tools=TOOLS)
+    reply = parse_reply('{"tool_calls": []}', tools=_tools(*TOOLS))
 
     assert not reply.is_tool_use
 
@@ -149,7 +156,7 @@ def test_a_fence_that_is_the_whole_reply_is_a_call() -> None:
         "```"
     )
 
-    assert parse_reply(text, tools=TOOLS).is_tool_use
+    assert parse_reply(text, tools=_tools(*TOOLS)).is_tool_use
 
 
 @pytest.mark.parametrize(
@@ -178,7 +185,7 @@ def test_a_fence_that_is_the_whole_reply_is_a_call() -> None:
 def test_an_envelope_surrounded_by_anything_stays_text(label: str, text: str) -> None:
     """The review's finding #1: a reply that DISCUSSES the protocol must not be
     executed as one. Only a reply that is the envelope, whole, is a call."""
-    reply = parse_reply(text, tools=TOOLS)
+    reply = parse_reply(text, tools=_tools(*TOOLS))
 
     assert not reply.is_tool_use, label
     assert reply.text == text, "the caller still sees what the model wrote"
@@ -204,7 +211,7 @@ def test_json_shape_inside_an_argument_is_parsed_by_json_itself(
 
     text = json.dumps({"tool_calls": [{"name": "Bash", "input": arguments}]})
 
-    reply = parse_reply(text, tools=TOOLS)
+    reply = parse_reply(text, tools=_tools(*TOOLS))
 
     assert reply.is_tool_use, label
     assert reply.calls[0].input == expected, label
@@ -223,10 +230,10 @@ def test_a_broken_object_is_text() -> None:
 
 def test_validate_calls_is_the_single_decision_point() -> None:
     """`parse_reply` delegates every judgement here, so the rules have one home."""
-    assert validate_calls([{"name": "Read", "input": {}}], tools=TOOLS) == (
+    assert validate_calls([{"name": "Read", "input": {}}], tools=_tools(*TOOLS)) == (
         ToolCall(id="call_0", name="Read", input={}),
     )
-    assert validate_calls([{"name": "Nope", "input": {}}], tools=TOOLS) is None
+    assert validate_calls([{"name": "Nope", "input": {}}], tools=_tools(*TOOLS)) is None
 
 
 # -- the prompt side still says what it must --------------------------------
@@ -262,7 +269,7 @@ def _one(name: str, arguments: Any) -> str:
 
 
 def test_arguments_that_fit_the_schema_are_accepted() -> None:
-    reply = parse_reply(_one("Read", {"file_path": "a.txt"}), tools=SCHEMA_TOOLS)
+    reply = parse_reply(_one("Read", {"file_path": "a.txt"}), tools=_tools(*SCHEMA_TOOLS))
 
     assert reply.calls[0].input == {"file_path": "a.txt"}
 
@@ -279,13 +286,15 @@ def test_arguments_that_break_the_schema_keep_the_reply_as_text(
 ) -> None:
     """The client's own tool would reject this call; the boundary is where that
     has to be caught, not inside the tool."""
-    assert not parse_reply(_one("Read", arguments), tools=SCHEMA_TOOLS).is_tool_use, label
+    assert not parse_reply(_one("Read", arguments), tools=_tools(*SCHEMA_TOOLS)).is_tool_use, label
 
 
 def test_an_extra_property_is_allowed_unless_the_schema_forbids_it() -> None:
     """JSON Schema allows extra properties by default; the check follows the
     caller's schema rather than inventing a stricter rule."""
-    assert parse_reply(_one("Read", {"file_path": "a", "extra": 1}), tools=SCHEMA_TOOLS).is_tool_use
+    assert parse_reply(
+        _one("Read", {"file_path": "a", "extra": 1}), tools=_tools(*SCHEMA_TOOLS)
+    ).is_tool_use
 
     closed = [
         {
@@ -298,19 +307,93 @@ def test_an_extra_property_is_allowed_unless_the_schema_forbids_it() -> None:
             },
         }
     ]
-    assert not parse_reply(_one("Read", {"file_path": "a", "extra": 1}), tools=closed).is_tool_use
+    assert not parse_reply(
+        _one("Read", {"file_path": "a", "extra": 1}), tools=_tools(*closed)
+    ).is_tool_use
 
 
-def test_a_tool_without_a_schema_is_checked_for_shape_only() -> None:
-    tools = [{"name": "Anything"}]
+def test_a_tool_whose_schema_cannot_be_compiled_accepts_nothing() -> None:
+    """A schema the endpoint cannot use is a tool it cannot check, so no call
+    is accepted for it — "accept anything" is how a bad call slips through."""
+    broken = _tools({"name": "Anything", "input_schema": {"type": "not-a-type"}})
 
-    assert parse_reply(_one("Anything", {"a": 1}), tools=tools).is_tool_use
-    assert not parse_reply(_one("Anything", "not an object"), tools=tools).is_tool_use
+    assert not parse_reply(_one("Anything", {"a": 1}), tools=broken).is_tool_use
+
+
+def test_a_schema_less_tool_is_refused_by_the_request_model() -> None:
+    """`input_schema` is required: without it neither the prompt nor the
+    argument check can be built."""
+    from pydantic import ValidationError
+
+    from chatgpt_use.adapters.http.anthropic import Tool
+
+    with pytest.raises(ValidationError):
+        Tool.model_validate({"name": "Anything"})
 
 
 def test_an_unusable_schema_never_accepts_the_call() -> None:
     """A schema that cannot be applied proves nothing about the arguments, so
     the call is not shown to fit it."""
-    tools = [{"name": "Read", "input_schema": {"type": "not-a-type"}}]
+    tools = _tools({"name": "Read", "input_schema": {"type": "not-a-type"}})
 
     assert not parse_reply(_one("Read", {"a": 1}), tools=tools).is_tool_use
+
+
+# -- the catalog is compiled once, at the request boundary -------------------
+
+
+def test_the_validator_is_compiled_once_per_request_not_per_call() -> None:
+    """`jsonschema.validate` re-checks the schema on every call; the catalog
+    holds validators built once, so a turn with several calls checks the
+    arguments without re-compiling anything."""
+    tools = _tools(*SCHEMA_TOOLS)
+
+    assert list(tools) == ["Read"]
+    validator = tools["Read"].validator
+    assert validator is not None
+    # Same object for every call, and it answers without touching schemas again.
+    assert tools["Read"].validator is validator
+    assert tools["Read"].accepts({"file_path": "a"})
+    assert not tools["Read"].accepts({"file_path": 1})
+
+
+def test_a_remote_ref_is_never_resolved() -> None:
+    """A client-supplied `$ref` would make the library fetch a URL. That turns
+    a request body into an outbound request, so such a schema is refused —
+    before it can be used, and without raising at validation time."""
+    tools = _tools(
+        {
+            "name": "Read",
+            "input_schema": {
+                "type": "object",
+                "properties": {"a": {"$ref": "http://127.0.0.1:9/x.json"}},
+            },
+        }
+    )
+
+    assert tools["Read"].validator is None
+    # And the call is refused, rather than raising out of the endpoint.
+    assert not parse_reply(_one("Read", {"a": 1}), tools=tools).is_tool_use
+
+
+def test_an_absurdly_deep_schema_is_refused() -> None:
+    """Schemas are untrusted input; an absurd one is only a way to spend the
+    endpoint's time."""
+    deep: Any = {"type": "object"}
+    for _ in range(80):
+        deep = {"type": "object", "properties": {"a": deep}}
+
+    tools = _tools({"name": "Read", "input_schema": deep})
+
+    assert tools["Read"].validator is None
+
+
+def test_a_nameless_or_duplicated_tool_is_not_callable() -> None:
+    """Neither can be resolved to one tool, so neither is compiled."""
+    tools = _tools(
+        {"name": "", "input_schema": {"type": "object"}},
+        {"name": "Read", "input_schema": {"type": "object"}},
+        {"name": "Read", "input_schema": {"type": "object"}},
+    )
+
+    assert list(tools) == ["Read"]

@@ -2561,7 +2561,7 @@
         "protocol_reply": "a tool call is only decoded when the WHOLE reply is the tool_calls envelope (optionally under the page's rendered `JSON` label): a reply that merely discusses or quotes the protocol stays text",
         "stream": "bool, optional — false by default",
         "system": "string or an array of {type, text} blocks, optional",
-        "tools": "array of {name, description, input_schema}, optional; a call's input is validated against input_schema",
+        "tools": "array of {name, description, input_schema}, optional; input_schema is required and must describe an object, and a call's input is validated against it",
         "unknown_fields": "ignored",
         "unsupported_blocks": "a content block of any other type (image, document, thinking) is a 400: it cannot reach the model, and dropping it would answer a different question"
       },

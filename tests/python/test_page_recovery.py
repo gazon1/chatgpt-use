@@ -329,3 +329,30 @@ def test_a_cancel_interrupts_the_recovery_wait() -> None:
 
     assert observation is Observation.chat_loading
     assert page.retries == 0
+
+
+def test_the_settle_wait_spends_only_its_own_window() -> None:
+    """A probe handed the turn's whole remaining budget can spend far more than
+    the settle window, leaving the turn short of what it agreed to. The wait
+    gives every probe a deadline bounded by the settle window instead."""
+    page = FakePage()
+    page.limit = ChatLoading(loading=True, message=LIMIT, retry=True)
+    page.on_retry = lambda: None  # the panel never clears
+    seen: list[float] = []
+
+    async def recording_state(timeout: float):
+        seen.append(timeout)
+        return page.reading
+
+    page.state = recording_state  # type: ignore[method-assign]
+
+    recovery, conversation = _recovery(page, retry_settle=0.3, settle_poll=0.05)
+    conversation.latch("chat-1")
+    settle = Deadline.in_seconds(0.3)
+
+    asyncio.run(recovery._settled(settle, 0.3))
+
+    assert seen, "the wait probed at least once"
+    # No probe was given the whole 60s ceiling: each one is bounded by the
+    # 0.3s settle window, and the last may be bounded by what is left of it.
+    assert max(seen) <= 0.3 + 0.01, f"a probe asked for {max(seen):.2f}s"

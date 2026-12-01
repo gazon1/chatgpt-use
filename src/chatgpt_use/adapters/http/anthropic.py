@@ -22,13 +22,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    PlainValidator,
-    ValidationError,
-)
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
 from . import tool_protocol
 
@@ -84,7 +78,9 @@ def next_message_id() -> str:
     return f"{MESSAGE_ID_PREFIX}{next(_message_counter):016x}"
 
 
-def tool_use_blocks(answer: str, *, tools: Sequence[Any] = ()) -> list[ToolUse] | None:
+def tool_use_blocks(
+    answer: str, *, tools: Mapping[str, tool_protocol.Advertised] | None = None
+) -> list[ToolUse] | None:
     """The `tool_use` blocks of a reply that carries the protocol envelope.
 
     `None` means the reply is a plain answer — including when the envelope was
@@ -102,7 +98,7 @@ def tool_use_blocks(answer: str, *, tools: Sequence[Any] = ()) -> list[ToolUse] 
 def blocks(
     answer: str | Sequence[Mapping[str, Any]],
     *,
-    tools: Sequence[Any] = (),
+    tools: Mapping[str, tool_protocol.Advertised] | None = None,
 ) -> list[dict[str, Any]]:
     """The content blocks of an answer.
 
@@ -279,64 +275,20 @@ class ToolResultBlock(BaseModel):
 
 
 #: The kinds of content block this endpoint can carry to the model.
-SUPPORTED_BLOCKS: tuple[str, ...] = ("text", "tool_use", "tool_result")
-
-
-def _parse_block(value: Any) -> TextBlock | ToolUseBlock | ToolResultBlock:
-    """Pick the block model for one content block, or say why it is refused.
-
-    A block this endpoint cannot carry — an image, a document, a thinking
-    block — is refused HERE rather than dropped. A block that vanished between
-    the request and the prompt would have the model answer as if the caller had
-    never attached it: a wrong answer that looks like a right one.
-    """
-    if isinstance(value, BaseModel):
-        value = value.model_dump()
-    if not isinstance(value, Mapping):
-        raise ValueError("a content block must be an object")
-    kind = value.get("type")
-    model = _BLOCKS.get(kind) if isinstance(kind, str) else None
-    if model is None:
-        raise ValueError(
-            f"unsupported content block type {kind!r}: this endpoint carries "
-            f"{', '.join(SUPPORTED_BLOCKS)} blocks, and silently dropping one "
-            "would answer a different question"
-        )
-    return model.model_validate(value)  # type: ignore[return-value]
-
-
-_BLOCKS: dict[str, type[BaseModel]] = {
-    "text": TextBlock,
-    "tool_use": ToolUseBlock,
-    "tool_result": ToolResultBlock,
-}
-
-#: A content block this endpoint can carry to the model.
 #:
-#: The validator is the whole parse: it picks the model for the block's `type`
-#: and returns it, so an unsupported kind is refused with a message that names
-#: the problem instead of one from an unrelated union branch.
+#: A discriminated union, not a hand-written dispatcher: Pydantic picks the
+#: model by `type`, checks its fields, and refuses an unknown tag itself. The
+#: refusal names the tag and the tags it would have accepted, which is the
+#: message a caller needs — a block this endpoint cannot carry is REFUSED, not
+#: dropped, because a block that vanished before the prompt would have the model
+#: answer as if the caller had never attached it.
 Block = Annotated[
     TextBlock | ToolUseBlock | ToolResultBlock,
-    PlainValidator(_parse_block),
+    Field(discriminator="type"),
 ]
 
-
-def _parse_content(value: Any) -> str | list[Any]:
-    """A message's content: a plain string, or a list of supported blocks.
-
-    One function rather than a `str | list[Block]` annotation, so a refused
-    block reports its own reason instead of the union's "should be a string".
-    """
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        return [_parse_block(item) for item in value]
-    raise ValueError("content must be a string or an array of content blocks")
-
-
-#: The content of a message: a plain string, or the supported blocks.
-Content = Annotated[str | list[Any], PlainValidator(_parse_content)]
+#: The content of a message: a plain string, or a non-empty array of blocks.
+Content = str | Annotated[list[Block], Field(min_length=1)]
 
 
 class Message(BaseModel):
@@ -348,14 +300,34 @@ class Message(BaseModel):
     content: Content
 
 
+def _object_schema(value: dict[str, Any]) -> dict[str, Any]:
+    """Require a JSON Schema that describes an object, and return it unchanged.
+
+    A tool's arguments are an object, so a schema for anything else cannot
+    describe them. A validator must return the value it validated — returning
+    the check's own verdict would replace the schema with a boolean.
+    """
+    if value.get("type", "object") != "object":
+        raise ValueError(
+            f"a tool's input_schema must describe an object, not {value.get('type')!r}"
+        )
+    return value
+
+
 class Tool(BaseModel):
-    """A tool the caller advertises, with the schema its arguments must fit."""
+    """A tool the caller advertises, with the schema its arguments must fit.
+
+    `input_schema` is required: a call whose arguments cannot be checked is a
+    call the caller's own tool would reject, and the endpoint would have no way
+    to know. The schema is also where the model learns the arguments, so the
+    prompt cannot be built properly without it.
+    """
 
     model_config = ConfigDict(extra="ignore", strict=True)
 
-    name: str
+    name: Annotated[str, Field(min_length=1)]
     description: str = ""
-    input_schema: dict[str, Any] = Field(default_factory=dict)
+    input_schema: Annotated[dict[str, Any], AfterValidator(_object_schema)]
 
 
 class MessagesRequest(BaseModel):
@@ -388,8 +360,19 @@ class MessagesRequest(BaseModel):
 
 
 def invalid(error: ValidationError) -> str:
-    """The first problem of a request body, in one line."""
-    first = error.errors()[0]
+    """The most useful problem of a request body, in one line.
+
+    A union reports every branch it tried, and the first is usually the least
+    informative — `str` before the block list says "should be a string" for an
+    unsupported image block. The specific failures are preferred instead: a
+    discriminated union's tag mismatch names the type it could not carry, which
+    is what the caller has to fix.
+    """
+    problems = error.errors()
+    first = next(
+        (p for p in problems if p["type"] not in ("string_type", "int_type", "dict_type")),
+        problems[0],
+    )
     where = ".".join(str(part) for part in first["loc"])
     return f"{where}: {first['msg']}" if where else str(first["msg"])
 

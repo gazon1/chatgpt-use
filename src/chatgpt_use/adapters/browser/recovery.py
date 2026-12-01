@@ -234,17 +234,43 @@ class ChatLoadRecovery:
                     raise
                 self.progress(f"reattaching did not work: {exc.message}")
                 continue
-            if await self.observe(deadline) is Observation.ready:
+            try:
+                recovered = await self.observe(deadline)
+            except AppError as exc:
+                if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+                    # The recovery's own window closed while the probe ran:
+                    # the ladder is over, and the caller reports the outcome.
+                    return False
+                raise
+            if recovered is Observation.ready:
                 return True
         return False
 
     async def _settled(self, deadline: Deadline, seconds: float) -> bool:
-        """Wait up to `seconds` for the page to stop showing the limit."""
-        until = min(deadline.at, time.monotonic() + seconds)
-        while time.monotonic() < until and not self._cancel_requested():
-            if await self.observe(deadline) is Observation.ready:
+        """Wait up to `seconds` for the page to stop showing the limit.
+
+        The wait gets its own deadline, bounded by the caller's: a probe handed
+        the turn's whole remaining budget can outlive the window it was meant to
+        spend on settling, and the turn is left with less than it agreed to.
+        Every probe and every nap below spends this one.
+        """
+        settle = Deadline(
+            at=min(deadline.at, time.monotonic() + seconds),
+            budget=min(seconds, deadline.left()),
+        )
+        while not settle.expired() and not self._cancel_requested():
+            try:
+                observation = await self.observe(settle)
+            except AppError as exc:
+                if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+                    # The window closed while the probe ran: the wait is over,
+                    # and the caller reports the cancel. This is not the page
+                    # failing, so it is not raised from here.
+                    return False
+                raise
+            if observation is Observation.ready:
                 return True
-            await self._nap(self.settle_poll)
+            await self._nap(min(self.settle_poll, settle.left()))
         return False
 
     async def _nap(self, seconds: float) -> None:

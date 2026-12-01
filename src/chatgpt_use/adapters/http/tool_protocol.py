@@ -26,8 +26,17 @@ from dataclasses import dataclass
 from typing import Any
 
 import jsonschema
+from jsonschema.validators import validator_for
 
-__all__ = ["Reply", "ToolCall", "parse_reply", "system_prompt", "validate_calls"]
+__all__ = [
+    "Advertised",
+    "Reply",
+    "ToolCall",
+    "catalog",
+    "parse_reply",
+    "system_prompt",
+    "validate_calls",
+]
 
 #: The head of the protocol: what the model is and what it must not do.
 _HEAD = """You are the reasoning core of an automated coding system. The text below is a
@@ -111,6 +120,99 @@ def schema_of(tool: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+#: How deep a caller-supplied JSON Schema may nest before it is refused. A
+#: request's schemas are untrusted input, and an absurd one is only ever a way
+#: to make the endpoint spend time.
+MAX_SCHEMA_DEPTH = 32
+
+
+def _depth(value: Any, seen: int = 0) -> int:
+    """How deep a JSON value nests."""
+    if seen > MAX_SCHEMA_DEPTH:
+        return seen
+    if isinstance(value, Mapping):
+        return max((_depth(v, seen + 1) for v in value.values()), default=seen)
+    if isinstance(value, list):
+        return max((_depth(v, seen + 1) for v in value), default=seen)
+    return seen
+
+
+@dataclass(frozen=True, slots=True)
+class Advertised:
+    """One tool of the request, with its schema compiled once.
+
+    Compiling at the request boundary is the point: `jsonschema.validate`
+    re-checks the schema on every call, and a turn may carry several. This
+    holds the validator that was checked once, and `None` for a tool whose
+    schema could not be used — which is a refusal, not an "accept anything".
+    """
+
+    name: str
+    schema: Mapping[str, Any]
+    validator: Any
+
+    def accepts(self, arguments: Mapping[str, Any]) -> bool:
+        """Do these arguments fit the schema the caller declared?
+
+        `is_valid` rather than `validate`: the answer is a yes/no for the
+        protocol, and the validation error is not the caller's business. A
+        schema that cannot be applied never accepts a call — including a `$ref`
+        that would have to reach the network, which is refused outright rather
+        than resolved.
+        """
+        if self.validator is None:
+            return False
+        try:
+            return bool(self.validator.is_valid(arguments))
+        except Exception:
+            # Anything the validator cannot answer (an unresolvable reference,
+            # a broken schema) is not a "yes".
+            return False
+
+
+def catalog(tools: Sequence[Any]) -> dict[str, Advertised]:
+    """The tools of a request, with each schema checked and compiled once.
+
+    A schema is refused when it cannot be used: too deep, carrying a `$ref`, or
+    not a valid JSON Schema. The refusal is a tool nobody can call rather than a
+    tool that accepts anything — the endpoint's own request model is what
+    refuses a malformed one with a 400.
+    """
+    compiled: dict[str, Advertised] = {}
+    for tool in tools:
+        name = name_of(tool)
+        if not name or name in compiled:
+            # A nameless or duplicated tool cannot be called unambiguously.
+            continue
+        schema = dict(schema_of(tool))
+        compiled[name] = Advertised(
+            name=name,
+            schema=schema,
+            validator=_compile(schema),
+        )
+    return compiled
+
+
+def _compile(schema: Mapping[str, Any]) -> Any:
+    """A validator for `schema`, or `None` when it cannot be used.
+
+    `validator_for` keeps the Schema version the caller declared. `$ref` is
+    refused: the references a client sends would be resolved over the network
+    by the default registry, which turns a request body into an outbound
+    request. A schema that carries one is not compiled at all.
+    """
+    if _depth(schema) > MAX_SCHEMA_DEPTH:
+        return None
+    if "$ref" in json.dumps(schema):
+        return None
+    try:
+        validator_cls = validator_for(schema)
+        validator_cls.check_schema(dict(schema))
+        return validator_cls(schema)
+    except (jsonschema.SchemaError, jsonschema.ValidationError, ValueError):
+        return None
+
+
 def _spec(tool: Any) -> dict[str, Any]:
     """One tool of the catalog: the name, the description, the input schema."""
     description = _field(tool, "description")
@@ -173,7 +275,7 @@ class Reply:
 _INPUT_KEYS = ("input", "arguments", "parameters", "args")
 
 
-def parse_reply(assistant_text: str, *, tools: Sequence[Mapping[str, Any]] = ()) -> Reply:
+def parse_reply(assistant_text: str, *, tools: Mapping[str, Advertised] | None = None) -> Reply:
     """Parse one assistant message into a `Reply`.
 
     This runs on RENDERED text — the `innerText` scraped from the page — not on
@@ -202,15 +304,18 @@ def parse_reply(assistant_text: str, *, tools: Sequence[Mapping[str, Any]] = ())
 
 
 def validate_calls(
-    raw_calls: Sequence[Mapping[str, Any]], *, tools: Sequence[Any] = ()
+    raw_calls: Sequence[Mapping[str, Any]], *, tools: Mapping[str, Advertised] | None = None
 ) -> tuple[ToolCall, ...] | None:
     """The calls of an envelope, or `None` when any of them is malformed.
 
     All or nothing on purpose: a partially valid batch would have the caller
     run some calls and drop others, with no way to tell that happened.
+
+    `tools` is the compiled catalog (`catalog()`): the names and the schemas
+    were checked once, at the request boundary, so this only matches a call
+    against them.
     """
-    advertised = {name_of(tool): schema_of(tool) for tool in tools}
-    advertised.pop("", None)
+    advertised = tools or {}
     seen_ids: set[str] = set()
     calls: list[ToolCall] = []
     for index, raw in enumerate(raw_calls):
@@ -237,8 +342,8 @@ def validate_calls(
         if not isinstance(arguments, Mapping):
             # Anthropic's `input` is an object by definition.
             return None
-        schema = advertised.get(name)
-        if schema and not _fits(dict(arguments), schema):
+        tool = advertised.get(name)
+        if tool is not None and not tool.accepts(arguments):
             # The arguments do not fit the schema the caller advertised for
             # this tool. Passing it on would have the client's tool fail on
             # input the model was told to produce.
@@ -265,20 +370,16 @@ def find_envelope(text: str) -> list[dict[str, Any]] | None:
     own agent loop treats a text reply as "the task is done". Here the reply is
     relayed to another agentic loop, which acts on what it is given.
 
-    The parse is `json.JSONDecoder.raw_decode` rather than hand-rolled brace
-    counting: it already handles nesting, quotes and escapes — a tool argument
-    containing `{` or `\"` is not a special case it can get wrong — and it
-    reports where the document ended, which is how trailing text is detected.
+    The parse is `json.loads` over the whole reply: it checks the document and
+    rejects trailing text itself ("Extra data"), so nesting, quotes, escapes and
+    a second object need no hand-written handling.
     """
     body = _envelope_text(text)
     if body is None:
         return None
     try:
-        parsed, end = json.JSONDecoder().raw_decode(body)
+        parsed = json.loads(body)
     except ValueError:
-        return None
-    if body[end:].strip():
-        # Trailing content means this object was not the whole answer.
         return None
     if not isinstance(parsed, Mapping):
         return None
@@ -314,22 +415,6 @@ def _envelope_text(text: str) -> str | None:
     if labelled is not None:
         return body[labelled.end() :].strip()
     return body
-
-
-def _fits(arguments: dict[str, Any], schema: Mapping[str, Any]) -> bool:
-    """Do these arguments satisfy the tool's declared `input_schema`?
-
-    A schema that cannot be used is not a reason to accept everything: it is
-    the caller's bug, and checking it here is the only place it can be told.
-    """
-    try:
-        jsonschema.validate(instance=arguments, schema=dict(schema))
-    except jsonschema.ValidationError:
-        return False
-    except jsonschema.SchemaError:
-        # An unusable schema means the call cannot be shown to fit it.
-        return False
-    return True
 
 
 def _input_of(raw: Mapping[str, Any]) -> Any:

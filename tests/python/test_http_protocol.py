@@ -250,7 +250,13 @@ def test_the_tools_are_advertised_in_the_prompt() -> None:
             {
                 "model": MODEL_ID,
                 "messages": [{"role": "user", "content": "hello"}],
-                "tools": [{"name": "read_file", "description": "Read a file."}],
+                "tools": [
+                    {
+                        "name": "read_file",
+                        "description": "Read a file.",
+                        "input_schema": {"type": "object"},
+                    }
+                ],
             },
             turn=turn,
         )
@@ -322,7 +328,13 @@ def test_the_protocol_prompt_names_the_task_of_the_request() -> None:
                     {"role": "assistant", "content": "the answer"},
                     {"role": "user", "content": "the task to accomplish"},
                 ],
-                "tools": [{"name": "read_file", "description": "Read a file."}],
+                "tools": [
+                    {
+                        "name": "read_file",
+                        "description": "Read a file.",
+                        "input_schema": {"type": "object"},
+                    }
+                ],
             },
             turn=turn,
         )
@@ -886,3 +898,42 @@ def test_a_tool_schema_that_does_not_fit_the_arguments_keeps_the_reply_as_text()
     payload = response.json()
     assert payload["stop_reason"] == "end_turn"
     assert payload["content"] == [{"type": "text", "text": reply}]
+
+
+def test_the_advertised_tool_schema_survives_request_validation() -> None:
+    """The schema a caller sends is the one the calls are checked against and
+    the model is shown. A validator that returns its own verdict instead of the
+    value would silently replace it — and every call would then fail to match."""
+    from chatgpt_use.adapters.http.anthropic import MessagesRequest
+
+    schema = {
+        "type": "object",
+        "required": ["file_path"],
+        "properties": {"file_path": {"type": "string"}},
+    }
+    request = MessagesRequest.model_validate(
+        {
+            "model": MODEL_ID,
+            "messages": [{"role": "user", "content": "x"}],
+            "tools": [{"name": "Read", "description": "d", "input_schema": schema}],
+        }
+    )
+
+    assert request.tools is not None
+    assert request.tools[0].input_schema == schema
+
+
+def test_a_schema_that_is_not_an_object_is_a_bad_request() -> None:
+    """Arguments are an object, so a schema for anything else cannot describe
+    them."""
+    response = _run(
+        lambda: _call(
+            {
+                **REQUEST,
+                "tools": [{"name": "Read", "input_schema": {"type": "string"}}],
+            }
+        )
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"

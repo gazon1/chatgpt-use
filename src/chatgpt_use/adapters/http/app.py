@@ -32,7 +32,7 @@ from litestar.response import Stream
 from pydantic import ValidationError
 
 from ...domain.errors import AppError
-from . import anthropic
+from . import anthropic, tool_protocol
 
 # The translation lives in `anthropic`; these names are re-exported because they
 # are part of the endpoint's identity and are read from here.
@@ -228,7 +228,10 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
             # caller sees it in the conversation instead of crashing.
             answer = f"[chatgpt-use serve error] {error.message}"
 
-        blocks = anthropic.blocks(answer, tools=body.tools or ())
+        # The catalog is compiled once, here at the boundary, so the reply's
+        # calls are matched against checked schemas instead of re-checking a
+        # schema per call.
+        blocks = anthropic.blocks(answer, tools=tool_protocol.catalog(body.tools or ()))
         # One id per response, and the caller's own model echoed back.
         message_id = anthropic.next_message_id()
         if body.stream:
