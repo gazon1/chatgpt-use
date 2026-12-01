@@ -403,6 +403,59 @@ def _wait_for_stop(path: Path, seconds: float = 20) -> None:
     raise AssertionError(f"{path} kept growing")
 
 
+def test_a_broken_cancel_callback_still_stops_the_child(tmp_path: Path) -> None:
+    """A callback that raises must not leave the child running.
+
+    The callback belongs to the caller, so it can fail. When it does, the
+    child still has to be stopped: it would otherwise keep working on the
+    shared browser after this invocation is gone.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "child.pid"
+
+    def broken() -> bool:
+        # The child is up by now, so the raise is deterministic.
+        if pid_file.exists():
+            raise RuntimeError("the cancel marker cannot be read")
+        return False
+
+    with pytest.raises(RuntimeError):
+        _run(
+            run_process(
+                [sys.executable, str(script), "hang", str(pid_file)],
+                timeout=60,
+                cancelled=broken,
+            )
+        )
+
+    _wait_for_file(pid_file)
+    assert not _still_running(int(pid_file.read_text()))
+
+
+def test_a_timeout_does_not_claim_it_killed_a_child_that_had_already_exited(
+    tmp_path: Path,
+) -> None:
+    """The message says what happened, not what would be nice to say.
+
+    A child that exits on its own and leaves a descendant holding its pipes
+    is stopped by the deadline, but it was never signalled: saying it was
+    killed would be a claim about a signal nobody sent.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "grandchild.pid"
+    try:
+        with pytest.raises(ProcessTimeout) as caught:
+            _run(
+                run_process([sys.executable, str(script), "leave-pipe", str(pid_file)], timeout=1.0)
+            )
+
+        assert "had already exited" in caught.value.message
+        assert "was killed" not in caught.value.message
+    finally:
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
+
+
 def test_a_result_that_arrives_after_the_deadline_is_a_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

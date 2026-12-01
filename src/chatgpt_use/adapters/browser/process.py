@@ -9,10 +9,11 @@ The rules, in one place:
 
 - **One deadline.** It covers the child's whole life, the output collection
   included, not just the wait for the exit status.
-- **One cleanup path.** On a timeout or a cancellation the child *this call
-  spawned* is terminated, given a bounded grace period, killed if it is still
-  there, and reaped. Nothing else is signalled: not the shared Chrome, not
-  the browser daemon, not the profile, not another session's tab.
+- **One cleanup path.** On every exit after the spawn — a timeout, a
+  cancellation, or an unexpected error — the child *this call spawned* is
+  terminated, given a bounded grace period, killed if it is still there, and
+  reaped. Nothing else is signalled: not the shared Chrome, not the browser
+  daemon, not the profile, not another session's tab.
 - **The cleanup is shielded.** A cancellation that arrives while the cleanup
   runs must not skip the reaping; a child that is not reaped is a child that
   keeps running behind our back.
@@ -38,7 +39,7 @@ import math
 import os
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from ...domain.errors import AppError, ErrorKind, Submitted
 
@@ -194,16 +195,17 @@ async def run_process(
     try:
         stdout, stderr = await _collect(proc, collect, seconds, cancelled)
     except _Deadline:
-        returncode = await _stop(proc, collect)
+        returncode, signalled = await _stop(proc, collect)
         raise ProcessTimeout(
-            f"{args[0]} timed out after {seconds:.1f}s{_stopped(returncode, was='and was killed')}",
+            f"{args[0]} timed out after {seconds:.1f}s"
+            f"{_stopped(returncode, signalled, was='and was killed')}",
             pid=proc.pid,
             returncode=returncode,
         ) from None
     except _CancelFlag:
-        returncode = await _stop(proc, collect)
+        returncode, signalled = await _stop(proc, collect)
         raise ProcessCancelled(
-            f"{args[0]} was cancelled{_stopped(returncode, was=' and killed')}; "
+            f"{args[0]} was cancelled{_stopped(returncode, signalled, was=' and killed')}; "
             "whether it had already submitted is unknown",
             pid=proc.pid,
             returncode=returncode,
@@ -214,6 +216,13 @@ async def run_process(
         await _stop(proc, collect)
         raise
     except ProcessWaitError:
+        await _stop(proc, collect)
+        raise
+    except Exception:
+        # Anything else — a cancel callback that raises, a bug of ours — must
+        # not leave the child running behind our back: it would keep working
+        # on the shared browser after this invocation is gone. The original
+        # error is what the caller gets; the cleanup happens first.
         await _stop(proc, collect)
         raise
     code = proc.returncode
@@ -359,23 +368,31 @@ async def _drain(stream: asyncio.StreamReader | None, cap: int) -> str:
 
 async def _stop(
     proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[str, str]]
-) -> int | None:
+) -> tuple[int | None, bool]:
     """Stop the child this call started and reap it.
 
     Terminate, a bounded grace period, then kill and reap. The shared
     browser is not in this: only the process whose handle we hold.
 
-    The return value is the child's exit status, or `None` when the child
+    The first value is the child's exit status, or `None` when the child
     could not be confirmed reaped — it may still be running, and the caller
-    has to say so rather than claim a cleanup that did not happen.
+    has to say so rather than claim a cleanup that did not happen. The
+    second says whether the child was signalled at all: a child that had
+    already exited is never signalled, and "was killed" would be a lie
+    about it.
     """
-    await _shielded(_reap(proc, collect))
-    return proc.returncode
+    signalled = await _shielded(_reap(proc, collect))
+    return proc.returncode, signalled
 
 
-async def _reap(proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[str, str]]) -> None:
-    """Terminate, wait out the grace period, kill, reap, drain. Bounded."""
+async def _reap(proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[str, str]]) -> bool:
+    """Terminate, wait out the grace period, kill, reap, drain. Bounded.
+
+    Returns whether the child was signalled.
+    """
+    signalled = False
     if proc.returncode is None:
+        signalled = True
         with contextlib.suppress(OSError):
             proc.terminate()
         try:
@@ -398,18 +415,22 @@ async def _reap(proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[st
         with contextlib.suppress(asyncio.CancelledError):
             await collect
     _close_pipes(proc)
+    return signalled
 
 
-def _stopped(returncode: int | None, *, was: str) -> str:
+def _stopped(returncode: int | None, signalled: bool, *, was: str) -> str:
     """What to say about the child after the cleanup, and only what we know.
 
     `was` is the phrase for the clean case. A child we could not confirm
-    reaped may still be running, so the message says that instead of
-    claiming a cleanup that did not happen.
+    reaped may still be running, and a child that had already exited was
+    never signalled: the message says that instead of claiming a cleanup
+    that did not happen.
     """
-    if returncode is not None:
-        return f" {was}"
-    return "; it was signalled but could not be confirmed reaped and may still be running"
+    if returncode is None:
+        return "; it was signalled but could not be confirmed reaped and may still be running"
+    if not signalled:
+        return "; it had already exited, and the run was stopped"
+    return f" {was}"
 
 
 def _close_pipes(proc: asyncio.subprocess.Process) -> None:
@@ -425,7 +446,7 @@ def _close_pipes(proc: asyncio.subprocess.Process) -> None:
             transport.close()
 
 
-async def _shielded(coro: Coroutine[Any, Any, None]) -> None:
+async def _shielded[T](coro: Coroutine[Any, Any, T]) -> T:
     """Run `coro` to the end, even if the caller is cancelled meanwhile.
 
     The child has to be reaped; a cancellation that arrives during the
@@ -442,11 +463,13 @@ async def _shielded(coro: Coroutine[Any, Any, None]) -> None:
             cancelled = True
         except Exception:
             break
+    result: T | None = None
     if task.done() and not task.cancelled():
         with contextlib.suppress(Exception):
-            task.result()
+            result = task.result()
     if cancelled:
         raise asyncio.CancelledError
+    return cast(T, result)
 
 
 def _detail(stdout: str, stderr: str) -> str:
