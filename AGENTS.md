@@ -12,6 +12,7 @@ It drives the user's own signed-in account, and chatgpt.com throttles that accou
 
 Verify offline instead:
 - `mise run check` (the pinned quality gates: ruff, basedpyright, pytest, import-linter, typos, dependency audit, actionlint, zizmor) — fully offline with respect to ChatGPT;
+- `mise run test-os` (the OS-level process and lock integration tests: real child processes, a real cross-process lock, no browser) — also part of `mise run check`;
 - `cargo test`, which is fully offline and never calls chrome-use;
 - pure functions for anything the browser decides (see `judge_record`, `classify`, `receipt::live_state`, `structured::evaluate`), tested with fixtures.
 

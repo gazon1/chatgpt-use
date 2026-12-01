@@ -1,0 +1,343 @@
+"""The one way this tool runs a subprocess: a real deadline and a clean kill.
+
+Issue #2 (parent #21). The Rust port had a timeout argument that was ignored
+and a blocking wait, so a wedged `chrome-use` could hold a whole turn — and
+with it the global ChatGPT lock — hostage. This module is the replacement,
+and every `chrome-use` invocation goes through it.
+
+The rules, in one place:
+
+- **One deadline.** It covers the child's whole life, the output collection
+  included, not just the wait for the exit status.
+- **One cleanup path.** On a timeout or a cancellation the child *this call
+  spawned* is terminated, given a bounded grace period, killed if it is still
+  there, and reaped. Nothing else is signalled: not the shared Chrome, not
+  the browser daemon, not the profile, not another session's tab.
+- **The cleanup is shielded.** A cancellation that arrives while the cleanup
+  runs must not skip the reaping; a child that is not reaped is a child that
+  keeps running behind our back.
+- **Four typed outcomes.** A timeout, a cancellation, a spawn failure and a
+  non-zero exit are four different errors, not one "the command failed".
+
+The process tree below the child (a `chrome-use` that spawned helpers of its
+own) is #3's business; this module stops the child it started.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+from collections.abc import Callable, Coroutine, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from ...domain.errors import AppError, ErrorKind, Submitted
+
+__all__ = [
+    "MAX_OUTPUT",
+    "MIN_TIMEOUT",
+    "POLL",
+    "REAP_WAIT",
+    "TERM_GRACE",
+    "ProcessCancelled",
+    "ProcessError",
+    "ProcessFailed",
+    "ProcessResult",
+    "ProcessSpawnError",
+    "ProcessTimeout",
+    "ProcessWaitError",
+    "run_process",
+]
+
+#: How long a signalled child may take to exit before it is killed.
+TERM_GRACE = 2.0
+
+#: How long the cleanup waits for the killed child to be reaped. The kill is
+#: not a promise; the bound is there for the case where it did not get
+#: through.
+REAP_WAIT = 1.0
+
+#: How often the deadline and the cancel flag are looked at.
+POLL = 0.02
+
+#: How much of a child's output is kept in memory.
+MAX_OUTPUT = 4 * 1024 * 1024
+
+#: The shortest deadline that is still a deadline.
+MIN_TIMEOUT = 0.1
+
+
+class ProcessError(AppError):
+    """The base of the typed process failures.
+
+    Every one of them is an `AppError`, so the CLI renders them like any
+    other contract error; the subclasses are what makes the outcomes
+    distinguishable.
+    """
+
+
+class ProcessTimeout(ProcessError):
+    """The deadline passed. The owned child was terminated and reaped."""
+
+    def __init__(
+        self, message: str, *, pid: int | None = None, returncode: int | None = None
+    ) -> None:
+        super().__init__(ErrorKind.timeout, message)
+        self.pid = pid
+        self.returncode = returncode
+
+
+class ProcessCancelled(ProcessError):
+    """The caller cancelled. The owned child was terminated and reaped."""
+
+    def __init__(
+        self, message: str, *, pid: int | None = None, returncode: int | None = None
+    ) -> None:
+        super().__init__(ErrorKind.cancelled, message, submitted=Submitted.no)
+        self.pid = pid
+        self.returncode = returncode
+
+
+class ProcessSpawnError(ProcessError):
+    """The child could not be started at all."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorKind.error, message)
+
+
+class ProcessFailed(ProcessError):
+    """The child ran and exited non-zero."""
+
+    def __init__(self, message: str, *, returncode: int, stdout: str, stderr: str) -> None:
+        super().__init__(ErrorKind.error, message)
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class ProcessWaitError(ProcessError):
+    """The child ran, but its exit status could not be collected."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorKind.error, message)
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessResult:
+    """What a finished child produced."""
+
+    argv: tuple[str, ...]
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+class _Deadline(Exception):
+    """The deadline passed."""
+
+
+class _CancelFlag(Exception):
+    """The caller asked for the run to stop."""
+
+
+async def run_process(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    cancelled: Callable[[], bool] | None = None,
+    env: Mapping[str, str] | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+) -> ProcessResult:
+    """Run `argv` under a wall-clock deadline.
+
+    `argv` is a list of arguments, never a command string: there is no shell
+    between the caller and the child, so nothing in it can be read as shell
+    syntax. `timeout` is in seconds and covers the whole run. `cancelled` is
+    polled while the child runs — it is how a cancel marker reaches a
+    subprocess that is already in flight.
+    """
+    args = _args(argv)
+    seconds = max(float(timeout), MIN_TIMEOUT)
+    proc = await _spawn(args, env=env, cwd=cwd)
+    collect = asyncio.ensure_future(proc.communicate())
+    try:
+        stdout, stderr = await _collect(proc, collect, seconds, cancelled)
+    except _Deadline:
+        returncode = await _stop(proc, collect)
+        raise ProcessTimeout(
+            f"{args[0]} timed out after {seconds:.1f}s and was killed",
+            pid=proc.pid,
+            returncode=returncode,
+        ) from None
+    except _CancelFlag:
+        returncode = await _stop(proc, collect)
+        raise ProcessCancelled(
+            f"{args[0]} was cancelled and killed; nothing was sent",
+            pid=proc.pid,
+            returncode=returncode,
+        ) from None
+    except asyncio.CancelledError:
+        # The caller cancelled the task. The child still has to be reaped,
+        # and the cancellation is re-raised afterwards.
+        await _stop(proc, collect)
+        raise
+    except ProcessWaitError:
+        await _stop(proc, collect)
+        raise
+    code = proc.returncode
+    if code is None:
+        await _stop(proc, collect)
+        raise ProcessWaitError("the child ended without an exit status")
+    if code != 0:
+        raise ProcessFailed(
+            f"{args[0]} failed (exit {code}): {_detail(stdout, stderr)}",
+            returncode=code,
+            stdout=stdout,
+            stderr=stderr,
+        )
+    return ProcessResult(argv=args, exit_code=code, stdout=stdout, stderr=stderr)
+
+
+def _args(argv: Sequence[str]) -> tuple[str, ...]:
+    """The argument vector. A command string is refused: there is no shell."""
+    if isinstance(argv, (str, bytes)):
+        raise TypeError("argv must be a sequence of arguments, not a command string")
+    args = tuple(str(arg) for arg in argv)
+    if not args:
+        raise ValueError("argv must not be empty")
+    return args
+
+
+async def _spawn(
+    args: tuple[str, ...],
+    *,
+    env: Mapping[str, str] | None,
+    cwd: str | os.PathLike[str] | None,
+) -> asyncio.subprocess.Process:
+    """Start the child. A failure to start is its own error."""
+    kwargs: dict[str, Any] = {}
+    if env is not None:
+        kwargs["env"] = dict(env)
+    if cwd is not None:
+        kwargs["cwd"] = os.fspath(cwd)
+    if os.name != "nt":
+        # Its own session: the child's life belongs to this call, and a
+        # Ctrl-C aimed at the terminal must not reach past the deadline.
+        kwargs["start_new_session"] = True
+    try:
+        return await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **kwargs,
+        )
+    except OSError as exc:
+        raise ProcessSpawnError(f"could not start {args[0]!r}: {exc}") from exc
+
+
+async def _collect(
+    proc: asyncio.subprocess.Process,
+    collect: asyncio.Task[tuple[bytes, bytes]],
+    seconds: float,
+    cancelled: Callable[[], bool] | None,
+) -> tuple[str, str]:
+    """Wait for the child, watching the deadline and the cancel flag.
+
+    The deadline covers the output collection: a child that fills a pipe and
+    then goes quiet has not finished, it has only stopped talking.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise _Deadline
+        done, _ = await asyncio.wait({collect}, timeout=min(remaining, POLL))
+        if collect in done:
+            break
+        if cancelled is not None and cancelled():
+            raise _CancelFlag
+    try:
+        stdout, stderr = collect.result()
+    except Exception as exc:
+        raise ProcessWaitError(f"could not be waited for: {exc}") from exc
+    return _text(stdout), _text(stderr)
+
+
+async def _stop(
+    proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[bytes, bytes]]
+) -> int | None:
+    """Stop the child this call started and reap it.
+
+    Terminate, a bounded grace period, then kill and reap. The shared
+    browser is not in this: only the process whose handle we hold.
+    """
+    await _shielded(_reap(proc, collect))
+    return proc.returncode
+
+
+async def _reap(
+    proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[bytes, bytes]]
+) -> None:
+    """Terminate, wait out the grace period, kill, reap, drain. Bounded."""
+    if proc.returncode is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), TERM_GRACE)
+        except TimeoutError:
+            # It ignored the terminate. Now it gets killed.
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), REAP_WAIT)
+    # The output is collected too, but the child is gone: something that
+    # inherited the pipe must not keep the cleanup waiting.
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(collect), REAP_WAIT)
+    if not collect.done():
+        collect.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await collect
+
+
+async def _shielded(coro: Coroutine[Any, Any, None]) -> None:
+    """Run `coro` to the end, even if the caller is cancelled meanwhile.
+
+    The child has to be reaped; a cancellation that arrives during the
+    cleanup must not skip it. The cleanup is bounded, so this cannot hang.
+    A cancellation seen here is re-raised afterwards: it outranks whatever
+    the caller was about to report.
+    """
+    task = asyncio.ensure_future(coro)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            break
+    if task.done() and not task.cancelled():
+        with contextlib.suppress(Exception):
+            task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+def _text(data: bytes) -> str:
+    """The child's output, capped so a runaway child cannot eat our memory."""
+    truncated = len(data) > MAX_OUTPUT
+    text = data[:MAX_OUTPUT].decode("utf-8", errors="replace")
+    if truncated:
+        text += "\n[the output was cut at 4 MiB]\n"
+    return text
+
+
+def _detail(stdout: str, stderr: str) -> str:
+    """What a failed child said: the last lines of stderr, or of stdout."""
+    tail = [line for line in stderr.splitlines() if line.strip()][-3:]
+    detail = " / ".join(tail) if tail else stdout.strip()
+    return detail[:300]

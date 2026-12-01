@@ -79,3 +79,10 @@ name = "application does not import the infrastructure"
 type = "forbidden"
 source_modules = ["chatgpt_use.application"]
 forbidden_modules = ["chatgpt_use.infrastructure"]
+
+# The adapters own the outside world; they never reach back into the cli.
+[[tool.importlinter.contracts]]
+name = "adapters do not import the cli"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters"]
+forbidden_modules = ["chatgpt_use.cli"]

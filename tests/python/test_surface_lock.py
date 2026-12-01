@@ -1,0 +1,443 @@
+"""The cross-process lock, at OS level (issues #4, #5, #6).
+
+Every test here uses a second *process*: a lock is a property of the
+operating system, not of a Python object, so a test that only opens the file
+twice in one process proves nothing. The holders are fake — they take the
+lock and hold it — and they never reach Chrome, chatgpt.com or the user's
+profile.
+
+The waits are bounded and the synchronisation is through marker files, so
+the suite cannot hang CI.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from chatgpt_use.domain.errors import AppError, ErrorKind
+from chatgpt_use.infrastructure.surface_lock import SurfaceLock, holder_label
+
+#: A fake holder: it takes the surface lock, says so, and holds it until it
+#: is told to let go.
+HOLDER = r'''
+"""A fake holder of the surface lock."""
+import asyncio
+import os
+import sys
+import time
+from pathlib import Path
+
+from chatgpt_use.infrastructure.surface_lock import SurfaceLock
+
+
+async def main():
+    lock_path, held, release = (Path(arg) for arg in sys.argv[1:4])
+    lock = SurfaceLock(lock_path)
+    await lock.acquire()
+    held.write_text(str(os.getpid()))
+    while not release.exists():
+        time.sleep(0.02)
+    lock.release()
+
+
+asyncio.run(main())
+'''
+
+#: A fake session: it takes the lock, says that it started, works, and says
+#: that it is done.
+SESSION = r'''
+"""A fake session that drives the shared surface."""
+import asyncio
+import os
+import sys
+import time
+from pathlib import Path
+
+from chatgpt_use.infrastructure.surface_lock import SurfaceLock
+
+
+async def main():
+    lock_path, log = (Path(arg) for arg in sys.argv[1:3])
+    lock = SurfaceLock(lock_path)
+    await lock.acquire()
+    with log.open("a") as handle:
+        handle.write(f"start {os.getpid()}\n")
+    time.sleep(0.3)
+    with log.open("a") as handle:
+        handle.write(f"end {os.getpid()}\n")
+    lock.release()
+
+
+asyncio.run(main())
+'''
+
+#: A holder that takes the lock the way the Rust binary does on Windows:
+#: `LockFileEx` over the whole file.
+WINDOWS_RANGE_HOLDER = r'''
+"""Holds a Windows byte-range lock the way the Rust binary does."""
+import ctypes
+import os
+import sys
+import time
+from ctypes import wintypes
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.OpenFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+kernel32.OpenFileW.restype = wintypes.HANDLE
+kernel32.LockFileEx.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.LPVOID,
+]
+kernel32.LockFileEx.restype = wintypes.BOOL
+
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+
+handle = kernel32.OpenFileW(sys.argv[1], GENERIC_READ | GENERIC_WRITE, 0)
+if not handle:
+    raise SystemExit("could not open the lock file")
+overlapped = ctypes.create_string_buffer(32)
+if not kernel32.LockFileEx(
+    handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 0xFFFFFFFF, 0xFFFFFFFF, overlapped
+):
+    raise SystemExit(f"could not take the range lock: {ctypes.get_last_error()}")
+with open(sys.argv[2], "w") as marker:
+    marker.write(str(os.getpid()))
+while not os.path.exists(sys.argv[3]):
+    time.sleep(0.02)
+'''
+
+#: A one-liner that tries to take the Windows range lock and says what
+#: happened.
+WINDOWS_RANGE_PROBE = r"""
+import ctypes
+import sys
+from ctypes import wintypes
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.OpenFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+kernel32.OpenFileW.restype = wintypes.HANDLE
+kernel32.LockFileEx.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.LPVOID,
+]
+kernel32.LockFileEx.restype = wintypes.BOOL
+
+handle = kernel32.OpenFileW(sys.argv[1], 0x80000000 | 0x40000000, 0)
+if not handle:
+    raise SystemExit("could not open the lock file")
+overlapped = ctypes.create_string_buffer(32)
+if kernel32.LockFileEx(
+    handle, 0x00000002, 0, 0xFFFFFFFF, 0xFFFFFFFF, overlapped
+):
+    print("free")
+else:
+    print(f"blocked: {ctypes.get_last_error()}")
+"""
+
+#: A one-liner that tries to take a POSIX `flock` or a POSIX record lock.
+POSIX_PROBE = r"""
+import fcntl
+import os
+import sys
+
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)
+try:
+    if sys.argv[2] == "flock":
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    print("blocked")
+else:
+    print("free")
+"""
+
+
+def _run[T](coro: Coroutine[Any, Any, T], seconds: float = 30) -> T:
+    """Run a coroutine under an outer timeout, so a regression cannot hang CI."""
+    return asyncio.run(asyncio.wait_for(coro, seconds))
+
+
+def _take(lock: SurfaceLock) -> None:
+    """Take the lock and give it straight back."""
+    _run(lock.acquire())
+    lock.release()
+
+
+def _wait_for_file(path: Path, seconds: float = 20) -> None:
+    """Wait for a marker file. The wait is bounded."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{path} never appeared")
+
+
+def _start_holder(tmp_path: Path, lock_path: Path) -> tuple[subprocess.Popen[bytes], Path, Path]:
+    """Start a fake holder and wait until it holds the lock."""
+    script = tmp_path / "holder.py"
+    script.write_text(HOLDER)
+    held = tmp_path / "held"
+    release = tmp_path / "release"
+    process = subprocess.Popen(
+        [sys.executable, str(script), str(lock_path), str(held), str(release)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if held.exists():
+            return process, held, release
+        if process.poll() is not None:
+            error = process.stderr.read().decode(errors="replace") if process.stderr else ""
+            raise AssertionError(f"the holder died before it held the lock: {error}")
+        time.sleep(0.02)
+    raise AssertionError("the holder never took the lock")
+
+
+def test_the_lock_is_free_again_after_the_holder_exits_normally(tmp_path: Path) -> None:
+    """A holder that lets go leaves the lock free for the next one."""
+    lock_path = tmp_path / "surface.lock"
+    process, _held, release = _start_holder(tmp_path, lock_path)
+    try:
+        with pytest.raises(AppError) as caught:
+            _run(SurfaceLock(lock_path, wait_limit=0.5).acquire())
+        assert caught.value.kind is ErrorKind.busy
+
+        release.write_text("go")
+        process.wait(timeout=20)
+
+        _take(SurfaceLock(lock_path, wait_limit=5))
+    finally:
+        process.kill()
+        process.wait(timeout=20)
+
+
+def test_the_os_releases_the_lock_when_the_holder_is_killed(tmp_path: Path) -> None:
+    """A holder that dies leaves no stale lock: the OS does the releasing."""
+    lock_path = tmp_path / "surface.lock"
+    process, _held, _release = _start_holder(tmp_path, lock_path)
+    try:
+        process.kill()
+        process.wait(timeout=20)
+
+        _take(SurfaceLock(lock_path, wait_limit=5))
+    finally:
+        process.kill()
+        process.wait(timeout=20)
+
+
+def test_a_contended_lock_gives_up_with_busy(tmp_path: Path) -> None:
+    """A queued run waits for a bounded time and then says the surface is busy."""
+    lock_path = tmp_path / "surface.lock"
+    process, _held, _release = _start_holder(tmp_path, lock_path)
+    try:
+        started = time.monotonic()
+        with pytest.raises(AppError) as caught:
+            _run(SurfaceLock(lock_path, wait_limit=1.0).acquire())
+        elapsed = time.monotonic() - started
+
+        assert caught.value.kind is ErrorKind.busy
+        assert elapsed < 10
+        # The waiter names the holder it is waiting for.
+        assert "chatgpt-use" in caught.value.message
+    finally:
+        process.kill()
+        process.wait(timeout=20)
+
+
+def test_a_queued_caller_that_is_cancelled_stops_waiting(tmp_path: Path) -> None:
+    """A cancel request reaches a run that is still queued."""
+    lock_path = tmp_path / "surface.lock"
+    process, _held, _release = _start_holder(tmp_path, lock_path)
+    marker = tmp_path / "cancel"
+    try:
+
+        async def scenario() -> AppError:
+            task = asyncio.create_task(
+                SurfaceLock(lock_path, wait_limit=60, cancelled=marker.exists).acquire()
+            )
+            await asyncio.sleep(0.3)
+            marker.write_text("cancel")
+            with pytest.raises(AppError) as caught:
+                await task
+            return caught.value
+
+        caught = _run(scenario())
+        assert caught.kind is ErrorKind.cancelled
+        # The waiter did not take the lock; the holder still holds it.
+        with pytest.raises(AppError) as busy:
+            _run(SurfaceLock(lock_path, wait_limit=0.5).acquire())
+        assert busy.value.kind is ErrorKind.busy
+    finally:
+        process.kill()
+        process.wait(timeout=20)
+
+
+def test_a_queued_caller_that_is_cancelled_as_a_task_stops_waiting(tmp_path: Path) -> None:
+    """Cancelling the waiting task stops the wait and leaves the lock alone."""
+    lock_path = tmp_path / "surface.lock"
+    process, _held, _release = _start_holder(tmp_path, lock_path)
+    try:
+
+        async def scenario() -> None:
+            task = asyncio.create_task(SurfaceLock(lock_path, wait_limit=60).acquire())
+            await asyncio.sleep(0.3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        _run(scenario())
+
+        with pytest.raises(AppError) as busy:
+            _run(SurfaceLock(lock_path, wait_limit=0.5).acquire())
+        assert busy.value.kind is ErrorKind.busy
+    finally:
+        process.kill()
+        process.wait(timeout=20)
+
+
+def test_two_sessions_serialize_globally(tmp_path: Path) -> None:
+    """Two sessions driving the surface take turns, never both at once."""
+    lock_path = tmp_path / "surface.lock"
+    log = tmp_path / "log"
+    script = tmp_path / "session.py"
+    script.write_text(SESSION)
+    processes = [
+        subprocess.Popen(
+            [sys.executable, str(script), str(lock_path), str(log)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        for _ in range(2)
+    ]
+    try:
+        for process in processes:
+            process.wait(timeout=30)
+        lines = log.read_text().splitlines()
+    finally:
+        for process in processes:
+            process.kill()
+            process.wait(timeout=20)
+
+    assert len(lines) == 4
+    # start, end, start, end — never two starts in a row.
+    assert [line.split()[0] for line in lines] == ["start", "end", "start", "end"]
+    assert lines[0].split()[1] == lines[1].split()[1]
+    assert lines[2].split()[1] == lines[3].split()[1]
+
+
+def test_the_lock_file_is_never_deleted(tmp_path: Path) -> None:
+    """The file stays: the OS releases the lock, nobody unlinks it."""
+    lock_path = tmp_path / "surface.lock"
+    _take(SurfaceLock(lock_path, wait_limit=5))
+
+    assert lock_path.exists()
+    # And it is still usable.
+    _take(SurfaceLock(lock_path, wait_limit=5))
+
+
+def test_the_holder_line_names_the_holder(tmp_path: Path) -> None:
+    """The lock file says who holds it, so a waiter can say it out loud."""
+    lock_path = tmp_path / "surface.lock"
+    _run(SurfaceLock(lock_path, wait_limit=5).acquire())
+
+    assert holder_label(lock_path.read_text()) == f"chatgpt-use (pid {os.getpid()})"
+
+
+def test_the_holder_label_degrades_instead_of_failing() -> None:
+    """A lock file nobody stamped still produces a usable phrase."""
+    assert holder_label("") == "another chatgpt turn"
+    assert holder_label("\n") == "another chatgpt turn"
+    assert holder_label("chatgpt-imagegen 42\nchatgpt-use 43\n") == "chatgpt-imagegen (pid 42)"
+    assert holder_label("somebody") == "somebody"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX record locks are not flock")
+def test_the_lock_is_a_flock_and_not_a_posix_record_lock(tmp_path: Path) -> None:
+    """`flock` and `fcntl.lockf` do not exclude each other: we use `flock`.
+
+    The Rust binary locks with `std::fs::File::try_lock`, which is `flock`
+    on POSIX. A `lockf` would look right in a single-implementation test and
+    be invisible to the Rust binary, so the primitive is checked here.
+    """
+    lock_path = tmp_path / "surface.lock"
+    _run(SurfaceLock(lock_path, wait_limit=5).acquire())
+
+    flock = subprocess.run(
+        [sys.executable, "-c", POSIX_PROBE, str(lock_path), "flock"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    lockf = subprocess.run(
+        [sys.executable, "-c", POSIX_PROBE, str(lock_path), "lockf"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert flock.stdout.strip() == "blocked", "a flock must not get in"
+    assert lockf.stdout.strip() == "free", "lockf is a different lock"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows byte-range locks")
+def test_the_lock_excludes_the_windows_range_lock(tmp_path: Path) -> None:
+    """`msvcrt.locking` and `LockFileEx` are the same byte-range lock.
+
+    The Rust binary locks with `LockFileEx` over the whole file; our lock
+    takes byte 0 of it. The two have to exclude each other, or the Python
+    port and the Rust binary would drive the surface at the same time.
+    """
+    lock_path = tmp_path / "surface.lock"
+    holder = tmp_path / "range_holder.py"
+    holder.write_text(WINDOWS_RANGE_HOLDER)
+    held = tmp_path / "held"
+    release = tmp_path / "release"
+    process = subprocess.Popen(
+        [sys.executable, str(holder), str(lock_path), str(held), str(release)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_for_file(held)
+        # The Rust-style lock holds the file: we must not get in.
+        with pytest.raises(AppError) as caught:
+            _run(SurfaceLock(lock_path, wait_limit=0.5).acquire())
+        assert caught.value.kind is ErrorKind.busy
+
+        release.write_text("go")
+        process.wait(timeout=20)
+
+        # And the other way round: our lock keeps the Rust-style one out.
+        _run(SurfaceLock(lock_path, wait_limit=5).acquire())
+        probe = subprocess.run(
+            [sys.executable, "-c", WINDOWS_RANGE_PROBE, str(lock_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert probe.stdout.strip().startswith("blocked"), probe.stdout
+    finally:
+        process.kill()
+        process.wait(timeout=20)
