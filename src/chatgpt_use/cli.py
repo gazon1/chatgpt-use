@@ -64,7 +64,7 @@ from .domain.enums import (
     PermissionMode,
 )
 from .domain.models import CommandOutcome, valid_request_id
-from .lifecycle import coordinator
+from .infrastructure.lifecycle import coordinator
 
 __all__ = ["app", "main"]
 

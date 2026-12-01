@@ -38,7 +38,7 @@ from chatgpt_use.adapters.browser.process import (
     run_process,
 )
 from chatgpt_use.domain.errors import ErrorKind, Submitted
-from chatgpt_use.lifecycle import coordinator
+from chatgpt_use.infrastructure.lifecycle import coordinator
 
 #: A fake `chrome-use`. It does what the test tells it to, and nothing else.
 FAKE_CHROME_USE = r'''
@@ -139,7 +139,7 @@ import asyncio
 import sys
 
 from chatgpt_use.adapters.browser.process import run_process
-from chatgpt_use.lifecycle import coordinator
+from chatgpt_use.infrastructure.lifecycle import coordinator
 
 
 async def main():
@@ -161,7 +161,7 @@ import asyncio
 import sys
 
 from chatgpt_use.adapters.browser.process import run_process
-from chatgpt_use.lifecycle import coordinator
+from chatgpt_use.infrastructure.lifecycle import coordinator
 
 
 async def main():
@@ -195,7 +195,7 @@ import sys
 
 from chatgpt_use.adapters.browser import process as adapter
 from chatgpt_use.adapters.browser.process import run_process
-from chatgpt_use.lifecycle import coordinator
+from chatgpt_use.infrastructure.lifecycle import coordinator
 
 spawn = adapter._spawn
 settle = adapter._settle
@@ -244,7 +244,7 @@ import signal
 import sys
 
 from chatgpt_use.adapters.browser.process import run_process
-from chatgpt_use.lifecycle import coordinator
+from chatgpt_use.infrastructure.lifecycle import coordinator
 
 
 def host_shutdown(signum, frame):
@@ -283,7 +283,7 @@ import asyncio
 import signal
 import sys
 
-from chatgpt_use.lifecycle import coordinator
+from chatgpt_use.infrastructure.lifecycle import coordinator
 
 
 def host_shutdown(signum, frame):

@@ -24,7 +24,7 @@ The rules, in one place:
   the run, so the child is stopped and reaped before the parent dies; the
   child sits in its own session, so a signal aimed at the parent's process
   group never reaches it. The process-wide disposition belongs to
-  `chatgpt_use.lifecycle`, not to a subprocess adapter (#36): this module
+  `chatgpt_use.infrastructure.lifecycle`, not to a subprocess adapter (#36): this module
   says which child it owns, and stops it when its run is cancelled. The
   registration goes up *before* the child is created, so a signal in that one
   moment still finds a cleanup; the creation itself is never lost to a
@@ -68,7 +68,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from ...domain.errors import AppError, ErrorKind, Submitted
-from ...lifecycle import coordinator
+from ...infrastructure.lifecycle import coordinator
 
 __all__ = [
     "MAX_OUTPUT",
