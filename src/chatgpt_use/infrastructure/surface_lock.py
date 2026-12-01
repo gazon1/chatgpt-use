@@ -20,8 +20,8 @@ race scenarios are in `docs/browser-ownership.md` (#6).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
-import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -74,41 +74,49 @@ class SurfaceLock:
             # file is a sharing violation on Windows.
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError as exc:
-            # Refusing to work because the lock could not be taken would be
-            # worse than the race it guards.
-            print(
-                f"warning: no channel lock ({exc}); concurrent runs may collide",
-                file=sys.stderr,
-            )
-            return
+            # Failing closed. The lock is the only thing that keeps two runs
+            # off the shared ChatGPT surface at the same time, so a run that
+            # cannot take it must not touch the browser. (The Rust reference
+            # warns and continues here; `docs/browser-ownership.md` records
+            # the divergence and the follow-up it owes.)
+            raise AppError(
+                ErrorKind.error,
+                f"could not open the surface lock {self.path}: {exc}; "
+                "refusing to touch the shared ChatGPT surface",
+            ) from exc
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.wait_limit
-        while True:
-            if _try_lock(fd):
-                self._fd = fd
-                _stamp(fd)
-                return
-            if self.busy_fail:
-                os.close(fd)
-                raise AppError(
-                    ErrorKind.busy,
-                    f"{_holder(self.path)} is using ChatGPT; not waiting (--busy fail)",
-                )
-            if self.cancelled is not None and self.cancelled():
-                os.close(fd)
-                raise AppError(
-                    ErrorKind.cancelled,
-                    "cancelled while queued for the ChatGPT window; nothing was sent",
-                )
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                os.close(fd)
-                raise AppError(
-                    ErrorKind.busy,
-                    f"gave up waiting {self.wait_limit:.0f}s for {_holder(self.path)} "
-                    "to finish with ChatGPT; the surface is still busy",
-                )
-            await asyncio.sleep(min(POLL, remaining))
+        try:
+            while True:
+                if _try_lock(fd):
+                    self._fd = fd
+                    _stamp(fd)
+                    return
+                if self.busy_fail:
+                    raise AppError(
+                        ErrorKind.busy,
+                        f"{_holder(self.path)} is using ChatGPT; not waiting (--busy fail)",
+                    )
+                if self.cancelled is not None and self.cancelled():
+                    raise AppError(
+                        ErrorKind.cancelled,
+                        "cancelled while queued for the ChatGPT window; nothing was sent",
+                    )
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise AppError(
+                        ErrorKind.busy,
+                        f"gave up waiting {self.wait_limit:.0f}s for {_holder(self.path)} "
+                        "to finish with ChatGPT; the surface is still busy",
+                    )
+                await asyncio.sleep(min(POLL, remaining))
+        finally:
+            # The descriptor belongs to the lock only once the lock is taken.
+            # Every other way out of the wait — busy, cancelled, gave up, or
+            # the task cancelled while it slept — closes it again.
+            if self._fd is None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
     def release(self) -> None:
         """Give the lock back. The file stays; the OS does the rest."""

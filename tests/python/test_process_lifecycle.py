@@ -26,6 +26,7 @@ from typing import Any
 import pytest
 
 from chatgpt_use.adapters.browser.process import (
+    MAX_OUTPUT,
     REAP_WAIT,
     TERM_GRACE,
     ProcessCancelled,
@@ -69,6 +70,12 @@ elif mode == "fail":
 elif mode == "speak":
     sys.stdout.write("hello from the child\n")
     sys.stderr.write("a warning\n")
+elif mode == "flood":
+    # Eight MiB of output: twice what we are willing to keep.
+    block = "x" * 65536
+    for _ in range(128):
+        sys.stdout.write(block)
+    sys.stdout.flush()
 elif mode == "echo-arg":
     sys.stdout.write(sys.argv[2] + "\n")
 '''
@@ -126,7 +133,9 @@ def test_a_hung_child_times_out_within_the_deadline_plus_the_grace(tmp_path: Pat
     elapsed = time.monotonic() - started
 
     assert caught.value.kind is ErrorKind.timeout
-    assert elapsed < 1.0 + TERM_GRACE + REAP_WAIT + 5
+    # The deadline, the terminate grace and the reap wait, plus a second of
+    # scheduling tolerance. The outer timeout above is the real safeguard.
+    assert elapsed < 1.0 + TERM_GRACE + REAP_WAIT + 1
     # The child was reaped: asyncio only knows the status after the wait.
     assert caught.value.returncode is not None
     if os.name != "nt":
@@ -144,7 +153,7 @@ def test_a_child_that_ignores_terminate_is_killed_and_reaped(tmp_path: Path) -> 
     elapsed = time.monotonic() - started
 
     assert caught.value.returncode == -signal.SIGKILL
-    assert elapsed < 3.0 + TERM_GRACE + REAP_WAIT + 5
+    assert elapsed < 3.0 + TERM_GRACE + REAP_WAIT + 1
     _wait_for_file(pid_file)
     assert not _still_running(int(pid_file.read_text()))
 
@@ -225,6 +234,20 @@ def test_a_finished_child_keeps_its_output_and_exit_code(tmp_path: Path) -> None
     assert result.exit_code == 0
     assert "hello from the child" in result.stdout
     assert "a warning" in result.stderr
+
+
+def test_a_runaway_child_cannot_eat_our_memory(tmp_path: Path) -> None:
+    """A child that floods its pipe is drained, and only 4 MiB is kept.
+
+    The cap has to bound the memory we use, not just the text we hand on:
+    the child's output is drained and dropped, so it never blocks on a full
+    pipe either.
+    """
+    script = _script(tmp_path)
+    result = _run(run_process([sys.executable, str(script), "flood"], timeout=60))
+
+    assert len(result.stdout) <= MAX_OUTPUT + 64
+    assert "the output was cut at 4 MiB" in result.stdout
 
 
 def test_a_child_that_cannot_be_started_is_its_own_error(tmp_path: Path) -> None:

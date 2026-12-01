@@ -91,8 +91,16 @@ import time
 from ctypes import wintypes
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-kernel32.OpenFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
-kernel32.OpenFileW.restype = wintypes.HANDLE
+kernel32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.LPVOID,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.HANDLE,
+]
+kernel32.CreateFileW.restype = wintypes.HANDLE
 kernel32.LockFileEx.argtypes = [
     wintypes.HANDLE,
     wintypes.DWORD,
@@ -102,14 +110,31 @@ kernel32.LockFileEx.argtypes = [
     wintypes.LPVOID,
 ]
 kernel32.LockFileEx.restype = wintypes.BOOL
+kernel32.UnlockFileEx.argtypes = kernel32.LockFileEx.argtypes
+kernel32.UnlockFileEx.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
+OPEN_ALWAYS = 4
+FILE_ATTRIBUTE_NORMAL = 0x80
 LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
-handle = kernel32.OpenFileW(sys.argv[1], GENERIC_READ | GENERIC_WRITE, 0)
-if not handle:
-    raise SystemExit("could not open the lock file")
+# OPEN_ALWAYS: the lock file may not exist yet, and the Rust binary creates
+# it too. OpenFileW would fail on a missing file.
+handle = kernel32.CreateFileW(
+    sys.argv[1],
+    GENERIC_READ | GENERIC_WRITE,
+    0,
+    None,
+    OPEN_ALWAYS,
+    FILE_ATTRIBUTE_NORMAL,
+    None,
+)
+if handle is None or handle == INVALID_HANDLE_VALUE:
+    raise SystemExit(f"could not open the lock file: {ctypes.get_last_error()}")
 overlapped = ctypes.create_string_buffer(32)
 if not kernel32.LockFileEx(
     handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 0xFFFFFFFF, 0xFFFFFFFF, overlapped
@@ -119,6 +144,8 @@ with open(sys.argv[2], "w") as marker:
     marker.write(str(os.getpid()))
 while not os.path.exists(sys.argv[3]):
     time.sleep(0.02)
+kernel32.UnlockFileEx(handle, 0, 0xFFFFFFFF, 0xFFFFFFFF, overlapped)
+kernel32.CloseHandle(handle)
 '''
 
 #: A one-liner that tries to take the Windows range lock and says what
@@ -129,8 +156,16 @@ import sys
 from ctypes import wintypes
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-kernel32.OpenFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
-kernel32.OpenFileW.restype = wintypes.HANDLE
+kernel32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.LPVOID,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.HANDLE,
+]
+kernel32.CreateFileW.restype = wintypes.HANDLE
 kernel32.LockFileEx.argtypes = [
     wintypes.HANDLE,
     wintypes.DWORD,
@@ -140,17 +175,22 @@ kernel32.LockFileEx.argtypes = [
     wintypes.LPVOID,
 ]
 kernel32.LockFileEx.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
 
-handle = kernel32.OpenFileW(sys.argv[1], 0x80000000 | 0x40000000, 0)
-if not handle:
-    raise SystemExit("could not open the lock file")
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+handle = kernel32.CreateFileW(
+    sys.argv[1], 0x80000000 | 0x40000000, 0, None, 4, 0x80, None
+)
+if handle is None or handle == INVALID_HANDLE_VALUE:
+    raise SystemExit(f"could not open the lock file: {ctypes.get_last_error()}")
 overlapped = ctypes.create_string_buffer(32)
-if kernel32.LockFileEx(
-    handle, 0x00000002, 0, 0xFFFFFFFF, 0xFFFFFFFF, overlapped
-):
+if kernel32.LockFileEx(handle, 0x00000002, 0, 0xFFFFFFFF, 0xFFFFFFFF, overlapped):
     print("free")
 else:
     print(f"blocked: {ctypes.get_last_error()}")
+kernel32.CloseHandle(handle)
 """
 
 #: A one-liner that tries to take a POSIX `flock` or a POSIX record lock.
@@ -312,6 +352,49 @@ def test_a_queued_caller_that_is_cancelled_as_a_task_stops_waiting(tmp_path: Pat
         with pytest.raises(AppError) as busy:
             _run(SurfaceLock(lock_path, wait_limit=0.5).acquire())
         assert busy.value.kind is ErrorKind.busy
+    finally:
+        process.kill()
+        process.wait(timeout=20)
+
+
+def test_a_lock_that_cannot_be_opened_fails_closed(tmp_path: Path) -> None:
+    """A run that cannot take the lock must not touch the browser.
+
+    The lock is the only thing that keeps two runs off the shared ChatGPT
+    surface, so a lock file we cannot open is an error, not a warning: the
+    alternative is two runs driving one account at the same time.
+    """
+    lock_path = tmp_path / "surface.lock"
+    # A directory cannot be opened as a lock file.
+    lock_path.mkdir()
+
+    with pytest.raises(AppError) as caught:
+        _run(SurfaceLock(lock_path, wait_limit=1.0).acquire())
+
+    assert caught.value.kind is ErrorKind.error
+    assert "surface lock" in caught.value.message
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc")
+def test_a_cancelled_waiter_does_not_leak_its_descriptor(tmp_path: Path) -> None:
+    """A waiter that is cancelled gives its descriptor back."""
+    lock_path = tmp_path / "surface.lock"
+    process, _held, _release = _start_holder(tmp_path, lock_path)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(SurfaceLock(lock_path, wait_limit=60).acquire())
+        await asyncio.sleep(0.3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    try:
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(5):
+            _run(scenario())
+        after = len(os.listdir("/proc/self/fd"))
+        # One descriptor per cancelled waiter would be five more.
+        assert after - before <= 1, f"{after - before} descriptors leaked"
     finally:
         process.kill()
         process.wait(timeout=20)

@@ -16,6 +16,9 @@ The rules, in one place:
 - **The cleanup is shielded.** A cancellation that arrives while the cleanup
   runs must not skip the reaping; a child that is not reaped is a child that
   keeps running behind our back.
+- **Bounded memory.** At most `MAX_OUTPUT` bytes of each output stream are
+  kept; the rest is drained and dropped, so a runaway child cannot fill our
+  memory before the deadline stops it.
 - **Four typed outcomes.** A timeout, a cancellation, a spawn failure and a
   non-zero exit are four different errors, not one "the command failed".
 
@@ -61,8 +64,12 @@ REAP_WAIT = 1.0
 #: How often the deadline and the cancel flag are looked at.
 POLL = 0.02
 
-#: How much of a child's output is kept in memory.
+#: How much of a child's output is kept in memory, per stream. The rest is
+#: drained and dropped, so a runaway child cannot eat our memory.
 MAX_OUTPUT = 4 * 1024 * 1024
+
+#: How much of a pipe is read at a time.
+_CHUNK = 64 * 1024
 
 #: The shortest deadline that is still a deadline.
 MIN_TIMEOUT = 0.1
@@ -160,7 +167,7 @@ async def run_process(
     args = _args(argv)
     seconds = max(float(timeout), MIN_TIMEOUT)
     proc = await _spawn(args, env=env, cwd=cwd)
-    collect = asyncio.ensure_future(proc.communicate())
+    collect = asyncio.ensure_future(_collect_output(proc))
     try:
         stdout, stderr = await _collect(proc, collect, seconds, cancelled)
     except _Deadline:
@@ -239,7 +246,7 @@ async def _spawn(
 
 async def _collect(
     proc: asyncio.subprocess.Process,
-    collect: asyncio.Task[tuple[bytes, bytes]],
+    collect: asyncio.Task[tuple[str, str]],
     seconds: float,
     cancelled: Callable[[], bool] | None,
 ) -> tuple[str, str]:
@@ -260,14 +267,51 @@ async def _collect(
         if cancelled is not None and cancelled():
             raise _CancelFlag
     try:
-        stdout, stderr = collect.result()
+        return collect.result()
     except Exception as exc:
         raise ProcessWaitError(f"could not be waited for: {exc}") from exc
-    return _text(stdout), _text(stderr)
+
+
+async def _collect_output(proc: asyncio.subprocess.Process) -> tuple[str, str]:
+    """The child's output and its exit status, with the memory use bounded.
+
+    The pipes are drained here instead of by `communicate()`, because
+    `communicate()` buffers everything the child writes before anything looks
+    at it: a runaway child would fill our memory before the deadline could
+    stop it. Here at most `MAX_OUTPUT` bytes of each stream are kept, and the
+    rest is drained and dropped so the child never blocks on a full pipe.
+    """
+    stdout, stderr = await asyncio.gather(
+        _drain(proc.stdout, MAX_OUTPUT),
+        _drain(proc.stderr, MAX_OUTPUT),
+    )
+    await proc.wait()
+    return stdout, stderr
+
+
+async def _drain(stream: asyncio.StreamReader | None, cap: int) -> str:
+    """Read a pipe to its end, keeping at most `cap` bytes in memory."""
+    if stream is None:
+        return ""
+    kept = bytearray()
+    truncated = False
+    while True:
+        chunk = await stream.read(_CHUNK)
+        if not chunk:
+            break
+        room = cap - len(kept)
+        if room > 0:
+            kept.extend(chunk[:room])
+        if len(chunk) > room:
+            truncated = True
+    text = bytes(kept).decode("utf-8", errors="replace")
+    if truncated:
+        text += "\n[the output was cut at 4 MiB]\n"
+    return text
 
 
 async def _stop(
-    proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[bytes, bytes]]
+    proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[str, str]]
 ) -> int | None:
     """Stop the child this call started and reap it.
 
@@ -278,9 +322,7 @@ async def _stop(
     return proc.returncode
 
 
-async def _reap(
-    proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[bytes, bytes]]
-) -> None:
+async def _reap(proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[str, str]]) -> None:
     """Terminate, wait out the grace period, kill, reap, drain. Bounded."""
     if proc.returncode is None:
         with contextlib.suppress(OSError):
@@ -325,15 +367,6 @@ async def _shielded(coro: Coroutine[Any, Any, None]) -> None:
             task.result()
     if cancelled:
         raise asyncio.CancelledError
-
-
-def _text(data: bytes) -> str:
-    """The child's output, capped so a runaway child cannot eat our memory."""
-    truncated = len(data) > MAX_OUTPUT
-    text = data[:MAX_OUTPUT].decode("utf-8", errors="replace")
-    if truncated:
-        text += "\n[the output was cut at 4 MiB]\n"
-    return text
 
 
 def _detail(stdout: str, stderr: str) -> str:

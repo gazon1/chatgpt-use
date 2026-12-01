@@ -52,6 +52,7 @@ The consequences that the rest of this document depends on:
 | Give up | `busy`, naming the holder | `src/channel.rs:3715` |
 | Holder line | `chatgpt-use <pid>\n`, written at offset 0, best effort | `src/channel.rs:3731` |
 | Never | the lock file is **not** deleted; the OS releases the lock when the descriptor closes | `src/channel.rs:3885` |
+| Open failure | the run **fails** (`error`): no lock, no browser. The Rust reference warns and continues instead — see §9 | `src/chatgpt_use/infrastructure/surface_lock.py` |
 
 The file is not deleted for a reason: `flock` and `LockFileEx` live on the
 inode. Unlinking it would let a third process lock a *new* inode while the
@@ -147,7 +148,7 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 
 | # | Invariant | Enforced by | Proven by |
 |---|---|---|---|
-| I1 | Global ChatGPT request concurrency is exactly 1. | the surface lock (`src/channel.rs:1568`, `SurfaceLock.acquire`) | `test_two_sessions_serialize_globally` |
+| I1 | Global ChatGPT request concurrency is exactly 1. A run that cannot take the surface lock fails instead of touching the browser. | the surface lock (`src/channel.rs:1568`, `SurfaceLock.acquire`) | `test_two_sessions_serialize_globally`, `test_a_lock_that_cannot_be_opened_fails_closed` |
 | I2 | The lock is taken before the browser is touched; a waiter never opens a tab. | the order inside `Channel::connect` | `test_a_contended_lock_gives_up_with_busy` (the waiter is refused without a browser) |
 | I3 | The lock is released when the channel closes, and the lock file is never deleted. | the `SurfaceLock` value's lifetime | `test_the_lock_file_is_never_deleted`, `test_the_lock_is_free_again_after_the_holder_exits_normally` |
 | I4 | A holder that is killed leaves no stale lock. | the OS, on descriptor close | `test_the_os_releases_the_lock_when_the_holder_is_killed` |
@@ -160,6 +161,7 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 | I11 | A failed child keeps its stderr and its exit status, and is classified apart from a timeout. | `ErrorKind::Timeout` / `Cancelled` / the non-zero exit branch | `test_a_child_that_exits_non_zero_keeps_its_stderr_and_exit_code`, `test_the_cancel_flag_stops_a_running_child` |
 | I12 | The lock is the primitive the Rust binary uses, so the two exclude each other. | ADR 0001 | `test_the_lock_is_a_flock_and_not_a_posix_record_lock`, `test_the_lock_excludes_the_windows_range_lock` (Windows) |
 | I13 | `status` and `cancel` answer while the surface is held. | `status` reads the receipt; `cancel` only locks on the dead-owner route | owed by #16 (the Python `status`/`cancel`); the Rust side is `src/cmd/cancel.rs` |
+| I14 | A runaway child cannot exhaust our memory: at most 4 MiB of each output stream is kept, the rest is drained and dropped. | the bounded drain in `run_process` | `test_a_runaway_child_cannot_eat_our_memory` |
 
 I13 is the one guarantee without a Python test yet: `status` and `cancel` are
 not ported (#16). It is listed here because the design depends on it, and
@@ -180,6 +182,7 @@ because the port has to keep the split.
 | R9 | A `serve` server is up | every other run waits on the lock for the server's whole lifetime — a property of the tool, not an artifact | I1, I5 |
 | R10 | A third party deletes the lock file | mutual exclusion is lost. Nothing in this tool deletes it, and the file is never unlinked by the lock itself | I3 |
 | R11 | A child leaves helpers behind when it is killed | the helpers outlive the call. #3 owns the tree; until then the guarantee is "the child is stopped", not "the tree is stopped" | I7, I8 |
+| R12 | The lock file cannot be opened | the run fails with `error` and never touches the browser. There is no "go anyway" | I1 |
 
 ## 8. The recommendation on the lock's scope
 
@@ -229,6 +232,23 @@ lock is moved, narrowed or dropped:
 
 The Rust sources stay until the Python port reaches parity; they are the
 reference this document describes.
+
+### The two places where the Python port differs from the Rust reference
+
+| Difference | Rust reference | Python port | Why |
+|---|---|---|---|
+| The lock file cannot be opened | warns and continues without the lock (`src/channel.rs:3667`) | **fails**: `error`, "refusing to touch the shared ChatGPT surface" | The migration plan's rule 4 ("concurrency stays exactly 1") outranks the convenience of starting anyway. The contract (`contract.json`) is silent here, so the rule decides. The Rust side owes the same fix before the two implementations are declared at parity — a follow-up, not a silent divergence. |
+| The child's output | captured into two temporary files, read back capped (`src/proc.rs`, `Capture`) | captured from the pipes, drained with the same 4 MiB cap per stream | The guarantee is the same — the memory a child can take is bounded, and the child never blocks on a full pipe — but the mechanism differs. The pipes avoid temporary files; the Rust files avoid a reader thread per stream. |
+
+### The decisions the implementation made where the requirements said nothing
+
+| Decision | Kind | Consequence | Risk | Confirmation |
+|---|---|---|---|---|
+| The deadline starts **after** the spawn | intended decision (Rust parity: `src/proc.rs` sets the deadline after `spawn()`) | a slow process creation does not eat the caller's timeout | the total wall-clock of a call can exceed the requested budget by the spawn time | not needed |
+| The shortest deadline is 100 ms (`MIN_TIMEOUT`) | implicit decision | a caller asking for less gets 100 ms | a caller that wants an immediate expiry does not get one | not needed — the CLI default is 300 s |
+| The output cap is 4 MiB **per stream** | intended decision (Rust parity: `read_capped` is per file) | up to ~8 MiB of text is kept | a chatty child keeps more than a single combined cap would | not needed |
+| The lock fails closed | implicit decision, taken from rule 4 | a broken lock path stops the run instead of racing | a user with an unwritable home cannot run at all | needed — see the follow-up above |
+| Only the direct child is stopped | intended decision (#3 owns the tree) | helpers of `chrome-use` may outlive the call | work of a timed-out invocation may continue | needed — owed by #3 |
 
 ## 10. Running the tests
 
