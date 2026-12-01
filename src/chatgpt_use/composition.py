@@ -15,8 +15,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .application.requests import CommandRequest
-from .application.use_cases import execute
+from .application.use_cases import Ports, execute
 from .domain.models import CommandOutcome
+from .infrastructure.upgrade import SystemUpgrade
 
 __all__ = ["Runtime", "build_runtime"]
 
@@ -29,4 +30,4 @@ class Runtime:
 
 
 def build_runtime() -> Runtime:
-    return Runtime(execute=execute)
+    return Runtime(execute=lambda request: execute(request, Ports(upgrade=SystemUpgrade())))

@@ -7,14 +7,29 @@ issues the migration plan names.
 
 from __future__ import annotations
 
-from ..domain.models import CommandOutcome
-from .requests import CommandRequest
+from dataclasses import dataclass
 
-__all__ = ["PendingPortError", "execute"]
+from ..domain.models import CommandOutcome
+from .requests import CommandRequest, UpgradeRequest
+from .upgrade import UpgradePorts
+from .upgrade import run as run_upgrade
+
+__all__ = ["PendingPortError", "Ports", "execute"]
 
 
 class PendingPortError(RuntimeError):
     """The command's behaviour has not been ported to Python yet."""
+
+
+@dataclass(frozen=True, slots=True)
+class Ports:
+    """The outside world the use cases may reach.
+
+    The composition root fills it with the real adapters; a use case never
+    imports the infrastructure itself.
+    """
+
+    upgrade: UpgradePorts
 
 
 #: The issue that owns each command's behaviour (docs/migration-plan.md).
@@ -36,8 +51,10 @@ _OWNER_ISSUES = {
 }
 
 
-def execute(request: CommandRequest) -> CommandOutcome:
+def execute(request: CommandRequest, ports: Ports) -> CommandOutcome:
     """Run one command request."""
+    if isinstance(request, UpgradeRequest):
+        return run_upgrade(request, ports.upgrade)
     issue = _OWNER_ISSUES.get(request.command)
     raise PendingPortError(
         f"{request.command} is not ported to Python yet" + (f" (issue #{issue})" if issue else "")
