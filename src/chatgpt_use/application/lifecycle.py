@@ -1,0 +1,376 @@
+"""`status`, `resume` and `cancel`: the use cases around one receipt.
+
+The point of these three is what they do NOT touch:
+
+- **`status` never opens the browser.** It answers while another run holds the
+  window, which is exactly when a caller asks (acceptance: "status works after
+  owner exit without touching browser").
+- **`resume` never sends.** It attaches to the conversation the receipt names
+  and waits for the reply the server already holds.
+- **`cancel` stops one request.** A live owner is signalled, or marked through
+  its token file when it is an `agent-mcp` server that holds other requests
+  too; a dead owner is attached to. Nothing else is stopped.
+
+The decisions are the domain's (`domain.lifecycle`); this module is the
+wiring, and the only place that knows a receipt is a file and a cancel is a
+signal.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import time
+from typing import Protocol
+
+from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
+from ..domain.lifecycle import (
+    CancelRoute,
+    cancel_route,
+    finished,
+    quoted,
+    resume_plan,
+    status_json,
+    waiting,
+)
+from ..domain.models import CommandOutcome, ErrorInfo, Receipt, ReceiptState, valid_request_id
+from ..domain.structured import Schema
+from .ask import envelope_for
+from .channel import Channel
+
+__all__ = [
+    "CANCEL_POLL_SECS",
+    "CANCEL_WAIT_SECS",
+    "Receipts",
+    "cancel",
+    "resume",
+    "status",
+]
+
+#: How long a cancel waits for the owner to record how it ended.
+CANCEL_WAIT_SECS = 45.0
+
+#: How often the receipt is read while a cancel waits.
+CANCEL_POLL_SECS = 0.5
+
+
+class Receipts(Protocol):
+    """The receipt store, as these use cases need it."""
+
+    def load(self, request_id: str) -> Receipt | None: ...
+
+    def save(self, receipt: Receipt) -> None: ...
+
+    def alive(self, pid: int) -> bool: ...
+
+    def cancel_marker(self, request_id: str, token: str) -> os.PathLike[str]: ...
+
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+
+def status(request_id: str, *, receipts: Receipts) -> CommandOutcome:
+    """What happened to a request, from its receipt alone.
+
+    `contract.json` → `envelopes.notes`: `status` prints the receipt's fields,
+    not an envelope, and a failure goes to stderr with exit 1.
+    """
+    if not valid_request_id(request_id):
+        return _refused(f'invalid request id "{request_id}"')
+    receipt = receipts.load(request_id)
+    if receipt is None:
+        return _refused(f'no receipt for request "{request_id}"')
+    fields = status_json(receipt, receipts.alive(receipt.pid))
+    return CommandOutcome(
+        status=RequestStatus.completed,
+        text=json.dumps(fields, ensure_ascii=False),
+        extra=fields,
+    )
+
+
+def _refused(message: str) -> CommandOutcome:
+    return CommandOutcome(status=RequestStatus.failed, stderr=f"error: {message}", exit_override=1)
+
+
+# ---------------------------------------------------------------------------
+# resume
+# ---------------------------------------------------------------------------
+
+
+async def resume(
+    request_id: str,
+    *,
+    receipts: Receipts,
+    channel: Channel,
+    schema: Schema | None = None,
+) -> CommandOutcome:
+    """Wait for a lost request's reply on the server. Never sends anything.
+
+    The receipt is claimed as `submitted` and owned by this process while the
+    wait lasts, so `status` and `cancel` treat the wait as live and reach THIS
+    process. A re-read that fails puts the receipt back as it was: a throttled
+    or cancelled re-read does not undo a request that had completed.
+    """
+    if not valid_request_id(request_id):
+        return _failure(ErrorKind.error, f'invalid request id "{request_id}"', Submitted.no)
+    receipt = receipts.load(request_id)
+    if receipt is None:
+        return _failure(ErrorKind.error, f'no receipt for request "{request_id}"', Submitted.no)
+    planned = resume_plan(receipt, receipts.alive(receipt.pid))
+    if isinstance(planned, CommandOutcome):
+        return _tagged(planned, request_id)
+    prior = receipt
+    receipts.save(_claiming(prior))
+    try:
+        reply = await channel.await_reply(planned, budget=channel.timeout)
+        outcome = envelope_for(reply, schema)
+    except AppError as exc:
+        outcome = _failure(exc.kind, exc.message, exc.submitted or Submitted.yes)
+    else:
+        # Resume never sends, so a failure here says nothing about submission;
+        # what the caller needs is whether the ORIGINAL request reached ChatGPT.
+        outcome = _with_prior_submission(outcome, prior)
+    if _replied(outcome) or prior.state is not ReceiptState.completed:
+        receipts.save(_closed(prior, outcome, planned))
+    else:
+        receipts.save(prior)
+    text = None if outcome.result is None else outcome.result.get("text")
+    return _tagged(
+        _with_conversation(outcome, planned, text=text if isinstance(text, str) else None),
+        request_id,
+    )
+
+
+def _replied(outcome: CommandOutcome) -> bool:
+    return outcome.status in (
+        RequestStatus.completed,
+        RequestStatus.schema_violation,
+        RequestStatus.unparseable,
+    )
+
+
+def _claiming(receipt: Receipt) -> Receipt:
+    """The receipt while this process waits for the reply."""
+    return Receipt(
+        **{
+            **_fields(receipt),
+            "state": ReceiptState.submitted,
+            "pid": os.getpid(),
+        }
+    )
+
+
+def _closed(prior: Receipt, outcome: CommandOutcome, conversation_id: str) -> Receipt:
+    reply = _replied(outcome)
+    landed = Submitted.yes if reply else (outcome.error.submitted if outcome.error else None)
+    return Receipt(
+        **{
+            **_fields(prior),
+            "state": ReceiptState.completed if reply else ReceiptState.failed,
+            "submitted": prior.submitted if landed is None else landed,
+            "outcome": str(outcome.status),
+            "error": None
+            if outcome.error is None
+            else ErrorInfo(kind=outcome.error.kind, message=outcome.error.message),
+            "conversation_id": conversation_id,
+        }
+    )
+
+
+def _with_prior_submission(outcome: CommandOutcome, prior: Receipt) -> CommandOutcome:
+    """A resume failure reports the ORIGINAL request's submission, not its own."""
+    if outcome.error is None:
+        return outcome
+    return CommandOutcome(
+        status=outcome.status,
+        result=outcome.result,
+        error=ErrorInfo(
+            kind=outcome.error.kind,
+            message=outcome.error.message,
+            submitted=prior.submitted,
+        ),
+        conversation_id=outcome.conversation_id,
+        extra=outcome.extra,
+    )
+
+
+# ---------------------------------------------------------------------------
+# cancel
+# ---------------------------------------------------------------------------
+
+
+async def cancel(request_id: str, *, receipts: Receipts, channel: Channel) -> CommandOutcome:
+    """Stop one request's generation, and say whether that is confirmed.
+
+    With its owner alive the owner does the stopping: it is signalled, presses
+    stop in its own tab — which only ever shows its own pinned conversation —
+    and records the outcome. With the owner gone this attaches to the recorded
+    conversation and stops that one. Either way `cancelled` is reported only
+    when the record confirms it, and a stop that never confirms is
+    `cancel_requested`, not a claim.
+    """
+    if not valid_request_id(request_id):
+        return _tagged(
+            _failure(ErrorKind.error, f'invalid request id "{request_id}"', None), request_id
+        )
+    receipt = receipts.load(request_id)
+    if receipt is None:
+        return _tagged(
+            _failure(ErrorKind.error, f'no receipt for request "{request_id}"', None), request_id
+        )
+
+    route = cancel_route(receipt, receipts.alive(receipt.pid))
+    if route is CancelRoute.settled:
+        return _tagged(finished(receipt), request_id)
+    if route is CancelRoute.marker:
+        return _tagged(_mark_owner(receipts, request_id, receipt), request_id)
+    if route is CancelRoute.signal:
+        return _tagged(_signal_owner(receipts, request_id, receipt.pid), request_id)
+    return _tagged(await _stop_conversation(channel, receipt), request_id)
+
+
+def _mark_owner(receipts: Receipts, request_id: str, receipt: Receipt) -> CommandOutcome:
+    """Ask a live `agent-mcp` owner to cancel, through the marker it watches."""
+    token = receipt.extra.get("owner_token")
+    if not isinstance(token, str) or not token:
+        return _unknown(
+            f"request {quoted(request_id)} is held by an agent-mcp server that recorded no owner "
+            "token; cannot address it"
+        )
+    marker = receipts.cancel_marker(request_id, token)
+    try:
+        __import__("pathlib").Path(marker).write_text("", encoding="utf-8")
+    except OSError as exc:
+        return _unknown(f"could not write {marker}: {exc}")
+    return _wait_settled(receipts, request_id, "asked the agent-mcp server holding it to cancel")
+
+
+def _signal_owner(receipts: Receipts, request_id: str, pid: int) -> CommandOutcome:
+    """Signal the live owner and wait for it to record how the cancel ended."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as exc:
+        return _unknown(f"could not signal owner pid {pid}: {exc}")
+    return _wait_settled(receipts, request_id, f"signalled owner pid {pid}")
+
+
+def _wait_settled(receipts: Receipts, request_id: str, what: str) -> CommandOutcome:
+    give_up = time.monotonic() + CANCEL_WAIT_SECS
+    while time.monotonic() < give_up:
+        receipt = receipts.load(request_id)
+        if receipt is not None and receipt.state in (ReceiptState.completed, ReceiptState.failed):
+            return finished(receipt)
+        time.sleep(CANCEL_POLL_SECS)
+    return waiting(what)
+
+
+async def _stop_conversation(channel: Channel, receipt: Receipt) -> CommandOutcome:
+    """Stop the reply of a request whose owner is gone."""
+    conversation_id = receipt.conversation_id
+    if conversation_id is None:
+        return CommandOutcome(
+            status=RequestStatus.unknown,
+            error=ErrorInfo(
+                kind=ErrorKind.no_conversation,
+                message=(
+                    f"request {quoted(receipt.request_id)} has no recorded conversation and "
+                    "its owner is gone; there is nothing to stop. Check the ChatGPT sidebar."
+                ),
+                submitted=(
+                    Submitted.yes if receipt.submitted is Submitted.yes else Submitted.unknown
+                ),
+            ),
+        )
+    try:
+        outcome = await channel.cancel_pinned(conversation_id, budget=channel.timeout)
+    except AppError as exc:
+        if exc.kind is ErrorKind.cancelled:
+            outcome = CommandOutcome(
+                status=RequestStatus.cancelled,
+                error=ErrorInfo(kind=exc.kind, message=exc.message, submitted=Submitted.yes),
+            )
+        else:
+            # Cancel never sends: a failure here says nothing about submission.
+            outcome = CommandOutcome(
+                status=exc.status,
+                error=ErrorInfo(kind=exc.kind, message=exc.message, submitted=receipt.submitted),
+            )
+    return _with_conversation(outcome, conversation_id)
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+
+
+def _unknown(message: str) -> CommandOutcome:
+    return CommandOutcome(
+        status=RequestStatus.unknown, error=ErrorInfo(kind=ErrorKind.error, message=message)
+    )
+
+
+def _failure(kind: ErrorKind, message: str, submitted: Submitted | None) -> CommandOutcome:
+    """The envelope of a typed failure: the kind decides the status.
+
+    `AppError` owns that mapping (`contract.json` → `errors.kinds`); a receipt
+    command that hardcoded `failed` would report a rate limit as a plain
+    failure and give the caller the wrong exit code.
+    """
+    error = AppError(kind, message, submitted=submitted)
+    return CommandOutcome(
+        status=error.status,
+        error=ErrorInfo(kind=kind, message=message, submitted=submitted),
+    )
+
+
+def _fields(receipt: Receipt) -> dict[str, object]:
+    return {
+        "request_id": receipt.request_id,
+        "state": receipt.state,
+        "submitted": receipt.submitted,
+        "outcome": receipt.outcome,
+        "conversation_id": receipt.conversation_id,
+        "pid": receipt.pid,
+        "error": receipt.error,
+        "created_at": receipt.created_at,
+        "updated_at": receipt.updated_at,
+        "extra": dict(receipt.extra),
+    }
+
+
+def _tagged(outcome: CommandOutcome, request_id: str) -> CommandOutcome:
+    """`contract.json` → `envelopes.notes`: resume and cancel always carry the id."""
+    return _rebuild(outcome, request_id=request_id)
+
+
+def _with_conversation(
+    outcome: CommandOutcome, conversation_id: str, *, text: str | None = None
+) -> CommandOutcome:
+    return _rebuild(
+        outcome,
+        conversation_id=conversation_id,
+        text=outcome.text if text is None else text,
+    )
+
+
+def _rebuild(
+    outcome: CommandOutcome,
+    *,
+    request_id: str | None = None,
+    conversation_id: str | None = None,
+    text: str | None = None,
+) -> CommandOutcome:
+    return CommandOutcome(
+        status=outcome.status,
+        result=outcome.result,
+        error=outcome.error,
+        conversation_id=outcome.conversation_id if conversation_id is None else conversation_id,
+        request_id=outcome.request_id if request_id is None else request_id,
+        text=outcome.text if text is None else text,
+        stderr=outcome.stderr,
+        extra=outcome.extra,
+        exit_override=outcome.exit_override,
+    )

@@ -24,10 +24,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from enum import StrEnum
+from typing import Any
 
 from ...domain.errors import AppError, ErrorKind, Submitted
+from ...domain.reduction import PromptRejectedTooLong, classify_rejection
 from ...domain.turn import (
     Deadline,
     PageReading,
@@ -46,7 +48,7 @@ from ...domain.turn import (
     user_turn_rose,
 )
 from .conversation import RATE_LIMIT_MSG, Conversation
-from .page import SEND_BUTTON_SELECTOR, Page
+from .page import SEND_BUTTON_SELECTOR, Page, upload_step
 
 __all__ = [
     "EXPIRED_DIALOG_WINDOW",
@@ -65,6 +67,9 @@ INSERT_CHUNK_CHARS = 1500
 
 #: How often the page is polled while a turn runs.
 POLL_INTERVAL = 2.0
+
+#: How often a `resume` re-reads the conversation record.
+_AWAIT_POLL = 5.0
 
 #: How often the conversation record is consulted instead of the page
 #: (every tenth poll, so roughly every twenty seconds).
@@ -111,6 +116,11 @@ _CLEAR_ATTEMPTS = 5
 
 #: How long a cancel waits for the record to confirm the reply stopped.
 _STOP_GIVE_UP = 20.0
+
+#: The window one read of the page's rejection text gets. It is read once,
+#: right after the submit produced no user turn, and a page that will not
+#: answer in this long is not showing a refusal anybody can prove.
+_REJECTION_READ = 5.0
 
 
 class _Idle(StrEnum):
@@ -171,8 +181,16 @@ class TurnRunner:
         #: Whether the prompt reached ChatGPT. Set the moment the submit is
         #: accepted; every later failure is "incomplete", never "not sent".
         self.submitted = False
+        #: What the page said back before this turn typed anything, so a
+        #: refusal left over from a previous turn is not read as this one's.
+        self._rejection_before = ""
 
-    async def run(self, message: str, *, budget: float) -> str:
+    @property
+    def conversation_id(self) -> str | None:
+        """The chat this turn landed in, once ChatGPT has an id for it."""
+        return self.conversation.convo_id
+
+    async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
         """Send `message` and return the reply.
 
         `budget` is the seconds left for the whole turn; the deadline it
@@ -181,6 +199,9 @@ class TurnRunner:
         the whole budget again for every operation and floors the remainder
         at two seconds, so a turn can overrun its budget several times over;
         this port does not.
+
+        `images` are uploaded into the composer before any text is typed, so
+        a refused upload never sends anything.
 
         The one exception is the recovery grace of an expired turn: it may ask
         the conversation record once, and probe for a blocking dialog once,
@@ -191,6 +212,7 @@ class TurnRunner:
         deadline = Deadline.in_seconds(budget)
         await self.conversation.verify(deadline)
         await self._file_pending_project(deadline)
+        await self._upload_images(images, deadline)
 
         # The baselines are read before anything is typed: they say what the
         # page showed before our prompt. A page that cannot be read is not a
@@ -494,10 +516,20 @@ class TurnRunner:
         # ran out before Enter is a timeout (nothing was sent), not an
         # ambiguous submit.
         budget = deadline.remaining("submitting the message")
+        # What the page already said, read before Enter: a refusal can only
+        # appear after it, so a phrase that was there beforehand is a previous
+        # turn's and must not reduce this one (corpus case 8.2).
+        self._rejection_before = await self._rejection_text()
         try:
             await self.page.press("Enter", budget)
             await self._ladder(baseline_users, deadline)
         except SubmitFailure:
+            raise
+        except PromptRejectedTooLong:
+            # A visible refusal is not an ambiguous submit: ChatGPT said the
+            # message never reached a conversation, and the caller may send
+            # less of it. It has to survive this classification intact or the
+            # retry policy cannot tell a refusal from a lost tab (#33).
             raise
         except AppError as exc:
             raise SubmitFailure(SubmitFailureKind.ambiguous, exc.message, exc) from None
@@ -515,10 +547,22 @@ class TurnRunner:
         it stops the ladder. The prompt may already be on the server, and a
         second submit would post the same paid prompt twice (corpus case
         3.3).
+
+        A visible "the message you submitted was too long" is the *other*
+        kind of evidence: ChatGPT refused the message, so no rung is worth
+        taking and the refusal is raised as it is (issue #33).
         """
         first, second, third = self.submit_windows
         if await self._await_user_turn(baseline_users, first, deadline):
             return
+        # No user turn, but the page may be saying WHY: an explicit refusal is
+        # evidence about this attempt, and it is the one thing that makes the
+        # remaining rungs pointless — ChatGPT will refuse them too. Asking
+        # again from a fresh composer could not help; less context could
+        # (issue #33).
+        rejected = await self._rejection()
+        if rejected is not None:
+            raise rejected
         await self._ignore(
             self.page.click(SEND_BUTTON_SELECTOR, deadline.remaining("clicking send"))
         )
@@ -527,6 +571,9 @@ class TurnRunner:
         await self._ignore(self.page.dispatch_enter(deadline.remaining("pressing enter")))
         if await self._await_user_turn(baseline_users, third, deadline):
             return
+        rejected = await self._rejection()
+        if rejected is not None:
+            raise rejected
         raise SubmitFailure(
             SubmitFailureKind.ambiguous,
             "the message was never submitted: no new user turn appeared after pressing "
@@ -880,6 +927,120 @@ class TurnRunner:
                 self.conversation.latch(found)
         return reply_text
 
+    async def await_record(self, budget: float) -> str:
+        """Wait for the pinned conversation's reply, in the server record alone.
+
+        Nothing is typed and no page is driven, so a resumed request cannot
+        disturb the conversation it reads. The cancel flag stops the WAIT, not
+        the generation: the reply is not this process's to stop.
+        """
+        conversation_id = self.conversation.convo_id
+        if conversation_id is None:
+            raise AppError(
+                ErrorKind.no_conversation,
+                "there is no conversation to wait on",
+                submitted=Submitted.unknown,
+            )
+        deadline = Deadline.in_seconds(budget)
+        while True:
+            turn = await self._server_final(min(30.0, deadline.left()))
+            if turn is not None:
+                text = judge_record(turn)
+                if text is not None:
+                    return text
+            if deadline.expired():
+                raise AppError(
+                    ErrorKind.incomplete,
+                    "the reply has not finished, or the record could not be read, after "
+                    f"{budget:.0f}s (conversation {conversation_id})",
+                    submitted=Submitted.yes,
+                )
+            if self._cancel_requested():
+                raise AppError(
+                    ErrorKind.incomplete,
+                    f"stopped waiting for conversation {conversation_id}; the reply may still "
+                    "be generating",
+                    submitted=Submitted.yes,
+                )
+            await self._nap(min(_AWAIT_POLL, deadline.left()))
+
+    async def cancel_pinned(self, budget: float) -> str:
+        """Stop the pinned conversation's reply, and report how that ended.
+
+        The record is asked first: a turn that is already done has nothing to
+        stop, and pressing stop on a finished page is a click nobody asked for.
+        """
+        deadline = Deadline.in_seconds(budget)
+        turn = await self._server_final(min(20.0, deadline.left()))
+        if turn is not None and (turn.done or turn.finish is not None):
+            text = judge_record(turn)
+            if text is not None:
+                return text
+        await self.conversation.reopen_pinned(deadline)
+        return await self._stop_generation(deadline)
+
+    async def _upload_images(self, images: Sequence[str], deadline: Deadline) -> None:
+        """Put `images` into the (empty) composer and wait for the uploads.
+
+        Runs before any text is typed and before the submit, so a failure here
+        never sends anything. Fails closed: the composer must hold no
+        attachment before the upload and exactly ours after it, with nothing
+        uploading on two reads in a row — anything else, including a state
+        that cannot be read, is not sent.
+        """
+        if not images:
+            return
+        names = [path.replace("\\", "/").rsplit("/", 1)[-1] for path in images]
+        if not await self.page.tag_upload(deadline.remaining("finding the composer's file input")):
+            raise AppError(
+                ErrorKind.error,
+                "cannot attach images: the composer's file input was not found",
+                submitted=Submitted.no,
+            )
+        # Start from an empty composer, confirmed, so every tile counted below
+        # is one of ours.
+        empty_by = min(time.monotonic() + 3.0, deadline.at)
+        before = await self.page.upload_state(names, deadline.remaining("reading the composer"))
+        while before.get("tiles") != 0 and time.monotonic() < empty_by:
+            await asyncio.sleep(0.3)
+            before = await self.page.upload_state(names, deadline.remaining("reading the composer"))
+        if before.get("tiles") != 0:
+            raise AppError(
+                ErrorKind.error,
+                "cannot attach images: the composer already holds attachments that could not "
+                f"be removed ({before})",
+                submitted=Submitted.no,
+            )
+        await self.page.upload(images, deadline.bounded(120.0, "uploading the images"))
+        want = len(images)
+        settled = 0
+        last: Mapping[str, Any] = {}
+        while not deadline.expired():
+            if self._cancel_requested():
+                raise AppError(
+                    ErrorKind.cancelled,
+                    "cancelled while the images were uploading; the prompt was not sent",
+                    submitted=Submitted.no,
+                )
+            last = await self.page.upload_state(names, deadline.remaining("reading the upload"))
+            step, why = upload_step(last, want)
+            if step == "failed":
+                raise AppError(ErrorKind.error, f"{why} ({last})", submitted=Submitted.no)
+            if step == "settled":
+                # A tile can show up a moment before its progressbar does.
+                settled += 1
+                if settled >= 2:
+                    self.progress(f"attached {want} image(s)")
+                    return
+            else:
+                settled = 0
+            await asyncio.sleep(0.4)
+        raise AppError(
+            ErrorKind.error,
+            f"images did not finish uploading in time ({last})",
+            submitted=Submitted.no,
+        )
+
     async def _file_pending_project(self, deadline: Deadline) -> None:
         """File the conversation into its project, before this turn types.
 
@@ -946,6 +1107,32 @@ class TurnRunner:
         except AppError as exc:
             if exc.kind is ErrorKind.cancelled:
                 raise
+            return ""
+
+    async def _rejection(self) -> PromptRejectedTooLong | None:
+        """The too-long refusal this attempt's page is showing, if any.
+
+        Only a phrase that was not there before this message was typed counts:
+        a rejection left over from a previous turn would make the reducer cut
+        a prompt ChatGPT never refused (corpus case 8.2). A read that fails is
+        not evidence of a rejection, so nothing is retried on it.
+        """
+        rejection = classify_rejection(await self._rejection_text(), before=self._rejection_before)
+        if rejection is None:
+            return None
+        self.progress(f"ChatGPT refused the message as too long: {rejection.evidence!r}")
+        return rejection.error()
+
+    async def _rejection_text(self) -> str:
+        """What the page says back about a message, best effort.
+
+        A read that fails is "the page said nothing": a timeout here is not a
+        refusal, and treating it as one would make the turn retry a prompt
+        nobody rejected.
+        """
+        try:
+            return await self.page.rejection(_REJECTION_READ)
+        except AppError:
             return ""
 
     # -- helpers ------------------------------------------------------------

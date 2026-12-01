@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import pytest
 
@@ -170,6 +171,11 @@ class FakePage:
         self.navigation_switches = True
         #: What the conversation record holds about the last turn.
         self.final_turn: ServerTurn | None = None
+        #: What the page says back about the typed message (issue #33).
+        self.rejection_text = ""
+        self.rejection_error: BaseException | None = None
+        #: The image paths the turn uploaded.
+        self.uploaded: list[str] = []
         #: Set to make the next insert fail.
         self.insert_error: AppError | None = None
         #: Set to make the next Enter press fail.
@@ -311,6 +317,21 @@ class FakePage:
 
     async def login(self, timeout: float) -> LoginProbe:
         return LoginProbe()
+
+    async def rejection(self, timeout: float) -> str:
+        """What the page says back about the message just typed."""
+        if self.rejection_error is not None:
+            raise self.rejection_error
+        return self.rejection_text
+
+    async def tag_upload(self, timeout: float) -> bool:
+        return True
+
+    async def upload_state(self, names: Sequence[str], timeout: float) -> Mapping[str, Any]:
+        return {"form": True, "tiles": 0, "uploading": 0, "failed": 0}
+
+    async def upload(self, paths: Sequence[str], timeout: float) -> None:
+        self.uploaded.extend(paths)
 
     async def blocking_dialog(self, timeout: float) -> str:
         if self.blocking_dialog_error is not None:

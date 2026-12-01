@@ -1,0 +1,778 @@
+"""The receipts, and the three commands that read them (issue #16).
+
+Everything here is offline: a temporary state directory, fake pages, fake
+processes. Nothing opens a browser, and no test spends the user's quota.
+
+The acceptance criteria of #16 are the shape of this file:
+
+- a receipt is written BEFORE anything is sent, and the id cannot be used
+  twice (``Duplicate request IDs cannot submit twice``);
+- ``status`` answers from the receipt alone, with the owner gone;
+- ``resume`` never sends a prompt;
+- ``cancel`` distinguishes a confirmed cancel from a request that may not
+  have landed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from chatgpt_use.application import lifecycle
+from chatgpt_use.application.ask import (
+    AskInput,
+    Ports,
+    check_images,
+    read_context,
+)
+from chatgpt_use.application.ask import (
+    execute as run_ask,
+)
+from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
+from chatgpt_use.domain.models import CommandOutcome, Receipt, ReceiptState
+from chatgpt_use.infrastructure.paths import Paths
+from chatgpt_use.infrastructure.receipts import ReceiptStore
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+
+class FakePrompt:
+    """A page that answers from a script and records what it was asked."""
+
+    def __init__(self, *replies: BaseException | str, conversation: str | None = "c-1") -> None:
+        self.script = list(replies) or ["the answer"]
+        self.sent: list[str] = []
+        self.images: list[list[str]] = []
+        self._conversation = conversation
+
+    @property
+    def timeout(self) -> float:
+        return 30.0
+
+    @property
+    def conversation_id(self) -> str | None:
+        return self._conversation
+
+    async def send(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
+        self.sent.append(message)
+        self.images.append(list(images))
+        step = self.script[min(len(self.sent) - 1, len(self.script) - 1)]
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+class FakeChannel:
+    """A session for `resume` and `cancel`: no browser, no prompt."""
+
+    def __init__(self, *, reply: str = "the answer", stop_error: BaseException | None = None):
+        self.reply = reply
+        self.stop_error = stop_error
+        self.waited: list[str] = []
+        self.stopped: list[str] = []
+        self.timeout = 30.0
+
+    async def await_reply(self, conversation_id: str, *, budget: float) -> str:
+        self.waited.append(conversation_id)
+        return self.reply
+
+    async def cancel_pinned(self, conversation_id: str, *, budget: float) -> CommandOutcome:
+        self.stopped.append(conversation_id)
+        if self.stop_error is not None:
+            raise self.stop_error
+        return CommandOutcome(status=RequestStatus.already_finished, extra={"outcome": "completed"})
+
+
+@pytest.fixture()
+def store(tmp_path: Path) -> ReceiptStore:
+    return ReceiptStore(Paths(home=tmp_path))
+
+
+def alive_nobody(_pid: int) -> bool:
+    return False
+
+
+# ---------------------------------------------------------------------------
+# The receipt store
+# ---------------------------------------------------------------------------
+
+
+def test_a_receipt_is_created_before_anything_is_sent(store: ReceiptStore) -> None:
+    """Write-before-submit: the claim exists, is `accepted` and unsent."""
+    assert store.claim("pr-1")
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.state is ReceiptState.accepted
+    assert receipt.submitted is Submitted.no
+    assert receipt.pid == os.getpid()
+    assert receipt.created_at > 0
+
+
+def test_an_id_whose_prompt_may_have_landed_cannot_be_claimed_again(store: ReceiptStore) -> None:
+    """The acceptance criterion: a duplicate id cannot submit twice."""
+    assert store.claim("pr-1")
+    store.mark_submitted("pr-1", "c-1")
+    assert not store.claim("pr-1"), "a submitted request must not be sent again"
+    assert store.load("pr-1").conversation_id == "c-1"  # type: ignore[union-attr]
+
+
+def test_an_unsent_failure_frees_its_id_and_an_unknown_one_does_not(store: ReceiptStore) -> None:
+    """`contract.json` → `receipts.may_send_rule`, through the store."""
+    assert store.claim("never")
+    store.finish(
+        "never", status="failed", submitted=Submitted.no, error="boom", conversation_id=None
+    )
+    assert store.claim("never"), "a failure that certainly sent nothing frees the id"
+
+    assert store.claim("maybe")
+    store.finish(
+        "maybe",
+        status="incomplete",
+        submitted=Submitted.unknown,
+        error="lost",
+        conversation_id=None,
+    )
+    assert not store.claim("maybe"), "an unknown submission must never free the id"
+
+
+def test_a_receipt_is_written_atomically(store: ReceiptStore) -> None:
+    """No `.tmp` file survives, and the body round-trips."""
+    assert store.claim("pr-1")
+    store.mark_submitted("pr-1", "c-9")
+    leftovers = list(store.paths.requests_dir.glob("*.tmp"))
+    assert leftovers == []
+    loaded = store.load("pr-1")
+    assert loaded is not None
+    assert loaded.state is ReceiptState.submitted
+    assert loaded.submitted is Submitted.yes
+
+
+def test_a_submission_is_never_downgraded(store: ReceiptStore) -> None:
+    """`submitted: yes` stays `yes`, whatever a later update claims."""
+    assert store.claim("pr-1")
+    store.mark_submitted("pr-1", "c-1")
+    store.finish(
+        "pr-1", status="failed", submitted=Submitted.no, error="late", conversation_id=None
+    )
+    assert store.load("pr-1").submitted is Submitted.yes  # type: ignore[union-attr]
+
+
+def test_a_receipt_keeps_the_fields_it_does_not_type(store: ReceiptStore) -> None:
+    """`owner` and `owner_token` are written by the MCP server; the store keeps
+    them, so both implementations read the same file."""
+    assert store.claim("pr-1", owner="mcp", token="run-7")
+    payload = json.loads(store.path("pr-1").read_text(encoding="utf-8"))
+    assert payload["owner"] == "mcp"
+    assert payload["owner_token"] == "run-7"
+    assert payload["request_id"] == "pr-1"
+
+
+def test_the_rejection_attempts_are_recorded_on_the_one_receipt(store: ReceiptStore) -> None:
+    """#33: one logical request id covers every confirmed-rejection retry."""
+    assert store.claim("pr-1")
+    store.note_attempt("pr-1", 2, 600)
+    store.note_attempt("pr-1", 3, 900)
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.extra["attempts"] == 3
+    assert receipt.extra["omitted"] == 900
+
+
+# ---------------------------------------------------------------------------
+# ask
+# ---------------------------------------------------------------------------
+
+
+def test_ask_claims_the_receipt_and_closes_it_with_the_reply(store: ReceiptStore) -> None:
+    prompt = FakePrompt("the answer")
+    outcome = asyncio.run(
+        run_ask(
+            AskInput(prompt="hello", request_id="pr-1"),
+            Ports(prompt=prompt, receipts=store),
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert outcome.result == {"text": "the answer"}
+    assert outcome.request_id == "pr-1"
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.state is ReceiptState.completed
+    assert receipt.submitted is Submitted.yes
+    assert receipt.outcome == "completed"
+    assert receipt.conversation_id == "c-1"
+
+
+def test_a_duplicate_request_never_reaches_the_page(store: ReceiptStore) -> None:
+    assert store.claim("pr-1")
+    store.mark_submitted("pr-1", "c-1")
+    prompt = FakePrompt()
+    outcome = asyncio.run(
+        run_ask(
+            AskInput(prompt="hello", request_id="pr-1"),
+            Ports(prompt=prompt, receipts=store),
+        )
+    )
+    assert outcome.status is RequestStatus.duplicate
+    assert outcome.error is not None
+    assert outcome.error.kind is ErrorKind.duplicate_request
+    assert prompt.sent == [], "a duplicate must not type anything"
+
+
+def test_a_context_file_that_does_not_read_costs_no_turn(store: ReceiptStore) -> None:
+    with pytest.raises(AppError) as caught:
+        read_context(["/nonexistent/context.txt"])
+    assert caught.value.kind is ErrorKind.error
+    assert caught.value.submitted is Submitted.no
+
+
+def test_images_are_checked_before_anything_is_sent(tmp_path: Path) -> None:
+    good = tmp_path / "shot.PNG"
+    good.write_bytes(b"\x89PNG")
+    assert check_images([str(good)]) == (str(good.resolve()),)
+    with pytest.raises(AppError):
+        check_images([str(tmp_path / "notes.txt")])
+    with pytest.raises(AppError):
+        check_images([str(tmp_path / "missing.png")])
+    with pytest.raises(AppError):
+        check_images([str(good)] * 11)
+
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+
+def test_status_answers_from_the_receipt_with_the_owner_gone(store: ReceiptStore) -> None:
+    """The acceptance criterion: status works after owner exit, browser or not."""
+    assert store.claim("pr-1")
+    store.mark_submitted("pr-1", "c-1234")
+    store.finish(
+        "pr-1", status="completed", submitted=Submitted.yes, error=None, conversation_id="c-1234"
+    )
+
+    outcome = lifecycle.status("pr-1", receipts=store)
+
+    assert outcome.status is RequestStatus.completed
+    assert outcome.exit_code == 0
+    fields = json.loads(outcome.text or "{}")
+    assert fields["request_id"] == "pr-1"
+    assert fields["state"] == "completed"
+    assert fields["submitted"] == "yes"
+    assert fields["conversation_id"] == "c-1234"
+    # It is the receipt's fields, not an envelope.
+    assert "status" not in fields
+
+
+def test_status_of_an_unfinished_receipt_whose_owner_died_is_submission_unknown(
+    store: ReceiptStore,
+) -> None:
+    """A dead owner that never recorded a submission may still have pressed
+    Enter: that is `submission_unknown`, never permission to resend."""
+    assert store.claim("pr-1")
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.accepted,
+            submitted=Submitted.no,
+            pid=999_999,
+        )
+    )
+    outcome = lifecycle.status("pr-1", receipts=store)
+    fields = json.loads(outcome.text or "{}")
+    assert fields["state"] == "submission_unknown"
+    assert fields["submitted"] == "unknown"
+
+
+def test_status_never_touches_the_browser(store: ReceiptStore) -> None:
+    """`status` takes no channel: the signature is the guarantee."""
+    assert store.claim("pr-1")
+    outcome = lifecycle.status("pr-1", receipts=store)
+    assert outcome.status is RequestStatus.completed
+
+
+def test_status_without_a_receipt_fails_on_stderr_with_exit_one(store: ReceiptStore) -> None:
+    outcome = lifecycle.status("nobody", receipts=store)
+    assert outcome.exit_code == 1
+    assert outcome.stderr is not None and outcome.stderr.startswith("error:")
+    assert outcome.text is None, "a failure is not a status object"
+
+
+def test_status_of_an_invalid_id_is_refused(store: ReceiptStore) -> None:
+    outcome = lifecycle.status("../etc/passwd", receipts=store)
+    assert outcome.exit_code == 1
+    assert outcome.stderr is not None
+
+
+# ---------------------------------------------------------------------------
+# resume
+# ---------------------------------------------------------------------------
+
+
+def test_resume_never_sends_the_prompt(store: ReceiptStore) -> None:
+    """The acceptance criterion: resume observes the existing conversation."""
+    assert store.claim("pr-1")
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
+    channel = FakeChannel(reply="the answer")
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.completed
+    assert channel.waited == ["c-1"]
+    assert not hasattr(channel, "sent")
+
+
+def test_resume_of_a_running_request_is_busy_and_attaches_to_nothing(
+    store: ReceiptStore,
+) -> None:
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            pid=os.getpid(),
+        )
+    )
+    channel = FakeChannel()
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.busy
+    assert channel.waited == []
+    assert outcome.request_id == "pr-1"
+
+
+def test_resume_of_a_request_that_was_never_sent_is_left_to_ask(store: ReceiptStore) -> None:
+    store.save(Receipt(request_id="pr-1", state=ReceiptState.failed, submitted=Submitted.no))
+    channel = FakeChannel()
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.error is not None
+    assert outcome.error.kind is ErrorKind.not_submitted
+    assert "send it again with ask" in outcome.error.message
+
+
+def test_resume_without_a_conversation_is_submission_unknown_and_not_resent(
+    store: ReceiptStore,
+) -> None:
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.unknown,
+            conversation_id=None,
+        )
+    )
+    channel = FakeChannel()
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.submission_unknown
+    assert outcome.error is not None
+    assert outcome.error.kind is ErrorKind.no_conversation
+    assert outcome.error.submitted is not Submitted.no
+
+
+def test_a_failed_reread_never_undoes_a_completed_request(store: ReceiptStore) -> None:
+    """A throttled or cancelled re-read does not rewrite a finished receipt."""
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.completed,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            outcome="completed",
+        )
+    )
+
+    class Failing(FakeChannel):
+        async def await_reply(self, conversation_id: str, *, budget: float) -> str:
+            raise AppError(ErrorKind.rate_limited, "too many requests")
+
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=Failing()))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.unavailable
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.state is ReceiptState.completed
+    assert receipt.outcome == "completed"
+
+
+# ---------------------------------------------------------------------------
+# cancel
+# ---------------------------------------------------------------------------
+
+
+def test_a_settled_request_is_reported_not_touched(store: ReceiptStore) -> None:
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.completed,
+            submitted=Submitted.yes,
+            outcome="completed",
+            conversation_id="c-1",
+        )
+    )
+    channel = FakeChannel()
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.already_finished
+    assert channel.stopped == [], "a finished conversation must not be touched"
+
+
+def test_a_cancel_that_the_record_confirms_is_cancelled(store: ReceiptStore) -> None:
+    """The acceptance criterion: only a confirmed stop reports `cancelled`."""
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
+    channel = FakeChannel(stop_error=AppError(ErrorKind.cancelled, "the record confirms it"))
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.cancelled
+    assert channel.stopped == ["c-1"]
+
+
+def test_a_cancel_the_record_cannot_confirm_is_cancel_requested(store: ReceiptStore) -> None:
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
+    channel = FakeChannel(
+        stop_error=AppError(ErrorKind.cancel_requested, "stop pressed, not confirmed")
+    )
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.cancel_requested
+    assert outcome.status is not RequestStatus.cancelled
+
+
+def test_a_request_without_a_conversation_and_a_dead_owner_cannot_be_stopped(
+    store: ReceiptStore,
+) -> None:
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.unknown,
+            conversation_id=None,
+        )
+    )
+    channel = FakeChannel()
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.unknown
+    assert outcome.error is not None
+    assert outcome.error.kind is ErrorKind.no_conversation
+
+
+def test_cancel_always_carries_the_request_id(store: ReceiptStore) -> None:
+    """`contract.json` → `envelopes.notes`: cancel and resume always name it."""
+    outcome = asyncio.run(lifecycle.cancel("missing", receipts=store, channel=FakeChannel()))  # type: ignore[arg-type]
+    assert outcome.request_id == "missing"
+
+
+# ---------------------------------------------------------------------------
+# The routing rules, offline
+# ---------------------------------------------------------------------------
+
+
+def test_an_mcp_owner_is_asked_through_its_marker_not_signalled(store: ReceiptStore) -> None:
+    """A live `agent-mcp` server holds other requests: a signal would end them."""
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            pid=os.getpid(),
+            extra={"owner": "mcp", "owner_token": "run-7"},
+        )
+    )
+    from chatgpt_use.domain.lifecycle import CancelRoute, cancel_route
+
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert cancel_route(receipt, store.alive(receipt.pid)) is CancelRoute.marker
+    assert store.cancel_marker("pr-1", "run-7").name == "pr-1.run-7.cancel"
+
+
+def test_a_cli_owner_takes_the_signal_and_a_dead_one_is_attached(store: ReceiptStore) -> None:
+    from chatgpt_use.domain.lifecycle import CancelRoute, cancel_route
+
+    live = Receipt(
+        request_id="pr-1",
+        state=ReceiptState.submitted,
+        submitted=Submitted.yes,
+        conversation_id="c-1",
+        pid=os.getpid(),
+    )
+    dead = Receipt(
+        request_id="pr-1",
+        state=ReceiptState.submitted,
+        submitted=Submitted.yes,
+        conversation_id="c-1",
+        pid=999_999,
+    )
+    assert cancel_route(live, store.alive(live.pid)) is CancelRoute.signal
+    assert cancel_route(dead, store.alive(dead.pid)) is CancelRoute.attach
+
+
+def test_one_cancel_does_not_stop_another_request(store: ReceiptStore) -> None:
+    """Cancellation is per request: the other receipts are untouched."""
+    for name in ("pr-1", "pr-2"):
+        store.save(
+            Receipt(
+                request_id=name,
+                state=ReceiptState.submitted,
+                submitted=Submitted.yes,
+                conversation_id=f"c-{name}",
+            )
+        )
+    channel = FakeChannel()
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert channel.stopped == ["c-pr-1"]
+    other = store.load("pr-2")
+    assert other is not None
+    assert other.state is ReceiptState.submitted
+
+
+# ---------------------------------------------------------------------------
+# The envelopes, against the contract
+# ---------------------------------------------------------------------------
+
+
+CONTRACT = json.loads(
+    (Path(__file__).resolve().parents[2] / "docs" / "contract" / "contract.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+
+def test_the_status_shape_is_the_contract_shape(store: ReceiptStore) -> None:
+    receipt = Receipt(
+        request_id="pr-42",
+        state=ReceiptState.completed,
+        submitted=Submitted.yes,
+        conversation_id="c-1234",
+        outcome="completed",
+        created_at=1_700_000_000,
+        updated_at=1_700_000_001,
+    )
+    from chatgpt_use.domain.lifecycle import status_json
+
+    assert status_json(receipt, True) == CONTRACT["envelopes"]["status"]
+
+
+def test_the_cancel_envelopes_match_the_contract() -> None:
+    """Every fixed example of the contract is reproduced by the code."""
+    from chatgpt_use.domain.lifecycle import finished
+
+    for name, expected in CONTRACT["envelopes"]["cancel"].items():
+        if name in ("invalid_id", "no_conversation"):
+            continue
+        receipt = Receipt(
+            request_id="pr-42",
+            state=ReceiptState.completed,
+            submitted=Submitted(str(expected["submitted"])),
+            outcome=expected["outcome"],
+        )
+        assert finished(receipt).to_json() == expected, name
+
+
+def test_the_cancel_without_a_conversation_envelope_is_the_contract_envelope(
+    store: ReceiptStore,
+) -> None:
+    """A dead owner with no recorded chat: nothing to stop, and it says so."""
+    expected = CONTRACT["envelopes"]["cancel"]["no_conversation"]
+    store.save(
+        Receipt(
+            request_id="pr-42",
+            state=ReceiptState.submitted,
+            submitted=Submitted.unknown,
+            conversation_id=None,
+        )
+    )
+    outcome = asyncio.run(lifecycle.cancel("pr-42", receipts=store, channel=FakeChannel()))  # type: ignore[arg-type]
+    # `contract.json` → `envelopes.notes`: cancel ALWAYS carries `request_id`,
+    # so the example is the envelope before the id is stamped on it.
+    assert outcome.to_json() == {**expected, "request_id": "pr-42"}
+
+
+def test_the_resume_envelopes_match_the_contract(store: ReceiptStore) -> None:
+    """`resume` reproduces the contract's four fixed examples."""
+    from chatgpt_use.domain.lifecycle import resume_plan
+
+    resume = CONTRACT["envelopes"]["resume"]
+
+    never_sent = Receipt(request_id="pr-42", state=ReceiptState.failed, submitted=Submitted.no)
+    planned = resume_plan(never_sent, False)
+    assert isinstance(planned, CommandOutcome)
+    assert planned.to_json() == resume["not_submitted"]
+
+    # The contract's example is a `detached` receipt whose submission was never
+    # recorded: `submitted` stays `unknown`, which is what forbids a resend.
+    detached = Receipt(
+        request_id="pr-42", state=ReceiptState.submitted, submitted=Submitted.unknown
+    )
+    planned = resume_plan(detached, False)
+    assert isinstance(planned, CommandOutcome)
+    assert planned.to_json() == resume["no_conversation"]
+
+    running = Receipt(
+        request_id="pr-42",
+        state=ReceiptState.submitted,
+        submitted=Submitted.no,
+        conversation_id="c-1234",
+        pid=123,
+    )
+    planned = resume_plan(running, True)
+    assert isinstance(planned, CommandOutcome)
+    assert planned.to_json() == resume["busy"]
+
+    done = FakeChannel(reply="the answer")
+    store.save(
+        Receipt(
+            request_id="pr-42",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1234",
+        )
+    )
+    outcome = asyncio.run(lifecycle.resume("pr-42", receipts=store, channel=done))  # type: ignore[arg-type]
+    assert outcome.to_json() == resume["completed"]
+
+
+def test_the_ask_output_schema_envelopes_are_the_contract_envelopes() -> None:
+    """`schema_violation`, `unparseable` and `completed` have the contract shape."""
+    from chatgpt_use.application.ask import envelope_for
+    from chatgpt_use.domain.structured import load_schema
+
+    schema = load_schema({"type": "object", "properties": {"status": {"type": "string"}}})
+    envelopes = CONTRACT["envelopes"]["ask_output_schema"]
+
+    ok = envelope_for('{"status": "ok"}', schema)
+    assert ok.to_json() == envelopes["completed"]
+
+    unparseable = envelope_for("not json at all", schema)
+    assert unparseable.to_json() == envelopes["unparseable"]
+
+    violation = envelope_for(
+        CONTRACT["envelopes"]["ask_output_schema"]["schema_violation"]["raw"], schema
+    )
+    built = violation.to_json()
+    assert built["status"] == envelopes["schema_violation"]["status"]
+    assert built["result"] == envelopes["schema_violation"]["result"]
+    assert built["raw"] == envelopes["schema_violation"]["raw"]
+    assert built["errors"][0]["path"] == envelopes["schema_violation"]["errors"][0]["path"]
+
+
+# ---------------------------------------------------------------------------
+# The CLI contract: stdout is machine-readable, diagnostics are not
+# ---------------------------------------------------------------------------
+
+
+def test_status_prints_its_object_and_a_failure_on_stderr(tmp_path: Path) -> None:
+    """`contract.json` → `envelopes.notes`: `status` prints the receipt's
+    fields, and a failure is `error: …` on stderr with exit 1 — never an
+    envelope on stdout that a caller would mistake for a status."""
+    from typer.testing import CliRunner
+
+    from chatgpt_use import cli
+    from chatgpt_use.application.use_cases import Ports
+    from chatgpt_use.composition import Runtime
+    from chatgpt_use.infrastructure.upgrade import SystemUpgrade
+
+    store = ReceiptStore(Paths(home=tmp_path))
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.completed,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            outcome="completed",
+        )
+    )
+
+    async def run(request: object) -> CommandOutcome:
+        from chatgpt_use.application.use_cases import execute
+
+        return await execute(
+            request,  # type: ignore[arg-type]
+            channel=lambda _options: pytest.fail("status must not open the browser"),  # type: ignore[arg-type,return-value]
+            ports=Ports(upgrade=SystemUpgrade(), receipts=store),
+        )
+
+    runner = CliRunner()
+    import chatgpt_use.cli as cli_module
+
+    original = cli_module.build_runtime
+    cli_module.build_runtime = lambda: Runtime(execute=run)  # type: ignore[assignment]
+    try:
+        ok = runner.invoke(cli.app, ["status", "pr-1"])
+        missing = runner.invoke(cli.app, ["status", "nobody"])
+    finally:
+        cli_module.build_runtime = original  # type: ignore[assignment]
+
+    assert ok.exit_code == 0, ok.output
+    assert json.loads(ok.stdout)["state"] == "completed"
+    assert ok.stdout.count("\n") == 1, "exactly one line, like the contract says"
+
+    assert missing.exit_code == 1
+    assert missing.stdout.strip() == "", "a status failure is not an envelope"
+    assert "no receipt" in missing.stderr
+
+
+# ---------------------------------------------------------------------------
+# Two processes, one id (the acceptance criterion, for real)
+# ---------------------------------------------------------------------------
+
+#: A claimer: it tries to claim one id, and reports what it got.
+CLAIMER = r"""
+import json, sys
+from pathlib import Path
+from chatgpt_use.infrastructure.paths import Paths
+from chatgpt_use.infrastructure.receipts import ReceiptStore
+
+store = ReceiptStore(Paths(home=Path(sys.argv[1])))
+claimed = store.claim(sys.argv[2])
+Path(sys.argv[3]).write_text(json.dumps({"pid": __import__("os").getpid(), "claimed": claimed}))
+"""
+
+
+def test_two_processes_cannot_both_claim_one_id(tmp_path: Path) -> None:
+    """A duplicate id cannot submit twice, even when two runs race on it.
+
+    This is a real race: two child processes, started together, claiming the
+    same free id. Exactly one may win.
+    """
+    import subprocess
+    import sys
+
+    script = tmp_path / "claimer.py"
+    script.write_text(CLAIMER)
+    results = [tmp_path / f"result-{index}" for index in range(2)]
+    children = [
+        subprocess.Popen(
+            [sys.executable, str(script), str(tmp_path), "pr-race", str(result)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        for result in results
+    ]
+    for child in children:
+        child.wait(timeout=60)
+
+    claimed = [json.loads(result.read_text())["claimed"] for result in results if result.exists()]
+    assert len(claimed) == 2, "both claimers must report"
+    assert sum(claimed) == 1, "exactly one process may take the id"

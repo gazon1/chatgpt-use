@@ -60,7 +60,17 @@ class ErrorInfo:
 
 @dataclass(frozen=True, slots=True)
 class CommandOutcome:
-    """What a command returns: a status, an optional result, an optional error."""
+    """What a command returns: a status, an optional result, an optional error.
+
+    `extra` is for the envelopes that carry a field of their own next to
+    `status` (`raw` and `errors` of a schema violation, `outcome` and
+    `submitted` of a cancel). It never overwrites a typed field.
+
+    `text` is what a text-mode command prints instead of the envelope, and
+    `stderr` is a diagnostic that belongs on stderr — `status` reports a
+    missing receipt that way, with an exit code, rather than pretending to be
+    a status envelope.
+    """
 
     status: RequestStatus
     result: Mapping[str, Any] | None = None
@@ -68,9 +78,14 @@ class CommandOutcome:
     conversation_id: str | None = None
     request_id: str | None = None
     text: str | None = None
+    stderr: str | None = None
+    extra: Mapping[str, Any] = field(default_factory=dict)
+    exit_override: int | None = None
 
     @property
     def exit_code(self) -> int:
+        if self.exit_override is not None:
+            return self.exit_override
         return EXIT_CODES[self.status]
 
     def to_json(self) -> dict[str, Any]:
@@ -85,6 +100,8 @@ class CommandOutcome:
             payload["request_id"] = self.request_id
         if self.text is not None:
             payload["text"] = self.text
+        for key, value in self.extra.items():
+            payload.setdefault(key, value)
         return payload
 
 

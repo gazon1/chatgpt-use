@@ -1,0 +1,313 @@
+"""The oversized-prompt recovery, decided offline (issue #33).
+
+The policy has one permission to send again — ChatGPT visibly refused THIS
+attempt for its size — and one thing it may change: the explicitly reducible
+context. Everything here is decided against a fake page: no browser, no
+chatgpt.com, no account quota.
+
+The corpus (`docs/failure-semantics-corpus.md` §8) is the specification, and
+each case below is named after it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Sequence
+
+import pytest
+
+from chatgpt_use.application.ask import AskInput, Ports, message_for, send_with_reduction
+from chatgpt_use.domain.errors import AppError, ErrorKind, Submitted
+from chatgpt_use.domain.reduction import (
+    REDUCTION_SCHEDULE,
+    Message,
+    PromptRejectedTooLong,
+    Segment,
+    SegmentKind,
+    classify_rejection,
+    fenced,
+    reduce_message,
+)
+from chatgpt_use.domain.turn import Deadline
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+
+class FakePrompt:
+    """A page that answers from a script and remembers every message typed."""
+
+    def __init__(self, *replies: BaseException | str) -> None:
+        self.script = list(replies) or ["the reply"]
+        self.sent: list[str] = []
+
+    @property
+    def timeout(self) -> float:
+        return 30.0
+
+    @property
+    def conversation_id(self) -> str | None:
+        return "chat-1"
+
+    async def send(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
+        self.sent.append(message)
+        step = self.script[min(len(self.sent) - 1, len(self.script) - 1)]
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+def too_long() -> PromptRejectedTooLong:
+    return PromptRejectedTooLong("ChatGPT rejected the message as too long: 'too long'")
+
+
+def run(message: Message, prompt: FakePrompt, *replies: BaseException | str) -> Ports:
+    """The ports of one run, with the reductions recorded on `lines`."""
+    return Ports(prompt=prompt, say=lines.append)
+
+
+lines: list[str] = []
+
+
+@pytest.fixture(autouse=True)
+def _reset() -> None:
+    lines.clear()
+
+
+def big_message(prompt: str = "do the thing", size: int = 4000) -> Message:
+    return message_for(
+        AskInput(
+            prompt=prompt,
+            files=(_file("a.py", size),),
+            context="stdin context",
+        )
+    )
+
+
+def _file(path: str, size: int):
+    from chatgpt_use.application.ask import ContextFile
+
+    return ContextFile(path=path, text="x" * size)
+
+
+# ---------------------------------------------------------------------------
+# The corpus cases
+# ---------------------------------------------------------------------------
+
+
+def test_case_8_1_a_confirmed_rejection_reduces_the_context_and_retries() -> None:
+    """8.1 — the exact too-long message on the current attempt: reduce the
+    explicitly reducible context and retry, and change nothing else."""
+    message = big_message()
+    prompt = FakePrompt(too_long(), "the answer")
+    reply = asyncio.run(
+        send_with_reduction(message, run(message, prompt), deadline=Deadline.in_seconds(30))
+    )
+    assert reply == "the answer"
+    assert len(prompt.sent) == 2
+    # The instruction is byte-identical on both attempts; only context moved.
+    assert "do the thing" in prompt.sent[0] and "do the thing" in prompt.sent[1]
+    assert len(prompt.sent[1]) < len(prompt.sent[0])
+    assert any("omitted" in line for line in lines)
+
+
+def test_case_8_1_reducing_on_a_different_error_is_forbidden() -> None:
+    """8.1 — only the too-long rejection permits a retry: a generic failure
+    (a timeout, a page error) never reduces and never resends."""
+    message = {
+        "1": big_message(),
+        "2": big_message(),
+    }
+    assert message  # the same message is reused below; kept for symmetry
+    for failure in (
+        AppError(ErrorKind.timeout, "chrome-use timed out"),
+        AppError(ErrorKind.page_blocked, "a dialog is up"),
+        AppError(ErrorKind.rate_limited, "too many requests"),
+        AppError(ErrorKind.submit_unknown, "the submit was not confirmed"),
+    ):
+        prompt = FakePrompt(failure, "never reached")
+        with pytest.raises(AppError) as caught:
+            asyncio.run(
+                send_with_reduction(
+                    big_message(), run(big_message(), prompt), deadline=Deadline.in_seconds(30)
+                )
+            )
+        assert caught.value is failure
+        assert len(prompt.sent) == 1, "a failure that is not a refusal must not be resent"
+
+
+def test_case_8_2_a_stale_rejection_reduces_nothing() -> None:
+    """8.2 — a similar-looking rejection from a PREVIOUS turn is not evidence
+    about this one, so the current attempt is left alone."""
+    assert classify_rejection("too long ago the previous turn was rejected", before="") is None
+    stale = "The message you submitted was too long, please edit it and resubmit"
+    assert classify_rejection(stale, before=stale) is None, "the same text was already there"
+    fresh = classify_rejection(stale, before="")
+    assert fresh is not None
+    assert "too long" in fresh.evidence
+
+
+def test_case_8_3_a_max_tokens_reply_is_not_a_prompt_rejection() -> None:
+    """8.3 — an assistant answer cut off by `max_tokens` is an incomplete
+    output, not an incoming-message refusal; the two must never be confused."""
+    from chatgpt_use.domain.turn import ServerTurn, judge_record
+
+    with pytest.raises(AppError) as caught:
+        judge_record(ServerTurn(done=True, text="half an answer", finish="max_tokens"))
+    assert caught.value.kind is ErrorKind.incomplete
+    # That text carries no rejection phrase, so no classifier sees one.
+    assert classify_rejection("half an answer", before="") is None
+
+
+def test_case_8_4_a_timeout_cancel_or_transport_failure_never_resends() -> None:
+    """8.4 — after the submit, a timeout, a cancel or a lost transport is not
+    permission to reduce and resend: the prompt may already be on the server."""
+    for failure in (
+        AppError(ErrorKind.timeout, "the turn's budget is spent", submitted=Submitted.yes),
+        AppError(ErrorKind.incomplete, "the tab went away", submitted=Submitted.yes),
+        AppError(ErrorKind.submit_unknown, "ambiguous", submitted=Submitted.unknown),
+    ):
+        prompt = FakePrompt(failure)
+        with pytest.raises(AppError):
+            asyncio.run(
+                send_with_reduction(
+                    big_message(), run(big_message(), prompt), deadline=Deadline.in_seconds(30)
+                )
+            )
+        assert len(prompt.sent) == 1
+        assert lines == [], "nothing may be reported as omitted when nothing was"
+
+
+def test_case_8_5_required_content_alone_too_large_is_an_actionable_terminal_error() -> None:
+    """8.5 — with no reducible context left, the prompt itself is too large:
+    report a terminal error that says what to do, and stop looping."""
+    message = Message((Segment(label="prompt", text="p" * 50, kind=SegmentKind.required),))
+    prompt = FakePrompt(too_long())
+    with pytest.raises(AppError) as caught:
+        asyncio.run(
+            send_with_reduction(message, run(message, prompt), deadline=Deadline.in_seconds(30))
+        )
+    assert caught.value.kind is ErrorKind.not_submitted
+    assert caught.value.submitted is Submitted.no
+    assert "Shorten the prompt" in caught.value.message
+    assert len(prompt.sent) == 1, "a prompt with nothing to trim must not be sent twice"
+
+
+def test_case_8_5_the_schedule_is_bounded() -> None:
+    """8.5 — repeated rejections stop at the schedule, never in a loop."""
+    message = big_message()
+    prompt = FakePrompt(*([too_long()] * 20))
+    with pytest.raises(AppError) as caught:
+        asyncio.run(
+            send_with_reduction(message, run(message, prompt), deadline=Deadline.in_seconds(60))
+        )
+    assert caught.value.kind is ErrorKind.not_submitted
+    assert len(prompt.sent) == len(REDUCTION_SCHEDULE)
+
+
+def test_case_8_6_multibyte_text_and_required_content_survive_the_reduction() -> None:
+    """8.6 — cutting a multibyte character or dropping required content is
+    forbidden: both survive every attempt intact."""
+    required = "Ünïcödé ✓ 日本語 — the instruction"
+    message = Message(
+        (
+            Segment(
+                label="file:a.md",
+                text="日本語のテキスト" * 400,
+                kind=SegmentKind.context,
+                priority=0,
+                header="Context file: a.md\n",
+            ),
+            Segment(label="prompt", text=required, kind=SegmentKind.required),
+        )
+    )
+    for attempt in range(1, len(REDUCTION_SCHEDULE) + 1):
+        plan = reduce_message(message, attempt)
+        assert required in plan.message.render()
+        # Every code point is a whole character: slicing never splits one.
+        for segment in plan.message.segments:
+            if segment.kind is SegmentKind.context:
+                segment.text.encode("utf-8")  # a broken surrogate would raise
+                assert "\ufffd" not in segment.text
+
+    prompt = FakePrompt(too_long(), too_long(), "ok")
+    asyncio.run(
+        send_with_reduction(message, run(message, prompt), deadline=Deadline.in_seconds(60))
+    )
+    assert all(required in sent for sent in prompt.sent)
+
+
+def test_case_8_6_structured_required_content_is_not_corrupted() -> None:
+    """8.6 — a fenced protocol block in the required text keeps its fences: the
+    reduction only ever touches the context segments."""
+    required = 'Reply with:\n```json\n{"status": "ok"}\n```'
+    message = message_for(AskInput(prompt=required, files=(_file("big.txt", 5000),), context="ctx"))
+    for attempt in range(1, len(REDUCTION_SCHEDULE) + 1):
+        render = reduce_message(message, attempt).message.render()
+        assert render.endswith(required), attempt
+        assert render.count("```json") == 1
+
+
+# ---------------------------------------------------------------------------
+# The reducer itself: pure, deterministic, Unicode-safe
+# ---------------------------------------------------------------------------
+
+
+def test_the_first_attempt_renders_exactly_the_message_it_always_was() -> None:
+    """Attempt 1 is untrimmed: the message the Rust `compose` sends."""
+    message = message_for(AskInput(prompt="the prompt", files=(_file("a.py", 5),), context="stdin"))
+    assert message.render() == (
+        f"Context file: a.py\n{fenced('xxxxx')}\n\n"
+        f"Additional context:\n{fenced('stdin')}\n\n"
+        "the prompt"
+    )
+    assert reduce_message(message, 1).changed is False
+
+
+def test_reduction_is_deterministic() -> None:
+    """The same message and attempt always produce the same bytes."""
+    message = big_message()
+    assert (
+        reduce_message(message, 3).message.render() == reduce_message(message, 3).message.render()
+    )
+
+
+def test_reduction_keeps_the_original_message_immutable() -> None:
+    """The caller's request is never mutated: a retry makes a new payload."""
+    message = big_message()
+    before = message.render()
+    reduce_message(message, 5)
+    assert message.render() == before
+
+
+def test_higher_priority_context_is_kept_longest() -> None:
+    """The reducer spends the budget on the most specific context first."""
+    message = Message(
+        (
+            Segment(label="low", text="L" * 100, kind=SegmentKind.context, priority=0),
+            Segment(label="high", text="H" * 100, kind=SegmentKind.context, priority=9),
+            Segment(label="prompt", text="required", kind=SegmentKind.required),
+        )
+    )
+    plan = reduce_message(message, 2)  # half the budget: 100 characters
+    kept = {segment.label: len(segment.text) for segment in plan.message.segments}
+    # The high-priority segment gets its whole 100; the low one is all marker.
+    assert "H" * 100 in plan.message.render()
+    assert "L" * 100 not in plan.message.render()
+    assert kept["prompt"] == len("required")
+
+
+def test_empty_context_is_not_a_reduction() -> None:
+    """A message with no reducible context never reports an omission."""
+    message = Message((Segment(label="prompt", text="only this", kind=SegmentKind.required),))
+    assert reduce_message(message, 5).changed is False
+
+
+def test_a_huge_omission_leaves_a_visible_marker() -> None:
+    """A segment reduced to nothing says so, rather than vanishing silently."""
+    message = big_message()
+    plan = reduce_message(message, len(REDUCTION_SCHEDULE))
+    render = plan.message.render()
+    assert "omitted" in render
+    assert "file:a.py" in render

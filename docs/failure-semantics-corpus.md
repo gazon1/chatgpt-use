@@ -89,12 +89,12 @@ evidence; everything else that looks similar is not.
 
 | # | Precondition | Action | Required outcome | Forbidden outcome | chatgpt-use |
 |---|---|---|---|---|---|
-| 8.1 | The current attempt was rejected with the exact "The message you submitted was too long…" message | The recovery runs | Reduce the explicitly reducible context and retry | Reducing on a different error | pending (#33) |
-| 8.2 | A similar-looking rejection belongs to a previous turn | The recovery runs | No reduction; the current attempt is untouched | Reducing because of a stale error | pending (#33) |
-| 8.3 | The assistant answered with a `max_tokens` response | The recovery runs | An incomplete assistant output | Reading it as an incoming prompt rejection | pending (#33) |
-| 8.4 | The turn timed out, was cancelled, or the transport failed after the submit | The recovery runs | No reduction and no resend | Reducing and sending the prompt again | pending (#33) |
-| 8.5 | The required prompt is still larger than the accepted size after every reducible part is gone | The recovery runs | An actionable terminal error | Sending it anyway; looping the reduction | pending (#33) |
-| 8.6 | The prompt holds multibyte text and structured required content | The recovery runs | Both survive the reduction intact | Cutting a multibyte character; dropping required content | pending (#33) |
+| 8.1 | The current attempt was rejected with the exact "The message you submitted was too long…" message | The recovery runs | Reduce the explicitly reducible context and retry | Reducing on a different error | pass — the context is reduced and one retry is made (`test_case_8_1_a_confirmed_rejection_reduces_the_context_and_retries`) |
+| 8.2 | A similar-looking rejection belongs to a previous turn | The recovery runs | No reduction; the current attempt is untouched | Reducing because of a stale error | pass — a stale rejection reduces nothing (`test_case_8_2_a_stale_rejection_reduces_nothing`) |
+| 8.3 | The assistant answered with a `max_tokens` response | The recovery runs | An incomplete assistant output | Reading it as an incoming prompt rejection | pass — `max_tokens` is an incomplete reply (`test_case_8_3_a_max_tokens_reply_is_not_a_prompt_rejection`) |
+| 8.4 | The turn timed out, was cancelled, or the transport failed after the submit | The recovery runs | No reduction and no resend | Reducing and sending the prompt again | pass — a timeout, cancel or transport loss never resends (`test_case_8_4_a_timeout_cancel_or_transport_failure_never_resends`) |
+| 8.5 | The required prompt is still larger than the accepted size after every reducible part is gone | The recovery runs | An actionable terminal error | Sending it anyway; looping the reduction | pass — a bounded schedule then a terminal error (`test_case_8_5_required_content_alone_too_large_is_an_actionable_terminal_error`) |
+| 8.6 | The prompt holds multibyte text and structured required content | The recovery runs | Both survive the reduction intact | Cutting a multibyte character; dropping required content | pass — multibyte text and required content survive (`test_case_8_6_multibyte_text_and_required_content_survive_the_reduction`) |
 
 ## Running it
 

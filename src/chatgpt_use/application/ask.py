@@ -1,0 +1,448 @@
+"""`ask`: the message it sends, the ports it needs, and the envelope it returns.
+
+Issue #16. One turn, one envelope, and no printing: the CLI prints, this
+decides.
+
+Issue #33 lives in `ask` and nowhere else. The message is built as typed
+segments (`domain.reduction`), and a retry with less **context** happens on
+exactly one condition: the page showed ChatGPT's own too-long rejection for
+*this* attempt. Every other outcome — a timeout, a cancellation, a transport
+that died, an ambiguous submit, a schema violation — ends the request, because
+none of them says the message was refused for its size.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
+from ..domain.lifecycle import quoted
+from ..domain.models import CommandOutcome, ErrorInfo
+from ..domain.reduction import (
+    REDUCTION_SCHEDULE,
+    Message,
+    PromptRejectedTooLong,
+    Segment,
+    SegmentKind,
+    reduce_message,
+)
+from ..domain.structured import Schema, extract_value
+from ..domain.turn import Deadline
+
+__all__ = [
+    "MAX_IMAGES",
+    "AskInput",
+    "ContextFile",
+    "PromptPort",
+    "ReceiptPort",
+    "check_images",
+    "envelope_for",
+    "execute",
+    "plain_envelope",
+    "read_context",
+    "send_with_reduction",
+]
+
+#: At most this many images per message.
+MAX_IMAGES = 10
+
+#: The image extensions the ChatGPT composer accepts.
+IMAGE_KINDS = ("png", "jpg", "jpeg", "gif", "webp")
+
+
+@dataclass(frozen=True, slots=True)
+class ContextFile:
+    """One `--file`, already read: the path is what a reader recognises."""
+
+    path: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class AskInput:
+    """One ask, as every front end describes it.
+
+    `context` is text already in hand (the CLI's stdin, an MCP argument). The
+    files are read by `read_context` before this is built, so a path that does
+    not read costs no turn.
+    """
+
+    prompt: str
+    files: tuple[ContextFile, ...] = ()
+    images: tuple[str, ...] = ()
+    context: str | None = None
+    schema: Schema | None = None
+    request_id: str | None = None
+
+
+class PromptPort(Protocol):
+    """The page, as `ask` needs it: send one attempt, and know where it landed."""
+
+    async def send(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
+        """Send one message and return the reply.
+
+        Raises `PromptRejectedTooLong` when ChatGPT visibly refused *this*
+        message for its size, and any other `AppError` for every other
+        failure — the kind of the error is what decides whether a retry is
+        allowed.
+        """
+        ...
+
+    @property
+    def conversation_id(self) -> str | None:
+        """The chat the last send landed in, once ChatGPT has one."""
+        ...
+
+    @property
+    def timeout(self) -> float:
+        """The wall-clock budget one turn of this caller gets."""
+        ...
+
+
+class ReceiptPort(Protocol):
+    """The receipts, as `ask` needs them."""
+
+    def claim(self, request_id: str) -> bool: ...
+
+    def mark_submitted(self, request_id: str, conversation_id: str | None) -> object: ...
+
+    def note_attempt(self, request_id: str, attempts: int, omitted: int) -> object: ...
+
+    def finish(
+        self,
+        request_id: str,
+        *,
+        status: str,
+        submitted: Submitted | None,
+        error: str | None,
+        conversation_id: str | None,
+    ) -> object: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Ports:
+    """Everything one `ask` reaches outside itself."""
+
+    prompt: PromptPort
+    receipts: ReceiptPort | None = None
+    say: Callable[[str], None] = field(default=lambda _line: None)
+
+
+# ---------------------------------------------------------------------------
+# The input
+# ---------------------------------------------------------------------------
+
+
+def check_images(paths: Sequence[str]) -> tuple[str, ...]:
+    """The image paths, canonical and plain, or a typed refusal.
+
+    Checked before anything is sent: a path that is not an image the composer
+    accepts must not cost a turn, and must never be uploaded silently as
+    something else.
+    """
+    if len(paths) > MAX_IMAGES:
+        raise AppError(
+            ErrorKind.error,
+            f"at most {MAX_IMAGES} images per message, got {len(paths)}",
+            submitted=Submitted.no,
+        )
+    checked: list[str] = []
+    for path in paths:
+        kind = Path(path).suffix.lower().lstrip(".")
+        if kind not in IMAGE_KINDS:
+            raise AppError(
+                ErrorKind.error,
+                f"not a supported image ({', '.join(IMAGE_KINDS)}): {path}",
+                submitted=Submitted.no,
+            )
+        try:
+            full = Path(path).resolve(strict=True)
+        except OSError as exc:
+            raise AppError(
+                ErrorKind.error, f"image not found: {path} ({exc})", submitted=Submitted.no
+            ) from None
+        if not full.is_file():
+            raise AppError(ErrorKind.error, f"image is not a file: {path}", submitted=Submitted.no)
+        checked.append(_plain_path(str(full)))
+    return tuple(checked)
+
+
+def _plain_path(path: str) -> str:
+    r"""`resolve` yields a verbatim path on Windows (`\\?\C:\x`); chrome-use wants
+    the plain form (`C:\x`, `\\server\share\x`). Other paths pass through."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[len("\\\\?\\UNC\\") :]
+    return path[len("\\\\?\\") :] if path.startswith("\\\\?\\") else path
+
+
+def read_context(files: Sequence[str]) -> tuple[ContextFile, ...]:
+    """The `--file` contents, or a typed refusal naming the file."""
+    read: list[ContextFile] = []
+    for path in files:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise AppError(
+                ErrorKind.error,
+                f"failed to read context file: {path} ({exc})",
+                submitted=Submitted.no,
+            ) from None
+        read.append(ContextFile(path=path, text=text))
+    return tuple(read)
+
+
+def message_for(input: AskInput) -> Message:
+    """The ask as typed segments: the files, then stdin, then the prompt.
+
+    The rendering is the Rust `compose`'s, character for character, so the
+    first attempt is the message it always was. What is new is that the parts
+    say what they are: the prompt is `required` and is never touched, and the
+    context carries its source and a priority — a later `--file` is more
+    specific, so the reducer keeps it longest.
+    """
+    segments: list[Segment] = []
+    for index, file in enumerate(input.files):
+        segments.append(
+            Segment(
+                label=f"file:{file.path}",
+                text=file.text,
+                kind=SegmentKind.context,
+                priority=index,
+                header=f"Context file: {file.path}\n",
+            )
+        )
+    if input.context is not None and input.context.strip():
+        segments.append(
+            Segment(
+                label="stdin",
+                text=input.context,
+                kind=SegmentKind.context,
+                priority=len(input.files),
+                header="Additional context:\n",
+            )
+        )
+    segments.append(Segment(label="prompt", text=input.prompt, kind=SegmentKind.required))
+    return Message(tuple(segments))
+
+
+# ---------------------------------------------------------------------------
+# The turn, with the #33 retry
+# ---------------------------------------------------------------------------
+
+
+async def send_with_reduction(
+    message: Message,
+    ports: Ports,
+    *,
+    deadline: Deadline,
+    images: Sequence[str] = (),
+    request_id: str | None = None,
+) -> str:
+    """Send `message`, cutting context only on a confirmed too-long rejection.
+
+    The only permission to send again is `PromptRejectedTooLong`, raised by the
+    port when ChatGPT visibly refused this attempt for its size: nothing
+    reached the conversation, so the retry is the caller's request sent once
+    more with less context, not a second prompt (corpus cases 8.1, 8.4).
+
+    The number of attempts is `REDUCTION_SCHEDULE` and the time is the
+    caller's own budget, shared by every attempt. A rejection that survives
+    the schedule is terminal and says what to do (case 8.5).
+    """
+    last = len(REDUCTION_SCHEDULE)
+    for attempt in range(1, last + 1):
+        plan = reduce_message(message, attempt)
+        if plan.changed:
+            for omission in plan.omissions:
+                ports.say(omission.describe())
+            if ports.receipts is not None and request_id is not None:
+                omitted = sum(one.omitted for one in plan.omissions)
+                ports.receipts.note_attempt(request_id, attempt, omitted)
+        try:
+            return await ports.prompt.send(
+                plan.message.render(),
+                budget=deadline.remaining("sending the message"),
+                images=images,
+            )
+        except PromptRejectedTooLong as rejected:
+            # The next attempt is only worth making if it would send LESS. With
+            # no reducible context left — or a schedule step that would cut
+            # nothing further — the caller's prompt itself is too large, and
+            # resending it is the loop this policy exists to avoid (case 8.5).
+            smaller = attempt < last and reduce_message(message, attempt + 1).changed
+            if not smaller:
+                raise _exhausted(rejected, no_context_left=not plan.changed) from None
+            ports.say("ChatGPT rejected the message as too long; retrying with less context")
+    raise AssertionError("the reduction schedule is empty")
+
+
+def _exhausted(rejected: PromptRejectedTooLong, *, no_context_left: bool) -> AppError:
+    """A rejection that survived every attempt: terminal, and it says what to do.
+
+    Nothing was accepted for generation, so `submitted` stays `no`: the caller
+    may shorten the prompt or pass less context and send it again themselves.
+    What this never does is loop, or send the same too-large prompt once more.
+    """
+    why = (
+        "the prompt itself is larger than ChatGPT accepts, and there is no reducible "
+        "context left to trim"
+        if no_context_left
+        else "the prompt is still too large after every reducible part was trimmed"
+    )
+    return AppError(
+        ErrorKind.not_submitted,
+        f"{why}. Shorten the prompt, or pass less with --file / stdin. Nothing was sent.",
+        submitted=Submitted.no,
+    )
+
+
+# ---------------------------------------------------------------------------
+# The use case
+# ---------------------------------------------------------------------------
+
+
+async def execute(input: AskInput, ports: Ports) -> CommandOutcome:
+    """One plain ask: one envelope, whatever happens."""
+    if (
+        input.request_id is not None
+        and ports.receipts is not None
+        and not ports.receipts.claim(input.request_id)
+    ):
+        return _duplicate(input.request_id)
+    try:
+        images = check_images(input.images)
+        message = message_for(input)
+        deadline = Deadline.in_seconds(_timeout_of(ports))
+        reply = await send_with_reduction(
+            message,
+            ports,
+            deadline=deadline,
+            images=images,
+            request_id=input.request_id,
+        )
+    except AppError as exc:
+        return _finish(input, ports, _failure(exc))
+    outcome = envelope_for(reply, input.schema)
+    return _finish(input, ports, outcome)
+
+
+def _timeout_of(ports: Ports) -> float:
+    """The turn budget the port was built with."""
+    return float(ports.prompt.timeout)
+
+
+def _finish(input: AskInput, ports: Ports, outcome: CommandOutcome) -> CommandOutcome:
+    """Stamp the request id, and close the receipt with what happened."""
+    conversation = ports.prompt.conversation_id
+    tagged = outcome if input.request_id is None else _with_request_id(outcome, input.request_id)
+    if tagged.conversation_id is None and conversation is not None:
+        tagged = _with_conversation(tagged, conversation)
+    if input.request_id is not None and ports.receipts is not None:
+        if tagged.error is None:
+            ports.receipts.mark_submitted(input.request_id, conversation)
+        ports.receipts.finish(
+            input.request_id,
+            status=str(tagged.status),
+            submitted=tagged.error.submitted if tagged.error else None,
+            error=tagged.error.message if tagged.error else None,
+            conversation_id=tagged.conversation_id,
+        )
+    return tagged
+
+
+def _with_request_id(outcome: CommandOutcome, request_id: str) -> CommandOutcome:
+    return CommandOutcome(
+        status=outcome.status,
+        result=outcome.result,
+        error=outcome.error,
+        conversation_id=outcome.conversation_id,
+        request_id=request_id,
+        text=outcome.text,
+        stderr=outcome.stderr,
+        extra=outcome.extra,
+        exit_override=outcome.exit_override,
+    )
+
+
+def _with_conversation(outcome: CommandOutcome, conversation_id: str) -> CommandOutcome:
+    return CommandOutcome(
+        status=outcome.status,
+        result=outcome.result,
+        error=outcome.error,
+        conversation_id=conversation_id,
+        request_id=outcome.request_id,
+        text=outcome.text,
+        stderr=outcome.stderr,
+        extra=outcome.extra,
+        exit_override=outcome.exit_override,
+    )
+
+
+def _duplicate(request_id: str) -> CommandOutcome:
+    """The id already names a request that may have reached ChatGPT.
+
+    `submitted` describes the EARLIER request — the one a caller must not
+    resend — not this refused call, which sent nothing.
+    """
+    return CommandOutcome(
+        status=RequestStatus.duplicate,
+        request_id=request_id,
+        error=ErrorInfo(
+            kind=ErrorKind.duplicate_request,
+            message=(
+                f"request {quoted(request_id)} already exists; not sending it again. "
+                f"Look it up with: chatgpt-use status {request_id}"
+            ),
+            submitted=Submitted.unknown,
+        ),
+    )
+
+
+def plain_envelope(text: str) -> CommandOutcome:
+    return CommandOutcome(status=RequestStatus.completed, result={"text": text})
+
+
+def envelope_for(reply: str, schema: Schema | None) -> CommandOutcome:
+    """The envelope for a reply: plain text, or validated JSON.
+
+    A reply that is not one JSON value is `unparseable`; one that is but does
+    not validate is `schema_violation`. Neither asks the model to try again:
+    a repair turn is another paid turn the caller did not ask for, and #33
+    says schema violations stay terminal.
+    """
+    if schema is None:
+        return plain_envelope(reply)
+    try:
+        value = extract_value(reply)
+    except ValueError as why:
+        return CommandOutcome(
+            status=RequestStatus.unparseable,
+            # The contract's `unparseable` envelope carries no `submitted`: the
+            # reply exists but is not a value, which the raw text already says.
+            error=ErrorInfo(kind=ErrorKind.unparseable, message=str(why)),
+            extra={"raw": reply},
+        )
+    errors = schema.errors(value)
+    if not errors:
+        return CommandOutcome(
+            status=RequestStatus.completed,
+            result=value if isinstance(value, dict) else {"value": value},
+        )
+    return CommandOutcome(
+        status=RequestStatus.schema_violation,
+        result=value if isinstance(value, dict) else {"value": value},
+        extra={
+            "errors": [one.to_json() for one in errors],
+            "raw": reply,
+        },
+    )
+
+
+def _failure(error: AppError) -> CommandOutcome:
+    return CommandOutcome(
+        status=error.status,
+        error=ErrorInfo(kind=error.kind, message=error.message, submitted=error.submitted),
+    )

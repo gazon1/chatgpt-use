@@ -22,7 +22,9 @@ builds its recovery policy on this boundary, without reopening it.
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+import json
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal, Protocol
 
 from ...domain.errors import AppError, ErrorKind
 from ...domain.turn import (
@@ -53,6 +55,7 @@ __all__ = [
     "JS_DISPATCH_ENTER",
     "JS_LAST_ASSISTANT",
     "JS_NEW_CHAT_IN_PLACE",
+    "JS_REJECTION",
     "JS_STATE",
     "JS_USER_TURNS",
     "JS_WANTS_LOGIN",
@@ -69,6 +72,9 @@ __all__ = [
     "js_open_project_in_place",
     "js_project_ready",
     "js_server_final",
+    "js_upload_state",
+    "json_value_list",
+    "upload_step",
 ]
 
 #: The rate-limit phrase set, in every language ChatGPT says it in.
@@ -116,6 +122,16 @@ JS_WANTS_LOGIN = render("wants_login.js")
 #: The text of a visible dialog, if any. Read only once a turn has stalled, to
 #: report WHAT is blocking it rather than guess (a usage-limit notice, say).
 JS_BLOCKING_DIALOG = render("blocking_dialog.js")
+
+#: What the page says back about the message just typed: the inline refusal
+#: next to the composer, or an alert. Read right after a submit, so the
+#: evidence belongs to THIS attempt (issue #33).
+JS_REJECTION = render("rejection.js")
+
+#: Clear the composer's attachment tiles left by an earlier attempt and stamp
+#: the composer form's own multi-file input as `[data-cgu-upload]`, which is
+#: what chrome-use's `upload` targets.
+JS_TAG_UPLOAD = render("tag_upload.js")
 
 #: Is this chat refusing to load? The chat-specific temporary limit — not the
 #: account-wide throttle.
@@ -270,6 +286,33 @@ class Page(Protocol):
 
     async def blocking_dialog(self, timeout: float) -> str:
         """The text of a visible dialog, if any."""
+        ...
+
+    async def rejection(self, timeout: float) -> str:
+        """What the page says back about the message just typed.
+
+        The inline refusal next to the composer, or an alert. Empty when the
+        page says nothing. Issue #33's evidence: read right after a submit, so
+        a phrase that was already on the page is not mistaken for this
+        attempt's answer.
+        """
+        ...
+
+    async def tag_upload(self, timeout: float) -> bool:
+        """Prepare the composer for an upload: clear stale tiles, stamp the input.
+
+        False when the composer's own file input could not be found — the
+        upload must then not be attempted, because attaching files to the
+        wrong input attaches them nowhere.
+        """
+        ...
+
+    async def upload_state(self, names: Sequence[str], timeout: float) -> Mapping[str, Any]:
+        """The attachment tiles of the composer, for files named `names`."""
+        ...
+
+    async def upload(self, paths: Sequence[str], timeout: float) -> None:
+        """Hand `paths` to the stamped composer input."""
         ...
 
     async def last_assistant(self, timeout: float) -> str:
@@ -451,6 +494,23 @@ class ChromeUsePage:
         data = _mapping(value) or {}
         return _text(data.get("text"))
 
+    async def rejection(self, timeout: float) -> str:
+        value = await self.chrome.eval(JS_REJECTION, timeout=timeout)
+        data = _mapping(value) or {}
+        return _text(data.get("text"))
+
+    async def tag_upload(self, timeout: float) -> bool:
+        value = await self.chrome.eval(JS_TAG_UPLOAD, timeout=timeout)
+        data = _mapping(value) or {}
+        return _bool(data.get("ok"))
+
+    async def upload_state(self, names: Sequence[str], timeout: float) -> Mapping[str, Any]:
+        value = await self.chrome.eval(js_upload_state(names), timeout=timeout)
+        return _mapping(value) or {}
+
+    async def upload(self, paths: Sequence[str], timeout: float) -> None:
+        await self.chrome.upload(paths, timeout=timeout)
+
     async def last_assistant(self, timeout: float) -> str:
         value = await self.chrome.eval(JS_LAST_ASSISTANT, timeout=timeout)
         return _text(value)
@@ -552,6 +612,58 @@ class ChromeUsePage:
             step=_text(data.get("step")) or "unknown",
             controls=tuple(_text(item) for item in _list(data.get("controls"))),
         )
+
+
+def js_upload_state(names: Sequence[str]) -> str:
+    """The attachment tiles on the visible composer, for files named `names`.
+
+    Three numbers: how many tiles the form holds, how many are still
+    uploading, and how many failed. Send stays enabled while a file uploads,
+    so it is no signal; a tile's `[role="progressbar"]` is. The failure
+    wording is English: how a failed upload looks in other languages is not
+    known.
+    """
+    lowered = [name.lower() for name in names if name]
+    return render("upload_state.js", __CGU_UPLOAD_NAMES__=json_value_list(lowered))
+
+
+#: What one read of the upload state means, and the reason when it failed.
+UploadStep = tuple[Literal["settled", "wait", "failed"], str]
+
+
+def upload_step(state: Mapping[str, Any], want: int) -> UploadStep:
+    """What one upload-state read means for an upload of `want` files.
+
+    A form that is not there, or numbers that are not, is `wait` — never
+    grounds to send. The settled answer needs every tile present and nothing
+    uploading, so a tile that renders a moment before its progressbar is
+    waited for rather than counted. The second element is why a `failed` step
+    failed, and is empty otherwise.
+    """
+    if state.get("form") is not True:
+        return "wait", ""
+    counts = [state.get("tiles"), state.get("uploading"), state.get("failed")]
+    if not all(isinstance(value, int) and not isinstance(value, bool) for value in counts):
+        return "wait", ""
+    tiles, uploading, failed = (int(value) for value in counts if isinstance(value, int))
+    if failed > 0:
+        return "failed", "ChatGPT rejected an image upload"
+    if tiles > want:
+        return "failed", f"the composer holds {tiles} attachments, not {want}"
+    if tiles == want and uploading == 0:
+        return "settled", ""
+    return "wait", ""
+
+    @staticmethod
+    def rejects(why: str) -> UploadStep:
+        """A failed step, with the reason it is one."""
+        UploadStep.reason = why  # type: ignore[misc]
+        return UploadStep.failed
+
+
+def json_value_list(values: Sequence[str]) -> str:
+    """A list of strings as a JavaScript literal."""
+    return json.dumps(list(values), ensure_ascii=False)
 
 
 def _mapping(value: Any) -> dict[str, Any] | None:

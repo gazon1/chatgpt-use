@@ -12,6 +12,7 @@ import asyncio
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -84,9 +85,13 @@ class FakeTurn:
         self.error = error
         self.submitted = submitted
         self.messages: list[str] = []
+        self.images: list[str] = []
+        #: The conversation the turn landed in, as the channel reports it.
+        self.conversation_id: str | None = None
 
-    async def run(self, message: str, *, budget: float) -> str:
+    async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
         self.messages.append(message)
+        self.images = list(images)
         if self.error is not None:
             raise self.error
         return self.reply
@@ -99,6 +104,16 @@ class FakeSession:
         self.turn = turn
         self.outcome = outcome or RefreshOutcome()
         self.refreshed: list[tuple[str, str]] = []
+        #: The conversations `resume` waited on, and `cancel` stopped.
+        self.waited: list[str] = []
+        self.stopped: list[str] = []
+
+    async def await_reply(self, conversation_id: str, *, budget: float) -> str:
+        self.waited.append(conversation_id)
+        return self.turn.reply
+
+    async def stop(self, conversation_id: str, *, budget: float) -> None:
+        self.stopped.append(conversation_id)
 
     async def refresh(self, connector: str, url: str, *, timeout: float) -> RefreshOutcome:
         self.refreshed.append((connector, url))
@@ -278,9 +293,11 @@ def test_a_finished_refresh_reports_what_it_did() -> None:
         async def refresh(self, connector: str, url: str) -> RefreshOutcome:
             return outcome
 
-    result = execute(
-        RefreshRequest(connector="chatgpt-use"),
-        channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+    result = asyncio.run(
+        execute(
+            RefreshRequest(connector="chatgpt-use"),
+            channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+        )
     )
 
     assert result.status is RequestStatus.completed
@@ -295,9 +312,11 @@ def test_a_missed_refresh_says_how_to_finish_it_by_hand() -> None:
         async def refresh(self, connector: str, url: str) -> RefreshOutcome:
             return outcome
 
-    result = execute(
-        RefreshRequest(connector="chatgpt-use"),
-        channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+    result = asyncio.run(
+        execute(
+            RefreshRequest(connector="chatgpt-use"),
+            channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+        )
     )
 
     assert result.status is RequestStatus.failed

@@ -42,13 +42,15 @@ PORT_PROBES = frozenset(
         "insert_hello.js",
         "last_assistant.js",
         "state.js",
+        "tag_upload.js",
+        "upload_state.js",
         "user_turns.js",
     }
 )
 
 #: The reference probes the port does not have yet, and the reason for each:
-#: the file picker, the upload tiles, the model picker and the `@`-mention
-#: menu belong to features that are still Rust-only (#16-#19).
+#: the file picker, the model picker and the `@`-mention menu belong to
+#: features that are still Rust-only (#17-#19).
 #:
 #: This is a **declared** gap, not a silent one. The tests below pin both
 #: sides of it exactly: a probe that goes missing without being listed here,
@@ -61,8 +63,7 @@ NOT_PORTED_YET = frozenset(
         "find_picker.js",  # the file picker
         "mention_menu.js",  # the `@`-mention menu
         "picker_menu.js",  # the file picker
-        "tag_upload.js",  # the upload tiles
-        "upload_state.js",  # the upload tiles
+        # `tag_upload.js`, `upload_state.js` are ported with `ask --image` (#16).
         "upload_state_short.js",  # the upload tiles
     }
 )

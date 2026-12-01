@@ -220,13 +220,21 @@ def test_every_owner_is_an_issue_the_plan_knows() -> None:
 
 
 def test_the_recovery_cases_the_issue_requires_are_there() -> None:
-    """Issue #12 asks for thirteen recovery cases; they are in the corpus."""
+    """Issue #12 asks for thirteen recovery cases; they are in the corpus.
+
+    Each case says who decides it. A case whose policy has landed names the
+    test that decides it, and the issue it used to be owned by is recorded
+    in `RECOVERY_OWNERS` here, not in the corpus — a decided case is decided,
+    not also someone's to build.
+    """
     by_id = {str(case["id"]): case for case in CASES}
     for case_id, (owner, keyword) in RECOVERY_CASES.items():
         assert case_id in by_id, f"the corpus has no case {case_id}"
         case = by_id[case_id]
-        assert case["owner"] == owner, f"case {case_id} is owned by {case['owner']}"
-        assert not case["automated"], f"case {case_id} claims to be decided"
+        if case["automated"]:
+            assert case["python_test"], f"case {case_id} is automated but names no test"
+        else:
+            assert case["owner"] == owner, f"case {case_id} is owned by {case['owner']}"
         text = " ".join(
             str(case[field])
             for field in ("precondition", "action", "required", "forbidden")
