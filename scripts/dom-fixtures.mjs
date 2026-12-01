@@ -735,6 +735,19 @@ test("rejection: the same phrase twice is counted twice", () => {
   assert.equal(run("rejection").counts[TOO_LONG], 2, "but counted twice");
 });
 
+test("rejection: an unrelated alert near the composer hides nothing", () => {
+  // The composer's neighbourhood has a notice that is not a refusal, and the
+  // real refusal is further down the page. Stopping at the first notice found
+  // would have missed it.
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert">Your subscription renews on Monday</div>
+    <div id="far" role="alert">${TOO_LONG}</div>`);
+  const r = run("rejection");
+  assert.equal(r.counts[TOO_LONG], 1, "the refusal further down is counted");
+  assert.ok(r.text.includes(TOO_LONG));
+});
+
 test("rejection: one notice reads as one", () => {
   const run = page(`
     <form><div data-cgu-composer contenteditable="true"></div></form>

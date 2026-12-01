@@ -504,3 +504,57 @@ def test_a_second_identical_refusal_allows_the_next_reduction_step() -> None:
     assert len(prompt.sent) == 4, "three reductions were needed, so three retries ran"
     sizes = [len(sent) for sent in prompt.sent]
     assert all(later < earlier for earlier, later in pairwise(sizes)), sizes
+
+
+# ---------------------------------------------------------------------------
+# Review round eight: upload state is a count, and says so
+# ---------------------------------------------------------------------------
+
+
+def test_two_files_with_the_same_basename_are_two_expected_tiles() -> None:
+    """The check counts tiles; it cannot tell the files apart, and does not claim to."""
+    from chatgpt_use.adapters.browser.page import upload_step
+
+    state = {"form": True, "tiles": 2, "uploading": 0, "failed": 0}
+    assert upload_step(state, 2)[0] == "settled"
+
+
+def test_a_missing_tile_is_not_settled() -> None:
+    from chatgpt_use.adapters.browser.page import upload_step
+
+    state = {"form": True, "tiles": 1, "uploading": 0, "failed": 0}
+    assert upload_step(state, 2)[0] == "wait"
+
+
+def test_a_doubled_tile_is_a_failure() -> None:
+    """More tiles than files means something else is in the composer."""
+    from chatgpt_use.adapters.browser.page import upload_step
+
+    state = {"form": True, "tiles": 3, "uploading": 0, "failed": 0}
+    step, why = upload_step(state, 2)
+    assert step == "failed"
+    assert "3" in why
+
+
+def test_an_upload_still_in_flight_is_not_settled() -> None:
+    from chatgpt_use.adapters.browser.page import upload_step
+
+    state = {"form": True, "tiles": 2, "uploading": 1, "failed": 0}
+    assert upload_step(state, 2)[0] == "wait"
+
+
+def test_a_failure_reported_by_a_flag_rather_than_text_is_seen() -> None:
+    """The probe counts `failed` tiles, whatever they say."""
+    from chatgpt_use.adapters.browser.page import upload_step
+
+    state = {"form": True, "tiles": 2, "uploading": 0, "failed": 1}
+    step, why = upload_step(state, 2)
+    assert step == "failed"
+    assert "rejected" in why
+
+
+def test_an_unreadable_state_is_never_settled() -> None:
+    from chatgpt_use.adapters.browser.page import upload_step
+
+    for state in ({}, {"form": False}, {"form": True}, {"form": True, "tiles": "2"}):
+        assert upload_step(state, 2)[0] == "wait", state

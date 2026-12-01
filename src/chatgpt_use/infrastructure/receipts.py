@@ -30,6 +30,7 @@ from ..domain.errors import ErrorKind, Submitted
 from ..domain.models import (
     Receipt,
     ReceiptState,
+    can_transition,
     may_send,
     merge_submitted,
     valid_request_id,
@@ -162,6 +163,20 @@ class ReceiptStore:
                     return None
                 changed = change(current)
                 if changed == current:
+                    return current
+                # The lifecycle is the contract's (`contract.json` →
+                # `receipts.states`), and this is the one place every write
+                # goes through — so this is where it is enforced. A transition
+                # the state machine forbids is refused here rather than trusted
+                # to whichever caller produced it (PR #48 review, round eight).
+                if changed.state is not current.state and not can_transition(
+                    current.state, changed.state
+                ):
+                    print(
+                        f"warning: refusing to move receipt {request_id} from "
+                        f"{current.state} to {changed.state}; it is not a legal transition",
+                        file=sys.stderr,
+                    )
                     return current
                 updated = Receipt(
                     **{

@@ -27,22 +27,25 @@
     '[role="alert"], [role="alertdialog"], [role="dialog"], [aria-live], [aria-invalid="true"]';
   const counts = {};
   const order = [];
+  // Both the composer's neighbourhood AND the rest of the page are read. The
+  // old version stopped at the first notice it found near the composer, so an
+  // unrelated alert sitting there hid a real refusal further down the page
+  // (PR #48 review, round eight). Scanning both costs nothing now: the
+  // classifier matches refusal phrases and their counts, so a notice that is
+  // not a refusal is ignored rather than believed.
+  const seen = new Set();
   for (const root of [near, document.body]) {
-    let found = 0;
     for (const n of root.querySelectorAll(SELECTOR)) {
       if (!visible(n)) continue;
       const t = (n.textContent || '').trim();
-      if (!t) continue;
-      found++;
+      if (!t || seen.has(n)) continue;
+      seen.add(n);
       if (!(t in counts)) {
         counts[t] = 0;
         order.push(t);
       }
       counts[t]++;
     }
-    // The composer's own neighbourhood wins: a notice out on the page is not
-    // what the composer just said.
-    if (found) break;
   }
   const parts = order.map((t) => t.slice(0, 400));
   return JSON.stringify({ text: parts.join('\n').slice(0, 1200), counts });

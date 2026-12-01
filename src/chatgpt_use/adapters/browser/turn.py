@@ -1006,10 +1006,17 @@ class TurnRunner:
         """Put `images` into the (empty) composer and wait for the uploads.
 
         Runs before any text is typed and before the submit, so a failure here
-        never sends anything. Fails closed: the composer must hold no
-        attachment before the upload and exactly ours after it, with nothing
-        uploading on two reads in a row — anything else, including a state
-        that cannot be read, is not sent.
+        never sends anything.
+
+        What is guaranteed is a COUNT and a STATE, not file identity: the
+        composer held nothing, exactly `len(images)` tiles exist afterwards,
+        nothing is uploading, and two reads in a row agree. The DOM does not
+        say which file a tile is, so two files with the same basename are
+        indistinguishable here — and no fingerprint is invented out of DOM
+        attributes to pretend otherwise (PR #48 review, round eight).
+
+        Fails closed: anything else, including a state that cannot be read, is
+        not sent.
         """
         if not images:
             return

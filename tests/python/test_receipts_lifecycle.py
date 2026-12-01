@@ -1484,3 +1484,56 @@ def test_a_fractional_cooldown_timestamp_is_damage(tmp_path: Path) -> None:
     state, unreadable = throttle.read()
     assert state is None and unreadable
     assert throttle.refuse_message() is not None, "and it still fails closed"
+
+
+def test_an_illegal_transition_is_refused_by_the_store(store: ReceiptStore) -> None:
+    """The lifecycle is the contract's, and the store is where it is enforced.
+
+    A caller that builds an illegal receipt gets a warning and the previous
+    value, rather than a file the contract forbids (PR #48 review, round
+    eight).
+    """
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.completed,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            outcome="completed",
+        )
+    )
+    kept = store.update(
+        "pr-1",
+        lambda current: Receipt(**{**_fields_of(current), "state": ReceiptState.submitted}),
+    )
+    assert kept is not None
+    assert kept.state is ReceiptState.completed
+    assert store.load("pr-1").state is ReceiptState.completed  # type: ignore[union-attr]
+
+
+def _fields_of(receipt: Receipt) -> dict[str, object]:
+    return {
+        "request_id": receipt.request_id,
+        "state": receipt.state,
+        "submitted": receipt.submitted,
+        "outcome": receipt.outcome,
+        "conversation_id": receipt.conversation_id,
+        "pid": receipt.pid,
+        "error": receipt.error,
+        "created_at": receipt.created_at,
+        "updated_at": receipt.updated_at,
+        "extra": dict(receipt.extra),
+    }
+
+
+def test_a_legal_transition_still_passes(store: ReceiptStore) -> None:
+    """The guard must not block the transitions the lifecycle uses."""
+    store.save(Receipt(request_id="pr-1", state=ReceiptState.accepted))
+    moved = store.update(
+        "pr-1",
+        lambda current: Receipt(
+            **{**_fields_of(current), "state": ReceiptState.submitted, "submitted": Submitted.yes}
+        ),
+    )
+    assert moved is not None
+    assert moved.state is ReceiptState.submitted
