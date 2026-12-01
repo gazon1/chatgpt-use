@@ -87,6 +87,7 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_mcp_protocol.py::test_the_protocol_versions_are_the_ones_the_contract_fixes",
         "test_mcp_protocol.py::test_the_handshake_is_the_handshake_of_the_contract",
         "test_mcp_protocol.py::test_the_handshake_falls_back_to_the_version_the_contract_fixes",
+        "test_mcp_protocol.py::test_the_handshake_answers_with_the_version_the_client_asked_for",
         "test_mcp_protocol.py::test_a_ping_is_the_ping_of_the_contract",
         "test_mcp_protocol.py::test_a_tool_result_is_the_result_of_the_contract",
         "test_mcp_protocol.py::test_a_bad_argument_is_the_error_of_the_contract",

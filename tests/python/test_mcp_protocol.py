@@ -338,6 +338,29 @@ def test_the_handshake_falls_back_to_the_version_the_contract_fixes() -> None:
     assert answers[0]["result"]["protocolVersion"] == PROTOCOL_VERSION
 
 
+@pytest.mark.parametrize("version", ["2025-03-26", "2024-11-05"])
+def test_the_handshake_answers_with_the_version_the_client_asked_for(version: str) -> None:
+    """A client that asks for one of the three versions gets that one."""
+    transport = _Transport()
+    try:
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": {"name": "chatgpt-use-tests", "version": "1"},
+                },
+            }
+        )
+        answers = transport.wait_for(1)
+    finally:
+        transport.close()
+    assert answers[0]["result"]["protocolVersion"] == version
+
+
 def test_a_ping_is_the_ping_of_the_contract() -> None:
     """`ping` answers exactly what the contract fixes."""
     transport = _Transport()
