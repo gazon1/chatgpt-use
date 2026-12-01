@@ -1,0 +1,111 @@
+name: release-python
+
+# Publish the Python distribution to PyPI and prove that the published tool is
+# usable the way the documentation promises:
+#
+#   uvx chatgpt-use@<version> --help      (ephemeral)
+#   uv tool install chatgpt-use           (persistent, on PATH)
+#
+# The Rust binary release lived in release-binaries.yml until issue #7 replaced
+# it with this one; the Rust sources stay until issue #20 removes them.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to publish"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # PyPI trusted publishing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # A manual run publishes the TAG it names, not whatever main is now.
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - name: install the pinned toolchain
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        env:
+          MISE_NO_HOOKS: "1" # git hooks belong to a developer's clone, not CI
+        with:
+          version: "2026.11.16"
+          install: true # runs `mise install`, i.e. the versions in mise.toml
+          cache: false # a poisoned cache must not reach a published artifact
+      - name: build the wheel and the sdist
+        run: uv build --out-dir dist
+      - name: publish to PyPI
+        # Trusted publishing: no API token in the repository. The PyPI project
+        # must trust this repository and this workflow.
+        run: uv publish --trusted-publishing always
+
+  # The release is only real when the published artifact works. PyPI needs a
+  # moment to serve a new file, so the check waits for it instead of racing it.
+  verify:
+    needs: publish
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26, windows-latest]
+    steps:
+      - name: install the pinned toolchain
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        env:
+          MISE_NO_HOOKS: "1"
+        with:
+          version: "2026.11.16"
+          install: true
+          cache: false # a poisoned cache must not reach a release check
+      - name: wait for PyPI to serve the release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          for _ in $(seq 1 30); do
+            if uvx "chatgpt-use==${version}" --version >/dev/null 2>&1; then
+              echo "PyPI serves chatgpt-use ${version}"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "PyPI never served chatgpt-use ${version}" >&2
+          exit 1
+      - name: ephemeral invocation (uvx)
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          # The syntax the README documents.
+          uvx "chatgpt-use@${version}" --help
+          test "$(uvx "chatgpt-use@${version}" --version)" = "chatgpt-use ${version}"
+      - name: persistent installation (uv tool install)
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          uv tool install "chatgpt-use==${version}"
+          bin="$(uv tool dir --bin)"
+          echo "$bin" >> "$GITHUB_PATH"
+          export PATH="$bin:$PATH"
+          chatgpt-use --help
+          test "$(chatgpt-use --version)" = "chatgpt-use ${version}"
+          uv tool upgrade chatgpt-use
+          chatgpt-use --version
+          uv tool uninstall chatgpt-use
+          ! command -v chatgpt-use

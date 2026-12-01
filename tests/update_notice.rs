@@ -47,7 +47,7 @@ fn run(home: &PathBuf, args: &[&str], extra: &[(&str, &str)]) -> Output {
 fn expected_line() -> String {
     format!(
         "chatgpt-use 999.0.0 is available (you have {}). Upgrade: chatgpt-use upgrade",
-        env!("CARGO_PKG_VERSION")
+        env!("CHATGPT_USE_VERSION")
     )
 }
 

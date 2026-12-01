@@ -29,6 +29,27 @@ local full = new Mapping<String, Step> {
         exclusive = true
         check = "mise exec -- uv run --locked lint-imports"
     }
+    // The distributable runtime graph — the dependencies the published wheel
+    // pulls in — checked against the advisory database. `pip-audit` needs the
+    // network; it is the one step in this set that does.
+    ["pip-audit"] {
+        exclusive = true
+        check = """
+        mise exec -- uv export --locked --no-dev --no-emit-project --no-hashes --format requirements-txt --output-file build/requirements-runtime.txt
+        mise exec -- uv run --locked pip-audit --progress-spinner off -r build/requirements-runtime.txt
+        """
+    }
+    // Unused, missing and misclassified direct dependencies.
+    ["deptry"] {
+        exclusive = true
+        check = "mise exec -- uv run --locked deptry ."
+    }
+    // The built wheel, installed into an isolated environment and run from
+    // outside the checkout — offline, from the uv cache.
+    ["wheel-smoke"] {
+        exclusive = true
+        check = "bash scripts/smoke-wheel.sh"
+    }
 }
 
 hooks {

@@ -6,7 +6,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[derive(Parser, Debug)]
 #[command(
     name = "chatgpt-use",
-    version,
+    // The released version lives in the Python package (issue #7); build.rs
+    // reads it from there, so this tree never carries a version of its own.
+    version = env!("CHATGPT_USE_VERSION"),
     about = "Drive your ChatGPT web subscription as a coding-agent backend (no API key)."
 )]
 pub struct Cli {

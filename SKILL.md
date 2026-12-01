@@ -10,10 +10,11 @@ Drives the user's **logged-in ChatGPT web conversation** through `chrome-use` an
 local machine. Work runs on the flat subscription the user already pays for — not the API, not the
 Codex-usage bucket.
 
-**Install / self-heal:** if `chatgpt-use` is missing, install from the GitHub Release, then retry:
+**Install / self-heal:** if `chatgpt-use` is missing, install it from PyPI, then retry:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/leeguooooo/chatgpt-use/main/install.sh | sh
+uv tool install chatgpt-use   # persistent, on PATH
+uvx chatgpt-use --help        # ephemeral, installs nothing
 ```
 
 Requires `chrome-use` on PATH (`curl -fsSL https://raw.githubusercontent.com/leeguooooo/chrome-use/main/install.sh | sh`)
@@ -74,5 +75,5 @@ When any `chatgpt-use` command prints `chatgpt-use X is available`, tell the use
 `chatgpt-use upgrade --check` (or `--json`). The user may also just say "升级 chatgpt-use" / "upgrade chatgpt-use".
 
 If the skill came from somewhere `upgrade` can't refresh:
-- Claude Code plugin: `claude plugin update chatgpt-use@leeguooooo-plugins`
-- Whole family: `curl -fsSL https://raw.githubusercontent.com/leeguooooo/plugins/main/upgrade-use-family.sh | sh`
+- Claude Code plugin: `claude plugin update chatgpt-use@<the-marketplace-you-installed-from>`
+- Copied folder: `npx skills update chatgpt-use`

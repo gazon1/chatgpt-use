@@ -4,11 +4,29 @@ dynamic = ["version"] # the version lives in src/chatgpt_use/__init__.py
 description = "Drive your ChatGPT web subscription as a coding-agent backend (no API key)."
 readme = "README.md"
 requires-python = ">=3.12,<4"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "pydantic>=2.7,<3",
     "typer>=0.12",
 ]
+# The matrix CI proves: Linux, macOS (arm64 and x86_64) and Windows, on the
+# Python versions the test job runs.
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
+
+[project.urls]
+Homepage = "https://github.com/gazon1/chatgpt-use"
+Repository = "https://github.com/gazon1/chatgpt-use"
+Issues = "https://github.com/gazon1/chatgpt-use/issues"
 
 [project.scripts]
 chatgpt-use = "chatgpt_use.cli:main"
@@ -17,6 +35,8 @@ chatgpt-use = "chatgpt_use.cli:main"
 dev = [
     "basedpyright>=1.31",
     "import-linter>=2",
+    "pip-audit>=2.7",
+    "deptry>=0.22",
     "pytest>=8",
 ]
 
@@ -30,17 +50,30 @@ path = "src/chatgpt_use/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/chatgpt_use"]
 
+# The skill is a runtime resource, not documentation: `chatgpt-use upgrade`
+# refreshes an installed copy of it from the package, so the wheel has to
+# carry it. The repository root stays the single source of truth.
+[tool.hatch.build.targets.wheel.force-include]
+"SKILL.md" = "chatgpt_use/skill/SKILL.md"
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests/python"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
 
 [tool.ruff.lint.per-file-ignores]
 # Typer declares the options in the argument defaults; that is the idiom.
 "src/chatgpt_use/cli.py" = ["B008"]
+# `AuthMode.token` is an auth mode, not a credential.
+"src/chatgpt_use/domain/enums.py" = ["S105"]
+# The release script shells out to git with a fixed argument list.
+"scripts/prepare-release.py" = ["S603", "S607"]
+# The tests build subprocess arguments and temporary paths; the bandit's
+# findings there are the fixture, not a defect.
+"tests/python/*" = ["S", "S101", "S603", "S607", "S108"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]

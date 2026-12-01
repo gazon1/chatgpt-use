@@ -748,7 +748,7 @@ fn initialize_result(params: &Value) -> Value {
     json!({
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": "chatgpt-use", "version": env!("CARGO_PKG_VERSION")},
+        "serverInfo": {"name": "chatgpt-use", "version": env!("CHATGPT_USE_VERSION")},
         "instructions": "Ask the user's ChatGPT web subscription (Plus/Pro) through their logged-in \
             browser. One ask at a time; a second returns status busy. Every result is an envelope \
             with a status; only status completed carries an answer. Long turns: pass a request_id, \

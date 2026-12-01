@@ -61,7 +61,8 @@ fn the_version_is_the_one_the_contract_names() {
         contract()["package"]["version"].as_str().unwrap()
     );
     assert_eq!(stdout(&out).trim(), want);
-    assert_eq!(want, format!("chatgpt-use {}", env!("CARGO_PKG_VERSION")));
+    // The Python package is the version authority; the Cargo version is not.
+    assert_eq!(want, format!("chatgpt-use {}", env!("CHATGPT_USE_VERSION")));
 }
 
 #[test]

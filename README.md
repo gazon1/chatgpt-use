@@ -3,7 +3,7 @@
 > Turn your **ChatGPT web subscription** into a coding-agent backend — **no API key, no Codex billing.**
 > Built on [`chrome-use`](https://github.com/leeguooooo/chrome-use), same lineage as [`chatgpt-imagegen`](https://github.com/leeguooooo/chatgpt-imagegen) and [`cookie-use`](https://github.com/leeguooooo/cookie-use).
 
-<p align="center"><em>🧪 Experimental · <strong>v0.0.2 released</strong>. Browser main line (ask · structured delegation · <code>--model pro</code> · handoff) is live-verified; install with the one-liner below.</em></p>
+<p align="center"><em>🧪 Experimental · <strong>v0.1.0</strong>. Browser main line (ask · structured delegation · <code>--model pro</code> · handoff) is live-verified; install with <code>uv tool install chatgpt-use</code> below.</em></p>
 
 ![chatgpt-use](assets/hero.png)
 
@@ -313,7 +313,7 @@ model, project and timeout.
 
 **The skill** — `SKILL.md` follows the [Agent Skills](https://agentskills.io/specification) format,
 so the same file serves Claude Code, Codex and Pi (which also reads `~/.agents/skills/`):
-`npx skills add leeguooooo/chatgpt-use`.
+`npx skills add gazon1/chatgpt-use`.
 
 What has been checked, offline and without asking ChatGPT anything: Claude Code (`claude mcp list` →
 Connected) and Pi 1.0.1 (`pi mcp list` → connected, 4 tools) both start the server and complete the
@@ -557,21 +557,41 @@ This is a clever hack on a surface that was never meant to be an API. We're upfr
 
 ## Install
 
-> Distribution follows the GitHub-Release route (no npm, no token). Once the first binary ships:
+`chatgpt-use` ships as a Python package on PyPI and is managed with [uv](https://docs.astral.sh/uv/).
 
-Windows PowerShell users can install the latest Windows release with:
-
-```powershell
-irm https://raw.githubusercontent.com/leeguooooo/chatgpt-use/main/install.ps1 | iex
-```
-
-On Windows, the `bash` tool runs commands through PowerShell (`powershell.exe`),
-and its persistent working directory/environment are retained between calls.
-The browser dependency (`chrome-use`) must also be installed and available on `PATH`.
+**Ephemeral — nothing gets installed.** `uvx` runs the command in a throwaway environment:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/leeguooooo/chatgpt-use/main/install.sh | sh
+uvx chatgpt-use --help
+uvx chatgpt-use@0.1.0 --help     # a pinned version
 ```
+
+**Persistent — the command lives on your `PATH`.** `uv tool install` puts it in uv's tool directory,
+where every later shell finds it:
+
+```bash
+uv tool install chatgpt-use
+chatgpt-use --help
+```
+
+uv's tool directory is not on `PATH` out of the box. Add it once:
+
+```bash
+uv tool update-shell      # writes the path into your shell profile
+```
+
+then open a new shell (or reload the profile). `uv tool dir --bin` prints the directory if you
+prefer to set `PATH` yourself.
+
+**Upgrade, pin, uninstall:**
+
+```bash
+uv tool upgrade chatgpt-use                                    # the newest release
+uv tool install chatgpt-use==0.1.0                             # pin at install time
+uv tool uninstall chatgpt-use                                  # remove it
+```
+
+`pipx install chatgpt-use` works too, if pipx is what you already use.
 
 `chatgpt-use` **requires `chrome-use`** on `PATH`. If it's missing:
 
@@ -586,19 +606,21 @@ Then make sure you have a Chrome profile logged in to chatgpt.com (or connect yo
 
 ```bash
 chatgpt-use upgrade            # install the latest release, refresh the skill
-chatgpt-use upgrade --check    # only report: chatgpt-use 0.0.4 -> 0.0.5
+chatgpt-use upgrade --check    # only report: chatgpt-use 0.1.0 -> 0.1.1
 chatgpt-use upgrade --json     # the same as JSON
 ```
 
-`upgrade` reinstalls through the route you used — `install.sh` (or `install.ps1` on Windows) into the
-directory the binary is in, or `cargo install --git … --tag vX.Y.Z` for a cargo install — then refreshes
-each copy of the skill it finds: the Claude Code plugin (`claude plugin update`), git clones under
-`~/.agents/skills`, `~/.claude/skills` or `~/.codex/skills` (`git pull --ff-only`), and copied folders
-(it prints `npx skills update chatgpt-use`). Every other command checks for a newer release at most
-once a day and prints one line to stderr when there is one; `CHATGPT_USE_NO_UPDATE_CHECK=1`, the
-family-wide `USE_NO_UPDATE_CHECK=1` or `CI` turns that off. Nothing installs until you run `upgrade`.
+`upgrade` reads the latest published version from PyPI and reinstalls through the route you used —
+`uv tool upgrade chatgpt-use` for a uv tool install, `pipx upgrade chatgpt-use` for a pipx install —
+then refreshes each copy of the skill it finds: the Claude Code plugin (`claude plugin update`), git
+clones under `~/.agents/skills`, `~/.claude/skills` or `~/.codex/skills` (`git pull --ff-only`), and
+copied folders (it writes the skill shipped inside the package). Every other command checks for a
+newer release at most once a day and prints one line to stderr when there is one;
+`CHATGPT_USE_NO_UPDATE_CHECK=1`, the family-wide `USE_NO_UPDATE_CHECK=1` or `CI` turns that off.
+Nothing installs until you run `upgrade`.
 
-Maintainers release with `scripts/release.sh <version>` (`--dry-run` first): it tags, waits for the release binaries, then syncs the plugin marketplace.
+Maintainers release with `scripts/release.sh <version>` (`--dry-run` first): it bumps the version,
+tags, waits for the PyPI publish, and prints the `uvx` / `uv tool` lines for the release notes.
 
 ---
 
@@ -811,7 +833,7 @@ them step by step (see `docs/migration-plan.md`).
 - [x] Mode 1 `ask` (one-shot, no tools) — **live-verified end-to-end**
 - [x] Mode 2 `run` agent loop + approval gate — implemented (see fidelity note ⬇)
 - [x] Mode 3 `serve` — Anthropic-compatible `/v1/messages` shim → Claude Code drop-in — implemented PoC
-- [x] `install.sh` + GitHub-Release workflow
+- [x] PyPI distribution: `uvx chatgpt-use` (ephemeral) + `uv tool install chatgpt-use` (persistent)
 **Borrowed strengths → the main line (all live-verified unless noted):**
 - [x] **Structured delegation** — `ask --mode plan|review|debug|research` gathers `--file` context, sends a
   typed machine-delegation packet, parses a strict `verdict: proceed|revise|blocked` packet (fail-fast).
@@ -836,7 +858,7 @@ them step by step (see `docs/migration-plan.md`).
   `--config /dev/null --credentials-file <this-tunnel.json>` so the default tunnel's secret isn't reused.
   Pro still can't use connectors — use Instant/Thinking.
 - [x] **Append-only ledger** at `~/.chatgpt-use/ledger.jsonl` (ask/delegate/handoff events). [ ] `<xml-system-reminder>` tail anchors + `PROTOCOL.md` fallback still pending (for the Mode-2 loop).
-- [x] **Release** — v0.0.1 binaries on GitHub Releases; `curl … install.sh | sh` works (verified on arm64 mac).
+- [x] **Release** — the Python package on PyPI; `uvx chatgpt-use@<version>` and `uv tool install chatgpt-use` are the documented paths.
 - [x] **Closed-loop robustness** — `work` waits through multi-minute connector turns (chip-only
   active-tool detection that never matches the reply's own prose; a hard idle ceiling so a finished
   reply's DOM re-render can't wedge the wait; ≥1200s per-turn budget; heartbeat logs `msgs`/`len`),
