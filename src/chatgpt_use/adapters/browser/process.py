@@ -19,7 +19,15 @@ The rules, in one place:
 - **The parent cannot be shut down over the child's head.** A SIGTERM to the
   parent becomes a cancellation of the run, so the child is stopped and
   reaped before the parent dies; the child sits in its own session, so a
-  signal aimed at the parent's process group never reaches it.
+  signal aimed at the parent's process group never reaches it. The bridge
+  goes up *before* the child is created, and the creation itself survives a
+  cancellation: a child that exists is a child we stop.
+- **The promise has a boundary, and it is the same on every platform.** The
+  child is stopped when the parent is stopped in a way the parent can
+  observe: a SIGTERM on POSIX, a Ctrl-C anywhere. A stop the process cannot
+  observe — a POSIX SIGKILL, a Windows `TerminateProcess` — leaves the child
+  behind on every platform; Windows has no signal delivery to Python at all,
+  so it has no observable stop to handle.
 - **The cleanup is shielded.** A cancellation that arrives while the cleanup
   runs must not skip the reaping; a child that is not reaped is a child that
   keeps running behind our back.
@@ -196,10 +204,17 @@ class _ParentShutdown:
 
     Only SIGTERM is handled. A Ctrl-C reaches us as a cancellation of the
     task (`asyncio.run` does that) or as a `KeyboardInterrupt`, and both
-    clean the child up on their own. Windows has no SIGTERM delivery to
-    Python: `TerminateProcess` kills the process without running a handler,
-    so a hard-killed Windows parent leaves the child behind (see the
-    `shortcut` note in `_install`).
+    clean the child up on their own.
+
+    The bridge is up before the child exists, and the creation of the child
+    is shielded against a cancellation: a child that was created is a child
+    we own, so it is stopped before the cancellation is re-raised.
+
+    A stop the process cannot observe is out of reach on every platform: a
+    POSIX SIGKILL runs no handler, and on Windows `TerminateProcess` runs no
+    handler either — Windows has no signal delivery to Python at all. The
+    guarantee is therefore the same everywhere: the child is stopped when
+    the parent is stopped observably, and left behind when it is not.
     """
 
     def __init__(self, task: asyncio.Task[Any] | None) -> None:
@@ -277,12 +292,14 @@ async def run_process(
     # The deadline covers the whole invocation, process creation included: the
     # child never gets a fresh budget after a slow start.
     deadline = loop.time() + seconds
-    proc = await _spawn(args, env=env, cwd=cwd)
-    collect = asyncio.ensure_future(_collect_output(proc))
-    # A SIGTERM to the parent becomes a cancellation of this run, so a
-    # shutdown stops the child instead of leaving it driving the shared
-    # browser behind our back.
-    with _ParentShutdown(asyncio.current_task()):
+    # The shutdown bridge goes up before the child exists: a SIGTERM that
+    # arrives while the child is being created must find the cleanup waiting
+    # for it, not the default disposition. The creation itself is shielded
+    # against the cancellation that signal causes.
+    shutdown = _ParentShutdown(asyncio.current_task())
+    with shutdown:
+        proc = await _spawn_guarded(args, env=env, cwd=cwd)
+        collect = asyncio.ensure_future(_collect_output(proc))
         if loop.time() >= deadline:
             # The budget was gone before the child was even up. The run is
             # over; the child is stopped at once rather than given a deadline
@@ -364,6 +381,53 @@ def _seconds(timeout: float) -> float:
     if not math.isfinite(value):
         raise ValueError(f"timeout must be a finite number of seconds, not {timeout!r}")
     return max(value, MIN_TIMEOUT)
+
+
+async def _spawn_guarded(
+    args: tuple[str, ...],
+    *,
+    env: Mapping[str, str] | None,
+    cwd: str | os.PathLike[str] | None,
+) -> asyncio.subprocess.Process:
+    """Start the child, and survive a cancellation that lands while it starts.
+
+    The creation of the child is the one moment when the parent may hold a
+    running process it cannot yet stop: a SIGTERM to the parent cancels the
+    run, and the cancellation can be delivered while the child is being
+    created. The child would then be left driving the shared browser with
+    nobody watching.
+
+    The spawn is therefore shielded: it finishes even when the wait for it
+    is cancelled. Whatever it produced is then stopped before the
+    cancellation is re-raised — a child that exists is a child we own.
+    """
+    spawn = asyncio.ensure_future(_spawn(args, env=env, cwd=cwd))
+    try:
+        return await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        proc = await _settle(spawn)
+        if proc is not None:
+            await _stop(proc, asyncio.ensure_future(_collect_output(proc)))
+        raise
+
+
+async def _settle(task: asyncio.Task[Any]) -> asyncio.subprocess.Process | None:
+    """Wait for a task to finish, whatever cancels us meanwhile.
+
+    The child has to be reachable: a cancellation that arrives while we wait
+    must not leave the task unfinished and the process unreferenced.
+    """
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+        except Exception:
+            break
+    if task.done() and not task.cancelled():
+        with contextlib.suppress(Exception):
+            return task.result()
+    return None
 
 
 async def _spawn(

@@ -733,6 +733,35 @@ def test_a_keyboard_interrupt_stops_the_child(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+def test_the_shutdown_bridge_is_up_before_the_child_is_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bridge goes up before the child exists, not after it.
+
+    There is one moment when the parent holds a running process it cannot
+    yet stop: between the creation of the child and the reference to it. A
+    SIGTERM that lands there must find the bridge, not the default
+    disposition — otherwise the parent dies and the child is left driving the
+    shared browser with nobody watching.
+
+    The check is made where it matters: inside the spawn itself.
+    """
+    seen: list[object] = []
+    original = process_adapter._spawn
+
+    async def spy(args: tuple[str, ...], *, env: Any, cwd: Any) -> Any:
+        seen.append(signal.getsignal(signal.SIGTERM))
+        return await original(args, env=env, cwd=cwd)
+
+    monkeypatch.setattr(process_adapter, "_spawn", spy)
+    script = _script(tmp_path)
+    _run(run_process([sys.executable, str(script), "speak"], timeout=10))
+
+    assert seen, "the child was never created"
+    assert seen[0] is not signal.SIG_DFL, "the bridge was not up while the child was created"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
 def test_a_sigterm_to_the_parent_stops_the_child_it_started(tmp_path: Path) -> None:
     """A parent that is told to stop does not leave the child running.
 
