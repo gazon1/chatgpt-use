@@ -152,10 +152,11 @@ class Channel:
         `--timeout` is spent, which is the Rust reference's behaviour for a
         single-turn command.
         """
-        refusal = self._in_cooldown()
-        if refusal is not None:
-            raise AppError(ErrorKind.rate_limited, refusal, submitted=Submitted.no)
+        self._refuse_if_cooling()
         async with self.surface:
+            # Again, now that the wait is over: the run that held the surface
+            # before us may have been the one that tripped the throttle.
+            self._refuse_if_cooling()
             await self._open()
             return await self._attempt(message, images=images, budget=budget)
 
@@ -184,10 +185,11 @@ class Channel:
         and no attempt starts once it is spent — otherwise five retries would
         mean five timeouts (PR #48 review, finding 2).
         """
-        refusal = self._in_cooldown()
-        if refusal is not None:
-            raise AppError(ErrorKind.rate_limited, refusal, submitted=Submitted.no)
+        self._refuse_if_cooling()
         async with self.surface:
+            # The run we waited for is exactly the one that could have been
+            # throttled, so the cooldown is read again inside the lock.
+            self._refuse_if_cooling()
             await self._open()
             attempt = await anext(messages)
             while True:
@@ -239,6 +241,18 @@ class Channel:
 
     def _in_cooldown(self) -> str | None:
         return None if self.pacing is None else self.pacing.refuse_message()
+
+    def _refuse_if_cooling(self) -> None:
+        """Stop before the browser if the account is cooling down.
+
+        Called twice with intent: once before waiting for the surface (a cheap
+        refusal that touches nothing) and once after taking it, because the
+        run that held the surface before this one is exactly the run that may
+        have recorded the cooldown (PR #48 review, finding 1).
+        """
+        refusal = self._in_cooldown()
+        if refusal is not None:
+            raise AppError(ErrorKind.rate_limited, refusal, submitted=Submitted.no)
 
     def _note_if_throttled(self, exc: AppError) -> None:
         """A throttle hit extends the cooldown every later run reads."""

@@ -1119,3 +1119,51 @@ def test_a_negative_or_impossible_field_is_normalised_not_raised(store: ReceiptS
     assert receipt.pid == 0
     assert receipt.created_at == 0
     assert receipt.updated_at == 0
+
+
+def test_a_receipt_naming_another_request_is_never_trusted(store: ReceiptStore) -> None:
+    """#48/2: the file a receipt lives in is the request it belongs to.
+
+    `a.json` claiming to be `b` used to be accepted, and `save` then wrote
+    `b.json` — so a resume could take `a`, attach to `b`'s conversation, and
+    leave `a` untouched.
+    """
+    store.path("a").parent.mkdir(parents=True, exist_ok=True)
+    store.path("a").write_text(
+        '{"request_id":"b","state":"submitted","submitted":"yes",'
+        '"conversation_id":"conversation-b","pid":999999}',
+        encoding="utf-8",
+    )
+
+    receipt, unreadable = store.load_unreadable("a")
+    assert receipt is None and unreadable, "a mismatched id is a damaged receipt"
+    assert store.claim_resume("a") is None
+    assert not store.path("b").exists(), "the other request's file must not be written"
+    assert store.load("a") is None, "and `a` was not silently accepted either"
+
+
+def test_a_resume_of_a_mismatched_receipt_attaches_to_nothing(store: ReceiptStore) -> None:
+    """The use case must not open a session on the borrowed conversation."""
+    store.path("a").parent.mkdir(parents=True, exist_ok=True)
+    store.path("a").write_text(
+        '{"request_id":"b","state":"submitted","submitted":"yes",'
+        '"conversation_id":"conversation-b","pid":999999}',
+        encoding="utf-8",
+    )
+    channel = FakeChannel()
+
+    outcome = asyncio.run(lifecycle.resume("a", receipts=store, channel=channel))  # type: ignore[arg-type]
+
+    assert channel.waited == [], "no attachment to another request's conversation"
+    assert outcome.status is not RequestStatus.completed
+
+
+def test_a_receipt_without_an_id_is_its_file_name(store: ReceiptStore) -> None:
+    """An older receipt may omit the field; the file name still decides."""
+    store.path("pr-1").parent.mkdir(parents=True, exist_ok=True)
+    store.path("pr-1").write_text(
+        '{"state":"completed","submitted":"yes","outcome":"completed"}', encoding="utf-8"
+    )
+    receipt, unreadable = store.load_unreadable("pr-1")
+    assert receipt is not None and not unreadable
+    assert receipt.request_id == "pr-1"

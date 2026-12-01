@@ -482,3 +482,110 @@ def test_no_attempt_starts_after_the_budget_is_spent() -> None:
         asyncio.run(channel.send_attempts(attempts(), deadline=Deadline.in_seconds(0.4)))  # type: ignore[arg-type]
     assert caught.value.kind is ErrorKind.timeout
     assert "no time left" in caught.value.message
+
+
+# ---------------------------------------------------------------------------
+# PR #48 review, third round
+# ---------------------------------------------------------------------------
+
+
+class _CoolingPacing:
+    """A pacing port that starts clear, then reports a cooldown."""
+
+    def __init__(self) -> None:
+        self.cooling = False
+        self.reads = 0
+
+    def refuse_message(self) -> str | None:
+        self.reads += 1
+        return "rate-limited: cooling down" if self.cooling else None
+
+    def page_load(self) -> None:
+        return None
+
+    def sent(self) -> None:
+        return None
+
+    def rate_limited(self) -> None:
+        self.cooling = True
+
+
+class _WaitingSurface:
+    """A surface whose wait is when the cooldown appears."""
+
+    def __init__(self, pacing: _CoolingPacing) -> None:
+        self.pacing = pacing
+        self.entered = 0
+
+    async def __aenter__(self) -> _WaitingSurface:
+        # The run we queue behind finishes and records its throttle here.
+        self.pacing.cooling = True
+        self.entered += 1
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+def test_the_cooldown_is_read_again_after_waiting_for_the_surface() -> None:
+    """#48/1: the run we waited for may be the one that tripped the throttle.
+
+    Checking only before the wait lets a queued run open the browser — about 45
+    requests — while the account is already cooling down, which is exactly what
+    deepens a throttle.
+    """
+    pacing = _CoolingPacing()
+    surface = _WaitingSurface(pacing)
+    turn = FakeTurn("the reply")
+    opener = FakeOpener(FakeSession(turn))
+    channel = Channel(
+        surface=surface,  # type: ignore[arg-type]
+        opener=opener,  # type: ignore[arg-type]
+        timeout=30.0,
+        pacing=pacing,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send("hello"))
+
+    assert caught.value.kind is ErrorKind.rate_limited
+    assert opener.opened == 0, "the browser must not be opened during a cooldown"
+    assert pacing.reads >= 2, "the cooldown is read before and after the wait"
+
+
+def test_send_attempts_also_rechecks_the_cooldown_after_the_wait() -> None:
+    """Both paths, because both open the browser."""
+    pacing = _CoolingPacing()
+    surface = _WaitingSurface(pacing)
+    turn = FakeTurn("the reply")
+    opener = FakeOpener(FakeSession(turn))
+    channel = Channel(
+        surface=surface,  # type: ignore[arg-type]
+        opener=opener,  # type: ignore[arg-type]
+        timeout=30.0,
+        pacing=pacing,  # type: ignore[arg-type]
+    )
+
+    async def attempts() -> object:
+        yield "the message"
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send_attempts(attempts()))  # type: ignore[arg-type]
+    assert caught.value.kind is ErrorKind.rate_limited
+    assert opener.opened == 0
+
+
+def test_a_clear_cooldown_after_the_wait_still_opens() -> None:
+    """The re-check must not block a run that is genuinely allowed."""
+    pacing = _CoolingPacing()
+    surface = _CountingSurface()
+    turn = FakeTurn("the reply")
+    opener = FakeOpener(FakeSession(turn))
+    channel = Channel(
+        surface=surface,  # type: ignore[arg-type]
+        opener=opener,  # type: ignore[arg-type]
+        timeout=30.0,
+        pacing=pacing,  # type: ignore[arg-type]
+    )
+    assert asyncio.run(channel.send("hello")) == "the reply"
+    assert opener.opened == 1

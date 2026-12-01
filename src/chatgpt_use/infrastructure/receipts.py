@@ -130,7 +130,12 @@ class ReceiptStore:
             return True
 
     def save(self, receipt: Receipt) -> None:
-        """Replace the receipt atomically (temp file, fsync, rename)."""
+        """Replace the receipt atomically (temp file, fsync, rename).
+
+        The file is chosen by the receipt's own id. `_parse` refuses a receipt
+        whose id differs from the file it came from, so a value read from disk
+        can never redirect a write into another request's file.
+        """
         path = self.path(receipt.request_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(f".json.{os.getpid()}.tmp")
@@ -354,11 +359,18 @@ def _parse(body: str, request_id: str) -> Receipt | None:
         submitted = Submitted(str(payload.get("submitted", Submitted.no)))
     except ValueError:
         return None
+    # A receipt is the file it is in. One that names a different request is
+    # not "a receipt for this id with a different name": writing it back would
+    # land in THAT request's file, so two requests could be confused and a
+    # resume could attach to the wrong conversation (PR #48 review, finding 2).
+    named = payload.get("request_id")
+    if named is not None and str(named) != request_id:
+        return None
     typed = list(Receipt.__dataclass_fields__)
     extra = {key: value for key, value in payload.items() if key not in typed}
     try:
         return Receipt(
-            request_id=str(payload.get("request_id") or request_id),
+            request_id=request_id,
             state=state,
             submitted=submitted,
             outcome=_optional_str(payload.get("outcome")),
