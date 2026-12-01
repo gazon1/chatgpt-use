@@ -15,14 +15,16 @@ code lives; the contract says what it does.
 ## The layers
 
 ```
-cli  ─────────────► application ─────────► domain
-                       │                     ▲
-                       ▼                     │
-                adapters/browser   adapters/tools   adapters/mcp   adapters/http
-                       │                     ▲
-                       ▼                     │
-                 infrastructure ─────────────┘
+cli
+ ├─► application ─────────────► domain
+ ├─► adapters/browser ─────────► infrastructure ─► domain
+ ├─► adapters/tools ───────────► domain
+ └─► adapters/mcp, adapters/http ► application, domain
 ```
+
+An arrow points from a layer to what it may import. The composition root
+(`cli`) wires the adapters; the use cases (`application`) know the domain and
+nothing else.
 
 | Layer | Holds | May import |
 |---|---|---|
