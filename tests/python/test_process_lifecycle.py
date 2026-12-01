@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 
+from chatgpt_use.adapters.browser import process as process_adapter
 from chatgpt_use.adapters.browser.process import (
     MAX_OUTPUT,
     REAP_WAIT,
@@ -400,6 +401,57 @@ def _wait_for_stop(path: Path, seconds: float = 20) -> None:
             return
         time.sleep(0.05)
     raise AssertionError(f"{path} kept growing")
+
+
+def test_a_result_that_arrives_after_the_deadline_is_a_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline is the wall clock, and it is checked when the result is taken.
+
+    A quick child in a late event loop still misses the deadline: the run did
+    not finish in time, whatever the child itself did.
+    """
+    script = _script(tmp_path)
+
+    async def late_wait(fs: Any, *, timeout: Any = None) -> tuple[set[Any], set[Any]]:
+        # The child finishes, but the loop only wakes up after the deadline.
+        await asyncio.gather(*fs)
+        await asyncio.sleep(0.3)
+        return set(fs), set()
+
+    monkeypatch.setattr(asyncio, "wait", late_wait)
+
+    with pytest.raises(ProcessTimeout):
+        _run(run_process([sys.executable, str(script), "speak"], timeout=0.2))
+
+
+def test_a_child_that_cannot_be_confirmed_reaped_is_said_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cleanup that cannot prove the child is gone does not claim it is.
+
+    The kill is not a promise: if the child does not come back, the report
+    says that it may still be running instead of saying that it was killed.
+    """
+    script = _script(tmp_path)
+
+    async def never_returns(self: asyncio.subprocess.Process) -> int:
+        # The exit status never arrives, so the child cannot be confirmed.
+        await asyncio.Event().wait()
+        return 0
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "wait", never_returns)
+    # And the status stays unknown: a kill that does not take effect leaves
+    # the child running, and that is what the report has to say.
+    monkeypatch.setattr(asyncio.subprocess.Process, "returncode", property(lambda self: None))
+    monkeypatch.setattr(process_adapter, "TERM_GRACE", 0.05)
+    monkeypatch.setattr(process_adapter, "REAP_WAIT", 0.05)
+
+    with pytest.raises(ProcessTimeout) as caught:
+        _run(run_process([sys.executable, str(script), "hang"], timeout=0.2))
+
+    assert caught.value.returncode is None
+    assert "could not be confirmed reaped" in caught.value.message
 
 
 def test_a_deadline_that_is_not_a_number_of_seconds_is_refused() -> None:

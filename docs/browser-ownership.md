@@ -169,11 +169,12 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 | I12 | The lock is the primitive the Rust binary uses, so the two exclude each other. | ADR 0001 | `test_the_lock_is_a_flock_and_not_a_posix_record_lock` (the primitive), `test_the_lock_excludes_the_windows_range_lock` (the Windows primitive), `the_rust_lock_and_the_python_lock_exclude_each_other` (the Rust suite: the real Python implementation and the real Rust implementation, both ways round) |
 | I13 | `status` and `cancel` answer while the surface is held. | `status` reads the receipt; `cancel` only locks on the dead-owner route | owed by #16 (the Python `status`/`cancel`); the Rust side is `src/cmd/cancel.rs` |
 | I14 | A runaway child cannot exhaust our memory: at most 4 MiB of each output stream is kept, the rest is drained and dropped. | the bounded drain in `run_process` | `test_a_runaway_child_cannot_eat_our_memory` |
-| I15 | The deadline covers the output collection: a child whose pipes outlive it is stopped by the deadline, not by patience. | the deadline in `_collect` | `test_the_deadline_covers_the_output_collection` |
+| I15 | The deadline covers the output collection: a child whose pipes outlive it is stopped by the deadline, not by patience. The deadline is checked when the result is taken, so a late event loop cannot turn a deadline that has passed into a success. | the deadline in `_collect` | `test_the_deadline_covers_the_output_collection`, `test_a_result_that_arrives_after_the_deadline_is_a_timeout` |
 | I16 | A second cancellation, arriving during the cleanup, does not skip the reaping. | the shielded cleanup in `_shielded` | `test_a_second_cancellation_does_not_skip_the_cleanup` |
 | I17 | A lock error that is not contention fails closed; only contention is `busy`, and a deadlock is not contention. | `_is_contention` in the surface lock | `test_a_lock_that_cannot_be_taken_fails_closed`, `test_a_deadlock_is_not_contention` |
 | I18 | A cancelled child is reported as `submitted: unknown` — the adapter does not guess whether the prompt landed. | `ProcessCancelled` | `test_the_cancel_flag_stops_a_running_child` |
 | I19 | The cleanup stops the child this call started and nothing below it: a descendant of that child is still running after the deadline. | `proc.terminate()` on the direct child only, in `_reap` | `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone` (the descendant's heartbeat keeps advancing after the timeout) |
+| I20 | A child that cannot be confirmed reaped is reported as such: the message says it may still be running instead of claiming a cleanup that did not happen. | `_reap`, `_stopped` | `test_a_child_that_cannot_be_confirmed_reaped_is_said_so` |
 
 I13 is the one guarantee without a Python test yet: `status` and `cancel` are
 not ported (#16). It is listed here because the design depends on it, and
@@ -270,6 +271,8 @@ reference this document describes.
 | A wait limit that is not finite is refused | implicit decision (the same rule as the deadline: `inf` and `nan` are not limits) | `inf` and `nan` are a `ValueError`, not a wait that never ends | a caller that passed one has to fix it | not needed |
 | A cancelled child is `submitted: unknown` | intended decision (rule 6) | the envelope says "unknown" until the layer above knows | the caller has to look the state up instead of being told "no" | needed — the Rust side owes the same |
 | Only the direct child is stopped | intended decision (#3 owns the tree) | helpers of `chrome-use` may outlive the call | work of a timed-out invocation may continue | needed — owed by #3 |
+| The deadline is checked when the result is taken | intended decision | a late event loop cannot turn a deadline that has passed into a success | a run that finished in time but was noticed late is reported as a timeout | not needed |
+| A child that cannot be confirmed reaped is reported as such | intended decision | the message says the child may still be running instead of claiming a cleanup that did not happen | the caller has to treat an unconfirmed cleanup as a possible survivor | not needed |
 
 ## 10. Running the tests
 
@@ -295,7 +298,11 @@ when `uv` is not installed, and it says so when it is.
 
 The two primitive tests — `flock` against `lockf` on POSIX, `msvcrt.locking`
 against `LockFileEx` on Windows — are *not* end-to-end Rust/Python tests: they
-compare the two locking primitives, not the two implementations.
+compare the two locking primitives, not the two implementations. The Windows
+one opens the lock file the way the Rust binary opens it — shared, with
+`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` — and lets the
+byte-range lock do the excluding. A share mode of zero would deny the other
+side the *open* itself, and a busy surface would look like a broken lock.
 
 ## Links
 

@@ -143,15 +143,25 @@ GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 OPEN_ALWAYS = 4
 FILE_ATTRIBUTE_NORMAL = 0x80
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+FILE_SHARE_DELETE = 0x00000004
 LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 # OPEN_ALWAYS: the lock file may not exist yet, and the Rust binary creates
 # it too. OpenFileW would fail on a missing file.
+#
+# The share mode is the one the Rust binary uses: `std::fs::OpenOptions`
+# opens with FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE. A share
+# mode of zero would deny the other side the *open* itself, so the Python
+# port would fail to open the file and report a broken lock instead of a
+# busy surface — the exclusion has to come from the range lock, not from
+# the open.
 handle = kernel32.CreateFileW(
     sys.argv[1],
     GENERIC_READ | GENERIC_WRITE,
-    0,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
     None,
     OPEN_ALWAYS,
     FILE_ATTRIBUTE_NORMAL,
@@ -204,8 +214,16 @@ kernel32.CloseHandle.restype = wintypes.BOOL
 
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
+# The same share mode as the Rust binary: the open is shared, and the
+# exclusion comes from the range lock.
 handle = kernel32.CreateFileW(
-    sys.argv[1], 0x80000000 | 0x40000000, 0, None, 4, 0x80, None
+    sys.argv[1],
+    0x80000000 | 0x40000000,
+    0x00000001 | 0x00000002 | 0x00000004,
+    None,
+    4,
+    0x80,
+    None,
 )
 if handle is None or handle == INVALID_HANDLE_VALUE:
     raise SystemExit(f"could not open the lock file: {ctypes.get_last_error()}")

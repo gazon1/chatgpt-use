@@ -90,7 +90,11 @@ class ProcessError(AppError):
 
 
 class ProcessTimeout(ProcessError):
-    """The deadline passed. The owned child was terminated and reaped."""
+    """The deadline passed. The owned child was terminated and reaped.
+
+    Unless the message says otherwise: a child that could not be confirmed
+    reaped may still be running, and the message says that instead.
+    """
 
     def __init__(
         self, message: str, *, pid: int | None = None, returncode: int | None = None
@@ -102,6 +106,9 @@ class ProcessTimeout(ProcessError):
 
 class ProcessCancelled(ProcessError):
     """The caller cancelled. The owned child was terminated and reaped.
+
+    Unless the message says otherwise: a child that could not be confirmed
+    reaped may still be running.
 
     The submission state is `unknown`, not `no`: this adapter knows that the
     child was killed, not whether the prompt it carried had already reached
@@ -189,14 +196,15 @@ async def run_process(
     except _Deadline:
         returncode = await _stop(proc, collect)
         raise ProcessTimeout(
-            f"{args[0]} timed out after {seconds:.1f}s and was killed",
+            f"{args[0]} timed out after {seconds:.1f}s{_stopped(returncode, was='and was killed')}",
             pid=proc.pid,
             returncode=returncode,
         ) from None
     except _CancelFlag:
         returncode = await _stop(proc, collect)
         raise ProcessCancelled(
-            f"{args[0]} was cancelled and killed; whether it had already submitted is unknown",
+            f"{args[0]} was cancelled{_stopped(returncode, was=' and killed')}; "
+            "whether it had already submitted is unknown",
             pid=proc.pid,
             returncode=returncode,
         ) from None
@@ -285,7 +293,9 @@ async def _collect(
     """Wait for the child, watching the deadline and the cancel flag.
 
     The deadline covers the output collection: a child that fills a pipe and
-    then goes quiet has not finished, it has only stopped talking.
+    then goes quiet has not finished, it has only stopped talking. It is
+    checked when the result is taken, so a late event loop cannot turn a
+    deadline that has passed into a success.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + seconds
@@ -295,6 +305,11 @@ async def _collect(
             raise _Deadline
         done, _ = await asyncio.wait({collect}, timeout=min(remaining, POLL))
         if collect in done:
+            # The deadline is checked when the result is taken, not when the
+            # child exited: a late event loop must not turn a deadline that
+            # has passed into a success.
+            if loop.time() >= deadline:
+                raise _Deadline
             break
         if cancelled is not None and cancelled():
             raise _CancelFlag
@@ -349,6 +364,10 @@ async def _stop(
 
     Terminate, a bounded grace period, then kill and reap. The shared
     browser is not in this: only the process whose handle we hold.
+
+    The return value is the child's exit status, or `None` when the child
+    could not be confirmed reaped — it may still be running, and the caller
+    has to say so rather than claim a cleanup that did not happen.
     """
     await _shielded(_reap(proc, collect))
     return proc.returncode
@@ -365,6 +384,9 @@ async def _reap(proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[st
             # It ignored the terminate. Now it gets killed.
             with contextlib.suppress(OSError):
                 proc.kill()
+            # The kill is not a promise: a child that does not come back may
+            # still be running. `_stop` sees that (`returncode` stays `None`)
+            # and says so, instead of reporting a cleanup that did not happen.
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), REAP_WAIT)
     # The output is collected too, but the child is gone: something that
@@ -376,6 +398,18 @@ async def _reap(proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[st
         with contextlib.suppress(asyncio.CancelledError):
             await collect
     _close_pipes(proc)
+
+
+def _stopped(returncode: int | None, *, was: str) -> str:
+    """What to say about the child after the cleanup, and only what we know.
+
+    `was` is the phrase for the clean case. A child we could not confirm
+    reaped may still be running, so the message says that instead of
+    claiming a cleanup that did not happen.
+    """
+    if returncode is not None:
+        return f" {was}"
+    return "; it was signalled but could not be confirmed reaped and may still be running"
 
 
 def _close_pipes(proc: asyncio.subprocess.Process) -> None:
