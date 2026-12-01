@@ -19,6 +19,7 @@ promise.
 | The ChatGPT **account** — the thing that rate-limits | every process on the machine, and the other tools in the family (`chatgpt-imagegen`) | nobody | no |
 | The **surface lock** at `~/.chatgpt-web.lock` | every process that wants a ChatGPT turn | nobody | no |
 | The Chrome **profile / daemon** | every `chrome-use` session on that profile | nobody | **never** |
+| The **`chrome-use` session daemon** | every invocation that names the same `--session`, and other agents' sessions | the session, not the invocation | **never** |
 | The **tab** | every invocation that names the same `--session` | nobody | **never** |
 | The `chrome-use` **CLI process** | nobody | yes — the only thing a deadline may stop | yes |
 | A **receipt** at `~/.chatgpt-use/requests/<id>.json` | every process, by id | the run that wrote it | no |
@@ -33,8 +34,8 @@ The consequences that the rest of this document depends on:
   child's own process tree and its own process group, and it excludes a
   browser process by name even if it turns up in the tree — the daemon's own
   helpers belong to the daemon (`src/proc.rs`, the `kill_tree` module
-  comment). The Python port stops the child it started; the tree below it is
-  #3's job.
+  comment). The Python port stops the child it started, and §1.1 says why the
+  tree below it is not ours to stop either.
 - A timeout never decides whether a prompt was submitted. An ambiguous
   submission is never resolved by sending again.
 - A **cancelled child** is the same kind of ambiguity: the process adapter
@@ -43,6 +44,90 @@ The consequences that the rest of this document depends on:
   above, which knows, says what it knows. Only a cancellation that happens
   *before* the lock is taken may claim `submitted: no` — there the browser
   was never touched.
+
+### 1.1 What `chrome-use` leaves behind, and who owns it
+
+Issue #3 asks for the ownership of `chrome-use`'s own helper processes before
+any descendant cleanup is added. The answer is taken from the `chrome-use`
+documentation the CLI itself ships (`chrome-use skills get core`, version
+1.5.296) — the tool that owns those processes says what they are:
+
+| Process | Started by | Lives | Owned by | May we stop it? |
+|---|---|---|---|---|
+| The `chrome-use` CLI | us, the invocation | as long as the command runs | **this invocation** | **yes** — this is the one thing a deadline may stop |
+| The **session daemon** | the first command of a `--session`; later commands *reuse* it ("a command run from another directory reuses the live daemon carrying the same tag, so tabs and refs survive") | across invocations, until it goes idle ("the daemon closes them when it goes idle") | the **session** — every later invocation with that name, and every other agent using it | **no** |
+| The **native host** | the extension in the user's Chrome, at the browser's demand | with the browser | the **extension / the user** | **no** |
+| **Chrome** itself | the user; `chrome-use` only drives it (a `reconnect` may restart it, with `--silent`) | as long as the user keeps it open | the **user** | **no** |
+
+Two facts make the conclusion unavoidable:
+
+- the daemon is **not** per invocation — it is per *session name*, and it is
+  deliberately long-lived, because the tabs and the refs it holds have to
+  survive from one command to the next ("created ownership persists across
+  daemon restarts for the same named session");
+- the CLI keeps it alive with **keepalives every 10 seconds** while a command
+  runs, so the daemon outlives the command that started it — it is not a child
+  that dies with us.
+
+So the tree below the `chrome-use` CLI is **not** invocation-owned: killing it
+would take away the session — its tab, its refs, and the daemon another
+invocation (or another agent, on the same machine) is using. The Python port
+therefore stops **exactly** the process it spawned, and nothing else: no
+process-group kill, no name matching, no descendant sweep.
+
+The Rust reference does the opposite — `kill_tree` builds a kill list from the
+child's tree and its process group (`src/proc.rs`). That list can contain the
+session daemon. The Python port's narrower rule is a deliberate divergence
+(§9); the Rust side owes the same narrowing.
+
+### 1.2 What a shutdown of the parent does to the child
+
+The parent is not allowed to be shut down over the child's head: the child
+would go on driving the shared browser with nobody watching. The bridge is
+the `_ParentShutdown` in `src/chatgpt_use/adapters/browser/process.py`.
+
+It goes up **before** the child is created, and the creation itself is
+shielded against a cancellation (`_spawn_guarded`): in the one moment when
+the parent may hold a running process it cannot yet stop, a SIGTERM must not
+find the default disposition and kill the parent before it can stop the child
+it just made — so the creation finishes, whatever it produced is stopped and
+reaped, and only then does the cancellation continue.
+
+What it buys, and where it stops:
+
+| How the parent stops | The child | Where |
+|---|---|---|
+| SIGTERM (POSIX) | stopped and reaped first; the parent then dies of the signal, so the exit status still says why | I24 |
+| Ctrl-C (any platform) | stopped and reaped: the interrupt is a cancellation of the run, and the cleanup covers every `BaseException` | I25 |
+| SIGKILL (POSIX) | **left running** — no handler can run | below |
+| `TerminateProcess` (Windows) | **left running** — no handler can run: this adapter installs no Windows shutdown handler | below |
+
+The last two rows are the boundary of the guarantee, and it is the **same on
+every platform**: the child is stopped when the parent is stopped *in a way
+the parent can observe*. A stop it cannot observe leaves the child behind,
+everywhere. On Windows this adapter installs no shutdown handler at all, so a
+forced `TerminateProcess` reaches no code — that is a property of the
+platform and of this implementation, not a gap in the rule. The Rust
+reference has the same exposure on the same platforms.
+
+Two limits of the bridge itself, both deliberate and both recorded in the
+decisions table (§9): it is installed on POSIX only, and only on the main
+thread — a run started from another thread has no signal bridge. The signal
+wiring belongs to the channel (#15) once that layer owns the process
+lifecycle; until then the adapter is the only place that can keep the promise.
+
+The handler is the **process's**, not a run's: a signal handler is
+process-wide, so concurrent runs share one registration. A run that finishes
+early gives nothing back while another run still owns a child, a SIGTERM
+cancels all of them, and the parent dies of the signal once the last of them
+is done — not before, or a sibling's child would be left running.
+
+While the bridge is up, the host application's own SIGTERM handler is not
+called: the bridge replaces the disposition for the length of the runs and
+gives it back afterwards. A host that owns its own shutdown policy — a
+server, an MCP host — does not get to run it. That is a deliberate interim
+arrangement, recorded in the decisions table (§9), and the reason the signal
+wiring moves to the channel (#15).
 
 ## 2. The one lock
 
@@ -176,7 +261,13 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 | I19 | The cleanup stops the child this call started and nothing below it: a descendant of that child is still running after the deadline. | `proc.terminate()` on the direct child only, in `_reap` | `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone` (the descendant's heartbeat keeps advancing after the timeout) |
 | I20 | A child that cannot be confirmed reaped is reported as such: the message says it may still be running instead of claiming a cleanup that did not happen. A child that had already exited is reported as such too — it was never signalled. | `_reap`, `_stopped` | `test_a_child_that_cannot_be_confirmed_reaped_is_said_so`, `test_a_timeout_does_not_claim_it_killed_a_child_that_had_already_exited` |
 | I21 | Every exit after the spawn cleans the child up, including an unexpected one: a cancel callback that raises does not leave the child running behind our back. | the cleanup handler in `run_process` | `test_a_broken_cancel_callback_still_stops_the_child` |
-| I22 | The deadline covers the whole invocation, the creation of the process included: a child that is started late does not get a fresh budget, and a child that is up after the budget is gone is stopped at once. | the deadline in `run_process`, before `_spawn` | `test_the_deadline_covers_the_creation_of_the_process` |
+| I22 | The deadline covers the whole invocation, the creation of the process included: a child that is started late does not get a fresh budget, and a child that is up after the budget is gone is stopped at once. The deadline *accounts* for the creation but cannot interrupt it — the creation is shielded, so a spawn that stalls overruns the budget instead of being cancelled halfway, and the timeout error says how far it overran. | the deadline in `run_process`, before `_spawn` | `test_the_deadline_covers_the_creation_of_the_process` |
+| I23 | The tree below the `chrome-use` CLI is not ours: the session daemon outlives the invocation and belongs to the session. The cleanup stops the child it started and nothing else — no group kill, no name matching, no descendant sweep (§1.1). | `proc.terminate()` on the direct child only, in `_reap` | `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone`, `test_an_independent_invocation_survives_another_ones_timeout` |
+| I28 | The cleanup is idempotent: a second pass finds nothing left to signal, and it does not hang. | `_reap` is guarded by `proc.returncode is None` | `test_the_cleanup_can_run_twice` |
+| I24 | A parent that is shut down **observably** does not orphan its child: a SIGTERM to the parent cancels the run, so the child is stopped and reaped before the parent dies — and the parent still dies of the signal it was sent. A stop the parent cannot observe (SIGKILL, Windows `TerminateProcess`) leaves the child behind on **every** platform — that is the boundary of the guarantee, not a gap in it (§1.2). Concurrent runs share one handler, so one that finishes early cannot take the bridge away from the other. | the shutdown bridge in `run_process` (`_ParentShutdown`), installed before the spawn, registered process-wide | `test_a_sigterm_to_the_parent_stops_the_child_it_started`, `test_the_shutdown_bridge_is_up_before_the_child_is_created`, `test_a_sigterm_during_the_creation_stops_the_child_it_made`, `test_two_concurrent_runs_share_the_signal_handler` |
+| I25 | An interrupt is not an `Exception`: a Ctrl-C that reaches the run stops the child too, instead of leaving it on the shared browser after the parent unwound. | the `BaseException` cleanup branch in `run_process` | `test_a_keyboard_interrupt_stops_the_child` |
+| I26 | `--busy fail` never waits: it reports `busy` at once, whatever the wait limit is. | the `busy_fail` branch in `SurfaceLock.acquire` | `test_the_busy_policy_fails_at_once_and_never_waits` |
+| I27 | A run that raises inside the guarded section gives the lock back: the surface is not left busy for a reason nobody can see. | `SurfaceLock.__aexit__` | `test_the_lock_is_released_when_the_run_it_guards_raises` |
 
 I13 is the one guarantee without a Python test yet: `status` and `cancel` are
 not ported (#16). It is listed here because the design depends on it, and
@@ -196,11 +287,16 @@ because the port has to keep the split.
 | R8 | Two runs use different `--session` names | they still serialize: two tabs, one account | I1 |
 | R9 | A `serve` server is up | every other run waits on the lock for the server's whole lifetime — a property of the tool, not an artifact | I1, I5 |
 | R10 | A third party deletes the lock file | mutual exclusion is lost. Nothing in this tool deletes it, and the file is never unlinked by the lock itself | I3 |
-| R11 | A child leaves helpers behind when it is killed | the helpers outlive the call. #3 owns the tree; until then the guarantee is "the child is stopped", not "the tree is stopped" | I7, I8 |
+| R11 | A child leaves helpers behind when it is killed | the helpers outlive the call. The guarantee is "the child is stopped", not "the tree is stopped" — the tree is not ours (§1.1) | I7, I8, I23 |
 | R12 | The lock file cannot be opened | the run fails with `error` and never touches the browser. There is no "go anyway" | I1 |
 | R13 | The lock cannot be *taken* (a filesystem that does not lock, a bad descriptor) | the run fails with `error`, not `busy`: contention is a busy surface, a broken lock is a broken lock | I17 |
 | R14 | A child leaves a descendant holding its pipes | the deadline ends the run: the child is gone, but the pipes are not, and only the deadline says so | I15 |
-| R15 | A child leaves a descendant that outlives the timeout | the descendant keeps running: the cleanup stops the child this call started and nothing below it. The tree is #3's business | I19, I7 |
+| R15 | A child leaves a descendant that outlives the timeout | the descendant keeps running: the cleanup stops the child this call started and nothing below it. The tree is not ours (§1.1) | I19, I7, I23 |
+| R16 | The parent is killed with SIGTERM while the child runs | the child is stopped and reaped before the parent dies; the parent dies of the signal, so the exit status still says why | I24 |
+| R17 | Another invocation is running its own `chrome-use` at the same time | its child is untouched: the cleanup is by process handle, never by name and never by group | I23 |
+| R18 | A SIGTERM arrives **while the child is being created** | the creation is shielded: it finishes, the child it produced is stopped and reaped, and the parent dies of the signal as usual | I24 |
+| R19 | The parent is killed with SIGKILL, or with `TerminateProcess` on Windows | the child is left running: no handler can run. The same on every platform — an unobservable stop leaves the child behind (§1.2) | I24 |
+| R20 | Two runs own a child at the same time | they share one signal handler: a SIGTERM cancels both, each stops the child it started, and the parent dies of the signal once the last of them is done | I24 |
 
 ## 8. The recommendation on the lock's scope
 
@@ -242,17 +338,18 @@ lock is moved, narrowed or dropped:
 
 | Piece | Where | State |
 |---|---|---|
-| The subprocess deadline, the cleanup and the typed outcomes | `src/chatgpt_use/adapters/browser/process.py` | done (#2) |
+| The subprocess deadline, the cleanup and the typed outcomes | `src/chatgpt_use/adapters/browser/process.py` | done for the child's whole life (#2): the deadline covers the invocation, the output collection included. The one boundary: the **creation** of the process cannot be interrupted, so a stalled spawn holds the caller past its budget and the timeout error says so |
+| The parent-shutdown bridge (a SIGTERM to the parent stops the child it started) | `_ParentShutdown` in the same module, §1.2 | **partly done** (#3): done for the stops a process can observe on POSIX; **not done on Windows** — a forced `TerminateProcess` runs no code, so the child is left behind, and issue #3's parent-shutdown cleanup is unfinished there until a Windows ownership mechanism and a Windows integration test exist. An unobservable stop (SIGKILL, `TerminateProcess`) leaves the child behind on every platform, and the signal wiring moves to the channel (#15) |
 | The cross-process lock and its waiting policy | `src/chatgpt_use/infrastructure/surface_lock.py` | the primitive and the policy are in (#4, #5); the semantics of #4 refine them |
 | The OS-level process and lock tests | `tests/python/test_process_lifecycle.py`, `tests/python/test_surface_lock.py` | done (#5) |
 | The cross-implementation check (the real Python lock against the real Rust lock) | `src/channel.rs`, `the_rust_lock_and_the_python_lock_exclude_each_other` | done (#5) |
-| The kill list below the child (the tree) | — | owed by #3 |
+| The kill list below the child (the tree) | §1.1 | decided in #3: the tree is **not** invocation-owned, so there is no descendant cleanup — the port stops exactly the child it started |
 | The DOM probes, the turn state machine, `ask`/`status`/`resume`/`cancel` | — | owed by #15, #16 |
 
 The Rust sources stay until the Python port reaches parity; they are the
 reference this document describes.
 
-### The four places where the Python port differs from the Rust reference
+### The places where the Python port differs from the Rust reference
 
 | Difference | Rust reference | Python port | Why |
 |---|---|---|---|
@@ -260,12 +357,13 @@ reference this document describes.
 | The child's output | captured into two temporary files, read back capped (`src/proc.rs`, `Capture`) | captured from the pipes, drained with the same 4 MiB cap per stream | The guarantee is the same — the memory a child can take is bounded, and the child never blocks on a full pipe — but the mechanism differs. The pipes avoid temporary files; the Rust files avoid a reader thread per stream. |
 | The deadline | set **after** `spawn()`, so a slow start does not eat the timeout (`src/proc.rs:174`) | set **before** the spawn, so the deadline covers the whole invocation and a child that is up after the budget is gone is stopped at once | Issue #2 asks for a wall-clock deadline on *every invocation*; a deadline that starts when the child happens to be up is not one. The Rust side owes the same fix before the two implementations are declared at parity — a follow-up, not a silent divergence. |
 | A cancelled child | the message claims "nothing was sent" (`src/channel.rs:4022`); the channel's `classify` later corrects the `submitted` field | the adapter reports `submitted: unknown` and claims nothing; the layer above, which knows, decides | The adapter knows that it killed the child, not whether the prompt had already reached ChatGPT. Migration-plan rule 6: an ambiguity is never resolved by assuming. The Rust channel does correct the field afterwards (`classify`, `src/channel.rs:222`), but the message it prints first does assume. The Python port keeps the honest value and leaves the decision to the layer that has the facts. |
+| The tree below the child | killed: `kill_tree` collects the child's tree and its process group (`src/proc.rs`) | **not** killed: only the exact child this call spawned is stopped (§1.1) | The `chrome-use` session daemon is not invocation-owned — it belongs to the session and outlives the call, so a group kill would take away a session somebody else is using. The Rust side owes the same narrowing; this is a divergence until `src/proc.rs` is changed too. |
 
 ### The decisions the implementation made where the requirements said nothing
 
 | Decision | Kind | Consequence | Risk | Confirmation |
 |---|---|---|---|---|
-| The deadline covers the **whole invocation**, the creation of the process included | intended decision (a slow start must not buy the child a fresh budget; it is what issue #2 asks for) | a child that is up after the budget is gone is stopped at once, and the run is a timeout | the creation of a process is not interrupted, so the call can still overrun by the time the spawn itself took; the Rust side sets the deadline after `spawn()` and owes the same fix | needed — the Rust parity is a divergence until `src/proc.rs` is changed too |
+| The deadline covers the **whole invocation**, the creation of the process included | intended decision (a slow start must not buy the child a fresh budget; it is what issue #2 asks for) | a child that is up after the budget is gone is stopped at once, and the run is a timeout | the creation of a process is not interrupted, so the call can still overrun by the time the spawn itself took — the caller (and with it the global ChatGPT lock) is held until the creation returns, and the timeout error says how far it overran. The Rust side sets the deadline after `spawn()` and owes the same fix | needed — the Rust parity is a divergence until `src/proc.rs` is changed too |
 | The shortest deadline is 100 ms (`MIN_TIMEOUT`) | implicit decision | a caller asking for less gets 100 ms | a caller that wants an immediate expiry does not get one | not needed — the CLI default is 300 s |
 | A deadline that is not finite is refused | implicit decision | `inf` and `nan` are a `ValueError`, not a deadline that never expires | a caller that passed one has to fix it | not needed |
 | The output cap is 4 MiB **per stream** | intended decision (Rust parity: `read_capped` is per file) | up to ~8 MiB of text is kept | a chatty child keeps more than a single combined cap would | not needed |
@@ -273,11 +371,16 @@ reference this document describes.
 | Only contention is `busy`; a lock error fails closed | implicit decision, taken from rule 4 | a filesystem that does not lock stops the run instead of reporting a busy surface | a locked-by-something-else filesystem reports `error` where `busy` was reported before | not needed |
 | A wait limit that is not finite is refused | implicit decision (the same rule as the deadline: `inf` and `nan` are not limits) | `inf` and `nan` are a `ValueError`, not a wait that never ends | a caller that passed one has to fix it | not needed |
 | A cancelled child is `submitted: unknown` | intended decision (rule 6) | the envelope says "unknown" until the layer above knows | the caller has to look the state up instead of being told "no" | needed — the Rust side owes the same |
-| Only the direct child is stopped | intended decision (#3 owns the tree) | helpers of `chrome-use` may outlive the call | work of a timed-out invocation may continue | needed — owed by #3 |
+| Only the direct child is stopped | intended decision (#3: the tree below the `chrome-use` CLI is not invocation-owned — §1.1) | helpers of `chrome-use` may outlive the call | work of a timed-out invocation may continue | needed — the Rust side owes the same narrowing |
 | The deadline is checked when the result is taken | intended decision | a late event loop cannot turn a deadline that has passed into a success | a run that finished in time but was noticed late is reported as a timeout | not needed |
 | A child that cannot be confirmed reaped is reported as such | intended decision | the message says the child may still be running instead of claiming a cleanup that did not happen | the caller has to treat an unconfirmed cleanup as a possible survivor | not needed |
 | The report says whether the child was signalled | intended decision | a child that had already exited is reported as "had already exited", not as "was killed" | the wording of a timeout is less uniform | not needed |
 | An unexpected error still cleans the child up | intended decision | a cancel callback that raises stops the child before the error reaches the caller | the cleanup runs on every error path, so an error can take a little longer to surface | not needed |
+| A hard-killed **Windows** parent leaves the child behind | implicit decision (the only Windows mechanism that would stop it — a job object with kill-on-close — would take the session daemon with it, and the daemon is not ours) | a `TerminateProcess` on the parent orphans the chrome-use child on Windows; the Rust reference has the same exposure | an orphaned chrome-use keeps driving the shared browser until it is stopped by hand | needed — a Windows host test is still owed, and the fix waits for the channel (#15) to own the signal wiring |
+| The guarantee is the same on every platform: an **unobservable** stop (SIGKILL, `TerminateProcess`) leaves the child behind | intended decision (§1.2) — the promise is made about observable stops, not about kills no handler can see | no platform claims the child is stopped after a hard kill | a hard kill still orphans the child everywhere | not needed |
+| The shutdown bridge lives in the **process adapter**, not in a lifecycle layer | implicit decision — the channel (#15) owns the process lifecycle, but this branch has no async entry point that could own the signal; the adapter is the only place the promise can be kept | the channel layer owns the SIGTERM wiring and the adapter only cleans up its child when the task is cancelled | the adapter replaces the application's SIGTERM disposition for the length of the run: the application's own handler is **not** called while the bridge is up, and the parent exits of the signal. That is a policy change for a host that owns its own shutdown (a server, an MCP host) — the reason the wiring moves to #15 | needed — #15 takes the wiring over |
+| The bridge is installed on POSIX **and on the main thread only** | implicit decision — `signal.signal` may only be called from the main thread | a run started from another thread has no signal bridge | a SIGTERM in that case stops the parent without stopping the child | needed — #15 owns the signal wiring |
+| The signal handler is **process-scoped and counted**, not per run | implicit decision — a handler is process-wide, so two runs would otherwise fight over it and restore a stale one | concurrent runs share one registration: a SIGTERM cancels all of them, and the handler is given back only when the last child-owning run is done | a run in a process that embeds the adapter must accept that the handler belongs to the process | needed — #15 owns the signal wiring |
 
 ## 10. Running the tests
 
