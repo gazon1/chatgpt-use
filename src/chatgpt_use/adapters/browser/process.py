@@ -360,15 +360,37 @@ async def _spawn_guarded(
     running in the background, and the child it produces is stopped by
     `_abandon` the moment it exists. A caller that gives up does not give up
     ownership.
+
+    A cancellation is bounded the same way, and for the same reason (#36,
+    #38): the run is cancelled by a SIGTERM, and a caller that then waits out
+    a stalled creation would hold the shutdown — and the lock — for as long
+    as the creation does. So the cancellation gets `SPAWN_GRACE` of its own:
+    a creation that finishes inside it is stopped and reaped before the
+    cancellation continues; one that does not is handed to `_abandon` and the
+    cancellation continues. Either way the child is stopped, and the caller
+    is never held past the bound.
     """
     spawn = asyncio.ensure_future(_spawn(args, env=env, cwd=cwd))
     while not spawn.done():
         try:
             await asyncio.wait({spawn}, timeout=_until(give_up_at))
         except asyncio.CancelledError:
-            proc = await _settle(spawn)
+            # The child has to be reachable before the cancellation continues
+            # — but not at the price of an unbounded wait. The bound is the
+            # grace of this moment, not what is left of the run's budget: a
+            # cancelled run is not owed another budget, and holding the
+            # shutdown for one is the hole this closes.
+            try:
+                proc = await _settle_within(spawn, SPAWN_GRACE)
+            except asyncio.CancelledError:
+                # A second cancellation does not shorten the first one's job:
+                # the child still has to be accounted for.
+                _abandon(spawn)
+                raise
             if proc is not None:
                 await _stop(proc, asyncio.ensure_future(_collect_output(proc)))
+            else:
+                _abandon(spawn)
             raise
         late = give_up_at is not None and asyncio.get_running_loop().time() >= give_up_at
         if late and not spawn.done():
@@ -382,6 +404,22 @@ async def _spawn_guarded(
         raise
     except Exception as exc:
         raise ProcessSpawnError(f"could not start {args[0]!r}: {exc}") from exc
+
+
+async def _settle_within(
+    task: asyncio.Task[asyncio.subprocess.Process], timeout: float | None
+) -> asyncio.subprocess.Process | None:
+    """`_settle`, but bounded: `None` when the creation outlasted `timeout`.
+
+    `timeout=None` means "no bound", which is what a caller with no deadline
+    asks for. The task itself is not cancelled either way: the child it
+    produces is still ours, and `_abandon` takes it from here.
+    """
+    settle = asyncio.ensure_future(_settle(task))
+    done, _ = await asyncio.wait({settle}, timeout=timeout)
+    if settle in done:
+        return settle.result()
+    return None
 
 
 def _until(give_up_at: float | None) -> float | None:
