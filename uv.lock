@@ -315,6 +315,7 @@ wheels = [
 name = "chatgpt-use"
 source = { editable = "." }
 dependencies = [
+    { name = "mcp" },
     { name = "packaging" },
     { name = "pydantic" },
     { name = "typer" },
@@ -327,7 +328,6 @@ dev = [
     { name = "httpx" },
     { name = "hypothesis" },
     { name = "import-linter" },
-    { name = "mcp" },
     { name = "mutmut" },
     { name = "pip-audit" },
     { name = "pytest" },
@@ -335,6 +335,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "mcp", specifier = ">=2.3.0" },
     { name = "packaging", specifier = ">=24,<27" },
     { name = "pydantic", specifier = ">=2.7,<3" },
     { name = "typer", specifier = ">=0.12" },
@@ -347,7 +348,6 @@ dev = [
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "hypothesis", specifier = ">=6.100" },
     { name = "import-linter", specifier = ">=2" },
-    { name = "mcp", specifier = ">=2.3.0" },
     { name = "mutmut", specifier = ">=2.4" },
     { name = "pip-audit", specifier = ">=2.7" },
     { name = "pytest", specifier = ">=8" },
