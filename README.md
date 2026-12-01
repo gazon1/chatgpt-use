@@ -779,6 +779,30 @@ cron equivalent: `0 3 * * *  /Users/you/.local/bin/chatgpt-use work "run the tes
 
 ---
 
+## Development
+
+The Python package lives in `src/chatgpt_use`, with the CLI contract in
+`docs/contract/contract.json` as the arbiter. The toolchain is pinned, so a checkout
+plus one command is enough:
+
+```bash
+mise install        # the pinned tools (python, uv, hk, ruff, typos, taplo, …)
+mise run setup      # + uv sync --locked
+mise run check      # every quality gate — the same set CI runs
+mise run fix        # apply the automatic fixes
+```
+
+`mise run check` is `hk check --all`: ruff format + lint, typos, taplo, hk-validate,
+actionlint, zizmor, osv-scanner, basedpyright, pytest and import-linter. `hk` also
+installs the git hooks (`pre-commit` fast, `pre-push` full), so the same gates run
+before a commit. CI runs that identical command on every pull request and on pushes to
+`main`, plus pytest on Linux, macOS and Windows against Python 3.12–3.15.
+
+The Rust sources are still shipped and still built by CI; the Python port replaces
+them step by step (see `docs/migration-plan.md`).
+
+---
+
 ## Roadmap
 
 - [x] Design: three modes on one `chrome-use`-driven channel

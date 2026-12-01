@@ -1,0 +1,38 @@
+# The pinned toolchain. Every version is exact: no "latest", no implicit
+# global tools. `mise install` brings all of them onto PATH.
+[tools]
+python = "3.12.16"
+uv = "0.13.10"
+hk = "2.14.0"
+ruff = "0.17.3"
+typos = "1.52.0"
+taplo = "0.10.0"
+actionlint = "1.7.7"
+zizmor = "1.33.1"
+osv-scanner = "2.7.1"
+
+# The Python packages (pytest, basedpyright, import-linter) are pinned by
+# `uv.lock` instead: they have no mise backend, and the lockfile is the
+# reproducible environment the CI installs with `uv sync --locked`.
+
+# `mise install` also installs the hk git hooks, so a fresh clone is ready.
+[hooks]
+postinstall = "hk install --mise"
+
+# `mise run check` is the canonical developer command. It is the same set of
+# steps CI runs.
+[tasks.check]
+description = "Run every quality gate (the set CI runs)"
+run = "hk check --all"
+
+[tasks.fix]
+description = "Apply the automatic fixes"
+run = "hk fix --all"
+
+[tasks.test]
+description = "Run the Python test suite"
+run = "uv run --locked pytest"
+
+[tasks.setup]
+description = "Install the pinned tools and the locked Python environment"
+run = ["mise install", "uv sync --locked"]

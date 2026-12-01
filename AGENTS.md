@@ -11,6 +11,7 @@ Do **not** run anything that reaches the real chatgpt.com to verify a change. Th
 It drives the user's own signed-in account, and chatgpt.com throttles that account by **request count**. A full page load is about 45 backend requests. One afternoon of scripted live checks (roughly 23 full loads, mostly through fresh session names) tripped "Too many requests" on the account the user works in.
 
 Verify offline instead:
+- `mise run check` (the pinned quality gates: ruff, basedpyright, pytest, import-linter, typos, dependency audit, actionlint, zizmor) — fully offline with respect to ChatGPT;
 - `cargo test`, which is fully offline and never calls chrome-use;
 - pure functions for anything the browser decides (see `judge_record`, `classify`, `receipt::live_state`, `structured::evaluate`), tested with fixtures.
 
@@ -19,3 +20,20 @@ If something truly can only be confirmed live, say so and leave it marked unveri
 ## Build
 
 Heavy compiles go to the build box (`leo@192.168.0.190`) when it's reachable and not loaded. Anything that touches the user's browser cannot move there, and per the rule above it shouldn't be run at all.
+
+## Python toolchain
+
+The Python package (`src/chatgpt_use`) is developed against the pinned toolchain in
+`mise.toml`; the Python dependencies are pinned by `uv.lock`.
+
+```bash
+mise run setup    # mise install + uv sync --locked
+mise run check    # hk check --all — the same gates CI runs
+mise run fix      # apply the automatic fixes
+```
+
+Do not add unpinned tools or dependencies. The CLI contract in
+`docs/contract/contract.json` is the arbiter: the CLI surface is tested against it,
+so change the contract first, then the code. The Rust sources stay until the Python
+port reaches parity (`docs/migration-plan.md`); do not delete them early.
+
