@@ -1,0 +1,655 @@
+"""The process lifecycle, at OS level (issues #2 and #5).
+
+Every test here runs a real child process — a fake `chrome-use`, written as
+a small Python script — and never a real browser: nothing in this file
+reaches Chrome, chatgpt.com or the user's profile, and nothing consumes
+ChatGPT quota.
+
+The children are fake on purpose: they hang, they ignore a terminate, they
+fail, they speak. They are synchronised through marker files, not through
+sleeps, and every test runs under an outer timeout so a regression cannot
+hang CI.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from chatgpt_use.adapters.browser import process as process_adapter
+from chatgpt_use.adapters.browser.process import (
+    MAX_OUTPUT,
+    REAP_WAIT,
+    TERM_GRACE,
+    ProcessCancelled,
+    ProcessFailed,
+    ProcessSpawnError,
+    ProcessTimeout,
+    run_process,
+)
+from chatgpt_use.domain.errors import ErrorKind, Submitted
+
+#: A fake `chrome-use`. It does what the test tells it to, and nothing else.
+FAKE_CHROME_USE = r'''
+"""A fake chrome-use. It does what the test tells it to, and nothing else."""
+import os
+import signal
+import subprocess
+import sys
+import time
+
+mode = sys.argv[1]
+
+#: The heartbeat of a descendant: it keeps a file growing, for as long as it
+#: runs. A heartbeat that advances proves execution; the mere existence of a
+#: pid does not, because a zombie is a pid without a life.
+BEAT = "import sys,time\nwhile True:\n    open(sys.argv[1],'a').write('x')\n    time.sleep(0.05)\n"
+
+
+def stamp():
+    """Write our pid, so the test can look for us."""
+    if len(sys.argv) > 2:
+        with open(sys.argv[2], "w") as handle:
+            handle.write(str(os.getpid()))
+
+
+if mode == "hang":
+    stamp()
+    while True:
+        time.sleep(0.05)
+elif mode == "ignore-term":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    stamp()
+    while True:
+        time.sleep(0.05)
+elif mode == "fail":
+    sys.stderr.write("chrome-use: the tab did not load\n")
+    sys.exit(3)
+elif mode == "speak":
+    sys.stdout.write("hello from the child\n")
+    sys.stderr.write("a warning\n")
+elif mode == "flood":
+    # Eight MiB of output: twice what we are willing to keep.
+    block = "x" * 65536
+    for _ in range(128):
+        sys.stdout.write(block)
+    sys.stdout.flush()
+elif mode == "flood-stderr":
+    # The same flood, on the other pipe: each stream has its own cap.
+    block = "y" * 65536
+    for _ in range(128):
+        sys.stderr.write(block)
+    sys.stderr.flush()
+elif mode == "echo-arg":
+    sys.stdout.write(sys.argv[2] + "\n")
+elif mode == "leave-pipe":
+    # We exit at once, but a descendant keeps our stdout and stderr open.
+    # The pipes stay open after we are gone, so a reader that waits for the
+    # end of the output is waiting for something that is not us.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    if len(sys.argv) > 2:
+        with open(sys.argv[2], "w") as handle:
+            handle.write(str(child.pid))
+    sys.exit(0)
+elif mode == "hang-with-descendant":
+    # We hang, and we leave a descendant behind. The descendant keeps a
+    # heartbeat file growing: a heartbeat that advances proves the process is
+    # running, which a zombie cannot do.
+    child = subprocess.Popen(
+        [sys.executable, "-c", BEAT, sys.argv[3]],
+    )
+    if len(sys.argv) > 2:
+        with open(sys.argv[2], "w") as handle:
+            handle.write(str(child.pid))
+    while True:
+        time.sleep(0.05)
+'''
+
+
+def _script(tmp_path: Path) -> Path:
+    """The fake executable, on disk."""
+    path = tmp_path / "fake_chrome_use.py"
+    path.write_text(FAKE_CHROME_USE)
+    return path
+
+
+def _run[T](coro: Coroutine[Any, Any, T], seconds: float = 30) -> T:
+    """Run a coroutine under an outer timeout, so a regression cannot hang CI."""
+    return asyncio.run(asyncio.wait_for(coro, seconds))
+
+
+async def _await_file(path: Path, seconds: float = 20) -> None:
+    """Wait for a marker file. The wait is bounded."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"{path} never appeared")
+
+
+def _wait_for_file(path: Path, seconds: float = 20) -> None:
+    """Wait for a marker file. The wait is bounded."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{path} never appeared")
+
+
+def _still_running(pid: int) -> bool:
+    """Is the process still there?
+
+    POSIX asks the kernel; Windows asks for the process handle and reads its
+    exit code — `os.kill(pid, 0)` is not a query on Windows, it terminates
+    the process, which is the opposite of what this function is for.
+
+    This is a question about existence, not about life: a zombie answers
+    "yes". Where a life has to be proved, the test watches a heartbeat.
+    """
+    if os.name == "nt":
+        return _still_running_windows(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _still_running_windows(pid: int) -> bool:
+    """Is the process still there? Windows: the exit code says."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    process_query_limited_information = 0x1000
+    still_active = 259
+    handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+    if not handle:
+        # It is gone: there is nothing left to ask.
+        return False
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _kill(pid: int) -> None:
+    """Stop a process we started, wherever it is."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.kill(pid, signal.SIGKILL)
+
+
+def test_a_hung_child_times_out_within_the_deadline_plus_the_grace(tmp_path: Path) -> None:
+    """A wedged chrome-use is stopped by the deadline, not by patience."""
+    script = _script(tmp_path)
+    started = time.monotonic()
+    with pytest.raises(ProcessTimeout) as caught:
+        _run(run_process([sys.executable, str(script), "hang"], timeout=1.0))
+    elapsed = time.monotonic() - started
+
+    assert caught.value.kind is ErrorKind.timeout
+    # The deadline, the terminate grace and the reap wait, plus a second of
+    # scheduling tolerance. The outer timeout above is the real safeguard.
+    assert elapsed < 1.0 + TERM_GRACE + REAP_WAIT + 1
+    # The child was reaped: asyncio only knows the status after the wait.
+    assert caught.value.returncode is not None
+    if os.name != "nt":
+        assert caught.value.returncode == -signal.SIGTERM
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM to ignore")
+def test_a_child_that_ignores_terminate_is_killed_and_reaped(tmp_path: Path) -> None:
+    """A child that shrugs off the terminate gets the kill, and is reaped."""
+    script = _script(tmp_path)
+    pid_file = tmp_path / "child.pid"
+    started = time.monotonic()
+    with pytest.raises(ProcessTimeout) as caught:
+        _run(run_process([sys.executable, str(script), "ignore-term", str(pid_file)], timeout=3.0))
+    elapsed = time.monotonic() - started
+
+    assert caught.value.returncode == -signal.SIGKILL
+    assert elapsed < 3.0 + TERM_GRACE + REAP_WAIT + 1
+    _wait_for_file(pid_file)
+    assert not _still_running(int(pid_file.read_text()))
+
+
+def test_a_cancelled_caller_cleans_the_child_up_and_the_cancellation_propagates(
+    tmp_path: Path,
+) -> None:
+    """Cancelling the caller stops the child and the cancellation survives."""
+    script = _script(tmp_path)
+    pid_file = tmp_path / "child.pid"
+
+    async def scenario() -> int:
+        task = asyncio.create_task(
+            run_process([sys.executable, str(script), "hang", str(pid_file)], timeout=60)
+        )
+        await _await_file(pid_file)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return int(pid_file.read_text())
+
+    pid = _run(scenario())
+    assert not _still_running(pid)
+
+
+def test_a_second_cancellation_does_not_skip_the_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancellation during the cleanup does not leave the child running.
+
+    The child ignores the terminate, so the cleanup takes its whole grace
+    period: that is the window in which a second cancellation arrives, and it
+    must not cut the reaping short.
+
+    The window is entered when the child is asked to stop, not after a
+    guessed pause: the test watches for the terminate itself.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "child.pid"
+    cleanup_started = tmp_path / "cleanup.started"
+    original_terminate = asyncio.subprocess.Process.terminate
+
+    def marked_terminate(self: asyncio.subprocess.Process) -> None:
+        # The cleanup has started when the child is asked to stop.
+        cleanup_started.write_text(str(self.pid))
+        original_terminate(self)
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "terminate", marked_terminate)
+
+    async def scenario() -> int:
+        task = asyncio.create_task(
+            run_process([sys.executable, str(script), "ignore-term", str(pid_file)], timeout=60)
+        )
+        await _await_file(pid_file)
+        task.cancel()  # the first cancellation: the cleanup starts
+        await _await_file(cleanup_started)  # the cleanup is running
+        task.cancel()  # the second one, in the middle of it
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return int(pid_file.read_text())
+
+    pid = _run(scenario())
+    assert not _still_running(pid)
+
+
+def test_the_cancel_flag_stops_a_running_child(tmp_path: Path) -> None:
+    """The cancel flag is polled while the child runs."""
+    script = _script(tmp_path)
+    pid_file = tmp_path / "child.pid"
+
+    with pytest.raises(ProcessCancelled) as caught:
+        _run(
+            run_process(
+                [sys.executable, str(script), "hang", str(pid_file)],
+                timeout=60,
+                cancelled=pid_file.exists,
+            )
+        )
+
+    assert caught.value.kind is ErrorKind.cancelled
+    # The adapter killed the child; it cannot know whether the prompt it
+    # carried had already reached ChatGPT. It says so instead of guessing.
+    assert caught.value.submitted is Submitted.unknown
+    assert "nothing was sent" not in caught.value.message
+    assert not _still_running(int(pid_file.read_text()))
+
+
+def test_the_deadline_covers_the_output_collection(tmp_path: Path) -> None:
+    """The deadline ends a run whose pipes outlive the child.
+
+    A child that exits but leaves a descendant holding its stdout and stderr
+    has not finished: our reader waits for the pipes to close, and only the
+    deadline ends that wait.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "grandchild.pid"
+    started = time.monotonic()
+    try:
+        with pytest.raises(ProcessTimeout):
+            _run(
+                run_process([sys.executable, str(script), "leave-pipe", str(pid_file)], timeout=1.0)
+            )
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 1.0 + TERM_GRACE + REAP_WAIT + 2
+    finally:
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
+
+
+def test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone(tmp_path: Path) -> None:
+    """The deadline stops the child we started, and nothing below it.
+
+    The descendant is in the same process group as the child, so a cleanup
+    that signalled the group instead of the child would take it with it — and
+    with it the browser daemon, if `chrome-use` had started one.
+
+    The proof is the descendant's heartbeat, not its pid: a heartbeat that
+    keeps advancing means the process is running, and a pid that is merely
+    there means nothing — a zombie has a pid and no life.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "grandchild.pid"
+    beat = tmp_path / "beat"
+    try:
+        with pytest.raises(ProcessTimeout):
+            _run(
+                run_process(
+                    [sys.executable, str(script), "hang-with-descendant", str(pid_file), str(beat)],
+                    timeout=1.0,
+                )
+            )
+        # The heartbeat keeps advancing after the deadline: the descendant
+        # is still running.
+        _wait_for_growth(beat)
+    finally:
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
+            _wait_for_stop(beat)
+
+
+def _wait_for_growth(path: Path, seconds: float = 20) -> None:
+    """Wait until the file grows. The wait is bounded."""
+    size = path.stat().st_size if path.exists() else 0
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and path.stat().st_size > size:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{path} never grew")
+
+
+def _wait_for_stop(path: Path, seconds: float = 20) -> None:
+    """Wait until the file stops growing. The wait is bounded."""
+    deadline = time.monotonic() + seconds
+    last = path.stat().st_size if path.exists() else 0
+    stable = time.monotonic()
+    while time.monotonic() < deadline:
+        size = path.stat().st_size if path.exists() else 0
+        if size != last:
+            last = size
+            stable = time.monotonic()
+        elif time.monotonic() - stable > 0.5:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"{path} kept growing")
+
+
+def test_a_broken_cancel_callback_still_stops_the_child(tmp_path: Path) -> None:
+    """A callback that raises must not leave the child running.
+
+    The callback belongs to the caller, so it can fail. When it does, the
+    child still has to be stopped: it would otherwise keep working on the
+    shared browser after this invocation is gone.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "child.pid"
+
+    def broken() -> bool:
+        # The child is up by now, so the raise is deterministic.
+        if pid_file.exists():
+            raise RuntimeError("the cancel marker cannot be read")
+        return False
+
+    with pytest.raises(RuntimeError):
+        _run(
+            run_process(
+                [sys.executable, str(script), "hang", str(pid_file)],
+                timeout=60,
+                cancelled=broken,
+            )
+        )
+
+    _wait_for_file(pid_file)
+    assert not _still_running(int(pid_file.read_text()))
+
+
+def test_a_timeout_does_not_claim_it_killed_a_child_that_had_already_exited(
+    tmp_path: Path,
+) -> None:
+    """The message says what happened, not what would be nice to say.
+
+    A child that exits on its own and leaves a descendant holding its pipes
+    is stopped by the deadline, but it was never signalled: saying it was
+    killed would be a claim about a signal nobody sent.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "grandchild.pid"
+    try:
+        with pytest.raises(ProcessTimeout) as caught:
+            _run(
+                run_process([sys.executable, str(script), "leave-pipe", str(pid_file)], timeout=1.0)
+            )
+
+        assert "had already exited" in caught.value.message
+        assert "was killed" not in caught.value.message
+    finally:
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
+
+
+def test_a_result_that_arrives_after_the_deadline_is_a_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline is the wall clock, and it is checked when the result is taken.
+
+    A quick child in a late event loop still misses the deadline: the run did
+    not finish in time, whatever the child itself did.
+    """
+    script = _script(tmp_path)
+
+    async def late_wait(fs: Any, *, timeout: Any = None) -> tuple[set[Any], set[Any]]:
+        # The child finishes, but the loop only wakes up after the deadline.
+        await asyncio.gather(*fs)
+        await asyncio.sleep(0.3)
+        return set(fs), set()
+
+    monkeypatch.setattr(asyncio, "wait", late_wait)
+
+    with pytest.raises(ProcessTimeout):
+        _run(run_process([sys.executable, str(script), "speak"], timeout=0.2))
+
+
+def test_a_child_that_cannot_be_confirmed_reaped_is_said_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cleanup that cannot prove the child is gone does not claim it is.
+
+    The kill is not a promise: if the child does not come back, the report
+    says that it may still be running instead of saying that it was killed.
+    """
+    script = _script(tmp_path)
+
+    async def never_returns(self: asyncio.subprocess.Process) -> int:
+        # The exit status never arrives, so the child cannot be confirmed.
+        await asyncio.Event().wait()
+        return 0
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "wait", never_returns)
+    # And the status stays unknown: a kill that does not take effect leaves
+    # the child running, and that is what the report has to say.
+    monkeypatch.setattr(asyncio.subprocess.Process, "returncode", property(lambda self: None))
+    monkeypatch.setattr(process_adapter, "TERM_GRACE", 0.05)
+    monkeypatch.setattr(process_adapter, "REAP_WAIT", 0.05)
+
+    with pytest.raises(ProcessTimeout) as caught:
+        _run(run_process([sys.executable, str(script), "hang"], timeout=0.2))
+
+    assert caught.value.returncode is None
+    assert "could not be confirmed reaped" in caught.value.message
+
+
+def test_a_deadline_that_is_not_a_number_of_seconds_is_refused() -> None:
+    """A deadline that never expires is a mistake, and it is refused.
+
+    `inf` would wait forever and `nan` compares false against everything:
+    both would turn the deadline off without saying so.
+    """
+    for timeout in (float("inf"), float("nan"), -float("inf")):
+        with pytest.raises(ValueError):
+            _run(run_process([sys.executable, "-c", "pass"], timeout=timeout))
+
+
+def test_an_argument_with_a_null_byte_is_a_spawn_failure(tmp_path: Path) -> None:
+    """A bad argument vector is a typed failure, not a raw ValueError."""
+    with pytest.raises(ProcessSpawnError) as caught:
+        _run(run_process([str(tmp_path / "prog\0ram")], timeout=20))
+
+    assert caught.value.kind is ErrorKind.error
+
+
+def test_an_unrelated_browser_process_survives_a_timeout(tmp_path: Path) -> None:
+    """The shared browser is not collateral damage of our own deadline."""
+    script = _script(tmp_path)
+    bystander = subprocess.Popen(
+        [sys.executable, str(script), "hang"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    try:
+        with pytest.raises(ProcessTimeout):
+            _run(run_process([sys.executable, str(script), "hang"], timeout=1.0))
+        assert bystander.poll() is None, "the bystander process was killed"
+    finally:
+        bystander.kill()
+        bystander.wait(timeout=20)
+
+
+def test_a_child_that_exits_non_zero_keeps_its_stderr_and_exit_code(tmp_path: Path) -> None:
+    """A failed chrome-use says what it said, and exits with what it exited."""
+    script = _script(tmp_path)
+    with pytest.raises(ProcessFailed) as caught:
+        _run(run_process([sys.executable, str(script), "fail"], timeout=20))
+
+    assert caught.value.returncode == 3
+    assert "the tab did not load" in caught.value.stderr
+    assert caught.value.kind is ErrorKind.error
+
+
+def test_a_finished_child_keeps_its_output_and_exit_code(tmp_path: Path) -> None:
+    """The normal path is unchanged: the output and the status are kept."""
+    script = _script(tmp_path)
+    result = _run(run_process([sys.executable, str(script), "speak"], timeout=20))
+
+    assert result.exit_code == 0
+    assert "hello from the child" in result.stdout
+    assert "a warning" in result.stderr
+
+
+def test_a_runaway_child_cannot_eat_our_memory(tmp_path: Path) -> None:
+    """A child that floods its pipe is drained, and only 4 MiB is kept.
+
+    The cap has to bound the memory we use, not just the text we hand on:
+    the child's output is drained and dropped, so it never blocks on a full
+    pipe either.
+    """
+    script = _script(tmp_path)
+    result = _run(run_process([sys.executable, str(script), "flood"], timeout=60))
+
+    assert len(result.stdout) <= MAX_OUTPUT + 64
+    assert "the output was cut at 4 MiB" in result.stdout
+
+
+def test_a_runaway_child_cannot_eat_our_memory_on_stderr(tmp_path: Path) -> None:
+    """The cap is per stream: a flood on stderr is capped just as stdout is.
+
+    The cap has to hold for each pipe on its own. If only stdout were capped,
+    a noisy stderr could still fill our memory.
+    """
+    script = _script(tmp_path)
+    result = _run(run_process([sys.executable, str(script), "flood-stderr"], timeout=60))
+
+    assert len(result.stderr) <= MAX_OUTPUT + 64
+    assert "the output was cut at 4 MiB" in result.stderr
+    # The child ran to its end: the flood was drained, not blocked on a full
+    # pipe, and the other stream was left alone.
+    assert result.exit_code == 0
+    assert result.stdout == ""
+
+
+def test_the_deadline_covers_the_creation_of_the_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child that is started late does not get a fresh budget.
+
+    The deadline belongs to the invocation, not to the moment the child
+    happens to be up: a slow start must not buy the child the whole timeout
+    again, and a child that is started after the budget is gone must be
+    stopped at once.
+    """
+    script = _script(tmp_path)
+    original_spawn = process_adapter._spawn
+    started: list[Any] = []
+
+    async def slow_spawn(*args: Any, **kwargs: Any) -> Any:
+        # The start is slow: the budget is spent before the child is up.
+        await asyncio.sleep(0.4)
+        proc = await original_spawn(*args, **kwargs)
+        started.append(proc)
+        return proc
+
+    monkeypatch.setattr(process_adapter, "_spawn", slow_spawn)
+
+    # The child finishes on its own, at once. It still is a timeout: the
+    # budget was gone before it was up, and a deadline is not renewed by a
+    # slow start.
+    with pytest.raises(ProcessTimeout):
+        _run(run_process([sys.executable, str(script), "speak"], timeout=0.2))
+
+    # The child was started and then stopped: it does not outlive the run.
+    assert started, "the child was never started"
+    assert started[0].returncode is not None
+
+
+def test_a_child_that_cannot_be_started_is_its_own_error(tmp_path: Path) -> None:
+    """A missing program is a spawn failure, not a timeout."""
+    with pytest.raises(ProcessSpawnError) as caught:
+        _run(run_process([str(tmp_path / "no-such-program")], timeout=20))
+
+    assert caught.value.kind is ErrorKind.error
+
+
+def test_a_command_string_is_refused() -> None:
+    """There is no shell: the caller passes arguments, not a command line."""
+    with pytest.raises(TypeError):
+        _run(run_process("chrome-use --session chatgpt-web", timeout=20))
+
+
+def test_the_arguments_are_not_read_as_shell_syntax(tmp_path: Path) -> None:
+    """What looks like shell syntax reaches the child as plain text."""
+    script = _script(tmp_path)
+    result = _run(run_process([sys.executable, str(script), "echo-arg", "a; rm -rf /"], timeout=20))
+
+    assert result.stdout.strip() == "a; rm -rf /"

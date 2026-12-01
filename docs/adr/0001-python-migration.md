@@ -461,3 +461,4 @@ says so: flags, defaults and exit codes are normative; prose is not.
 - Module boundaries and import direction: #11
 - Tooling and gates: #8, #9, #10
 - Lock and process behavior: #2, #3, #4, #5, #6
+- Ownership, the surface lock and cancellation: [`../browser-ownership.md`](../browser-ownership.md)

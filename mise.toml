@@ -33,6 +33,10 @@ run = "hk fix --all"
 description = "Run the Python test suite"
 run = "uv run --locked pytest"
 
+[tasks.test-os]
+description = "Run the offline OS process and lock integration tests"
+run = "uv run --locked pytest tests/python/test_process_lifecycle.py tests/python/test_surface_lock.py"
+
 [tasks.setup]
 description = "Install the pinned tools and the locked Python environment"
 run = ["mise install", "uv sync --locked"]

@@ -5003,4 +5003,110 @@ mod tests {
         assert!(format!("{error:#}").contains("tab is gone"), "{error:#}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// The Python port and this binary must exclude each other on the same
+    /// lock file: during the transition both are installed, and they drive
+    /// the same ChatGPT surface. The Python side is the real implementation,
+    /// run as a child process from the project's locked environment — not a
+    /// copy of it, and not a stand-in for it.
+    ///
+    /// The check is skipped when `uv` is not installed: the Python side
+    /// needs the project's environment, and a lock test that quietly does
+    /// nothing is worse than one that says it did not run.
+    #[cfg(unix)]
+    #[test]
+    fn the_rust_lock_and_the_python_lock_exclude_each_other() {
+        const PY: &str = r#"
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "src")
+from chatgpt_use.domain.errors import AppError
+from chatgpt_use.infrastructure.surface_lock import SurfaceLock
+
+lock_path, held, release = (Path(arg) for arg in sys.argv[1:4])
+
+
+async def main():
+    lock = SurfaceLock(lock_path, busy_fail=True)
+    try:
+        await lock.acquire()
+    except AppError as exc:
+        print(f"blocked:{exc.kind}")
+        return
+    held.write_text(str(os.getpid()))
+    while not release.exists():
+        await asyncio.sleep(0.02)
+    lock.release()
+    print("held")
+
+
+asyncio.run(main())
+"#;
+
+        let tmp = std::env::temp_dir().join(format!("cgu-interop-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let lock_path = tmp.join("surface.lock");
+        let held = tmp.join("held");
+        let release = tmp.join("release");
+
+        let python = |held_marker: &PathBuf, release_marker: &PathBuf| {
+            Command::new("uv")
+                .args(["run", "--locked", "python", "-c", PY])
+                .arg(&lock_path)
+                .arg(held_marker)
+                .arg(release_marker)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+        };
+
+        // The Python port holds the surface: this binary must be told busy.
+        let mut child = match python(&held, &release) {
+            Ok(child) => child,
+            Err(_) => {
+                eprintln!("skipped: uv is not installed");
+                std::fs::remove_dir_all(&tmp).ok();
+                return;
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !held.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the python side never took the lock: {:?}",
+                child.wait_with_output().map(|out| String::from_utf8_lossy(&out.stderr).to_string())
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let busy = SurfaceLock::acquire_at(Some(lock_path.clone()), true, Duration::from_millis(200));
+        assert!(
+            busy.is_err(),
+            "this binary got the surface while the python port held it"
+        );
+        std::fs::write(&release, "go").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("held"),
+            "the python side did not hold the lock: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // And the other way round: this binary holds it, the port is blocked.
+        let rust_lock = SurfaceLock::acquire_at(Some(lock_path.clone()), true, Duration::from_millis(200))
+            .expect("the surface must be free now");
+        let mut child = python(&tmp.join("held2"), &tmp.join("release2")).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            stdout.contains("blocked"),
+            "the python port got the surface while this binary held it: {stdout}"
+        );
+        drop(rust_lock);
+
+        std::fs::remove_dir_all(&tmp).ok();
+    }
 }

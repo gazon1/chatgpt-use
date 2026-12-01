@@ -85,6 +85,23 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # The Python port and this binary must exclude each other on the same
+      # lock file, and that check runs the real Python implementation: the
+      # Rust suite needs the project's locked environment for it.
+      - name: read the uv version mise.toml pins
+        id: uv-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^uv = "\(.*\)"$/\1/p' mise.toml)"
+          test -n "$version" # mise.toml must keep the pin
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: ${{ steps.uv-version.outputs.version }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - run: uv sync --locked
       - run: cargo test --locked   # offline; never calls chrome-use
 
   # The Linux release binaries must start on older distros (#6). Build them the

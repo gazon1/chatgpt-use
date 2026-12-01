@@ -1,0 +1,322 @@
+# Browser ownership, the surface lock and cancellation
+
+- **Status:** the investigation #6 asked for, written against the code that exists.
+- **Issue:** #6 (parent #21); it is the design input for #14, #15 and #16.
+- **Scope:** who owns what, where the one lock is taken, what may happen while a
+  turn is running, and how a cancellation reaches its owner.
+
+Everything below describes the **actual implementation**, not a plan: the Rust
+binary (`src/channel.rs`, `src/proc.rs`, `src/cmd/cancel.rs`) and the Python
+modules that already exist (`src/chatgpt_use/adapters/browser/process.py`,
+`src/chatgpt_use/infrastructure/surface_lock.py`). Where the Python port has
+not reached a behaviour yet, the row says who owns it — the row is not a
+promise.
+
+## 1. The resources, and who owns them
+
+| Resource | Shared by | Owned by one invocation | May a timeout kill it? |
+|---|---|---|---|
+| The ChatGPT **account** — the thing that rate-limits | every process on the machine, and the other tools in the family (`chatgpt-imagegen`) | nobody | no |
+| The **surface lock** at `~/.chatgpt-web.lock` | every process that wants a ChatGPT turn | nobody | no |
+| The Chrome **profile / daemon** | every `chrome-use` session on that profile | nobody | **never** |
+| The **tab** | every invocation that names the same `--session` | nobody | **never** |
+| The `chrome-use` **CLI process** | nobody | yes — the only thing a deadline may stop | yes |
+| A **receipt** at `~/.chatgpt-use/requests/<id>.json` | every process, by id | the run that wrote it | no |
+| A **cancel marker** `<id>.<token>.cancel` | the owner run and whoever cancels it | the token names one run | no |
+
+The consequences that the rest of this document depends on:
+
+- `--session` selects a **tab**, and a tab is not a mutex. Two sessions are two
+  tabs in one account, and the account is what rate-limits.
+- The **only** process an invocation may stop is the `chrome-use` CLI it
+  spawned itself. The Rust implementation builds that kill list from the
+  child's own process tree and its own process group, and it excludes a
+  browser process by name even if it turns up in the tree — the daemon's own
+  helpers belong to the daemon (`src/proc.rs`, the `kill_tree` module
+  comment). The Python port stops the child it started; the tree below it is
+  #3's job.
+- A timeout never decides whether a prompt was submitted. An ambiguous
+  submission is never resolved by sending again.
+- A **cancelled child** is the same kind of ambiguity: the process adapter
+  knows that it killed the child, not whether the prompt it carried had
+  already reached ChatGPT. It reports `submitted: unknown` and the layer
+  above, which knows, says what it knows. Only a cancellation that happens
+  *before* the lock is taken may claim `submitted: no` — there the browser
+  was never touched.
+
+## 2. The one lock
+
+| Property | Value | Where |
+|---|---|---|
+| Path | `~/.chatgpt-web.lock` — deliberately **outside** `~/.chatgpt-use/` | `src/channel.rs:3892` (`lock_path`), `Paths.surface_lock` in `src/chatgpt_use/infrastructure/paths.py` |
+| Primitive | `fcntl.flock(LOCK_EX \| LOCK_NB)` on POSIX, `msvcrt.locking` on Windows | ADR 0001, `src/chatgpt_use/infrastructure/surface_lock.py` |
+| Taken by | `Channel::connect`, once, before the browser is touched | `src/channel.rs:1557`, `:1568` |
+| Held until | the channel is dropped, i.e. connect → close | `src/channel.rs:3613` (the `SurfaceLock` comment) |
+| Wait | poll every 250 ms, bounded by `max(--timeout, 1)` seconds | `src/channel.rs:3645`, `lock_wait_limit` at `:3743` |
+| Busy | `--busy fail` refuses at once: `busy`, "not waiting (--busy fail)" | `src/channel.rs:3682` |
+| Cancelled | a queued run that is cancelled stops waiting: `cancelled`, "nothing was sent" | `src/channel.rs:3702` |
+| Give up | `busy`, naming the holder | `src/channel.rs:3715` |
+| Holder line | `chatgpt-use <pid>\n`, written at offset 0, best effort | `src/channel.rs:3731` |
+| Never | the lock file is **not** deleted; the OS releases the lock when the descriptor closes | `src/channel.rs:3885` |
+| Open failure | the run **fails** (`error`): no lock, no browser. The Rust reference warns and continues instead — see §9 | `src/chatgpt_use/infrastructure/surface_lock.py` |
+| Lock failure | a lock error that is **not** contention (a filesystem that does not lock, a bad descriptor, a deadlock) also **fails** (`error`). Contention alone — `EACCES`/`EAGAIN`, or the Windows lock and sharing violations — is `busy` | `src/chatgpt_use/infrastructure/surface_lock.py` (`_try_lock`, `_is_contention`) |
+
+The file is not deleted for a reason: `flock` and `LockFileEx` live on the
+inode. Unlinking it would let a third process lock a *new* inode while the
+old holder still holds the old one, and the mutual exclusion would be gone.
+
+The holder line is the shared vocabulary with the other tools in the family:
+one line, `<tool> <pid>`. `holder_label` (`src/channel.rs:3871`) turns it into
+"chatgpt-use (pid 123)" and degrades to "another chatgpt turn" for anything
+else — an empty file, a stale remnant, garbage. A waiter line has to be
+legible; the safety comes from the lock, not from the label.
+
+## 3. `--session` selects a tab, not a mutex
+
+`--session` is the `chrome-use` session name. The default is the shared
+`chatgpt-web` session (`src/channel.rs:44`), so **every command drives the
+same tab** unless it is told otherwise. Two runs with different session names
+get two tabs — and still share one account.
+
+That is why the lock is on the surface and not on the session:
+
+- The account rate-limits by request count. Two tabs sending at the same time
+  is still two requests from one account, and the user pays for it.
+- `connect` is destructive on a shared tab: it navigates the tab to a new
+  chat. A second `ask` that starts mid-turn does not merely race the first
+  one — it *blows the first one's page away*. This is recorded in the Rust
+  source next to the lock (`src/channel.rs:3613`): the lock was widened from
+  per-turn to per-channel for exactly that reason.
+
+So the tab cannot be the unit of exclusion, and the session cannot be either.
+
+## 4. Where each entry point sits
+
+| Entry point | Takes the surface lock | Can send a turn | Where |
+|---|---|---|---|
+| `ask`, `run`, `review`, `work`, `refresh` | yes | yes | `src/cmd/ask.rs:199`, `run.rs:27`, `review.rs:58`, `work.rs:66`, `refresh.rs:41` — all through `Channel::connect` |
+| `serve` | **yes, once at startup — held for the server's whole lifetime** | yes | `src/cmd/serve.rs:724`: one channel, reused for every request, served serially |
+| `agent-mcp` | yes, per tool call, with `busy_fail: true` | yes | `src/cmd/agent_mcp.rs:691` — it returns `busy` at once instead of queueing |
+| `resume` | yes, through `Channel::attach` | **no** | `src/cmd/resume.rs:103` — it connects, pins the conversation and only observes |
+| `cancel` | **only on the dead-owner route** | no | `src/cmd/cancel.rs` — see §5 |
+| `status` | **no** | no | it reads the receipt and nothing else |
+
+`status` deliberately never takes the lock: it has to answer while another run
+holds the surface, which is the whole point of a receipt. `cancel` takes it
+on exactly one route, and that route drives the browser, so it serializes like
+a browser operation.
+
+## 5. Cancellation ownership and the lock order
+
+`cancel` picks one of four routes from the receipt (`src/cmd/cancel.rs:173`,
+`route()`):
+
+| Route | When | What it does | Takes the lock? |
+|---|---|---|---|
+| **Settled** | the request already ended | nothing | no |
+| **Signal** | the owner is a live CLI run | signals that one process, from the pid in the receipt | no |
+| **Marker** | the owner is a live `agent-mcp` server | writes `<id>.<token>.cancel`; the server watches it | no |
+| **Attach** | the owner is gone and the receipt names a conversation | attaches to that conversation and stops the generation server-side | **yes** |
+
+Two of those deserve their reasons stated:
+
+- An `agent-mcp` owner is **not** signalled. Its `pid` is the whole server; a
+  signal would end every request it holds. The marker carries the owner's
+  token, so a refused duplicate, a stale marker and a later retry cannot act
+  on each other.
+- The dead-owner route is not a free read: it opens a tab and stops a reply
+  that is still generating. It is a real browser operation, so it serializes
+  like one.
+
+The lock acquisition order is fixed:
+
+```
+process starts
+  └─ Channel::connect
+       ├─ cooldown check            ← may refuse before any lock or browser
+       ├─ SurfaceLock::acquire      ← the single serialization point
+       │    ├─ try_lock             → owned, continue
+       │    ├─ busy_fail            → busy, nothing opened
+       │    ├─ cancelled while queued → cancelled, submitted: no
+       │    └─ deadline             → busy, naming the holder
+       ├─ find chrome-use, open the tab, wait for the composer
+       └─ run the turn
+            └─ close() / drop       ← releases the lock
+```
+
+The order is the guarantee: **acquire before the browser**. A waiter blocks
+before it opens a tab, which is what keeps two runs from reattaching to each
+other's conversation.
+
+## 6. The invariants
+
+Every guarantee below names the code that enforces it and the test that proves
+it. A guarantee without a deterministic test is a claim, not a gate.
+
+| # | Invariant | Enforced by | Proven by |
+|---|---|---|---|
+| I1 | Global ChatGPT request concurrency is exactly 1. A run that cannot take the surface lock fails instead of touching the browser. | the surface lock (`src/channel.rs:1568`, `SurfaceLock.acquire`) | `test_two_sessions_serialize_globally`, `test_a_lock_that_cannot_be_opened_fails_closed` |
+| I2 | The lock is taken before the browser is touched; a waiter never opens a tab. | the order inside `Channel::connect` | `test_a_contended_lock_gives_up_with_busy` (the waiter is refused without a browser) |
+| I3 | The lock is released when the channel closes, and the lock file is never deleted. | the `SurfaceLock` value's lifetime | `test_the_lock_file_is_never_deleted`, `test_the_lock_is_free_again_after_the_holder_exits_normally` |
+| I4 | A holder that is killed leaves no stale lock. | the OS, on descriptor close | `test_the_os_releases_the_lock_when_the_holder_is_killed` |
+| I5 | The wait for the lock is bounded and reports `busy`, naming the holder; a wait limit that is not a finite number of seconds is refused. | `lock_wait_limit`, the poll loop, `_wait_limit` | `test_a_contended_lock_gives_up_with_busy`, `test_a_wait_limit_that_is_not_a_number_of_seconds_is_refused` |
+| I6 | A queued run that is cancelled stops waiting and has sent nothing. | the cancel check in the poll loop | `test_a_queued_caller_that_is_cancelled_stops_waiting`, `test_a_queued_caller_that_is_cancelled_as_a_task_stops_waiting`, `test_a_cancelled_waiter_does_not_leak_its_descriptor` |
+| I7 | A deadline stops the invocation-owned child within deadline + grace. | `proc::run`, the Python `run_process` | `test_a_hung_child_times_out_within_the_deadline_plus_the_grace` |
+| I8 | A child that ignores the terminate is killed and reaped. | `TERM_GRACE` → `SIGKILL` → reap | `test_a_child_that_ignores_terminate_is_killed_and_reaped` |
+| I9 | A cancelled caller cleans its child up and the cancellation propagates. | the shielded cleanup in `run_process` | `test_a_cancelled_caller_cleans_the_child_up_and_the_cancellation_propagates` |
+| I10 | The shared browser, the daemon and other tabs are never collateral damage. | the kill list is built from our own child | `test_an_unrelated_browser_process_survives_a_timeout` |
+| I11 | A failed child keeps its stderr and its exit status, and is classified apart from a timeout. | `ErrorKind::Timeout` / `Cancelled` / the non-zero exit branch | `test_a_child_that_exits_non_zero_keeps_its_stderr_and_exit_code`, `test_the_cancel_flag_stops_a_running_child` |
+| I12 | The lock is the primitive the Rust binary uses, so the two exclude each other. | ADR 0001 | `test_the_lock_is_a_flock_and_not_a_posix_record_lock` (the primitive), `test_the_lock_excludes_the_windows_range_lock` (the Windows primitive), `the_rust_lock_and_the_python_lock_exclude_each_other` (the Rust suite: the real Python implementation and the real Rust implementation, both ways round) |
+| I13 | `status` and `cancel` answer while the surface is held. | `status` reads the receipt; `cancel` only locks on the dead-owner route | owed by #16 (the Python `status`/`cancel`); the Rust side is `src/cmd/cancel.rs` |
+| I14 | A runaway child cannot exhaust our memory: at most 4 MiB of each output stream is kept, the rest is drained and dropped. | the bounded drain in `run_process` | `test_a_runaway_child_cannot_eat_our_memory` |
+| I15 | The deadline covers the output collection: a child whose pipes outlive it is stopped by the deadline, not by patience. The deadline is checked when the result is taken, so a late event loop cannot turn a deadline that has passed into a success. | the deadline in `_collect` | `test_the_deadline_covers_the_output_collection`, `test_a_result_that_arrives_after_the_deadline_is_a_timeout` |
+| I16 | A second cancellation, arriving during the cleanup, does not skip the reaping. | the shielded cleanup in `_shielded` | `test_a_second_cancellation_does_not_skip_the_cleanup` |
+| I17 | A lock error that is not contention fails closed; only contention is `busy`, and a deadlock is not contention. | `_is_contention` in the surface lock | `test_a_lock_that_cannot_be_taken_fails_closed`, `test_a_deadlock_is_not_contention` |
+| I18 | A cancelled child is reported as `submitted: unknown` — the adapter does not guess whether the prompt landed. | `ProcessCancelled` | `test_the_cancel_flag_stops_a_running_child` |
+| I19 | The cleanup stops the child this call started and nothing below it: a descendant of that child is still running after the deadline. | `proc.terminate()` on the direct child only, in `_reap` | `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone` (the descendant's heartbeat keeps advancing after the timeout) |
+| I20 | A child that cannot be confirmed reaped is reported as such: the message says it may still be running instead of claiming a cleanup that did not happen. A child that had already exited is reported as such too — it was never signalled. | `_reap`, `_stopped` | `test_a_child_that_cannot_be_confirmed_reaped_is_said_so`, `test_a_timeout_does_not_claim_it_killed_a_child_that_had_already_exited` |
+| I21 | Every exit after the spawn cleans the child up, including an unexpected one: a cancel callback that raises does not leave the child running behind our back. | the cleanup handler in `run_process` | `test_a_broken_cancel_callback_still_stops_the_child` |
+| I22 | The deadline covers the whole invocation, the creation of the process included: a child that is started late does not get a fresh budget, and a child that is up after the budget is gone is stopped at once. | the deadline in `run_process`, before `_spawn` | `test_the_deadline_covers_the_creation_of_the_process` |
+
+I13 is the one guarantee without a Python test yet: `status` and `cancel` are
+not ported (#16). It is listed here because the design depends on it, and
+because the port has to keep the split.
+
+## 7. Race scenarios
+
+| # | Scenario | What must happen | Invariant |
+|---|---|---|---|
+| R1 | Two `ask` runs start together | one owns the surface, the other waits; the wait is bounded and ends in `busy` if the holder is still there | I1, I5 |
+| R2 | The holder is killed mid-turn | the OS releases the lock; the next run takes it; the request stays `submission_unknown` and is never resent | I4 |
+| R3 | A cancel arrives while a run is queued | the run stops waiting, reports `cancelled` with `submitted: no`, and the surface is untouched | I6 |
+| R4 | A cancel arrives while the owner is alive | the owner is signalled (CLI) or marked (`agent-mcp`); the canceller takes no lock and answers immediately | I13 |
+| R5 | A cancel arrives after the owner died, with a recorded conversation | the canceller attaches and stops the generation server-side; it takes the lock, because it drives the browser | I13 |
+| R6 | A turn runs past the deadline | the owned child is stopped, the lock is released with the channel, the request reports `timeout`; an ambiguous submission is never resent | I7, I8 |
+| R7 | `status` runs during a turn | it answers from the receipt, without the lock and without the browser | I13 |
+| R8 | Two runs use different `--session` names | they still serialize: two tabs, one account | I1 |
+| R9 | A `serve` server is up | every other run waits on the lock for the server's whole lifetime — a property of the tool, not an artifact | I1, I5 |
+| R10 | A third party deletes the lock file | mutual exclusion is lost. Nothing in this tool deletes it, and the file is never unlinked by the lock itself | I3 |
+| R11 | A child leaves helpers behind when it is killed | the helpers outlive the call. #3 owns the tree; until then the guarantee is "the child is stopped", not "the tree is stopped" | I7, I8 |
+| R12 | The lock file cannot be opened | the run fails with `error` and never touches the browser. There is no "go anyway" | I1 |
+| R13 | The lock cannot be *taken* (a filesystem that does not lock, a bad descriptor) | the run fails with `error`, not `busy`: contention is a busy surface, a broken lock is a broken lock | I17 |
+| R14 | A child leaves a descendant holding its pipes | the deadline ends the run: the child is gone, but the pipes are not, and only the deadline says so | I15 |
+| R15 | A child leaves a descendant that outlives the timeout | the descendant keeps running: the cleanup stops the child this call started and nothing below it. The tree is #3's business | I19, I7 |
+
+## 8. The recommendation on the lock's scope
+
+**Recommendation: keep the lock exactly where it is — on the surface, taken
+before the browser, held from `connect` to `close`. Do not narrow it, and do
+not add per-session request locks.**
+
+The narrower alternatives were considered and rejected on the facts above:
+
+| Alternative | Why it is rejected |
+|---|---|
+| A lock per session name | Two sessions are two tabs in one account. The account is what rate-limits; the lock would stop protecting the thing that actually breaks. It is also explicitly forbidden. |
+| A lock only around the submit | `connect` is destructive on a shared tab: it navigates the tab to a new chat. A submit-only lock still lets a second run move the tab under the first one's feet. |
+| A lock per turn, released between turns | Same problem: the destructive part is `connect`, not the turn. |
+| No lock, "the tab is enough" | The tab is not a mutex; this is what produced two prompts concatenated in one composer (`src/channel.rs`, the `SurfaceLock` comment). |
+| An account-level request counter instead of a lock | A counter limits the *rate*; it does not stop two runs from being *in* the shared tab at the same time, and it cannot be shared with the Rust binary or with `chatgpt-imagegen`. |
+
+**Could the lock be narrower while keeping request concurrency at 1?** Only by
+splitting the guarantee in two — a per-account request limiter for the rate
+and something else for the tab — and the second half would have to be a lock
+anyway, taken over the same surface. That buys a wider lock on the account
+and a narrower one on the tab, and the tab half is the one that needs the
+mutual exclusion. The current single lock is the smaller design.
+
+The test cases that keep the recommendation honest — each of them fails if the
+lock is moved, narrowed or dropped:
+
+1. `test_two_sessions_serialize_globally` — two processes, one surface, never
+   both inside.
+2. `test_a_contended_lock_gives_up_with_busy` — the wait is bounded and says
+   who holds the surface.
+3. `test_the_lock_is_free_again_after_the_holder_exits_normally` and
+   `test_the_os_releases_the_lock_when_the_holder_is_killed` — the lock is
+   released, by the owner or by the OS.
+4. `test_a_queued_caller_that_is_cancelled_stops_waiting` — a queued run can
+   be cancelled and leaves the surface alone.
+
+## 9. What the Python port has, and what it still owes
+
+| Piece | Where | State |
+|---|---|---|
+| The subprocess deadline, the cleanup and the typed outcomes | `src/chatgpt_use/adapters/browser/process.py` | done (#2) |
+| The cross-process lock and its waiting policy | `src/chatgpt_use/infrastructure/surface_lock.py` | the primitive and the policy are in (#4, #5); the semantics of #4 refine them |
+| The OS-level process and lock tests | `tests/python/test_process_lifecycle.py`, `tests/python/test_surface_lock.py` | done (#5) |
+| The cross-implementation check (the real Python lock against the real Rust lock) | `src/channel.rs`, `the_rust_lock_and_the_python_lock_exclude_each_other` | done (#5) |
+| The kill list below the child (the tree) | — | owed by #3 |
+| The DOM probes, the turn state machine, `ask`/`status`/`resume`/`cancel` | — | owed by #15, #16 |
+
+The Rust sources stay until the Python port reaches parity; they are the
+reference this document describes.
+
+### The four places where the Python port differs from the Rust reference
+
+| Difference | Rust reference | Python port | Why |
+|---|---|---|---|
+| The lock file cannot be opened | warns and continues without the lock (`src/channel.rs:3667`) | **fails**: `error`, "refusing to touch the shared ChatGPT surface" | The migration plan's rule 4 ("concurrency stays exactly 1") outranks the convenience of starting anyway. The contract (`contract.json`) is silent here, so the rule decides. The Rust side owes the same fix before the two implementations are declared at parity — a follow-up, not a silent divergence. |
+| The child's output | captured into two temporary files, read back capped (`src/proc.rs`, `Capture`) | captured from the pipes, drained with the same 4 MiB cap per stream | The guarantee is the same — the memory a child can take is bounded, and the child never blocks on a full pipe — but the mechanism differs. The pipes avoid temporary files; the Rust files avoid a reader thread per stream. |
+| The deadline | set **after** `spawn()`, so a slow start does not eat the timeout (`src/proc.rs:174`) | set **before** the spawn, so the deadline covers the whole invocation and a child that is up after the budget is gone is stopped at once | Issue #2 asks for a wall-clock deadline on *every invocation*; a deadline that starts when the child happens to be up is not one. The Rust side owes the same fix before the two implementations are declared at parity — a follow-up, not a silent divergence. |
+| A cancelled child | the message claims "nothing was sent" (`src/channel.rs:4022`); the channel's `classify` later corrects the `submitted` field | the adapter reports `submitted: unknown` and claims nothing; the layer above, which knows, decides | The adapter knows that it killed the child, not whether the prompt had already reached ChatGPT. Migration-plan rule 6: an ambiguity is never resolved by assuming. The Rust channel does correct the field afterwards (`classify`, `src/channel.rs:222`), but the message it prints first does assume. The Python port keeps the honest value and leaves the decision to the layer that has the facts. |
+
+### The decisions the implementation made where the requirements said nothing
+
+| Decision | Kind | Consequence | Risk | Confirmation |
+|---|---|---|---|---|
+| The deadline covers the **whole invocation**, the creation of the process included | intended decision (a slow start must not buy the child a fresh budget; it is what issue #2 asks for) | a child that is up after the budget is gone is stopped at once, and the run is a timeout | the creation of a process is not interrupted, so the call can still overrun by the time the spawn itself took; the Rust side sets the deadline after `spawn()` and owes the same fix | needed — the Rust parity is a divergence until `src/proc.rs` is changed too |
+| The shortest deadline is 100 ms (`MIN_TIMEOUT`) | implicit decision | a caller asking for less gets 100 ms | a caller that wants an immediate expiry does not get one | not needed — the CLI default is 300 s |
+| A deadline that is not finite is refused | implicit decision | `inf` and `nan` are a `ValueError`, not a deadline that never expires | a caller that passed one has to fix it | not needed |
+| The output cap is 4 MiB **per stream** | intended decision (Rust parity: `read_capped` is per file) | up to ~8 MiB of text is kept | a chatty child keeps more than a single combined cap would | not needed |
+| The lock fails closed | implicit decision, taken from rule 4 | a broken lock path stops the run instead of racing | a user with an unwritable home cannot run at all | needed — see the follow-up above |
+| Only contention is `busy`; a lock error fails closed | implicit decision, taken from rule 4 | a filesystem that does not lock stops the run instead of reporting a busy surface | a locked-by-something-else filesystem reports `error` where `busy` was reported before | not needed |
+| A wait limit that is not finite is refused | implicit decision (the same rule as the deadline: `inf` and `nan` are not limits) | `inf` and `nan` are a `ValueError`, not a wait that never ends | a caller that passed one has to fix it | not needed |
+| A cancelled child is `submitted: unknown` | intended decision (rule 6) | the envelope says "unknown" until the layer above knows | the caller has to look the state up instead of being told "no" | needed — the Rust side owes the same |
+| Only the direct child is stopped | intended decision (#3 owns the tree) | helpers of `chrome-use` may outlive the call | work of a timed-out invocation may continue | needed — owed by #3 |
+| The deadline is checked when the result is taken | intended decision | a late event loop cannot turn a deadline that has passed into a success | a run that finished in time but was noticed late is reported as a timeout | not needed |
+| A child that cannot be confirmed reaped is reported as such | intended decision | the message says the child may still be running instead of claiming a cleanup that did not happen | the caller has to treat an unconfirmed cleanup as a possible survivor | not needed |
+| The report says whether the child was signalled | intended decision | a child that had already exited is reported as "had already exited", not as "was killed" | the wording of a timeout is less uniform | not needed |
+| An unexpected error still cleans the child up | intended decision | a cancel callback that raises stops the child before the error reaches the caller | the cleanup runs on every error path, so an error can take a little longer to surface | not needed |
+
+## 10. Running the tests
+
+```bash
+mise run test-os     # the OS process and lock tests only
+mise run check       # the whole gate set, the tests included
+cargo test --locked  # the Rust suite, including the cross-implementation check
+```
+
+All of them are offline: the children are fake executables written by the test,
+and nothing in them reaches Chrome, chatgpt.com or the user's browser. The tests
+consume no ChatGPT quota.
+
+They synchronise through markers, not through sleeps: a waiting session says
+when it has been blocked, and the cleanup says when it has started, so a test
+cannot pass because the machine happened to be idle.
+
+The cross-implementation check is in the **Rust** suite, because it needs both
+implementations: `the_rust_lock_and_the_python_lock_exclude_each_other` runs
+the real Python implementation as a child process and proves, both ways round,
+that it and the Rust lock exclude each other on the same file. It is skipped
+when `uv` is not installed, and it says so when it is.
+
+The two primitive tests — `flock` against `lockf` on POSIX, `msvcrt.locking`
+against `LockFileEx` on Windows — are *not* end-to-end Rust/Python tests: they
+compare the two locking primitives, not the two implementations. The Windows
+one opens the lock file the way the Rust binary opens it — shared, with
+`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` — and lets the
+byte-range lock do the excluding. A share mode of zero would deny the other
+side the *open* itself, and a busy surface would look like a broken lock.
+
+## Links
+
+- Contract: [`contract/contract.json`](contract/contract.json) — the arbiter
+  for the error kinds, the exit codes and the paths.
+- Architecture: [`adr/0001-python-migration.md`](adr/0001-python-migration.md) —
+  the layers, the lock decision and the OS compatibility table.
+- Migration plan: [`migration-plan.md`](migration-plan.md) — the phases this
+  document feeds.
+- Issues: #2 (deadlines), #3 (owned-process cleanup), #4 (lock semantics),
+  #5 (the OS tests), #6 (this document), and the design input for #14, #15
+  and #16.
