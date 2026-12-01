@@ -1,0 +1,9 @@
+{
+  "name": "chatgpt-use-dom-harness",
+  "private": true,
+  "version": "0.0.0",
+  "description": "The offline dependencies of the DOM fixture harness (jsdom only).",
+  "dependencies": {
+    "jsdom": "26.1.0"
+  }
+}

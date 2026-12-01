@@ -31,6 +31,26 @@ jobs:
       - name: run every quality gate
         run: mise run check
 
+  # The DOM fixture harness: the page probes are checked in, so the harness
+  # runs them against the fixtures offline — node and jsdom, never
+  # chatgpt.com and never Chrome. The 54 fixture assertions protect the
+  # merge: a probe that breaks its behavior fails here.
+  dom-fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: install the pinned toolchain
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        env:
+          MISE_NO_HOOKS: "1" # git hooks belong to a developer's clone, not CI
+        with:
+          version: "2026.11.16"
+          install: true # runs `mise install`, i.e. the versions in mise.toml
+      - name: run the page probes against the DOM fixtures
+        run: mise run test-dom
+
   # pytest on every supported OS and Python version, plus a packaging smoke
   # test that installs the built wheel instead of the source tree.
   # The uv cache only makes this faster; every step still verifies the
@@ -106,7 +126,7 @@ jobs:
   prepare-release:
     # The Rust tree is the reference implementation until issue #20 removes
     # it, so its contract tests still gate the release.
-    needs: [test, python-check, python-test]
+    needs: [test, python-check, python-test, dom-fixtures]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

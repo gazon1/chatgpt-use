@@ -55,6 +55,17 @@ RECOVERY_CASES: dict[str, tuple[str, str]] = {
     "8.6": ("#33", "multibyte"),
 }
 
+#: The recovery policies and the module names that mean "this policy landed".
+#:
+#: The two policies are owned by different issues and land independently: the
+#: browser/page recovery (#32) and the oversized prompt recovery (#33). A
+#: module that implements one of them requires the cases of THAT issue only —
+#: #32 landing does not oblige #33, and the other way round.
+RECOVERY_POLICIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("#33", ("reduction", "oversized")),
+    ("#32", ("recovery", "reattach")),
+)
+
 
 # ---------------------------------------------------------------------------
 # The markdown, read the way the generator reads it
@@ -224,27 +235,59 @@ def test_the_recovery_cases_the_issue_requires_are_there() -> None:
         assert keyword in text, f"case {case_id} stopped being about {keyword}"
 
 
-def test_the_recovery_cases_are_decided_once_the_policy_lands() -> None:
-    """The gate: when #32 and #33 land, their cases need tests.
+def _policy_owner(module_name: str) -> str | None:
+    """Which recovery policy does this module implement?
+
+    `None` means the module belongs to no policy — it simply does not
+    trigger the gate.
+    """
+    name = module_name.lower()
+    for owner, keywords in RECOVERY_POLICIES:
+        if any(keyword in name for keyword in keywords):
+            return owner
+    return None
+
+
+def test_the_recovery_cases_are_decided_once_their_policy_lands() -> None:
+    """The gate: when a recovery policy lands, its cases need tests.
 
     The recovery policies land as modules of the package. While they are not
     there, the cases stay owned by their issue — honestly unverified. The
-    moment they are, every case they cover has to name a test that decides
-    it, or this fails.
+    moment one of them is, the cases IT covers have to name a test that
+    decides them, or this fails.
+
+    The two policies are independent: #32 landing does not require the cases
+    of #33, and #33 landing does not require the cases of #32.
     """
-    landed = sorted(
-        path.name
-        for path in PACKAGE.rglob("*.py")
-        if "recovery" in path.name.lower() or "reduction" in path.name.lower()
-    )
-    if not landed:
-        return
+    landed: dict[str, list[str]] = {}
+    for path in sorted(PACKAGE.rglob("*.py")):
+        owner = _policy_owner(path.name)
+        if owner is None:
+            continue
+        landed.setdefault(owner, []).append(path.name)
     by_id = {str(case["id"]): case for case in CASES}
-    for case_id in RECOVERY_CASES:
-        case = by_id[case_id]
-        assert case["python_test"], (
-            f"case {case_id} is covered by {landed} and needs a test that decides it"
-        )
+    for owner, modules in landed.items():
+        for case_id, (case_owner, _) in RECOVERY_CASES.items():
+            if case_owner != owner:
+                continue
+            case = by_id[case_id]
+            assert case["python_test"], (
+                f"case {case_id} is owned by {owner}, whose implementation {modules} landed, "
+                f"and needs a test that decides it"
+            )
+
+
+def test_each_recovery_policy_is_recognized_on_its_own() -> None:
+    """The gate knows the two policies apart.
+
+    A module that implements one of them must not be read as the other: the
+    two issues are owned by different people and land in any order.
+    """
+    assert _policy_owner("page_recovery.py") == "#32"
+    assert _policy_owner("browser_reattach.py") == "#32"
+    assert _policy_owner("prompt_reduction.py") == "#33"
+    assert _policy_owner("oversized_prompt.py") == "#33"
+    assert _policy_owner("requests.py") is None
 
 
 # ---------------------------------------------------------------------------

@@ -29,7 +29,8 @@ and Windows.
 | Golden contract | The CLI tree, the flags, the defaults, the accepted values, the exit codes, the envelope shape, the receipt on disk. | `tests/python/test_cli_contract.py`, `test_cli_requests.py`, `test_contract_envelopes.py` |
 | Unit | The parsers, the schema validation, the request defaults, the error taxonomy, the path rules, the receipt lifecycle rules. | `test_domain.py`, `test_request_defaults.py`, `test_paths.py` |
 | Property | The invariants that must hold for every value: a request id is a file name, a kind is a status and an exit code, a receipt keeps its own fields, a protocol payload survives the JSON round trip and a malformed one is refused, and no submitted request is ever sent again. | `test_property_domain.py` |
-| Adapter | The `chrome-use` subprocess against a fake executable, the temporary profiles and receipt directories, the page probes against DOM fixtures. | `test_process_lifecycle.py`, `test_dom_probes.py` |
+| Adapter | The `chrome-use` subprocess against a fake executable, the temporary profiles and receipt directories. | `test_process_lifecycle.py`, `test_dom_probes.py` |
+| DOM fixtures | The page probes really run against the DOM fixtures of each known renderer (54 assertions, node + jsdom, in CI as its own job). | `scripts/check-dom.sh` (`mise run test-dom`) |
 | Process integration | Real child processes, a real cross-process lock, the timeout, the cancellation and the reaping. | `test_process_lifecycle.py`, `test_surface_lock.py` |
 | Protocol | The wire shapes the contract fixes: the JSON-RPC envelopes and codes, the MCP tool results, the Anthropic message and the SSE event order. The servers themselves arrive with #18 and #19 — see [The protocol layer](#the-protocol-layer). | `test_protocol_contract.py`, `test_protocol_gate.py` |
 | Failure corpus | Every case of the corpus says who decides it, and the name is real. | `test_failure_corpus.py` |
@@ -65,10 +66,17 @@ and the oversized prompt recovery (8.1–8.6, owned by #33). Those thirteen are
 **not decided yet**: the policies that decide them land with #32 and #33, and
 until then they are honestly listed as unverified.
 
-The gate for that is executable: when the recovery policies land — as modules
-of the package — the corpus cases they cover have to name a test that decides
-them, or `test_failure_corpus.py` fails. A case cannot fall through the
-cracks between the corpus and the suite.
+The gate for that is executable: when a recovery policy lands — as a module
+of the package — the corpus cases **that policy** covers have to name a test
+that decides them, or `test_failure_corpus.py` fails. A case cannot fall
+through the cracks between the corpus and the suite.
+
+The two policies are gated separately, because they are owned separately:
+#32 landing requires the cases 7.1–7.7 to be decided, and #33 landing requires
+the cases 8.1–8.6 — neither obliges the other. The gate recognizes a policy
+by its module name (`*recovery*`, `*reattach*` → #32; `*reduction*`,
+`*oversized*` → #33), so an implementation that lands under one of those
+names cannot slip through.
 
 Two cases are decided by the Python tree today: 3.1 (an ambiguous submit is
 typed and never resent) and 5.1 (two sessions serialize globally). The rest of
@@ -92,6 +100,12 @@ split into a tracked dependency, and the suite says so:
   `test_http_protocol.py`. The gate fails the moment an adapter lands without
   them, and the contract map keeps `mcp` and `serve` owned by #18 and #19
   until then.
+
+  The gate reads the candidate module, not its name: the test has to **import**
+  the adapter, **use** what it imports inside a test, and drive it through the
+  client the issue names — the official MCP SDK for MCP, `httpx` for HTTP. A
+  placeholder that only mentions the adapter in a string or a comment, or
+  imports it and never calls it, does not satisfy the gate.
 
 So the protocol criterion is open, tracked and enforced — not claimed.
 
@@ -126,6 +140,15 @@ node alone:
 ```bash
 mise run test-dom
 ```
+
+The harness is **not** part of `mise run check` — it needs node, and the
+Python gate must stay runnable without it. It is a CI job of its own
+(`dom-fixtures`), so the 54 fixture assertions protect the merge: a probe
+that breaks its behavior fails CI, not just a local run.
+
+The dependencies are pinned: `scripts/dom/package.json` and
+`scripts/dom/package-lock.json` hold the exact jsdom tree, and the harness
+installs it with `npm ci`. The node version is pinned by `mise.toml`.
 
 `scripts/update-probes.sh` refreshes the checked-in copies from the Rust
 source of truth; it is the only step that needs cargo. When the probes move
@@ -169,6 +192,8 @@ equivalent mutant, not a hole in the tests.
   marked unverified — nobody runs it against the user's account.
 - The recovery policies of #32 and #33 are specified, not implemented: their
   corpus cases are owned, not decided, until the policies land.
+- The DOM harness proves the probes against the fixtures of the renderers it
+  knows. A renderer that is not in the fixtures is not proven.
 - `respx` is not a dependency: no HTTPX client exists yet. It arrives with
   the HTTP adapter.
 

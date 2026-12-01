@@ -10,6 +10,9 @@ taplo = "0.10.0"
 actionlint = "1.7.7"
 zizmor = "1.33.1"
 osv-scanner = "2.7.1"
+# node runs the DOM fixture harness (scripts/check-dom.sh). It is not needed
+# by the Python gate; it is needed by the harness that CI runs.
+node = "26.13.0"
 
 # The Python packages (pytest, basedpyright, import-linter) are pinned by
 # `uv.lock` instead: they have no mise backend, and the lockfile is the
@@ -43,7 +46,8 @@ run = "uv run --locked pytest tests/python/test_process_lifecycle.py tests/pytho
 description = "Run the targeted mutation tests (opt-in, slow)"
 run = "uv run --locked mutmut run"
 
-# The DOM harness needs node and npm (jsdom) — not part of the gate.
+# The DOM harness needs node and npm (jsdom) — not part of the Python gate,
+# but CI runs it as its own job, so a broken probe fails the merge.
 [tasks.test-dom]
 description = "Run the page probes against the DOM fixtures"
 run = "sh scripts/check-dom.sh"

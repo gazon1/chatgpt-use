@@ -136,7 +136,9 @@ has a decider or an owner, that a named Python test really exists, that the
 owner is an issue the migration plan knows, and that this file and the JSON say
 the same thing. Sections 7 and 8 are **not** decided yet — they are the
 specification #32 and #33 have to satisfy, and the gate fails as soon as their
-implementation lands without tests naming the cases.
+implementation lands without tests naming the cases. The two are gated
+separately: #32 landing requires the cases of section 7, #33 landing the cases
+of section 8, and neither obliges the other.
 
 Sections 7 and 8 are the recovery policies the migration needs: 7 is the
 browser/page recovery (#32), 8 is the oversized prompt recovery (#33). Their
