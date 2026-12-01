@@ -28,7 +28,13 @@ from chatgpt_use.domain.defaults import (
 )
 from chatgpt_use.domain.enums import Executor
 from chatgpt_use.domain.errors import EXIT_CODES, AppError, ErrorKind, RequestStatus
-from chatgpt_use.domain.models import Receipt, ReceiptState, valid_request_id
+from chatgpt_use.domain.models import (
+    Receipt,
+    ReceiptState,
+    has_reply,
+    reported_state,
+    valid_request_id,
+)
 
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "docs" / "contract" / "contract.json"
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
@@ -166,3 +172,47 @@ def test_the_channel_defaults_are_shared_with_the_cli() -> None:
         for arg in command["args"]:
             if arg["id"] in defaults:
                 assert arg["default"] == str(defaults[arg["id"]]), f"{command['name']} {arg['id']}"
+
+
+def test_the_reported_states_are_the_contract_states() -> None:
+    """`contract.json` → `receipts.states`: the table, row by row.
+
+    A row with a note is the one about a receipt that recorded a reply: the
+    request completed, whatever the state of the receipt says now.
+    """
+    for entry in CONTRACT["receipts"]["states"]:
+        receipt = Receipt(
+            request_id="pr-42",
+            state=ReceiptState(entry["receipt_state"]),
+            outcome="completed" if entry.get("note") else None,
+        )
+        assert reported_state(receipt, bool(entry["owner_alive"])) == entry["reported_state"], entry
+
+
+def test_a_reply_is_an_outcome_not_a_state() -> None:
+    """The Rust reference (`src/receipt.rs`) names three outcomes that record
+    a reply: the turn produced an answer, whatever the state says now.
+
+    Every other status is not a reply — `schema_error` included: the answer
+    was there, it just did not fit the schema.
+    """
+    for outcome in ("completed", "schema_violation", "unparseable"):
+        receipt = Receipt(request_id="pr-42", state=ReceiptState.accepted, outcome=outcome)
+        assert has_reply(receipt), outcome
+        assert reported_state(receipt, False) == "completed", outcome
+    for outcome in ("failed", "incomplete", "unavailable", "schema_error", None):
+        receipt = Receipt(request_id="pr-42", state=ReceiptState.accepted, outcome=outcome)
+        assert not has_reply(receipt), outcome
+        assert reported_state(receipt, False) == "submission_unknown", outcome
+
+
+def test_a_dead_owner_is_never_read_as_not_sent() -> None:
+    """A dead owner that never recorded a submission is `submission_unknown`,
+    not permission to resend."""
+    receipt = Receipt(request_id="pr-42", state=ReceiptState.accepted)
+    assert reported_state(receipt, True) == "running"
+    assert reported_state(receipt, False) == "submission_unknown"
+    receipt = Receipt(request_id="pr-42", state=ReceiptState.submitted)
+    assert reported_state(receipt, False) == "detached"
+    receipt = Receipt(request_id="pr-42", state=ReceiptState.completed)
+    assert reported_state(receipt, False) == "completed"

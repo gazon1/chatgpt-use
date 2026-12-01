@@ -1,12 +1,13 @@
 // Runs the page probes of an implementation against DOM fixtures of each
 // ChatGPT renderer we know of. Offline: jsdom, no browser, no chatgpt.com.
-// Run through scripts/check-dom.sh, which dumps the probes first.
+// Run through scripts/check-dom.sh, which points this at a probe set.
 //
 // The same fixture file serves both probe sets: the Rust reference
-// (src/channel.rs) and the Python port (src/chatgpt_use). A probe the set
-// does not have (the port has no model-picker or upload probes yet) makes
-// its case skip rather than fail — the case is about a feature, not about
-// the probe set.
+// (src/channel.rs, checked in under scripts/probe-js and refreshed by
+// scripts/update-probes.sh) and the Python port (src/chatgpt_use, dumped to
+// target/probe-js-py). A probe the set does not have (the port has no
+// model-picker or upload probes yet) makes its case skip rather than fail —
+// the case is about a feature, not about the probe set.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";

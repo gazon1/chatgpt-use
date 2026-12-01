@@ -7,9 +7,15 @@ requires-python = ">=3.12,<4"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
+    # The MCP adapter serves the protocol with the official SDK (ADR 0001) and
+    # drives its threads with anyio; both are imported at runtime.
+    "anyio>=4,<5",
     # PEP 440 version order for `chatgpt-use upgrade`; the stdlib has no
     # version parser.
     "packaging>=24,<27",
+    # The MCP adapter serves the protocol with the official SDK (ADR 0001):
+    # the server imports it at runtime, so it is a runtime dependency.
+    "mcp>=2.3.0",
     "pydantic>=2.7,<3",
     "typer>=0.12",
 ]
@@ -37,7 +43,11 @@ chatgpt-use = "chatgpt_use.cli:main"
 [dependency-groups]
 dev = [
     "basedpyright>=1.31",
+    "grimp>=3.20",
+    "httpx>=0.29.0",
+    "hypothesis>=6.100",
     "import-linter>=2",
+    "mutmut>=2.4",
     "pip-audit>=2.7",
     "deptry>=0.22",
     "pytest>=8",
@@ -98,32 +108,136 @@ include = ["src", "tests/python"]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
 
-# Import direction from docs/adr/0001-python-migration.md: the domain layer
-# imports nothing from the project; the application layer may import the domain.
+# Import direction from docs/adr/0001-python-migration.md and the boundary map
+# in docs/architecture.md: the layers may only import downwards, and the
+# composition root is the only place that wires a concrete adapter.
+#
+# The contracts below are an allowlist: for every layer they name everything
+# the layer may NOT import, so a dependency that the map does not allow has to
+# be written down here to exist at all. `tests/python/test_import_contracts.py`
+# breaks each edge on purpose and expects `lint-imports` to notice.
 [tool.importlinter]
 root_package = "chatgpt_use"
 
+# The domain layer is protocol-neutral: it imports nothing of the project.
 [[tool.importlinter.contracts]]
 name = "domain is self-contained"
 type = "forbidden"
 source_modules = ["chatgpt_use.domain"]
-forbidden_modules = ["chatgpt_use.application", "chatgpt_use.cli", "chatgpt_use.infrastructure"]
+forbidden_modules = [
+    "chatgpt_use.adapters",
+    "chatgpt_use.application",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.infrastructure",
+    "chatgpt_use.lifecycle",
+]
 
+# The application layer holds the use cases; they depend on the domain and on
+# the ports they declare, never on a concrete adapter or on the CLI.
 [[tool.importlinter.contracts]]
-name = "application does not import the cli"
+name = "application depends on the domain only"
 type = "forbidden"
 source_modules = ["chatgpt_use.application"]
-forbidden_modules = ["chatgpt_use.cli"]
+forbidden_modules = [
+    "chatgpt_use.adapters",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.infrastructure",
+    "chatgpt_use.lifecycle",
+]
 
+# The infrastructure layer owns the durable state: the receipts, the lock, the
+# paths. It knows the domain and nothing else.
 [[tool.importlinter.contracts]]
-name = "application does not import the infrastructure"
+name = "infrastructure depends on the domain only"
 type = "forbidden"
-source_modules = ["chatgpt_use.application"]
-forbidden_modules = ["chatgpt_use.infrastructure"]
+source_modules = ["chatgpt_use.infrastructure"]
+forbidden_modules = [
+    "chatgpt_use.adapters",
+    "chatgpt_use.application",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.lifecycle",
+]
 
-# The adapters own the outside world; they never reach back into the cli.
+# The browser adapter talks to the domain and to the durable state; the other
+# adapters are separate outside things, and the CLI is wired, not imported.
 [[tool.importlinter.contracts]]
-name = "adapters do not import the cli"
+name = "the browser adapter depends on the domain and the infrastructure only"
 type = "forbidden"
-source_modules = ["chatgpt_use.adapters"]
-forbidden_modules = ["chatgpt_use.cli"]
+source_modules = ["chatgpt_use.adapters.browser"]
+forbidden_modules = [
+    "chatgpt_use.adapters.http",
+    "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.tools",
+    "chatgpt_use.application",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+]
+
+# The tools are driven by the use cases and talk to the domain; the durable
+# state belongs to the infrastructure, and the browser is its own thing.
+[[tool.importlinter.contracts]]
+name = "the tool adapter depends on the domain only"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters.tools"]
+forbidden_modules = [
+    "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.http",
+    "chatgpt_use.adapters.mcp",
+    "chatgpt_use.application",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.infrastructure",
+    "chatgpt_use.lifecycle",
+]
+
+# The lifecycle layer owns the process-wide SIGTERM disposition (#36). It is a
+# policy about how the process ends, so it depends on nothing of the project:
+# the browser adapter and the CLI register the children they own with it.
+[[tool.importlinter.contracts]]
+name = "the lifecycle layer depends on nothing of the project"
+type = "forbidden"
+source_modules = ["chatgpt_use.lifecycle"]
+forbidden_modules = [
+    "chatgpt_use.adapters",
+    "chatgpt_use.application",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.domain",
+    "chatgpt_use.infrastructure",
+]
+
+# The MCP and the HTTP servers serve the use cases: they may import the
+# application and the domain, never the browser, the tools or the durable
+# state — and never each other: the two servers are separate outside things.
+[[tool.importlinter.contracts]]
+name = "the protocol adapters depend on the application and the domain only"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters.http", "chatgpt_use.adapters.mcp"]
+forbidden_modules = [
+    "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.http",
+    "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.tools",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.infrastructure",
+    "chatgpt_use.lifecycle",
+]
+
+# Targeted mutation testing of the pure, high-risk logic. Opt-in: it is run
+# on demand (`mise run mutation`), never in the gate.
+[tool.mutmut]
+source_paths = ["src/chatgpt_use"]
+only_mutate = ["src/chatgpt_use/domain/*.py"]
+mutants_dir = "build/mutants"
+# The tests read the contract and the fixtures from the tree; the mutants
+# directory is a copy of it, so those files have to come along.
+also_copy = ["docs", "scripts"]
+pytest_add_cli_args_test_selection = [
+    "tests/python/test_domain.py",
+    "tests/python/test_property_domain.py",
+    "tests/python/test_contract_envelopes.py",
+]

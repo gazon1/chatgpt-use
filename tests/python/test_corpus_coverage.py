@@ -21,6 +21,12 @@ CORPUS_PATH = ROOT / "docs" / "contract" / "failure-corpus.json"
 CORPUS: dict[str, object] = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
 CASES: list[dict[str, object]] = CORPUS["cases"]  # type: ignore[assignment]
 
+#: The issues that own the recovery cases (sections 7 and 8 of the corpus).
+#: Their implementation has not landed, so their cases are honestly
+#: undecided; every other in-scope case is the port's own and has to be
+#: decided here.
+RECOVERY_OWNERS = frozenset({"#32", "#33"})
+
 
 def _test_names(path: Path) -> set[str]:
     """The names of the test functions a file declares."""
@@ -60,9 +66,21 @@ def test_every_case_that_is_decided_offline_names_a_test_that_exists() -> None:
 
 def test_every_case_in_scope_is_decided_by_a_test_in_this_tree() -> None:
     """The port implements every in-scope case, so every one of them is
-    decided here — offline, with a fake page and no browser."""
+    decided here — offline, with a fake page and no browser.
+
+    The exception is a case an issue still owns: the recovery policies have
+    not landed yet, and their cases say so instead of claiming a test. An
+    owner that is not one of those issues would be a way to dodge the gate,
+    so it fails here.
+    """
     for case in CASES:
         if case.get("scope") != "in_scope":
+            continue
+        owner = case.get("owner")
+        if owner:
+            assert owner in RECOVERY_OWNERS, (
+                f"case {case['id']} is owned by {owner}, which owns no recovery policy"
+            )
             continue
         path, name = _python_test(case)
         assert path.exists(), (

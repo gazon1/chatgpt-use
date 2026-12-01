@@ -24,6 +24,11 @@ REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "scripts" / "dom-fixtures.mjs"
 DUMP = REPO / "scripts" / "dump_probe_js.py"
 
+#: The reference probes, checked in (`scripts/update-probes.sh` refreshes them
+#: from the Rust source of truth). They are always there, so the comparisons
+#: below never skip.
+REFERENCE = REPO / "scripts" / "probe-js"
+
 #: The probes the port has: the reference's probes, byte for byte, minus the
 #: ones it does not have yet.
 PORT_PROBES = frozenset(
@@ -104,13 +109,11 @@ def test_the_probes_agree_with_the_dom_fixtures(tmp_path: Path, jsdom: Path) -> 
 def test_the_probes_are_the_rust_reference_probes_byte_for_byte(tmp_path: Path) -> None:
     """The port's probes are the reference's probes, not a rewrite of them.
 
-    The Rust side dumps its probes with `cargo test dump_probe_js -- --ignored`
-    (`scripts/check-dom.sh` does it); where that dump is there, the two sets
-    must match byte for byte.
+    The reference probes are checked in (`scripts/probe-js`, refreshed from
+    the Rust source of truth by `scripts/update-probes.sh`); where the port
+    has the probe, the two must match byte for byte.
     """
-    reference = REPO / "target" / "probe-js"
-    if not reference.is_dir():
-        pytest.skip("the Rust probes are not dumped; run scripts/check-dom.sh")
+    reference = REFERENCE
 
     probes = tmp_path / "probes"
     dumped = subprocess.run(
@@ -155,13 +158,11 @@ def test_the_port_has_exactly_the_probes_it_declares(tmp_path: Path) -> None:
 def test_the_probes_the_port_does_not_have_are_the_declared_ones(tmp_path: Path) -> None:
     """What the port lacks of the reference is exactly the declared gap.
 
-    Where the reference's probes are dumped, the two sets are compared: the
+    The two sets are compared against the checked-in reference probes: the
     port's probes are the reference's, and the ones it does not have are the
     ones this file declares — no more, no fewer.
     """
-    reference = REPO / "target" / "probe-js"
-    if not reference.is_dir():
-        pytest.skip("the Rust probes are not dumped; run scripts/check-dom.sh")
+    reference = REFERENCE
 
     probes = tmp_path / "probes"
     dumped = subprocess.run(

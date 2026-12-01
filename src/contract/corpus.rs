@@ -28,22 +28,15 @@ struct Meta {
     /// The Rust test that decides this case offline.
     test: Option<&'static str>,
     /// The test in the Python tree that decides this case, the way pytest
-    /// addresses it (`path/to/file.py::test_name`).
+    /// addresses it (`tests/python/path/to/file.py::test_name`).
     python_test: Option<&'static str>,
+    /// The issue that owns the case while no test decides it.
+    owner: Option<&'static str>,
     /// Why the case cannot be decided offline.
     reason: Option<&'static str>,
 }
 
 impl Meta {
-    const fn automated(id: &'static str, test: &'static str) -> Self {
-        Meta {
-            id,
-            test: Some(test),
-            python_test: None,
-            reason: None,
-        }
-    }
-
     /// A case both trees decide: the Rust reference today, the Python port
     /// too.
     const fn in_both(id: &'static str, test: &'static str, python_test: &'static str) -> Self {
@@ -51,6 +44,7 @@ impl Meta {
             id,
             test: Some(test),
             python_test: Some(python_test),
+            owner: None,
             reason: None,
         }
     }
@@ -62,15 +56,31 @@ impl Meta {
             id,
             test: None,
             python_test: Some(python_test),
+            owner: None,
             reason: None,
         }
     }
 
-    const fn browser(id: &'static str, reason: &'static str) -> Self {
+    /// A case nobody decides yet: an issue owns it, and the reason says why
+    /// it cannot be decided offline right now.
+    const fn owned(id: &'static str, owner: &'static str, reason: &'static str) -> Self {
         Meta {
             id,
             test: None,
             python_test: None,
+            owner: Some(owner),
+            reason: Some(reason),
+        }
+    }
+
+    /// A case about a path the tool does not have: nobody owns it, because
+    /// nobody is going to build it.
+    const fn out_of_scope(id: &'static str, reason: &'static str) -> Self {
+        Meta {
+            id,
+            test: None,
+            python_test: None,
+            owner: None,
             reason: Some(reason),
         }
     }
@@ -84,8 +94,13 @@ impl Meta {
 ///
 /// A case may name a test in the Rust tree, a test in the Python tree, or
 /// both. The Python tree is the port, so a case the port decides names the
-/// pytest test that decides it; `tests/python/test_corpus_coverage.py`
-/// checks from the Python side that the name is real.
+/// pytest test that decides it.
+///
+/// The table also names the OWNER of a case nobody decides yet, so that every
+/// case says who has to decide it. `tests/python/test_failure_corpus.py`
+/// checks that a named owner is an issue the migration plan knows, and that a
+/// named Python test really exists; `tests/python/test_corpus_coverage.py`
+/// checks that every case the port owns is decided in the Python tree.
 const META: &[Meta] = &[
     Meta::in_both(
         "1.1",
@@ -161,9 +176,76 @@ const META: &[Meta] = &[
         "5.3",
         "tests/python/test_turn_state_machine.py::test_case_5_3_a_browser_closed_after_the_submit_is_reattached",
     ),
-    Meta::browser("6.1", "out of scope: no attachment path exists"),
-    Meta::browser("6.2", "out of scope: no upload or download path exists"),
-    Meta::browser("6.3", "out of scope: the transport is text in, text out"),
+    Meta::out_of_scope("6.1", "out of scope: no attachment path exists"),
+    Meta::out_of_scope("6.2", "out of scope: no upload or download path exists"),
+    Meta::out_of_scope("6.3", "out of scope: the transport is text in, text out"),
+    // -- the browser/page recovery, owned by #32 -----------------------------
+    Meta::owned(
+        "7.1",
+        "#32",
+        "no offline decision yet: the chat-loading recovery lands with #32",
+    ),
+    Meta::owned(
+        "7.2",
+        "#32",
+        "no offline decision yet: the chat-loading recovery lands with #32",
+    ),
+    Meta::owned(
+        "7.3",
+        "#32",
+        "no offline decision yet: the chat-loading recovery lands with #32",
+    ),
+    Meta::owned(
+        "7.4",
+        "#32",
+        "no offline decision yet: the cooldown classification lands with #32",
+    ),
+    Meta::owned(
+        "7.5",
+        "#32",
+        "no offline decision yet: the stale-page recovery lands with #32",
+    ),
+    Meta::owned(
+        "7.6",
+        "#32",
+        "no offline decision yet: the stale-page recovery lands with #32",
+    ),
+    Meta::owned(
+        "7.7",
+        "#32",
+        "no offline decision yet: the lost-tab recovery lands with #32",
+    ),
+    // -- the oversized prompt recovery, owned by #33 -------------------------
+    Meta::owned(
+        "8.1",
+        "#33",
+        "no offline decision yet: the prompt reduction lands with #33",
+    ),
+    Meta::owned(
+        "8.2",
+        "#33",
+        "no offline decision yet: the prompt reduction lands with #33",
+    ),
+    Meta::owned(
+        "8.3",
+        "#33",
+        "no offline decision yet: the prompt reduction lands with #33",
+    ),
+    Meta::owned(
+        "8.4",
+        "#33",
+        "no offline decision yet: the prompt reduction lands with #33",
+    ),
+    Meta::owned(
+        "8.5",
+        "#33",
+        "no offline decision yet: the prompt reduction lands with #33",
+    ),
+    Meta::owned(
+        "8.6",
+        "#33",
+        "no offline decision yet: the prompt reduction lands with #33",
+    ),
 ];
 
 // ---------------------------------------------------------------------------
@@ -312,8 +394,12 @@ pub fn corpus() -> Value {
         "corpus_version": CORPUS_VERSION,
         "source": SOURCE,
         "note": "The case text comes from the markdown; only the automation \
-                 metadata is hand-written. A case with `automated: false` is NOT \
-                 verified — it needs a browser and is listed with the reason.",
+                 metadata is hand-written. `test` is the Rust test that decides \
+                 the case, `python_test` the test in the Python tree that \
+                 decides it, and `owner` the issue that owns the case until a \
+                 test does. A case with `automated: false` is NOT verified — it \
+                 needs a browser, or the code that decides it has not landed \
+                 yet, and it is listed with the reason.",
         "cases": cases,
     })
 }
@@ -347,6 +433,7 @@ fn case_json(row: &Row, meta: &Meta) -> Value {
         "automated": meta.test.is_some() || meta.python_test.is_some(),
         "test": meta.test,
         "python_test": meta.python_test,
+        "owner": meta.owner,
         "reason": meta.reason,
     })
 }
@@ -467,6 +554,12 @@ mod tests {
     }
 
     /// Every automated case must name a test that exists.
+    ///
+    /// A case may name a Rust test, a test in the Python tree, or both. The
+    /// Rust name is checked here — it has to be a real `#[test]`, in the
+    /// module the path names. The Python name is checked by
+    /// `tests/python/test_failure_corpus.py`, which is the side that can read
+    /// the Python tree; here it is only checked for shape.
     #[test]
     fn every_automated_case_names_a_test_that_exists() {
         let tests = declared_tests();
@@ -549,6 +642,67 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// A Python test name is the way pytest addresses a test.
+    #[test]
+    fn every_python_test_name_is_a_pytest_node_id() {
+        for case in corpus()["cases"].as_array().unwrap() {
+            let Some(python_test) = case["python_test"].as_str() else {
+                continue;
+            };
+            let (file, name) = python_test
+                .split_once("::")
+                .unwrap_or_else(|| panic!("case {} names {python_test}, not a node id", case["id"]));
+            assert!(
+                file.starts_with("tests/python/") && file.ends_with(".py"),
+                "case {} names {python_test}: the file is not a test module of the Python tree",
+                case["id"]
+            );
+            assert!(
+                file.rsplit('/').next().is_some_and(|f| f.starts_with("test_")),
+                "case {} names {python_test}: the file is not a test module",
+                case["id"]
+            );
+            assert!(
+                name.starts_with("test_"),
+                "case {} names {python_test}: {name} is not a test",
+                case["id"]
+            );
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+            assert!(
+                path.is_file(),
+                "case {} names {python_test}, but {} does not exist",
+                case["id"],
+                path.display()
+            );
+        }
+    }
+
+    /// Every case says who decides it: a test, an owner, or the reason it is
+    /// out of scope.
+    ///
+    /// A case nobody owns and no test decides is a case that fell through the
+    /// cracks: it looks like a promise and nobody keeps it.
+    #[test]
+    fn every_case_is_decided_or_owned() {
+        for case in corpus()["cases"].as_array().unwrap() {
+            let decided = case["test"].is_string() || case["python_test"].is_string();
+            let owned = case["owner"].is_string();
+            let out_of_scope = case["scope"] == "out_of_scope";
+            assert!(
+                decided || owned || out_of_scope,
+                "case {} is decided by no test and owned by no issue",
+                case["id"]
+            );
+            if decided {
+                assert!(
+                    case["owner"].is_null(),
+                    "case {} is decided by a test and needs no owner",
+                    case["id"]
+                );
+            }
+        }
     }
 
     /// Turn a module path into the file that should hold it.

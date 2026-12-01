@@ -15,10 +15,16 @@ from typing import Any
 from .errors import EXIT_CODES, ErrorKind, RequestStatus, Submitted
 
 __all__ = [
+    "RECEIPT_TRANSITIONS",
     "CommandOutcome",
     "ErrorInfo",
     "Receipt",
     "ReceiptState",
+    "can_transition",
+    "has_reply",
+    "may_send",
+    "merge_submitted",
+    "reported_state",
     "valid_request_id",
 ]
 
@@ -122,3 +128,72 @@ class Receipt:
             "updated_at": self.updated_at,
         }
         return payload
+
+
+#: The frozen lifecycle of a receipt (`src/receipt.rs` in the Rust
+#: reference): `accepted → submitted → completed | failed`. The two end states
+#: are terminal — a receipt that is over is never rewritten.
+RECEIPT_TRANSITIONS: Mapping[ReceiptState, frozenset[ReceiptState]] = {
+    ReceiptState.accepted: frozenset({ReceiptState.submitted, ReceiptState.failed}),
+    ReceiptState.submitted: frozenset({ReceiptState.completed, ReceiptState.failed}),
+    ReceiptState.completed: frozenset(),
+    ReceiptState.failed: frozenset(),
+}
+
+
+def can_transition(current: ReceiptState, target: ReceiptState) -> bool:
+    """May a receipt move from `current` to `target`?
+
+    The lifecycle is part of the frozen contract: a receipt that is over
+    (`completed`, `failed`) never moves again, and a receipt that has not been
+    submitted may still fail.
+    """
+    return target in RECEIPT_TRANSITIONS[current]
+
+
+def may_send(receipt: Receipt | None) -> bool:
+    """`contract.json` → `receipts.may_send_rule`: only a receipt with state
+    `failed` and submitted `no` frees its id; everything else is a duplicate
+    and must not be sent again.
+
+    No receipt at all means the id was never used, so it is free.
+    """
+    if receipt is None:
+        return True
+    return receipt.state is ReceiptState.failed and receipt.submitted is Submitted.no
+
+
+def merge_submitted(current: Submitted, observed: Submitted) -> Submitted:
+    """The submission of a receipt is never downgraded.
+
+    Once the prompt is known to have reached ChatGPT (`yes`), a later
+    observation cannot make it look like it was never sent: the receipt would
+    then free an id whose prompt is already in the conversation.
+    """
+    if current is Submitted.yes and observed is not Submitted.yes:
+        return current
+    return observed
+
+
+def has_reply(receipt: Receipt) -> bool:
+    """Does the receipt record a reply?
+
+    A receipt that recorded one completed, whatever its `state` says now.
+    """
+    return receipt.outcome in ("completed", "schema_violation", "unparseable")
+
+
+def reported_state(receipt: Receipt, owner_alive: bool) -> str:
+    """`contract.json` → `receipts.states`: the state `status` reports.
+
+    A receipt that is still marked in-flight is resolved by whether its owner
+    is alive. A dead owner that never recorded a submission may still have
+    pressed Enter, which is `submission_unknown` — not permission to resend.
+    """
+    if receipt.state in (ReceiptState.accepted, ReceiptState.submitted):
+        if owner_alive:
+            return "running"
+        if has_reply(receipt):
+            return "completed"
+        return "submission_unknown" if receipt.state is ReceiptState.accepted else "detached"
+    return str(receipt.state)
