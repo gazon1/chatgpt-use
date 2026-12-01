@@ -16,7 +16,7 @@ RELEASE_PATHS = []
 # (file, regex with the version as group 2, expected number of matches).
 # `{version}` is the version the file must hold right now: the patterns name
 # the places that carry it, so a file that does not carry it where it must is
-# caught instead of rewritten.
+# caught instead of rewritten. A file is listed once.
 VERSION_FILES = [
     ("Cargo.toml", r'\A(.*?^version = ")({version})', 1),
     ("Cargo.lock", r'(^name = "chatgpt-use"\nversion = ")({version})', 1),
@@ -59,6 +59,10 @@ def main():
     version = f"{major}.{minor}.{patch}"
     if (TAG_PREFIX + version) in tags:
         raise SystemExit(f"tag for {version} already exists")
+    # Every file is checked before any of them is written: a file that does
+    # not carry the version must leave the others untouched, or the next run
+    # finds a tree that is half bumped.
+    updates = []
     for name, template, count in VERSION_FILES:
         path = Path(name)
         text = path.read_text(encoding="utf-8")
@@ -66,10 +70,11 @@ def main():
         found = re.findall(pattern, text, re.M | re.S)
         if len(found) != count or any(item[1] != current for item in found):
             raise SystemExit(f"{name}: expected version {current} x{count}, found {found!r}")
-        path.write_text(
-            re.sub(pattern, lambda m: m.group(1) + version, text, flags=re.M | re.S),
-            encoding="utf-8",
+        updates.append(
+            (path, re.sub(pattern, lambda m: m.group(1) + version, text, flags=re.M | re.S))
         )
+    for path, text in updates:
+        path.write_text(text, encoding="utf-8")
     print(TAG_PREFIX + version)
 
 
