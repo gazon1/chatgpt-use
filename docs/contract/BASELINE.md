@@ -139,6 +139,42 @@ Nothing in the corpus, the envelopes or the tool policy is frozen-as-a-bug: each
 of those was read against the corpus in `docs/failure-semantics-corpus.md` and
 matches the required outcome.
 
+## The Python port's deviations from the Rust reference
+
+The port is not a byte-for-byte copy of the reference, and it is not supposed
+to be: the reference is the *behavioral* contract, and a few places where the
+reference is lenient or wrong are places where the port is deliberately
+stricter. Every such place is listed here. A place that is **not** in this
+table behaves like the reference.
+
+| Behavior | Rust reference | Python port | Why |
+|---|---|---|---|
+| The budget of a turn | `remaining_secs()` floors the remainder at two seconds (`max(2.0, …)`) and hands it to every operation again, so a turn can overrun its budget several times over | one monotonic `Deadline` for the whole turn; every operation gets what is left of it, and an expired deadline is a typed `timeout` that stops the turn | The floor is what let a turn run for minutes past its budget. The port is the stricter one, and the contract's `timeout` kind (status `failed`) says so |
+| Reconnecting to a conversation | The reconnect gets a budget of its own: `budget.clamp(20.0, 90.0)` | The reconnect gets what is left of the turn's deadline | A reconnect must not outlive the turn that asked for it |
+| Reading the conversation id | `current_convo_id` swallows **every** error and returns `None` | A timeout and a cancellation are raised; only a tab that really shows no conversation is `None` | A browser that did not answer, and a run that was stopped, are not evidence about the tab — and the reference treats the same two as fatal elsewhere (`fatal_eval_error`) |
+| `--profile auto` | `detect_logged_in_profiles` returns an empty `Vec` — the detection is not implemented in Rust | The port reads Chrome's Cookies SQLite DB (standard-library `sqlite3`) and returns the profiles that hold a chatgpt.com session cookie | The reference's own docstring says so: *"The Python reference reads the Cookies SQLite DB; we skip that here to avoid adding a sqlite3 dep"* |
+| The stop button on a cancel | Pressed whenever a cancel arrives | Pressed only when the tab provably shows the pinned conversation | The stop button stops whatever is generating in the tab, and that may well be somebody else's reply |
+| The DOM probe fixtures | 54 fixtures, all passing | 26 of the same 54 fixtures pass; **28 are skipped** | Tracked, not parity — see below |
+
+### The 28 skipped DOM fixtures
+
+`scripts/check-dom.sh` runs the same fixtures (`scripts/dom-fixtures.mjs`)
+over both probe sets: the Rust reference's and the port's. The reference
+passes 54 of 54; the port passes 26 of 54 and skips the other 28.
+
+The skipped cases are the ones whose probes the port does not have yet:
+`find_picker` (8), `picker_menu` (5), `tag_upload` (5), `upload_state` (4),
+`mention_menu` (3), `click_radio_latest` (1), `upload_state_short` (1) and
+`connector_pill` (1). They cover the file picker, the upload tiles, the
+`@`-mention menu and the connector pill — features the browser channel port
+has not brought over yet.
+
+This is a **coverage gap that is tracked, not a parity claim**: the port's
+probes are byte-for-byte the reference's probes for everything it does have
+(`tests/python/test_dom_fixtures.py`), and the 26 passing fixtures are the
+same 26 the reference passes. The 28 are owed, and they are owed as fixtures
+the port passes — not as fixtures it skips.
+
 ## Related
 
 - [`README.md`](README.md) — what each contract file is, and the parity gates.

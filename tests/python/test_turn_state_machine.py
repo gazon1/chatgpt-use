@@ -13,6 +13,7 @@ Two kinds of test live here:
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 
 import pytest
@@ -23,6 +24,7 @@ from chatgpt_use.domain.errors import AppError, ErrorKind, Submitted
 from chatgpt_use.domain.turn import (
     LOST_POLLS_BEFORE_REATTACH,
     ComposerState,
+    Deadline,
     Fingerprint,
     LoginProbe,
     PageState,
@@ -172,15 +174,29 @@ class FakePage:
         #: The state the page shows from the moment the prompt was sent; the
         #: argument counts the reads since then.
         self.after_submit: Callable[[int], PageState] | None = None
+        #: How long the typing of the message takes.
+        self.insert_delay = 0.0
+        #: How long the Enter press takes before the browser gives up.
+        self.press_delay = 0.0
+        #: How long the page takes to answer once the prompt was sent.
+        self.hang_after_submit = 0.0
+        #: Every timeout the page was asked for.
+        self.timeouts: list[float] = []
         self._reads = 0
         self._sent = False
 
     # -- the probes the state machine asks for ------------------------------
 
     async def composer(self, timeout: float) -> ComposerState:
+        self.timeouts.append(timeout)
         return ComposerState(composer=self.composer_present)
 
     async def state(self, timeout: float) -> PageState:
+        self.timeouts.append(timeout)
+        if self.hang_after_submit and self._sent:
+            # The browser does not answer within the time it was given.
+            await asyncio.sleep(min(timeout, self.hang_after_submit))
+            raise AppError(ErrorKind.timeout, "chrome-use eval timed out")
         if self.after_submit is not None and self._sent:
             self._reads += 1
             return self.after_submit(self._reads)
@@ -192,11 +208,13 @@ class FakePage:
         )
 
     async def user_turns(self, timeout: float) -> UserTurns:
+        self.timeouts.append(timeout)
         if self._sent and self.user_turns_raises is not None:
             raise self.user_turns_raises
         return UserTurns(count=self.user_count)
 
     async def fingerprint(self, timeout: float) -> Fingerprint:
+        self.timeouts.append(timeout)
         count, digest = composer_fingerprint(self.text)
         return Fingerprint(n=count, h=digest)
 
@@ -214,6 +232,9 @@ class FakePage:
 
     async def insert_text(self, text: str, timeout: float) -> bool:
         self.inserts += 1
+        self.timeouts.append(timeout)
+        if self.insert_delay:
+            await asyncio.sleep(self.insert_delay)
         if self.insert_error is not None:
             error, self.insert_error = self.insert_error, None
             raise error
@@ -240,6 +261,12 @@ class FakePage:
 
     async def press(self, key: str, timeout: float) -> None:
         self.presses += 1
+        self.timeouts.append(timeout)
+        if self.press_delay:
+            # The browser takes too long, and the Enter may or may not have
+            # reached the page.
+            await asyncio.sleep(self.press_delay)
+            raise AppError(ErrorKind.timeout, "chrome-use press timed out")
         if self.press_raises is not None:
             raise self.press_raises
         if self.press_error is not None:
@@ -525,7 +552,7 @@ def test_a_drifted_tab_is_steered_back_through_the_sidebar() -> None:
     conversation = Conversation(page)  # type: ignore[arg-type]
     conversation.latch("chat-A")
 
-    asyncio.run(conversation.verify(30.0))
+    asyncio.run(conversation.verify(Deadline.in_seconds(30.0)))
 
     assert page.in_place_opens == ["chat-A"]
     assert page.opened == []
@@ -538,7 +565,7 @@ def test_a_drifted_tab_falls_back_to_a_navigation() -> None:
     conversation = Conversation(page)  # type: ignore[arg-type]
     conversation.latch("chat-A")
 
-    asyncio.run(conversation.verify(30.0))
+    asyncio.run(conversation.verify(Deadline.in_seconds(30.0)))
 
     assert page.opened == ["https://chatgpt.com/c/chat-A"]
     assert page.opened_profiles == [None]
@@ -571,3 +598,86 @@ def test_a_lost_tab_is_reattached_and_the_turn_continues_without_resending() -> 
     assert page.inserts == 1
     assert page.in_place_opens == ["chat-1"]
     assert page.opened == []
+
+
+# ---------------------------------------------------------------------------
+# The turn's deadline
+# ---------------------------------------------------------------------------
+
+
+def test_the_turns_operations_share_one_budget() -> None:
+    """Every operation of a turn gets what is left of the turn's budget, not
+    the budget itself: the Rust reference hands out the whole budget again
+    for every operation, and a turn can overrun it several times over."""
+    page = FakePage()
+    runner = _runner(page)
+
+    asyncio.run(runner.run("hello", budget=5.0))
+
+    assert page.timeouts
+    assert max(page.timeouts) <= 5.0
+    # The last operation was given less than the first one: the budget ran
+    # down while the turn was working.
+    assert page.timeouts[-1] < page.timeouts[0]
+
+
+def test_a_turn_with_no_budget_left_never_types_anything() -> None:
+    """The budget was gone before the turn started: nothing is typed, and the
+    run is a timeout."""
+    page = FakePage()
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.0))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert runner.submitted is False
+    assert page.inserts == 0
+    assert page.presses == 0
+
+
+def test_a_budget_that_runs_out_while_typing_sends_nothing() -> None:
+    """The budget ran out before Enter was pressed: nothing was sent, so this
+    is a timeout and not an ambiguous submit."""
+    page = FakePage()
+    page.insert_delay = 0.2
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.05))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert runner.submitted is False
+    assert page.presses == 0
+
+
+def test_a_budget_that_runs_out_after_enter_is_an_ambiguous_submit() -> None:
+    """The prompt may or may not be on the server: the submit stays unknown,
+    and the kind of the failure is kept."""
+    page = FakePage()
+    page.press_delay = 0.2
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.05))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert caught.value.submitted is Submitted.unknown
+    assert page.presses == 1
+
+
+def test_a_budget_that_runs_out_while_watching_the_reply_is_incomplete() -> None:
+    """The prompt was sent, so the turn cannot say "not sent": it is
+    incomplete."""
+    page = FakePage()
+    page.hang_after_submit = 5.0
+    runner = _runner(page)
+
+    started = time.monotonic()
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.2))
+    elapsed = time.monotonic() - started
+
+    assert caught.value.kind is ErrorKind.incomplete
+    assert runner.submitted is True
+    assert elapsed < 2.0, "the turn waited for a budget it no longer had"

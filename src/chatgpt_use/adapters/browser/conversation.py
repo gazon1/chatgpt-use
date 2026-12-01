@@ -25,19 +25,20 @@ in.
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ...domain.errors import AppError, ErrorKind
-from ...domain.turn import convo_drift
+from ...domain.turn import Deadline, convo_drift
 from .chrome_use import ChromeUse, is_explicit_profile, profile_candidates
 from .page import ChromeUsePage, Page
+from .profiles import detect_logged_in_profiles
 
 __all__ = [
     "RATE_LIMIT_MSG",
+    "RETRY_PAUSE",
     "WEB_CONVO_URL",
     "WEB_NEW_CHAT_URL",
     "WEB_PROJECT_URL",
@@ -61,15 +62,8 @@ RATE_LIMIT_MSG = (
     "surface needs a few minutes of quiet before it will serve again."
 )
 
-
-def _clamp(value: float, low: float, high: float) -> float:
-    """The value, inside the bounds."""
-    return max(low, min(high, value))
-
-
-def _remaining(deadline: float) -> float:
-    """The seconds left, never below two."""
-    return max(2.0, deadline - time.monotonic())
+#: How long the connect path waits before it opens a candidate again.
+RETRY_PAUSE = 3.0
 
 
 class Conversation:
@@ -90,33 +84,52 @@ class Conversation:
         self.convo_id = convo_id
 
     async def current_id(self, timeout: float) -> str | None:
-        """The conversation this tab is showing, or `None`."""
+        """The conversation this tab is showing, or `None`.
+
+        `None` is what the page says: this tab shows no conversation. A
+        browser that timed out, or a run that was cancelled, is not evidence
+        of anything — so those are raised, not swallowed. The Rust reference
+        swallows every error here (`current_convo_id` keeps only a value it
+        could read); this port keeps the two that are fatal elsewhere too
+        (`fatal_eval_error`).
+        """
         try:
             found = await self.page.convo_id(timeout)
-        except AppError:
+        except AppError as exc:
+            if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+                raise
             return None
         return found or None
 
-    async def verify(self, budget: float) -> None:
+    async def verify(self, deadline: Deadline) -> None:
         """Refuse to type into a tab that drifted off the pinned conversation.
 
         One attempt to steer back is made; a second drift is an error.
         """
         if self.convo_id is None:
             return
-        drift = convo_drift(self.convo_id, await self.current_id(budget))
+        drift = convo_drift(
+            self.convo_id, await self.current_id(deadline.remaining("checking the tab"))
+        )
         if drift is None:
             return
-        await self.reopen_pinned(budget)
-        drift = convo_drift(self.convo_id, await self.current_id(budget))
+        await self.reopen_pinned(deadline)
+        drift = convo_drift(
+            self.convo_id, await self.current_id(deadline.remaining("checking the tab"))
+        )
         if drift is not None:
             raise AppError(ErrorKind.error, drift)
 
-    async def reopen_pinned(self, budget: float) -> None:
+    async def reopen_pinned(self, deadline: Deadline) -> None:
         """Get back to the pinned conversation.
 
         The app's own sidebar link first — nine backend requests instead of
         forty-five — and a real navigation only when that does not work.
+
+        The deadline is the caller's: this never gets more time than the turn
+        has left. The Rust reference clamps the budget it is given up to
+        ninety seconds (`budget.clamp(20.0, 90.0)`), which lets a reconnect
+        outlive the turn that asked for it.
         """
         convo_id = self.convo_id
         if convo_id is None:
@@ -126,35 +139,35 @@ class Conversation:
                 "(the id only exists once the first turn is persisted), so there is "
                 "nothing to reconnect to — rerun the command.",
             )
-        deadline = time.monotonic() + _clamp(budget, 20.0, 90.0)
         if await self._in_place(
-            self.page.open_convo_in_place(convo_id, min(20.0, budget))
+            self.page.open_convo_in_place(
+                convo_id, deadline.bounded(20.0, "reopening the conversation")
+            )
         ) and await self.wait_composer(deadline, 20):
             return
         url = WEB_CONVO_URL + convo_id
         try:
-            await self.page.open(url, min(30.0, budget))
+            await self.page.open(url, deadline.bounded(30.0, "reopening the conversation"))
         except AppError as exc:
             if "driving is gone" not in exc.message:
                 raise
             # The session is bound to a tab chrome-use has lost. Closing the
             # session drops the dead binding; the next open gets a fresh tab.
             await self.page.close(15.0)
-            await self.page.open(url, min(30.0, budget))
+            await self.page.open(url, deadline.bounded(30.0, "reopening the conversation"))
         if not await self.wait_composer(deadline, 30):
             raise AppError(
                 ErrorKind.error,
                 f"reopened conversation {convo_id} but the composer never appeared",
             )
 
-    async def reopen_fresh(self, budget: float) -> None:
+    async def reopen_fresh(self, deadline: Deadline) -> None:
         """Open a fresh chat — only safe before anything was said."""
-        deadline = time.monotonic() + _clamp(budget, 20.0, 90.0)
         if await self._in_place(
-            self.page.new_chat_in_place(min(15.0, budget))
+            self.page.new_chat_in_place(deadline.bounded(15.0, "opening a fresh chat"))
         ) and await self.wait_composer(deadline, 20):
             return
-        await self.page.open(WEB_NEW_CHAT_URL, min(30.0, budget))
+        await self.page.open(WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening a fresh chat"))
         if not await self.wait_composer(deadline, 30):
             raise AppError(
                 ErrorKind.error,
@@ -163,15 +176,20 @@ class Conversation:
         if self.project:
             await enter_project(self, self.page, self.project, deadline)
 
-    async def wait_composer(self, deadline: float, tries: int) -> bool:
+    async def wait_composer(self, deadline: Deadline, tries: int) -> bool:
         """Poll until a composer is on the page.
 
         A timeout is not "the composer is not ready yet": the browser never
         answered, and the caller has to hear that instead of a quiet "not
         ready". A rate-limit dialog is an error of its own.
+
+        The deadline is the caller's: when it is gone this stops, and it never
+        hands the page a fresh budget to keep waiting with.
         """
         for _ in range(tries):
-            remaining = _clamp(deadline - time.monotonic(), 2.0, 20.0)
+            if deadline.expired():
+                return False
+            remaining = deadline.bounded(20.0, "waiting for the composer")
             try:
                 state = await self.page.composer(remaining)
             except AppError as exc:
@@ -183,7 +201,7 @@ class Conversation:
                     raise AppError(ErrorKind.rate_limited, RATE_LIMIT_MSG)
                 if state.composer:
                     return True
-            if time.monotonic() >= deadline:
+            if deadline.expired():
                 return False
             await asyncio.sleep(1.0)
         return False
@@ -238,7 +256,7 @@ async def connect(
     chrome = ChromeUse(binary, session, cancelled=cancelled)
     page = ChromeUsePage(chrome)
     conversation = Conversation(page, project=project)
-    deadline = time.monotonic() + timeout
+    deadline = Deadline.in_seconds(timeout)
 
     # Reuse the tab this session already has, if it is a usable ChatGPT page.
     # Navigating instead costs about 45 backend-api requests to re-boot the
@@ -251,13 +269,13 @@ async def connect(
     if (
         not is_explicit_profile(profile)
         and await _in_place(page.new_chat_in_place(15.0))
-        and await conversation.wait_composer(time.monotonic() + 20.0, 20)
+        and await conversation.wait_composer(Deadline.in_seconds(20.0), 20)
     ):
         say("reusing the open ChatGPT tab (new chat, no page reload)")
         await enter_project(conversation, page, project, deadline, say)
         return Connected(chrome=chrome, page=page, conversation=conversation)
 
-    candidates = profile_candidates(profile)
+    candidates = profile_candidates(profile, _signed_in_profiles(profile))
     saw_login = False
     last_failure = ""
     for candidate in candidates:
@@ -271,7 +289,7 @@ async def connect(
             # failed to render gets one more try before we move on.
             say("the ChatGPT page never showed its composer; retrying once")
             await page.close(15.0)
-            await asyncio.sleep(3)
+            await asyncio.sleep(RETRY_PAUSE)
             opened = await _open_candidate(page, conversation, deadline, candidate)
         if opened.ready:
             say(f"using {label}")
@@ -297,11 +315,13 @@ async def connect(
 
 
 async def _open_candidate(
-    page: Page, conversation: Conversation, deadline: float, profile: str | None
+    page: Page, conversation: Conversation, deadline: Deadline, profile: str | None
 ) -> _Open:
     """Open ChatGPT through one profile candidate."""
     try:
-        await page.open(WEB_NEW_CHAT_URL, _open_budget(deadline), profile=profile)
+        await page.open(
+            WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening ChatGPT"), profile=profile
+        )
     except AppError as exc:
         if "driving is gone" not in exc.message:
             _raise_for_open_failure(exc)
@@ -310,7 +330,9 @@ async def _open_candidate(
         # session drops the dead binding; the next open gets a fresh tab.
         await page.close(15.0)
         try:
-            await page.open(WEB_NEW_CHAT_URL, _open_budget(deadline), profile=profile)
+            await page.open(
+                WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening ChatGPT"), profile=profile
+            )
         except AppError as again:
             _raise_for_open_failure(again)
             return _Open(detail=again.message)
@@ -329,7 +351,16 @@ async def _open_candidate(
 
 
 def _raise_for_open_failure(exc: AppError) -> None:
-    """Turn a chrome-use failure into the error it really is."""
+    """Turn a chrome-use failure into the error it really is.
+
+    A timeout or a cancellation is not a sign that this profile is unusable:
+    the browser never answered, or the run was stopped. Swallowing either
+    would let the connect path move on to the next candidate — and report
+    "no logged-in browser" for a run that was cancelled. The Rust reference
+    treats the same two as fatal (`fatal_eval_error`).
+    """
+    if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+        raise exc
     message = exc.message
     if "rate-limited" in message or "Too many" in message:
         raise AppError(ErrorKind.rate_limited, RATE_LIMIT_MSG) from exc
@@ -343,16 +374,28 @@ def _raise_for_open_failure(exc: AppError) -> None:
         ) from exc
 
 
-def _open_budget(deadline: float) -> float:
-    """How long a navigation may take: the rest of the budget, in bounds."""
-    return _clamp(deadline - time.monotonic(), 5.0, 30.0)
+def _signed_in_profiles(profile: str) -> tuple[str, ...]:
+    """The Chrome profiles that are signed in to ChatGPT.
+
+    Only `--profile auto` asks for them: an explicit profile is an
+    instruction, and the relay is the relay. The detection is best-effort and
+    never fails the connect — the relay still works without it.
+    """
+    if profile.strip().lower() != "auto":
+        return ()
+    try:
+        return tuple(detect_logged_in_profiles())
+    except OSError:
+        # The detection is an extra, never a gate: the relay still works
+        # without it.
+        return ()
 
 
 async def enter_project(
     conversation: Conversation,
     page: Page,
     project: str,
-    deadline: float,
+    deadline: Deadline,
     say: Callable[[str], None] | None = None,
 ) -> None:
     """Move into the ChatGPT Project, so the conversation is born inside it.
@@ -365,7 +408,7 @@ async def enter_project(
     name = project.strip()
     if not name:
         return
-    resolved = await page.ensure_project(name, min(30.0, _remaining(deadline)))
+    resolved = await page.ensure_project(name, deadline.bounded(30.0, "resolving the project"))
     if resolved is None:
         say(f"warning: project {name!r} unavailable; using a plain chat")
         return
@@ -377,22 +420,27 @@ async def enter_project(
         f"warning: the project page didn't load; starting in a plain chat and "
         f"filing the conversation into {name!r} afterwards"
     )
-    await page.open(WEB_NEW_CHAT_URL, _open_budget(deadline))
+    await page.open(WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening a fresh chat"))
     await conversation.wait_composer(deadline, 15)
     conversation.pending_project = gizmo
 
 
-async def _open_project_page(page: Page, gizmo: str, deadline: float) -> bool:
+async def _open_project_page(page: Page, gizmo: str, deadline: Deadline) -> bool:
     """Open the project's page, and wait until the SPA has settled INTO it.
 
     A bare composer check is not enough: `chrome-use open` can return while
     the previous top-level page is still showing its composer, and the next
     turn would then be composed outside the project.
     """
-    if not await _in_place(page.open_project_in_place(gizmo, min(15.0, _remaining(deadline)))):
-        await page.open(WEB_PROJECT_URL.format(gizmo_id=gizmo), _open_budget(deadline))
-    while time.monotonic() < deadline:
-        if await page.project_ready(gizmo, min(20.0, _remaining(deadline))):
+    if not await _in_place(
+        page.open_project_in_place(gizmo, deadline.bounded(15.0, "opening the project"))
+    ):
+        await page.open(
+            WEB_PROJECT_URL.format(gizmo_id=gizmo),
+            deadline.bounded(30.0, "opening the project"),
+        )
+    while not deadline.expired():
+        if await page.project_ready(gizmo, deadline.bounded(20.0, "checking the project")):
             return True
         await asyncio.sleep(0.5)
     return False

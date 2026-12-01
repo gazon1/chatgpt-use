@@ -15,10 +15,12 @@ The rules are transcribed from the Rust reference, not reinvented:
 - `judge_record` — when the server's record says the reply is complete.
 - `classify` — what a failure says about whether the prompt was sent.
 - `composer_fingerprint` — the Rust twin of the page's own fingerprint.
+- `Deadline` — the one budget a turn has, and what is left of it.
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -28,6 +30,7 @@ __all__ = [
     "LOST_POLLS_BEFORE_REATTACH",
     "UNPINNED_DIPS_BEFORE_LOST",
     "ComposerState",
+    "Deadline",
     "Fingerprint",
     "LoginProbe",
     "PageState",
@@ -54,6 +57,53 @@ LOST_POLLS_BEFORE_REATTACH = 3
 #: Polls in a row the turn-one count must stay down before the page counts as
 #: replaced.
 UNPINNED_DIPS_BEFORE_LOST = 3
+
+
+@dataclass(frozen=True, slots=True)
+class Deadline:
+    """One monotonic deadline for a whole turn.
+
+    Every operation of the turn is given what is left of it, and an expired
+    deadline is an error rather than a fresh budget. The Rust reference floors
+    the remainder at two seconds, so a turn that ran out of time still got two
+    more seconds for every operation it had left to do — and could overrun its
+    budget several times over. This port does not: the budget is the budget.
+    """
+
+    at: float
+    budget: float
+
+    @classmethod
+    def in_seconds(cls, seconds: float) -> Deadline:
+        """A deadline `seconds` from now."""
+        return cls(at=time.monotonic() + seconds, budget=seconds)
+
+    def left(self) -> float:
+        """The seconds left — zero once the deadline has passed."""
+        return max(0.0, self.at - time.monotonic())
+
+    def expired(self) -> bool:
+        """Is the deadline gone?"""
+        return self.left() <= 0.0
+
+    def remaining(self, what: str) -> float:
+        """The seconds left for one operation — or a typed timeout.
+
+        `what` names the operation, so the message says which one ran out of
+        time. An expired deadline is never extended: the operation does not
+        run at all.
+        """
+        left = self.left()
+        if left <= 0.0:
+            raise AppError(
+                ErrorKind.timeout,
+                f"the turn's {self.budget:.0f}s budget is spent, so {what} cannot run",
+            )
+        return left
+
+    def bounded(self, high: float, what: str) -> float:
+        """The seconds left for one operation, never more than `high`."""
+        return min(high, self.remaining(what))
 
 
 @dataclass(frozen=True, slots=True)

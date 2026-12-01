@@ -28,6 +28,7 @@ from collections.abc import Awaitable, Callable
 
 from ...domain.errors import AppError, ErrorKind, Submitted
 from ...domain.turn import (
+    Deadline,
     SendOptions,
     ServerTurn,
     SubmitFailure,
@@ -99,17 +100,21 @@ class TurnRunner:
         """Send `message` and return the reply.
 
         `budget` is the seconds left for the whole turn; the deadline it
-        implies covers filling, submitting and observing alike.
+        implies covers filling, submitting and observing alike, and every
+        operation is given what is left of it. The Rust reference hands out
+        the whole budget again for every operation and floors the remainder
+        at two seconds, so a turn can overrun its budget several times over;
+        this port does not.
         """
-        deadline = time.monotonic() + budget
-        await self.conversation.verify(budget)
-        await self._file_pending_project(budget)
+        deadline = Deadline.in_seconds(budget)
+        await self.conversation.verify(deadline)
+        await self._file_pending_project(deadline)
 
-        baseline_users = await self._user_turns(budget)
-        baseline_count = await self._assistant_count(budget)
+        baseline_users = await self._user_turns(deadline)
+        baseline_count = await self._assistant_count(deadline)
 
         try:
-            await self._fill_and_submit(message, baseline_users, budget)
+            await self._fill_and_submit(message, baseline_users, deadline)
         except SubmitFailure as failure:
             if failure.kind is SubmitFailureKind.ambiguous:
                 raise failure.into_error() from None
@@ -118,15 +123,15 @@ class TurnRunner:
             # still on the server.
             self.progress(f"submit failed: {failure.message}")
             if self.conversation.convo_id is not None:
-                await self.conversation.reopen_pinned(budget)
+                await self.conversation.reopen_pinned(deadline)
             else:
-                await self.conversation.reopen_fresh(budget)
-            users_now = await self._user_turns(budget)
+                await self.conversation.reopen_fresh(deadline)
+            users_now = await self._user_turns(deadline)
             if self.conversation.convo_id is not None and user_turn_rose(baseline_users, users_now):
                 self.progress("the message had already been submitted; observing that turn")
             else:
                 try:
-                    await self._fill_and_submit(message, users_now, budget)
+                    await self._fill_and_submit(message, users_now, deadline)
                 except SubmitFailure as again:
                     raise again.into_error() from None
                 baseline_users = users_now
@@ -136,61 +141,72 @@ class TurnRunner:
         self.submitted = True
         # A reattach makes the pre-crash assistant count meaningless: the
         # reloaded page reflects the server's view.
-        baseline_count = min(baseline_count, await self._assistant_count(budget))
-        return await self._observe(deadline, baseline_count, baseline_users.count, budget)
+        baseline_count = min(baseline_count, await self._assistant_count(deadline))
+        return await self._observe(deadline, baseline_count, baseline_users.count)
 
     # -- the submit ---------------------------------------------------------
 
     async def _fill_and_submit(
-        self, message: str, baseline_users: UserTurns, budget: float
+        self, message: str, baseline_users: UserTurns, deadline: Deadline
     ) -> None:
         """Type the message and submit it."""
         try:
-            await self._fill_composer(message, budget)
+            await self._fill_composer(message, deadline)
         except AppError as exc:
+            if deadline.expired():
+                # The turn's budget is spent: reconnecting and typing again
+                # would only spend more of it. Nothing was sent, so this is a
+                # timeout, not an ambiguous submit.
+                if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+                    raise
+                raise AppError(
+                    ErrorKind.timeout,
+                    f"the turn's {deadline.budget:.0f}s budget is spent, so the "
+                    "message was never typed in",
+                ) from exc
             raise SubmitFailure(SubmitFailureKind.before_submit, exc.message, exc) from None
-        await self._submit(baseline_users, budget)
+        await self._submit(baseline_users, deadline)
 
-    async def _fill_composer(self, message: str, budget: float) -> None:
+    async def _fill_composer(self, message: str, deadline: Deadline) -> None:
         """Put the message into the composer, and check that it is all there."""
-        if not await self._wait_idle(budget):
+        if not await self._wait_idle(deadline):
             self.progress(
                 "the page is stuck mid-generation; reloading the conversation to free the composer"
             )
             if self.conversation.convo_id is not None:
-                await self.conversation.reopen_pinned(budget)
-            if not await self._wait_idle(budget):
+                await self.conversation.reopen_pinned(deadline)
+            if not await self._wait_idle(deadline):
                 raise AppError(
                     ErrorKind.error,
                     "the ChatGPT page is still busy generating; the composer cannot be used",
                 )
-        state = await self.page.composer(budget)
+        state = await self.page.composer(deadline.remaining("reading the composer"))
         if not state.composer:
             raise AppError(
                 ErrorKind.error,
                 "no single visible ChatGPT composer to type into",
             )
-        await self.page.click("[data-cgu-composer]", budget)
-        await self._clear_composer(budget)
-        await self._insert_text(message, budget)
-        await self._check_fingerprint(message, budget)
+        await self.page.click("[data-cgu-composer]", deadline.remaining("clicking the composer"))
+        await self._clear_composer(deadline)
+        await self._insert_text(message, deadline)
+        await self._check_fingerprint(message, deadline)
 
-    async def _wait_idle(self, budget: float) -> bool:
+    async def _wait_idle(self, deadline: Deadline) -> bool:
         """Wait until the page is not generating anything."""
-        until = time.monotonic() + _IDLE_WAIT
+        until = min(time.monotonic() + _IDLE_WAIT, deadline.at)
         while True:
-            state = await self.page.state(budget)
+            state = await self.page.state(deadline.remaining("waiting for the composer to be idle"))
             if state is None or not (state.stop or state.tool_active):
                 return True
             if time.monotonic() >= until:
                 return False
             await asyncio.sleep(_IDLE_POLL)
 
-    async def _clear_composer(self, budget: float) -> None:
+    async def _clear_composer(self, deadline: Deadline) -> None:
         """Empty the composer — leftover text would be prepended to the message."""
         for _ in range(_CLEAR_ATTEMPTS):
-            await self.page.clear_composer(budget)
-            fingerprint = await self.page.fingerprint(budget)
+            await self.page.clear_composer(deadline.remaining("emptying the composer"))
+            fingerprint = await self.page.fingerprint(deadline.remaining("reading the composer"))
             if fingerprint is not None and fingerprint.n == 0:
                 return
             await asyncio.sleep(0.3)
@@ -200,17 +216,17 @@ class TurnRunner:
             "to the message",
         )
 
-    async def _insert_text(self, message: str, budget: float) -> None:
+    async def _insert_text(self, message: str, deadline: Deadline) -> None:
         """Insert the message, in chunks the editor can take."""
         for start in range(0, len(message), INSERT_CHUNK_CHARS):
             chunk = message[start : start + INSERT_CHUNK_CHARS]
-            if not await self.page.insert_text(chunk, budget):
+            if not await self.page.insert_text(chunk, deadline.remaining("typing the message")):
                 raise AppError(
                     ErrorKind.error,
                     "could not insert text into the ChatGPT composer",
                 )
 
-    async def _check_fingerprint(self, message: str, budget: float) -> None:
+    async def _check_fingerprint(self, message: str, deadline: Deadline) -> None:
         """Check that the composer holds exactly what was typed.
 
         Fails closed: a probe that errored or returned no count is not a
@@ -219,8 +235,13 @@ class TurnRunner:
         """
         want_n, want_h = composer_fingerprint(message)
         try:
-            got = await self.page.fingerprint(budget)
-        except AppError:
+            got = await self.page.fingerprint(deadline.remaining("reading the composer"))
+        except AppError as exc:
+            if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+                # The browser did not answer, or the run was stopped: that is
+                # not evidence about the composer, and it must not be dressed
+                # up as one.
+                raise
             got = None
         if got is None:
             raise AppError(
@@ -243,7 +264,7 @@ class TurnRunner:
                 "refusing to submit a scrambled prompt",
             )
 
-    async def _submit(self, baseline_users: UserTurns, budget: float) -> None:
+    async def _submit(self, baseline_users: UserTurns, deadline: Deadline) -> None:
         """Submit the prompt, with the fallback ladder.
 
         The send button is never skipped: it is *naturally inert* once the
@@ -253,16 +274,22 @@ class TurnRunner:
         failure from here on is an *ambiguous* submit — whatever went wrong,
         and whatever kind of exception it was. Only the submit step may say
         "unknown"; nothing later may downgrade that.
+
+        A deadline that ran out *before* Enter is a timeout, not an ambiguous
+        submit: nothing was sent, and the caller may send it again.
         """
+        budget = deadline.remaining("submitting the message")
         try:
             await self.page.press("Enter", budget)
-            if await self._await_user_turn(baseline_users, 3.0, budget):
+            if await self._await_user_turn(baseline_users, 3.0, deadline):
                 return
-            await self._ignore(self.page.click(SEND_BUTTON_SELECTOR, budget))
-            if await self._await_user_turn(baseline_users, 5.0, budget):
+            await self._ignore(
+                self.page.click(SEND_BUTTON_SELECTOR, deadline.remaining("clicking send"))
+            )
+            if await self._await_user_turn(baseline_users, 5.0, deadline):
                 return
-            await self._ignore(self.page.dispatch_enter(budget))
-            if await self._await_user_turn(baseline_users, 5.0, budget):
+            await self._ignore(self.page.dispatch_enter(deadline.remaining("pressing enter")))
+            if await self._await_user_turn(baseline_users, 5.0, deadline):
                 return
         except AppError as exc:
             raise SubmitFailure(SubmitFailureKind.ambiguous, exc.message, exc) from None
@@ -279,11 +306,13 @@ class TurnRunner:
             "layout changed.",
         )
 
-    async def _await_user_turn(self, baseline: UserTurns, within: float, budget: float) -> bool:
+    async def _await_user_turn(
+        self, baseline: UserTurns, within: float, deadline: Deadline
+    ) -> bool:
         """Did a new user turn appear within `within` seconds?"""
-        until = time.monotonic() + within
+        until = min(time.monotonic() + within, deadline.at)
         while True:
-            now = await self._user_turns(budget)
+            now = await self._user_turns(deadline)
             if user_turn_rose(baseline, now):
                 return True
             if time.monotonic() >= until:
@@ -297,9 +326,7 @@ class TurnRunner:
 
     # -- the observation ----------------------------------------------------
 
-    async def _observe(
-        self, deadline: float, baseline_count: int, baseline_users: int, budget: float
-    ) -> str:
+    async def _observe(self, deadline: Deadline, baseline_count: int, baseline_users: int) -> str:
         """Watch the page until the reply has settled."""
         stable_needed = max(1, self.options.stable_needed)
         idle_limit = max(1, self.options.idle_limit)
@@ -316,33 +343,26 @@ class TurnRunner:
         self.progress("[   0.0s] submitted; waiting for reply")
 
         while True:
-            if time.monotonic() >= deadline:
-                # Before giving up, ask the server. The DOM going quiet is an
-                # inference; `end_turn` is not.
-                text = await self._server_verdict(min(30.0, budget))
-                if text is not None and text.strip():
-                    self.progress(
-                        "the page stopped updating, but the server says this turn finished "
-                        "— taking the reply from the conversation record"
-                    )
-                    return await self._finish(text, deadline)
-                dialog = await self._blocking_dialog()
-                if dialog:
-                    raise AppError(
-                        ErrorKind.page_blocked,
-                        f"the reply did not complete after {budget:.0f}s and ChatGPT is "
-                        f"showing a dialog: {dialog!r}",
-                    )
-                raise AppError(
-                    ErrorKind.incomplete,
-                    f"timed out after {budget:.0f}s waiting for ChatGPT to complete the reply",
-                )
+            if deadline.expired():
+                return await self._expired_turn(deadline)
 
             await self._nap(self.poll_interval)
             if self._cancel_requested():
-                return await self._stop_generation(self._remaining(deadline))
+                return await self._stop_generation(deadline)
+            if deadline.expired():
+                # The nap used up the last of the budget. The reply may still
+                # be there, so ask the server before giving up on it.
+                return await self._expired_turn(deadline)
 
-            read = await self.page.state(self._remaining(deadline))
+            try:
+                read = await self.page.state(deadline.left())
+            except AppError as exc:
+                if exc.kind is ErrorKind.timeout and deadline.expired():
+                    # The budget ran out between the check above and the
+                    # probe: this is the turn running out of time, not a
+                    # broken page.
+                    return await self._expired_turn(deadline)
+                raise
             seen_convo = read.convo or None if read is not None else None
             users_now = read.user_count if read is not None else None
 
@@ -360,7 +380,7 @@ class TurnRunner:
                 # it was lost.
                 lost_polls += 1
                 if reattach_after(lost_polls):
-                    await self.conversation.reopen_pinned(self._remaining(deadline))
+                    await self.conversation.reopen_pinned(deadline)
                     lost_polls = 0
                 continue
 
@@ -389,7 +409,7 @@ class TurnRunner:
             if read.limited:
                 limited_waits += 1
                 backoff = _RATE_LIMIT_BACKOFF[min(limited_waits, len(_RATE_LIMIT_BACKOFF)) - 1]
-                if time.monotonic() + backoff >= deadline:
+                if time.monotonic() + backoff >= deadline.at:
                     raise AppError(
                         ErrorKind.rate_limited,
                         f"{RATE_LIMIT_MSG} The prompt was already submitted; check the "
@@ -400,9 +420,11 @@ class TurnRunner:
                     f"waiting {backoff:.0f}s (attempt {limited_waits}) — the reply may "
                     "still be arriving server-side"
                 )
-                await self._ignore(self.page.dismiss_dialog(self._remaining(deadline)))
+                await self._ignore(
+                    self.page.dismiss_dialog(deadline.remaining("dismissing the dialog"))
+                )
                 await self._nap(backoff)
-                text = await self._server_verdict(min(30.0, self._remaining(deadline)))
+                text = await self._server_verdict(min(30.0, deadline.left()))
                 if text is not None and text.strip():
                     self.progress(
                         "the turn completed despite the throttle; taking it from the record"
@@ -413,7 +435,7 @@ class TurnRunner:
             atext = read.atext
             polls += 1
             if polls % SERVER_CHECK_EVERY == 0 and self.conversation.convo_id is not None:
-                text = await self._server_verdict(min(30.0, self._remaining(deadline)))
+                text = await self._server_verdict(min(30.0, deadline.left()))
                 if text is not None and text.strip():
                     self.progress(
                         f"[{time.monotonic() - started:5.0f}s] server reports the turn "
@@ -460,17 +482,45 @@ class TurnRunner:
                     break
 
         # The DOM has settled. Prefer the SERVER's copy of the reply anyway.
-        text = await self._server_verdict(min(30.0, self._remaining(deadline)))
+        text = await self._server_verdict(min(30.0, deadline.left()))
         if text is not None and text.strip():
             return await self._finish(text, deadline)
         scraped = ""
         try:
-            scraped = await self.page.last_assistant(self._remaining(deadline))
+            scraped = await self.page.last_assistant(deadline.left())
         except AppError:
             scraped = ""
         return await self._finish(scraped or last_atext, deadline)
 
-    async def _stop_generation(self, budget: float) -> str:
+    async def _expired_turn(self, deadline: Deadline) -> str:
+        """The turn ran out of time: ask the server, then say what is in the way.
+
+        Before giving up, ask the server. The DOM going quiet is an inference;
+        `end_turn` is not. These two calls get a window of their own, like
+        the Rust reference's: the turn's budget is spent, but the reply may
+        still be there — and a reply that exists must not be reported as a
+        timeout.
+        """
+        text = await self._server_verdict(30.0)
+        if text is not None and text.strip():
+            self.progress(
+                "the page stopped updating, but the server says this turn finished "
+                "— taking the reply from the conversation record"
+            )
+            return await self._finish(text, deadline)
+        dialog = await self._blocking_dialog()
+        if dialog:
+            raise AppError(
+                ErrorKind.page_blocked,
+                f"the reply did not complete after {deadline.budget:.0f}s and ChatGPT "
+                f"is showing a dialog: {dialog!r}",
+            )
+        raise AppError(
+            ErrorKind.incomplete,
+            f"timed out after {deadline.budget:.0f}s waiting for ChatGPT to complete the reply",
+        )
+
+    async def _stop_generation(self, deadline: Deadline) -> str:
         """Honour a cancel mid-turn: press stop, and report `cancelled` only
         once the conversation record confirms the reply stopped.
 
@@ -484,14 +534,30 @@ class TurnRunner:
         and the cancel is reported as `cancel_requested`: the reply may still
         be generating.
 
-        The Rust reference pressed stop in that case as well; this port does
-        not, because the stop button is not ours to press.
+        A tab that could not be read at all (the browser timed out, or the
+        run was cancelled) is in the same place: the stop button is not ours
+        to press, and the reason is in the message.
+
+        The Rust reference pressed stop in the first case as well; this port
+        does not, because the stop button is not ours to press.
         """
         self.progress("cancel requested; stopping this conversation's reply")
         give_up = time.monotonic() + _STOP_GIVE_UP
         while True:
             pinned = self.conversation.convo_id
-            current = await self.conversation.current_id(10.0)
+            try:
+                current = await self.conversation.current_id(10.0)
+            except AppError as exc:
+                if exc.kind not in (ErrorKind.timeout, ErrorKind.cancelled):
+                    raise
+                raise AppError(
+                    ErrorKind.cancel_requested,
+                    f"cancel requested, but the tab's conversation could not be read "
+                    f"({exc.message}) — the stop button was not pressed, because "
+                    "pressing it could stop somebody else's reply. The reply may "
+                    "still be generating.",
+                    submitted=Submitted.yes,
+                ) from exc
             if pinned is None:
                 raise AppError(
                     ErrorKind.cancel_requested,
@@ -521,7 +587,7 @@ class TurnRunner:
                 text = judge_record(turn)
                 if text is not None:
                     self.progress("the reply finished before the stop took effect")
-                    return await self._finish(text, budget)
+                    return await self._finish(text, deadline)
             if time.monotonic() >= give_up:
                 raise AppError(
                     ErrorKind.cancel_requested,
@@ -531,18 +597,18 @@ class TurnRunner:
                 )
             await asyncio.sleep(2.0)
 
-    async def _finish(self, reply_text: str, deadline: float) -> str:
+    async def _finish(self, reply_text: str, deadline: Deadline) -> str:
         """Everything a completed turn owes, whichever way it completed."""
         if not reply_text.strip():
             raise AppError(ErrorKind.error, "scraped an empty reply from ChatGPT")
         if self.conversation.convo_id is None:
-            found = await self.conversation.current_id(self._remaining(deadline))
+            found = await self.conversation.current_id(deadline.remaining("reading the tab"))
             if found is not None:
                 self.progress(f"pinned to conversation {found}")
                 self.conversation.latch(found)
         return reply_text
 
-    async def _file_pending_project(self, budget: float) -> None:
+    async def _file_pending_project(self, deadline: Deadline) -> None:
         """File the conversation into its project, before this turn types.
 
         Filing re-routes the open conversation to its project URL and the
@@ -553,7 +619,10 @@ class TurnRunner:
         convo_id = self.conversation.convo_id
         if gizmo is None or convo_id is None:
             return
-        if await self.page.file_into_project(convo_id, gizmo, budget):
+        filed = await self.page.file_into_project(
+            convo_id, gizmo, deadline.remaining("filing the conversation into its project")
+        )
+        if filed:
             self.progress(f"filed conversation into project {self.conversation.project!r}")
             self.conversation.pending_project = None
         else:
@@ -590,22 +659,22 @@ class TurnRunner:
 
     # -- helpers ------------------------------------------------------------
 
-    async def _user_turns(self, budget: float) -> UserTurns:
+    async def _user_turns(self, deadline: Deadline) -> UserTurns:
+        # The deadline is checked before the probe: an expired turn is a
+        # timeout, not an empty page.
+        budget = deadline.remaining("reading the user turns")
         try:
             return await self.page.user_turns(budget)
         except AppError:
             return UserTurns()
 
-    async def _assistant_count(self, budget: float) -> int:
+    async def _assistant_count(self, deadline: Deadline) -> int:
+        budget = deadline.remaining("reading the assistant turns")
         try:
             state = await self.page.state(budget)
         except AppError:
             return 0
         return state.assistant_count if state is not None else 0
-
-    def _remaining(self, deadline: float) -> float:
-        """The seconds left, never below two."""
-        return max(2.0, deadline - time.monotonic())
 
     def _cancel_requested(self) -> bool:
         return self.cancelled is not None and self.cancelled()
