@@ -89,6 +89,15 @@ elif mode == "leave-pipe":
         with open(sys.argv[2], "w") as handle:
             handle.write(str(child.pid))
     sys.exit(0)
+elif mode == "hang-with-descendant":
+    # We hang, and we leave a descendant behind. The deadline stops us; the
+    # descendant is not ours to stop.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    if len(sys.argv) > 2:
+        with open(sys.argv[2], "w") as handle:
+            handle.write(str(child.pid))
+    while True:
+        time.sleep(0.05)
 '''
 
 
@@ -333,10 +342,6 @@ def test_the_deadline_covers_the_output_collection(tmp_path: Path) -> None:
     A child that exits but leaves a descendant holding its stdout and stderr
     has not finished: our reader waits for the pipes to close, and only the
     deadline ends that wait.
-
-    The descendant is not ours to kill, and it has to survive: a cleanup
-    that took the whole process group would take the shared browser daemon
-    with it, if `chrome-use` had started one.
     """
     script = _script(tmp_path)
     pid_file = tmp_path / "grandchild.pid"
@@ -349,6 +354,29 @@ def test_the_deadline_covers_the_output_collection(tmp_path: Path) -> None:
         elapsed = time.monotonic() - started
 
         assert elapsed < 1.0 + TERM_GRACE + REAP_WAIT + 2
+    finally:
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
+
+
+def test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone(tmp_path: Path) -> None:
+    """The deadline stops the child we started, and nothing below it.
+
+    The descendant is in the same process group as the child, so a cleanup
+    that signalled the group instead of the child would take it with it — and
+    with it the browser daemon, if `chrome-use` had started one. It has to
+    survive the deadline.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "grandchild.pid"
+    try:
+        with pytest.raises(ProcessTimeout):
+            _run(
+                run_process(
+                    [sys.executable, str(script), "hang-with-descendant", str(pid_file)],
+                    timeout=1.0,
+                )
+            )
         _wait_for_file(pid_file)
         descendant = int(pid_file.read_text())
         assert _still_running(descendant), "the descendant of our child was killed"
