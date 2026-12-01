@@ -84,6 +84,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-26, windows-latest]
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The pinned toolchain comes from mise.toml, so the checkout has to
+          # be in place before mise-action installs it.
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
       - name: install the pinned toolchain
         uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
         env:

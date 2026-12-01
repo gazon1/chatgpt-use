@@ -354,7 +354,7 @@ class SystemUpgrade:
         """Write the packaged skill over a copied one."""
         source = packaged_skill()
         if source is None:
-            return True, f"{label} run: {skill.update}"
+            return False, f"{label} not refreshed: the installed package carries no SKILL.md"
         try:
             shutil.copyfile(source, Path(skill.path) / "SKILL.md")
         except OSError as exc:

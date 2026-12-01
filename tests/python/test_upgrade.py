@@ -391,5 +391,16 @@ def test_a_copy_and_a_clone_are_both_found(tmp_path: Path) -> None:
     assert "copy" in channels
 
 
+def test_a_copy_without_a_packaged_skill_is_not_refreshed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("chatgpt_use.infrastructure.upgrade.packaged_skill", lambda: None)
+    skill = SkillInstall(channel="copy", path=str(tmp_path), update="npx skills update chatgpt-use")
+    upgrade = SystemUpgrade(home=Path("/nonexistent"), installed=Path("/nonexistent"))
+    refreshed, message = upgrade.refresh(skill)
+    assert not refreshed
+    assert "not refreshed" in message
+
+
 def test_nothing_installed_is_no_skills(tmp_path: Path) -> None:
     assert find_skill_installs(tmp_path) == []

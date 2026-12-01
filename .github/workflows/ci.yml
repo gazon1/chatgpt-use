@@ -104,7 +104,9 @@ jobs:
   # of a build.
 
   prepare-release:
-    needs: [python-check, python-test]
+    # The Rust tree is the reference implementation until issue #20 removes
+    # it, so its contract tests still gate the release.
+    needs: [test, python-check, python-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
