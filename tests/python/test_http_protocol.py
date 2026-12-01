@@ -1074,3 +1074,88 @@ def test_the_prompt_carries_the_full_schema_the_calls_are_checked_against() -> N
     assert '"enum"' in prompt
     # And it is the schema itself, not an empty object.
     assert '"input_schema": {}' not in prompt
+
+
+# -- a failed tool reads as a failure ---------------------------------------
+
+
+def test_a_failed_tool_result_is_labelled_as_an_error() -> None:
+    """`is_error` is accepted, so it must mean something: a model that cannot
+    tell "printed nothing" from "was refused" takes the wrong next step."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(
+        lambda: _call(
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {"role": "user", "content": "run it"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "call_1",
+                                "name": "Bash",
+                                "input": {"command": "cat /root/x"},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "call_1",
+                                "content": "Permission denied",
+                                "is_error": True,
+                            }
+                        ],
+                    },
+                ],
+            },
+            turn=turn,
+        )
+    )
+
+    assert response.status_code == 200
+    prompt = seen[0]
+    assert "[tool error for id=call_1]" in prompt
+    assert "[tool result for id=call_1]" not in prompt
+
+
+def test_a_successful_tool_result_keeps_the_plain_label() -> None:
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    _run(
+        lambda: _call(
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "call_1",
+                                "content": "hello",
+                                "is_error": False,
+                            }
+                        ],
+                    }
+                ],
+            },
+            turn=turn,
+        )
+    )
+
+    assert "[tool result for id=call_1]" in seen[0]
+    assert "[tool error" not in seen[0]

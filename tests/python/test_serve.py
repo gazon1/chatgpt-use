@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any, cast
 
 import anyio
@@ -631,7 +633,7 @@ def test_a_client_that_disconnects_cancels_the_turn() -> None:
     assert state["cancelled"] is True, "and it was cancelled when the caller left"
 
 
-def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
+def test_a_serve_process_stops_on_sigint_and_frees_its_port(tmp_path: Path) -> None:
     """The real lifecycle, not a mock: the CLI runs uvicorn inside its own event
     loop, and a SIGINT has to end it cleanly — port released, no child left.
 
@@ -644,13 +646,18 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
     import subprocess
     import sys
 
-    from chatgpt_use.adapters.browser.chrome_use import find_binary
-
-    if find_binary() is None:
-        # `serve` builds the channel before it binds, and refuses to start with
-        # no browser to drive — the right behaviour, and not something a
-        # lifecycle test can work around.
-        pytest.skip("chrome-use is not installed; serve cannot start without it")
+    # `serve` refuses to start without a `chrome-use` to drive, so the test
+    # provides one: a shim that is never invoked. This is about the SERVER's
+    # lifecycle — binding, serving, stopping on a signal, releasing the port —
+    # and a browser would add nothing a signal test needs. Without the shim the
+    # test would skip on every CI runner, and a skipped test proves nothing.
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir()
+    shim = shim_dir / "chrome-use"
+    shim.write_text("#!/bin/sh\nexit 0\n")
+    shim.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
     import time
     import urllib.error
     import urllib.request
@@ -673,6 +680,7 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,  # its own group, so the signal is ours to send
+        env=env,
     )
     url = f"http://127.0.0.1:{port}/v1/models"
     try:
@@ -724,6 +732,7 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
+        env=env,
     )
     try:
         deadline = time.monotonic() + 30.0
@@ -749,9 +758,16 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
                 again.wait(timeout=10.0)
 
 
-def test_the_server_limits_how_many_requests_it_holds_at_once() -> None:
-    """One turn at a time is the channel's rule; this is the queue in front of
-    it. Uvicorn's own limit refuses the excess instead of buffering everyone."""
+def test_the_server_is_configured_with_a_concurrency_limit() -> None:
+    """A STRUCTURAL check, not a behavioural one: it proves `limit_concurrency`
+    reaches `uvicorn.Config`, and nothing more.
+
+    The behaviour — a ninth connection refused while eight are held — is
+    uvicorn's, and testing it here would mean driving a real server at its own
+    limit on every run. The limit is what the endpoint needs (one turn at a
+    time is the channel's rule; this is the queue in front of it), and this
+    pins that the setting is not silently dropped.
+    """
     import ast
     import inspect
     import textwrap

@@ -59,14 +59,15 @@ __all__ = [
 ]
 
 #: How many recovery episodes a turn may run. An episode is one pass down the
-#: ladder; a page that still refuses after this many has stopped being
-#: transient for this turn, and the turn says so instead of looping.
+#: ladder. Two, because the ladder itself is cheap and bounded (at most one
+#: Retry and one reattach); beyond that the page is not transient, and the turn
+#: says so instead of looping.
 MAX_ATTEMPTS = 2
 
-#: The pause before each in-place attempt, in seconds. Corpus 7.2 forbids an
-#: unbounded reload loop, so the ladder is a finite tuple and each entry is
-#: spent at most once.
-RETRY_BACKOFF = (2.0, 5.0)
+#: The pause before the single reattach, in seconds. A tuple rather than a
+#: number so a caller can tune it, but only the FIRST entry is used: one
+#: reattach per episode is what makes "at most one full navigation" true.
+RETRY_BACKOFF = (2.0,)
 
 #: How long the page is given to settle after the limit's own Retry was
 #: pressed. A press whose outcome cannot be read is not evidence the recovery
@@ -224,44 +225,47 @@ class ChatLoadRecovery:
         return await self._settled(deadline, self.retry_settle)
 
     async def _reattach(self, deadline: Deadline) -> bool:
-        """Go back to the pinned conversation, in place, with a bounded backoff."""
+        """Go back to the pinned conversation once, and check it came back.
+
+        `reopen_pinned()` is already self-sufficient: it tries the app's own
+        sidebar link and falls back to ONE full navigation. Wrapping it in a
+        loop meant a second full navigation to the same URL when the first did
+        not restore the composer — more requests against a surface that
+        rate-limits on them, for a page that had just proved it would not load.
+
+        So: one pause, one reattach, then the truth about what happened.
+        """
         if self.conversation.convo_id is None:
             # Nothing to go back to — the id only exists once a turn has been
             # persisted — and a pinned request is never recovered into another
             # chat. The caller reports what it saw.
             return False
+        pause = self.backoff[0] if self.backoff else 0.0
+        if deadline.left() <= pause:
+            return False
         self.progress("recovering the page: reattaching to the pinned conversation")
-        for pause in self.backoff:
-            if deadline.left() <= pause:
-                break
-            await self._nap(pause)
-            if self._cancel_requested():
-                # The user asked to stop. That is not "the recovery did not
-                # work", so it is raised rather than returned.
-                raise self.cancelled_error()
-            try:
-                await self.conversation.reopen_pinned(deadline)
-            except AppError as exc:
-                if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
-                    # A cancel is the user's, and a spent budget is the
-                    # turn's: neither is the page's fault, and neither is
-                    # swallowed into "the recovery did not work".
-                    raise
-                self.progress(f"reattaching did not work: {exc.message}")
-                continue
-            try:
-                recovered = await self.observe(deadline)
-            except AppError as exc:
-                if exc.kind is ErrorKind.cancelled:
-                    raise self.cancelled_error() from None
-                if exc.kind is ErrorKind.timeout:
-                    # The recovery's own window closed while the probe ran:
-                    # the ladder is over, and the caller reports the outcome.
-                    return False
-                raise
-            if recovered is Observation.ready:
-                return True
-        return False
+        await self._nap(pause)
+        if self._cancel_requested():
+            raise self.cancelled_error()
+        try:
+            await self.conversation.reopen_pinned(deadline)
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                raise self.cancelled_error() from None
+            if exc.kind is ErrorKind.timeout:
+                # The recovery's own window closed while the navigation ran:
+                # the ladder is over, and the caller reports the outcome.
+                return False
+            self.progress(f"reattaching did not work: {exc.message}")
+            return False
+        try:
+            return await self.observe(deadline) is Observation.ready
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                raise self.cancelled_error() from None
+            if exc.kind is ErrorKind.timeout:
+                return False
+            raise
 
     async def _settled(self, deadline: Deadline, seconds: float) -> bool:
         """Wait up to `seconds` for the page to stop showing the limit.

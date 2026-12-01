@@ -1495,8 +1495,11 @@ def test_case_7_3_a_limit_that_survives_the_retry_navigates_once_back_to_the_pin
         asyncio.run(runner.run("hello", budget=3.0))
 
     assert page.new_chats == 0, "a fresh chat is never the fallback"
-    # The ladder does not loop: the turn fails and says the page would not load.
-    assert page.retries <= 1
+    assert page.retries == 1, "the Retry is pressed once, never again"
+    # THE assertion this case is named for: exactly one full navigation, and
+    # never a second attempt at the same URL.
+    assert len(opened) == 1, f"navigated {len(opened)} times: {opened}"
+    assert opened == ["https://chatgpt.com/c/chat-1"], "the pinned conversation"
     assert page.prompts_sent == 0
     assert caught.value.kind is ErrorKind.page_blocked, caught.value.message
     assert "not sent" in caught.value.message

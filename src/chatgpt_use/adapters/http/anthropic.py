@@ -450,9 +450,11 @@ def message_text(message: Message) -> str:
                 f"Input: {json.dumps(block.input, sort_keys=True)}"
             )
         elif isinstance(block, ToolResultBlock):
-            parts.append(
-                f"[tool result for id={block.tool_use_id}]\n{tool_result_text(block.content)}"
-            )
+            # A failed tool and a successful one must not read the same way: the
+            # model has to be able to tell "the command printed nothing" from
+            # "the command was refused", or its next step is a guess.
+            label = "tool error" if block.is_error else "tool result"
+            parts.append(f"[{label} for id={block.tool_use_id}]\n{tool_result_text(block.content)}")
     return "\n\n".join(part for part in parts if part)
 
 
