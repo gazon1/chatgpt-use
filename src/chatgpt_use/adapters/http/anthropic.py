@@ -391,7 +391,9 @@ def task(request: MessagesRequest) -> str:
     return "Respond to the conversation."
 
 
-def prompt(request: MessagesRequest) -> str:
+def prompt(
+    request: MessagesRequest, *, tools: Mapping[str, tool_protocol.Advertised] | None = None
+) -> str:
     """The prompt of a request: the tool protocol, the system text, the messages.
 
     The transcript keeps the roles: a request that alternates a user and an
@@ -401,10 +403,16 @@ def prompt(request: MessagesRequest) -> str:
     A request with tools carries the **tool protocol** — the catalog with the
     input schema of every tool and the rules of the call — not the names of
     the tools: the model cannot call a tool whose arguments it cannot see.
+
+    `tools` is the COMPILED catalog (`tool_protocol.catalog`), the same object
+    the reply is checked against. Building it once means the model is shown
+    exactly the tools a call is validated with — a duplicate or unusable tool
+    was refused before this ran, not silently dropped here.
     """
     parts: list[str] = []
-    if request.tools:
-        parts.append(tool_protocol.system_prompt(request.tools, task(request)))
+    advertising = list(tools.values()) if tools is not None else list(request.tools or ())
+    if advertising:
+        parts.append(tool_protocol.system_prompt(advertising, task(request)))
     system = request.system
     if isinstance(system, str):
         parts.append(system)

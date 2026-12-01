@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from chatgpt_use.adapters.http.tool_protocol import (
+    CatalogError,
     Reply,
     ToolCall,
     catalog,
@@ -312,12 +313,11 @@ def test_an_extra_property_is_allowed_unless_the_schema_forbids_it() -> None:
     ).is_tool_use
 
 
-def test_a_tool_whose_schema_cannot_be_compiled_accepts_nothing() -> None:
-    """A schema the endpoint cannot use is a tool it cannot check, so no call
-    is accepted for it — "accept anything" is how a bad call slips through."""
-    broken = _tools({"name": "Anything", "input_schema": {"type": "not-a-type"}})
-
-    assert not parse_reply(_one("Anything", {"a": 1}), tools=broken).is_tool_use
+def test_a_tool_whose_schema_cannot_be_compiled_refuses_the_request() -> None:
+    """A schema the endpoint cannot use is refused at the boundary — before a
+    ChatGPT turn is spent on a request whose tools could never be validated."""
+    with pytest.raises(CatalogError):
+        _tools({"name": "Anything", "input_schema": {"type": "not-a-type"}})
 
 
 def test_a_schema_less_tool_is_refused_by_the_request_model() -> None:
@@ -334,9 +334,8 @@ def test_a_schema_less_tool_is_refused_by_the_request_model() -> None:
 def test_an_unusable_schema_never_accepts_the_call() -> None:
     """A schema that cannot be applied proves nothing about the arguments, so
     the call is not shown to fit it."""
-    tools = _tools({"name": "Read", "input_schema": {"type": "not-a-type"}})
-
-    assert not parse_reply(_one("Read", {"a": 1}), tools=tools).is_tool_use
+    with pytest.raises(CatalogError):
+        _tools({"name": "Read", "input_schema": {"type": "not-a-type"}})
 
 
 # -- the catalog is compiled once, at the request boundary -------------------
@@ -361,19 +360,16 @@ def test_a_remote_ref_is_never_resolved() -> None:
     """A client-supplied `$ref` would make the library fetch a URL. That turns
     a request body into an outbound request, so such a schema is refused —
     before it can be used, and without raising at validation time."""
-    tools = _tools(
-        {
-            "name": "Read",
-            "input_schema": {
-                "type": "object",
-                "properties": {"a": {"$ref": "http://127.0.0.1:9/x.json"}},
-            },
-        }
-    )
-
-    assert tools["Read"].validator is None
-    # And the call is refused, rather than raising out of the endpoint.
-    assert not parse_reply(_one("Read", {"a": 1}), tools=tools).is_tool_use
+    with pytest.raises(CatalogError):
+        _tools(
+            {
+                "name": "Read",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"a": {"$ref": "http://127.0.0.1:9/x.json"}},
+                },
+            }
+        )
 
 
 def test_an_absurdly_deep_schema_is_refused() -> None:
@@ -383,17 +379,20 @@ def test_an_absurdly_deep_schema_is_refused() -> None:
     for _ in range(80):
         deep = {"type": "object", "properties": {"a": deep}}
 
-    tools = _tools({"name": "Read", "input_schema": deep})
+    with pytest.raises(CatalogError):
+        _tools({"name": "Read", "input_schema": deep})
 
-    assert tools["Read"].validator is None
+
+def test_duplicated_tool_names_refuse_the_request() -> None:
+    """The prompt would advertise two tools that validate as one, so the model
+    could be shown a schema its call is checked against the other one."""
+    with pytest.raises(CatalogError):
+        _tools(
+            {"name": "Read", "input_schema": {"type": "object"}},
+            {"name": "Read", "input_schema": {"type": "object"}},
+        )
 
 
-def test_a_nameless_or_duplicated_tool_is_not_callable() -> None:
-    """Neither can be resolved to one tool, so neither is compiled."""
-    tools = _tools(
-        {"name": "", "input_schema": {"type": "object"}},
-        {"name": "Read", "input_schema": {"type": "object"}},
-        {"name": "Read", "input_schema": {"type": "object"}},
-    )
-
-    assert list(tools) == ["Read"]
+def test_a_nameless_tool_refuses_the_request() -> None:
+    with pytest.raises(CatalogError):
+        _tools({"name": "", "input_schema": {"type": "object"}})

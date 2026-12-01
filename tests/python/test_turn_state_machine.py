@@ -1603,3 +1603,123 @@ def test_case_7_7_a_recovered_turn_never_resubmits_the_prompt() -> None:
     assert page.prompts_sent == 1, "submitted once"
     assert page.inserts == 1, "typed once: the recovery does not refill the composer"
     assert page.presses == 1, "pressed once: the recovery does not resubmit"
+
+
+# ---------------------------------------------------------------------------
+# Cancellation during recovery (review of #46)
+# ---------------------------------------------------------------------------
+#
+# A cancel is the user's decision. Reporting it as "the page would not load"
+# tells them something false about their own browser, so each of these checks
+# the OUTCOME through the turn, not only the recovery's return value.
+
+
+def _cancel_during(*, after: float = 0.02):
+    """A cancel flag, and a task that flips it once the turn is under way."""
+
+    async def arm(flag: list[bool]) -> None:
+        await asyncio.sleep(after)
+        flag[0] = True
+
+    return [False], arm
+
+
+def _limited_runner(page: FakePage, flag: list[bool]) -> TurnRunner:
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    return TurnRunner(
+        page,  # type: ignore[arg-type]
+        conversation,
+        poll_interval=0.01,
+        cancelled=lambda: flag[0],
+        recovery_backoff=(0.01, 0.01),
+        recovery_retry_settle=0.3,
+        recovery_settle_poll=0.02,
+    )
+
+
+def test_a_cancel_while_waiting_for_the_retry_is_cancelled_not_page_blocked() -> None:
+    """The Retry was pressed and the recovery is waiting for the limit to
+    clear when the user cancels. The turn must say `cancelled`."""
+    page = FakePage(convo="chat-1")
+    page.limit = _limited()
+    page.composer_present = False
+    page.retry_works = False  # the panel never clears
+    page.in_place_open = False
+    flag, arm = _cancel_during()
+    runner = _limited_runner(page, flag)
+
+    async def body() -> None:
+        task = asyncio.create_task(arm(flag))
+        try:
+            await runner.run("hello", budget=30.0)
+            pytest.fail("the turn should have been cancelled")
+        finally:
+            await task
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(body())
+
+    assert caught.value.kind is ErrorKind.cancelled, caught.value.message
+    assert caught.value.submitted is Submitted.no
+    assert page.prompts_sent == 0, "the prompt was never sent"
+
+
+def test_a_cancel_during_the_reattach_backoff_is_cancelled() -> None:
+    """The cancel lands while the recovery waits before reattaching."""
+    page = FakePage(convo="chat-1")
+    page.limit = _limited(retry=False)  # no Retry: straight to the backoff
+    page.composer_present = False
+    page.in_place_open = False
+    flag, arm = _cancel_during()
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(
+        page,  # type: ignore[arg-type]
+        conversation,
+        poll_interval=0.01,
+        cancelled=lambda: flag[0],
+        # A backoff long enough that the cancel lands inside it.
+        recovery_backoff=(0.5, 0.5),
+    )
+
+    async def body() -> None:
+        task = asyncio.create_task(arm(flag))
+        try:
+            await runner.run("hello", budget=30.0)
+            pytest.fail("the turn should have been cancelled")
+        finally:
+            await task
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(body())
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert caught.value.submitted is Submitted.no
+
+
+def test_a_cancel_during_a_page_probe_is_cancelled() -> None:
+    """The cancel lands while the recovery is reading the page, and the probe
+    itself reports it. That is still the user's cancel, not a page failure."""
+    page = FakePage(convo="chat-1")
+    page.limit = _limited(retry=False)
+    page.composer_present = False
+    page.in_place_open = False
+    state_calls = [0]
+    original = page.state
+
+    async def cancelling_state(timeout: float):
+        state_calls[0] += 1
+        if state_calls[0] > 2:
+            raise AppError(ErrorKind.cancelled, "the run was cancelled")
+        return await original(timeout)
+
+    page.state = cancelling_state  # type: ignore[method-assign]
+    runner = _limited_runner(page, [False])
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancelled, caught.value.message
+    assert caught.value.submitted is Submitted.no
+    assert page.prompts_sent == 0

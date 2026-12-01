@@ -629,3 +629,58 @@ def test_a_client_that_disconnects_cancels_the_turn() -> None:
 
     assert state["started"] == 1, "the turn ran"
     assert state["cancelled"] is True, "and it was cancelled when the caller left"
+
+
+def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
+    """The real lifecycle, not a mock: the CLI runs uvicorn inside its own event
+    loop, and a SIGINT has to end it cleanly — port released, no child left."""
+    import signal
+    import socket
+    import subprocess
+    import sys
+    import time
+    import urllib.error
+    import urllib.request
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    process = subprocess.Popen(
+        [sys.executable, "-m", "chatgpt_use", "serve", "--port", str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,  # its own group, so the signal is ours to send
+    )
+    url = f"http://127.0.0.1:{port}/v1/models"
+    try:
+        deadline = time.monotonic() + 30.0
+        ready = False
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(url, timeout=1.0) as response:
+                    ready = response.status == 200
+                    break
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.2)
+        assert ready, "the endpoint never came up"
+
+        # SIGINT the whole group, the way Ctrl-C reaches a foreground process.
+        with __import__("contextlib").suppress(ProcessLookupError):
+            __import__("os").killpg(process.pid, signal.SIGINT)
+        process.wait(timeout=15.0)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10.0)
+
+    # A clean stop: 0, or the conventional 128+SIGINT / -SIGINT. Anything else
+    # is a crash, and a timeout above would have caught a hang.
+    assert process.returncode in (0, 130, -signal.SIGINT), f"exit {process.returncode}"
+
+    # The port is free again: the next run can bind it.
+    with socket.socket() as rebound:
+        rebound.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        rebound.bind(("127.0.0.1", port))

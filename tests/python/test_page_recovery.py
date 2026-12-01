@@ -303,7 +303,8 @@ def test_a_cancelled_reattach_is_raised_and_not_read_as_a_failed_recovery() -> N
 
 def test_a_cancel_interrupts_the_recovery_wait() -> None:
     """A recovery is a wait, and a wait the user cannot interrupt would hold the
-    shared surface for it. The nap is sliced, so a cancel is noticed promptly."""
+    shared surface for it. The nap is sliced, so a cancel is noticed promptly —
+    and it is RAISED, because a cancel is not a failed recovery."""
     page = FakePage()
     page.limit = ChatLoading(loading=True, message=LIMIT, retry=False)
     page.in_place = False
@@ -316,18 +317,18 @@ def test_a_cancel_interrupts_the_recovery_wait() -> None:
     )
     conversation.latch("chat-1")
 
-    async def body() -> Observation:
+    async def body() -> None:
         loop = asyncio.get_running_loop()
         loop.call_later(0.05, cancelled.__setitem__, 0, True)
         started = loop.time()
-        observation = await recovery.ensure_ready(Deadline.in_seconds(60.0))
+        with pytest.raises(AppError) as caught:
+            await recovery.ensure_ready(Deadline.in_seconds(60.0))
         # The pause was abandoned, not slept through.
         assert loop.time() - started < 2.0
-        return observation
+        assert caught.value.kind is ErrorKind.cancelled
 
-    observation = asyncio.run(body())
+    asyncio.run(body())
 
-    assert observation is Observation.chat_loading
     assert page.retries == 0
 
 

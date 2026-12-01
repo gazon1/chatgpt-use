@@ -937,3 +937,97 @@ def test_a_schema_that_is_not_an_object_is_a_bad_request() -> None:
 
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+# -- the catalog is validated before the browser is touched ------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "tools"),
+    [
+        (
+            "a duplicated name",
+            [
+                {"name": "Read", "input_schema": {"type": "object"}},
+                {"name": "Read", "input_schema": {"type": "object"}},
+            ],
+        ),
+        ("a nameless tool", [{"name": "", "input_schema": {"type": "object"}}]),
+        ("an invalid schema", [{"name": "Read", "input_schema": {"type": "not-a-type"}}]),
+        (
+            "a remote $ref",
+            [
+                {
+                    "name": "Read",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"a": {"$ref": "http://127.0.0.1:9/x.json"}},
+                    },
+                }
+            ],
+        ),
+    ],
+)
+def test_an_unusable_catalog_is_refused_before_the_turn(
+    label: str, tools: list[dict[str, Any]]
+) -> None:
+    """A request whose tools cannot be used is refused without spending a
+    ChatGPT turn: validating after the browser ran costs time and quota for a
+    request that could never have worked."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(lambda: _call({**REQUEST, "tools": tools}, turn=turn))
+
+    assert response.status_code == 400, label
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert seen == [], "the browser turn never ran"
+
+
+def test_a_description_mentioning_a_ref_is_not_a_reference() -> None:
+    """The `$ref` check walks schema KEYS: prose that merely mentions one is
+    not a reference."""
+    tools = [
+        {
+            "name": "Read",
+            "description": 'reads a file; the schema uses "$ref" elsewhere',
+            "input_schema": {"type": "object"},
+        }
+    ]
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(lambda: _call({**REQUEST, "tools": tools}, turn=turn))
+
+    assert response.status_code == 200
+    assert seen, "the turn ran"
+    # The word survives into the prompt; only a schema KEY would be a reference.
+    assert "uses" in seen[0] and "$ref" in seen[0]
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_a_non_json_constant_in_the_body_is_a_bad_request(constant: str) -> None:
+    """`NaN` and `Infinity` are not JSON. Accepting one would let it reach a
+    tool argument and then a reply a strict client cannot parse."""
+    body = (
+        f'{{"model": "{MODEL_ID}", "messages": [{{"role": "user", "content": "x"}}], '
+        f'"temperature": {constant}}}'
+    ).encode()
+
+    async def call() -> httpx.Response:
+        transport = _transport(create_app(_turn("the answer")))
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            return await client.post(
+                "/v1/messages", content=body, headers={"content-type": "application/json"}
+            )
+
+    response = _run(call)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"

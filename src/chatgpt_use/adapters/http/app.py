@@ -124,6 +124,16 @@ def _authorised(request: Request, token: str) -> bool:
     return hmac.compare_digest(value.strip().encode("utf-8"), token.encode("utf-8"))
 
 
+def _reject_constant(name: str) -> Any:
+    """Refuse the constants Python's `json` accepts and JSON does not.
+
+    `NaN`, `Infinity` and `-Infinity` are not JSON. Accepting one here would
+    let it reach a tool call's arguments and then be serialized into a reply
+    that a strict client cannot parse.
+    """
+    raise ValueError(f"{name} is not valid JSON")
+
+
 class _BodyTooLarge(Exception):
     """The request body is bigger than the endpoint accepts."""
 
@@ -209,10 +219,14 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
             # for a body that is not UTF-8 — a decode error, not a JSON error —
             # and that would otherwise escape as a 500 instead of the
             # contract's 400.
-            payload = json.loads(raw.decode("utf-8") or "")
+            payload = json.loads(raw.decode("utf-8") or "", parse_constant=_reject_constant)
         except UnicodeDecodeError as error:
             return _bad_request(f"the body is not UTF-8 ({error.reason})")
         except json.JSONDecodeError as error:
+            return _bad_request(str(error))
+        except ValueError as error:
+            # `parse_constant` refuses a non-JSON constant by raising, and that
+            # is a malformed body like any other.
             return _bad_request(str(error))
         if not isinstance(payload, Mapping):
             return _bad_request("not an object")
@@ -221,17 +235,24 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
         except ValidationError as error:
             return _bad_request(anthropic.invalid(error))
 
+        # The catalog is compiled ONCE, here, before the browser is touched: a
+        # request whose tools cannot be used is refused without spending a
+        # ChatGPT turn, and the same object feeds the prompt and the reply
+        # check — so the tools the model is shown are the tools a call is
+        # validated against.
         try:
-            answer = await turn(anthropic.prompt(body))
+            tools = tool_protocol.catalog(body.tools or ())
+        except tool_protocol.CatalogError as error:
+            return _bad_request(str(error))
+
+        try:
+            answer = await turn(anthropic.prompt(body, tools=tools))
         except AppError as error:
             # A channel failure is a 200 with an explanatory text block: the
             # caller sees it in the conversation instead of crashing.
             answer = f"[chatgpt-use serve error] {error.message}"
 
-        # The catalog is compiled once, here at the boundary, so the reply's
-        # calls are matched against checked schemas instead of re-checking a
-        # schema per call.
-        blocks = anthropic.blocks(answer, tools=tool_protocol.catalog(body.tools or ()))
+        blocks = anthropic.blocks(answer, tools=tools)
         # One id per response, and the caller's own model echoed back.
         message_id = anthropic.next_message_id()
         if body.stream:

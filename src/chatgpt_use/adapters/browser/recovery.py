@@ -35,7 +35,7 @@ import asyncio
 import time
 from collections.abc import Callable
 
-from ...domain.errors import AppError, ErrorKind
+from ...domain.errors import AppError, ErrorKind, Submitted
 from ...domain.turn import (
     ChatLoading,
     Deadline,
@@ -121,6 +121,19 @@ class ChatLoadRecovery:
         #: second, and every press is a click in the user's browser.
         self.retried = False
 
+    def cancelled_error(self) -> AppError:
+        """The error a cancel is reported as.
+
+        A cancel is not a failed recovery. Reporting it as "the page would not
+        load" tells the user something false about their own browser, and hides
+        the fact that they asked to stop.
+        """
+        return AppError(
+            ErrorKind.cancelled,
+            "cancelled while the ChatGPT page was being recovered",
+            submitted=Submitted.no,
+        )
+
     async def ensure_ready(
         self, deadline: Deadline, *, first: Observation | None = None
     ) -> Observation:
@@ -145,7 +158,9 @@ class ChatLoadRecovery:
         )
         episodes = 0
         while is_transient(observation) and episodes < self.max_attempts:
-            if capped.expired() or self._cancel_requested():
+            if self._cancel_requested():
+                raise self.cancelled_error()
+            if capped.expired():
                 break
             episodes += 1
             if not await self._episode(capped, observation):
@@ -221,9 +236,9 @@ class ChatLoadRecovery:
                 break
             await self._nap(pause)
             if self._cancel_requested():
-                # The user asked to stop: the recovery stops here, and the
-                # caller reports the cancel rather than the page.
-                return False
+                # The user asked to stop. That is not "the recovery did not
+                # work", so it is raised rather than returned.
+                raise self.cancelled_error()
             try:
                 await self.conversation.reopen_pinned(deadline)
             except AppError as exc:
@@ -237,7 +252,9 @@ class ChatLoadRecovery:
             try:
                 recovered = await self.observe(deadline)
             except AppError as exc:
-                if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+                if exc.kind is ErrorKind.cancelled:
+                    raise self.cancelled_error() from None
+                if exc.kind is ErrorKind.timeout:
                     # The recovery's own window closed while the probe ran:
                     # the ladder is over, and the caller reports the outcome.
                     return False
@@ -258,14 +275,16 @@ class ChatLoadRecovery:
             at=min(deadline.at, time.monotonic() + seconds),
             budget=min(seconds, deadline.left()),
         )
-        while not settle.expired() and not self._cancel_requested():
+        while not settle.expired():
+            if self._cancel_requested():
+                raise self.cancelled_error()
             try:
                 observation = await self.observe(settle)
             except AppError as exc:
-                if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
-                    # The window closed while the probe ran: the wait is over,
-                    # and the caller reports the cancel. This is not the page
-                    # failing, so it is not raised from here.
+                if exc.kind is ErrorKind.cancelled:
+                    raise self.cancelled_error() from None
+                if exc.kind is ErrorKind.timeout:
+                    # The window closed while the probe ran: the wait is over.
                     return False
                 raise
             if observation is Observation.ready:

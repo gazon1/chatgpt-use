@@ -281,7 +281,7 @@ pub(crate) fn contract() -> serde_json::Value {
             "model": "string, required",
             "system": "string or an array of {type, text} blocks, optional",
             "messages": "array of {role, content}, required and non-empty; role is `user` or `assistant`; content is a string or an array of text/tool_use/tool_result blocks",
-            "tools": "array of {name, description, input_schema}, optional; input_schema is required and must describe an object, and a call's input is validated against it",
+            "tools": "array of {name, description, input_schema}, optional; input_schema is required and must describe an object, names must be unique, and a schema carrying $ref or nesting too deep is refused — all before the browser turn runs. A call's input is validated against its tool's schema",
             "stream": "bool, optional — false by default",
             "unknown_fields": "ignored",
             "unsupported_blocks": "a content block of any other type (image, document, thinking) is a 400: it cannot reach the model, and dropping it would answer a different question",

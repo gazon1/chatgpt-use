@@ -91,6 +91,12 @@ class _ServePorts:
         await self._http.serve(host=host, port=port, endpoint=endpoint, say=say, token=token)
 
 
+#: How many HTTP requests may be in flight at once. The turn itself is
+#: serialised by the channel's lock, so this is the queue in front of it: a few
+#: callers waiting is ordinary, a hundred is a runaway client.
+MAX_CONCURRENT_REQUESTS = 8
+
+
 class _HttpServer:
     """The Litestar application, served by uvicorn until the process stops.
 
@@ -122,6 +128,12 @@ class _HttpServer:
             port=port,
             log_level="warning",
             access_log=False,
+            # One ChatGPT turn runs at a time, so a request beyond a small queue
+            # can only wait for the ones ahead of it. Without a limit uvicorn
+            # keeps accepting and buffering them; with one the excess is
+            # refused instead of held in memory — which matters most when the
+            # endpoint is bound beyond loopback.
+            limit_concurrency=MAX_CONCURRENT_REQUESTS,
         )
         # `Server.serve` is awaited, not `uvicorn.run`: the CLI already owns
         # the event loop (it takes the lifecycle hold inside `asyncio.run`, so

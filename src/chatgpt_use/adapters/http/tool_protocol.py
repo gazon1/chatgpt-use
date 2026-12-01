@@ -30,6 +30,7 @@ from jsonschema.validators import validator_for
 
 __all__ = [
     "Advertised",
+    "CatalogError",
     "Reply",
     "ToolCall",
     "catalog",
@@ -150,6 +151,7 @@ class Advertised:
     name: str
     schema: Mapping[str, Any]
     validator: Any
+    description: str = ""
 
     def accepts(self, arguments: Mapping[str, Any]) -> bool:
         """Do these arguments fit the schema the caller declared?
@@ -170,51 +172,12 @@ class Advertised:
             return False
 
 
-def catalog(tools: Sequence[Any]) -> dict[str, Advertised]:
-    """The tools of a request, with each schema checked and compiled once.
-
-    A schema is refused when it cannot be used: too deep, carrying a `$ref`, or
-    not a valid JSON Schema. The refusal is a tool nobody can call rather than a
-    tool that accepts anything — the endpoint's own request model is what
-    refuses a malformed one with a 400.
-    """
-    compiled: dict[str, Advertised] = {}
-    for tool in tools:
-        name = name_of(tool)
-        if not name or name in compiled:
-            # A nameless or duplicated tool cannot be called unambiguously.
-            continue
-        schema = dict(schema_of(tool))
-        compiled[name] = Advertised(
-            name=name,
-            schema=schema,
-            validator=_compile(schema),
-        )
-    return compiled
-
-
-def _compile(schema: Mapping[str, Any]) -> Any:
-    """A validator for `schema`, or `None` when it cannot be used.
-
-    `validator_for` keeps the Schema version the caller declared. `$ref` is
-    refused: the references a client sends would be resolved over the network
-    by the default registry, which turns a request body into an outbound
-    request. A schema that carries one is not compiled at all.
-    """
-    if _depth(schema) > MAX_SCHEMA_DEPTH:
-        return None
-    if "$ref" in json.dumps(schema):
-        return None
-    try:
-        validator_cls = validator_for(schema)
-        validator_cls.check_schema(dict(schema))
-        return validator_cls(schema)
-    except (jsonschema.SchemaError, jsonschema.ValidationError, ValueError):
-        return None
-
-
 def _spec(tool: Any) -> dict[str, Any]:
-    """One tool of the catalog: the name, the description, the input schema."""
+    """One tool of the catalog: the name, the description, the input schema.
+
+    A compiled `Advertised` already holds all three; a raw mapping is read the
+    same way, so the prompt builder takes either.
+    """
     description = _field(tool, "description")
     return {
         "name": name_of(tool),
@@ -226,12 +189,97 @@ def _spec(tool: Any) -> dict[str, Any]:
 def system_prompt(tools: Sequence[Any], task: str) -> str:
     """The prompt that teaches the model the tool protocol.
 
-    `tools` are the tools of the request; `task` is what the user wants. The
-    catalog carries the input schema of every tool — the model cannot call a
-    tool whose arguments it cannot see.
+    `tools` are the tools of the request, as the caller sent them; `task` is
+    what the user wants. The catalog carries the input schema of every tool —
+    the model cannot call a tool whose arguments it cannot see.
+
+    The endpoint passes the SAME compiled catalog to this and to the reply
+    check, so the tools the model is shown are exactly the tools a call is
+    validated against.
     """
-    catalog = json.dumps([_spec(tool) for tool in tools], indent=2, ensure_ascii=False)
-    return f"{_HEAD}{task}{_BODY}{catalog}{_TAIL}"
+    catalog_json = json.dumps([_spec(tool) for tool in tools], indent=2, ensure_ascii=False)
+    return f"{_HEAD}{task}{_BODY}{catalog_json}{_TAIL}"
+
+
+class CatalogError(ValueError):
+    """The request's tools cannot be used, so the request is refused."""
+
+
+def catalog(tools: Sequence[Any]) -> dict[str, Advertised]:
+    """The tools of a request, checked and compiled ONCE — or a refusal.
+
+    This is the boundary: it runs before the browser is touched, so a request
+    whose tools cannot be used costs no ChatGPT turn. A problem here is the
+    caller's to fix, and it is refused rather than carried into a turn that
+    would then fail to use the tools it advertised.
+
+    Refused: a nameless or duplicated name (the prompt would advertise two
+    tools that validate as one), a schema that is not valid JSON Schema, one
+    carrying a `$ref`, and one nested beyond `MAX_SCHEMA_DEPTH`.
+    """
+    if not tools:
+        return {}
+    compiled: dict[str, Advertised] = {}
+    for tool in tools:
+        name = name_of(tool)
+        if not name:
+            raise CatalogError("every tool needs a name")
+        if name in compiled:
+            raise CatalogError(f"the tool name {name!r} is advertised more than once")
+        schema = dict(schema_of(tool))
+        validator = _compile(schema)
+        if validator is None:
+            raise CatalogError(
+                f"the input_schema of {name!r} cannot be used: it is not a valid JSON "
+                f"Schema, carries a $ref, or nests deeper than {MAX_SCHEMA_DEPTH}"
+            )
+        description = _field(tool, "description")
+        compiled[name] = Advertised(
+            name=name,
+            schema=schema,
+            validator=validator,
+            description=description if isinstance(description, str) else "",
+        )
+    return compiled
+
+
+def _compile(schema: Mapping[str, Any]) -> Any:
+    """A validator for `schema`, or `None` when it cannot be used.
+
+    `validator_for` keeps the Schema version the caller declared. A `$ref` is
+    refused: the default registry resolves one over the network, which turns a
+    request body into an outbound request.
+
+    The `$ref` test walks the schema's KEYS, not its serialized text: a
+    description that merely mentions "$ref" is prose, not a reference.
+    """
+    if _depth(schema) > MAX_SCHEMA_DEPTH:
+        return None
+    if _has_ref(schema):
+        return None
+    try:
+        validator_cls = validator_for(schema)
+        validator_cls.check_schema(dict(schema))
+        return validator_cls(schema)
+    except (jsonschema.SchemaError, jsonschema.ValidationError, ValueError):
+        return None
+
+
+#: The reference keywords JSON Schema can use. Any of them could reach the
+#: network through the default registry, so all are refused.
+_REF_KEYS = frozenset({"$ref", "$dynamicRef", "$recursiveRef"})
+
+
+def _has_ref(value: Any) -> bool:
+    """Does this schema carry a reference keyword anywhere in it?"""
+    if isinstance(value, Mapping):
+        return any(
+            (isinstance(key, str) and key in _REF_KEYS) or _has_ref(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_has_ref(item) for item in value)
+    return False
 
 
 # -- the reply side ----------------------------------------------------------
