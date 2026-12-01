@@ -529,7 +529,7 @@ class ChromeUsePage:
         await self.chrome.open(url, timeout=timeout, profile=profile)
 
     async def close(self, timeout: float) -> None:
-        await self.chrome.close()
+        await self.chrome.close(timeout)
 
     async def refresh(self, connector: str, url: str, *, timeout: float) -> RefreshOutcome:
         """Open the connector's settings page and click its Refresh button.

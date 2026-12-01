@@ -289,14 +289,14 @@ async def connect(
             # rerun seconds later worked. So a candidate whose page merely
             # failed to render gets one more try before we move on.
             say("the ChatGPT page never showed its composer; retrying once")
-            await page.close(deadline.bounded(15.0, "closing the page"))
+            await page.close(min(15.0, deadline.left()))
             await asyncio.sleep(min(RETRY_PAUSE, deadline.left()))
             opened = await _open_candidate(page, conversation, deadline, candidate)
         if opened.ready:
             say(f"using {label}")
             await enter_project(conversation, page, project, deadline, say)
             return Connected(chrome=chrome, page=page, conversation=conversation)
-        await page.close(deadline.bounded(15.0, "closing the page"))
+        await page.close(min(15.0, deadline.left()))
         if opened.login:
             saw_login = True
         else:
@@ -329,7 +329,7 @@ async def _open_candidate(
             return _Open(detail=exc.message)
         # The session is bound to a tab chrome-use has lost. Closing the
         # session drops the dead binding; the next open gets a fresh tab.
-        await page.close(deadline.bounded(15.0, "closing the page"))
+        await page.close(min(15.0, deadline.left()))
         try:
             await page.open(
                 WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening ChatGPT"), profile=profile

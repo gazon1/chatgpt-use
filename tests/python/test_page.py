@@ -112,7 +112,7 @@ class FakeChrome:
     async def open(self, url: str, *, timeout: float, profile: str | None = None) -> None:
         return None
 
-    async def close(self) -> None:
+    async def close(self, timeout: float = 15.0) -> None:
         return None
 
 

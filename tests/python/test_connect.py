@@ -50,6 +50,8 @@ class FakeChrome:
         self.calls: list[tuple[Any, ...]] = []
         #: The timeout every script was given, in order.
         self.timeouts: list[tuple[str, float]] = []
+        #: The timeout every close was given, in order.
+        self.close_timeouts: list[float] = []
         #: The world this browser plays in.
         self.world = World()
         #: The profile of the last open.
@@ -75,8 +77,9 @@ class FakeChrome:
         if error is not None:
             raise error
 
-    async def close(self) -> None:
+    async def close(self, timeout: float = 15.0) -> None:
         self.calls.append(("close",))
+        self.close_timeouts.append(timeout)
 
     async def click(self, selector: str, *, timeout: float) -> None:
         self.calls.append(("click", selector))
@@ -110,6 +113,10 @@ class Rig:
     def timeout_of(self, needle: str) -> float:
         """The timeout the last script mentioning `needle` was given."""
         return next(timeout for js, timeout in reversed(self.chromes[0].timeouts) if needle in js)
+
+    def close_timeouts(self) -> list[float]:
+        """The timeout every close was given, in order."""
+        return list(self.chromes[0].close_timeouts)
 
 
 @pytest.fixture
@@ -319,3 +326,23 @@ def test_the_retry_pause_does_not_outlive_the_budget(
     elapsed = time.monotonic() - started
 
     assert elapsed < 2.5, f"the connect spent {elapsed:.1f}s on a 1s budget"
+
+
+def test_the_retry_cleanup_spends_the_callers_budget(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The close before the second try is bounded by the deadline too: the
+    cleanup cannot take a budget of its own."""
+
+    async def never_ready(self: Any, deadline: Any, tries: int) -> bool:
+        return False
+
+    monkeypatch.setattr(conversation_module.Conversation, "wait_composer", never_ready)
+
+    with pytest.raises(AppError):
+        _connect("relay", timeout=5.0)
+
+    assert rig.close_timeouts(), "the tab was never closed"
+    assert all(given <= 5.0 for given in rig.close_timeouts()), (
+        f"the close was given a budget of its own: {rig.close_timeouts()}"
+    )

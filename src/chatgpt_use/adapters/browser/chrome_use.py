@@ -254,10 +254,14 @@ class ChromeUse:
         """Open a URL in the session's tab."""
         await self.run(["open", url], timeout=timeout, profile=profile)
 
-    async def close(self) -> None:
-        """Close the session's tab — best effort, never raises."""
+    async def close(self, timeout: float = CLOSE_TIMEOUT) -> None:
+        """Close the session's tab — best effort, never raises.
+
+        The timeout is the caller's: a close that is cleanup must not outlive
+        the budget the caller gave the whole call.
+        """
         with contextlib.suppress(AppError):
-            await self.run(["close"], timeout=CLOSE_TIMEOUT)
+            await self.run(["close"], timeout=timeout)
 
     async def click(self, selector: str, *, timeout: float) -> None:
         """Click the first element matching `selector`."""
