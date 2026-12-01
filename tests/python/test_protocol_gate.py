@@ -15,7 +15,8 @@ The gate is a tripwire, not a wish:
   string is not a test;
 * it has to drive the adapter through the protocol client the issue names:
   the official MCP SDK for MCP, an HTTP client for HTTP — and it has to
-  *use* that client inside a test and *call* it, not only import it;
+  *use* that client inside a test and *call* it, not only import it; a
+  call in a helper the test never reaches does not count;
 * the same for the HTTP adapter and `tests/python/test_http_protocol.py`.
 
 A stub adapter, or a test that only names the adapter or the client, is the
@@ -101,19 +102,90 @@ def _uses(tree: ast.Module, names: set[str]) -> bool:
     return False
 
 
-def _calls(tree: ast.Module, names: set[str]) -> bool:
-    """Is any of the imported names called somewhere in the module?
+def _functions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Every function of the module, by name."""
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            functions[node.name] = node
+    return functions
 
-    The call may sit in a helper — what matters is that the client is really
-    driven, not only named.
+
+def _holder(tree: ast.Module) -> dict[int, ast.FunctionDef | ast.AsyncFunctionDef | None]:
+    """The function every node sits in (`None` for the module itself)."""
+    holders: dict[int, ast.FunctionDef | ast.AsyncFunctionDef | None] = {}
+
+    def walk(node: ast.AST, current: ast.FunctionDef | ast.AsyncFunctionDef | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                holders[id(child)] = current
+                walk(child, child)
+            else:
+                holders[id(child)] = current
+                walk(child, current)
+
+    walk(tree, None)
+    return holders
+
+
+def _callee_name(node: ast.Call) -> str | None:
+    """The name a call calls, without the attributes."""
+    callee = node.func
+    while isinstance(callee, ast.Attribute):
+        callee = callee.value
+    return callee.id if isinstance(callee, ast.Name) else None
+
+
+def _referenced_names(node: ast.AST) -> set[str]:
+    """The names a function mentions."""
+    return {
+        child.id
+        for child in ast.walk(node)
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load)
+    }
+
+
+def _reachable(tree: ast.Module) -> set[str]:
+    """The functions a test reaches: the ones it mentions, and what they mention.
+
+    A helper the test hands to something else (`anyio.run(_with_session, …)`)
+    is reached too: what matters is that the test really uses it.
     """
+    functions = _functions(tree)
+    reachable: set[str] = set()
+    pending = [function.name for function in _test_functions(tree)]
+    while pending:
+        name = pending.pop()
+        if name in reachable:
+            continue
+        reachable.add(name)
+        function = functions.get(name)
+        if function is None:
+            continue
+        for mentioned in _referenced_names(function):
+            if mentioned in functions and mentioned not in reachable:
+                pending.append(mentioned)
+    return reachable
+
+
+def _calls(tree: ast.Module, names: set[str]) -> bool:
+    """Is any of the imported names called where a test can reach it?
+
+    The call may sit in a helper — but the test has to call that helper, or
+    the helper is dead code and the client was never really driven.
+    """
+    holders = _holder(tree)
+    reachable = _reachable(tree)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        callee = node.func
-        while isinstance(callee, ast.Attribute):
-            callee = callee.value
-        if isinstance(callee, ast.Name) and callee.id in names:
+        name = _callee_name(node)
+        if name is None or name not in names:
+            continue
+        holder = holders.get(id(node))
+        if holder is None:
+            continue
+        if holder.name.startswith("test_") or holder.name in reachable:
             return True
     return False
 
@@ -208,3 +280,27 @@ def test_a_client_that_is_only_imported_does_not_satisfy_the_gate() -> None:
     assert _uses(used_but_not_called, {"httpx"})
     assert not _calls(used_but_not_called, {"httpx"})
     assert _calls(called, {"httpx"})
+
+
+def test_a_helper_the_test_never_calls_does_not_satisfy_the_gate() -> None:
+    """A client that is called in a helper nobody calls is not driven.
+
+    The call may sit in a helper — but a test has to reach that helper,
+    or the client was never really driven.
+    """
+    helper_never_called = ast.parse(
+        "import httpx\n"
+        "def helper() -> None:\n"
+        "    httpx.AsyncClient()\n"
+        "def test_nothing() -> None:\n"
+        "    assert True\n"
+    )
+    helper_called = ast.parse(
+        "import httpx\n"
+        "def helper() -> None:\n"
+        "    httpx.AsyncClient()\n"
+        "def test_nothing() -> None:\n"
+        "    helper()\n"
+    )
+    assert not _calls(helper_never_called, {"httpx"})
+    assert _calls(helper_called, {"httpx"})

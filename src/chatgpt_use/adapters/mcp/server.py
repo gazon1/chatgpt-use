@@ -34,18 +34,20 @@ from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
 from mcp.types import (
     CallToolResult,
+    ErrorData,
+    JSONRPCError,
     ListToolsResult,
     ProgressNotification,
     ProgressNotificationParams,
+    RequestParams,
     TextContent,
     Tool,
     jsonrpc_message_adapter,
 )
-from mcp_types import ErrorData, JSONRPCError, RequestParams
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from chatgpt_use import __version__
-from chatgpt_use.domain.errors import RequestStatus
+from ... import __version__
+from ...domain.errors import RequestStatus
 
 __all__ = [
     "PROGRESS_INTERVAL_SECS",
@@ -95,7 +97,7 @@ ToolRunner = Callable[[str, Mapping[str, Any], Callable[[], bool]], Mapping[str,
 class AskArguments(BaseModel):
     """The arguments of the `ask` tool."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     prompt: str = Field(min_length=1)
     context: str | None = Field(default=None, description="Context text sent before the prompt.")
@@ -130,7 +132,7 @@ class AskArguments(BaseModel):
 class StatusArguments(BaseModel):
     """The arguments of the `status` tool."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     request_id: str = Field(
         description="Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
@@ -140,7 +142,7 @@ class StatusArguments(BaseModel):
 class ResumeArguments(BaseModel):
     """The arguments of the `resume` tool."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     request_id: str = Field(
         description="Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
@@ -157,7 +159,7 @@ class ResumeArguments(BaseModel):
 class CancelArguments(BaseModel):
     """The arguments of the `cancel` tool."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     request_id: str = Field(
         description="Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
@@ -391,14 +393,20 @@ def create_server(runner: ToolRunner | None = None) -> Server[Any]:
         model = ARGUMENTS.get(name)
         if model is None:
             raise MCPError(-32602, f"tools/call: unknown tool '{name}'")
-        arguments = params.arguments or {}
         try:
-            model.model_validate(arguments)
+            validated = model.model_validate(params.arguments or {})
         except ValidationError as error:
             raise MCPError(-32602, f"invalid arguments for {name}: {_reason(error)}") from error
 
         cancelled = threading.Event()
-        envelope = await _run_call(run, name, arguments, cancelled, ctx, _progress_token(ctx))
+        envelope = await _run_call(
+            run,
+            name,
+            validated.model_dump(exclude_unset=True, mode="json"),
+            cancelled,
+            ctx,
+            _progress_token(ctx),
+        )
 
         text = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
         return CallToolResult(

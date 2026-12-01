@@ -34,6 +34,10 @@ cli  ─────────────► application ──────�
 | `infrastructure` | The receipt persistence, the surface lock, the paths, the update check. | `domain` |
 | `cli` | The Typer commands and the composition root. | everything — but only to wire |
 
+The package root (`chatgpt_use/__init__.py`) holds the version, and every
+layer may read it; a module beside it is a layer of its own, and the map has
+to name it before anything may depend on it.
+
 `chatgpt_use/composition.py` is the composition root: the one module that
 builds the concrete adapters and hands them to the use cases. There is no DI
 container, no service locator, no event bus and no plugin framework.
@@ -75,6 +79,14 @@ table above is their readable copy, and the two are reviewed together.
 purpose — in a copy of the package, never in the tree — and expects the
 contract that names it to break. A boundary that nothing breaks is a boundary
 that is not enforced.
+
+`tests/python/test_layer_dependencies.py` writes the same table as an
+allowlist — for every layer, the layers it may depend on — and checks it
+against the import graph of the tree: a layer that depends on something the
+table does not allow fails, and a new module at the root of the package is a
+layer of its own until the table names it. The forbidden lists of
+`pyproject.toml` are checked against the same table, so they cannot fall
+behind it.
 
 `tests/python/test_architecture.py` keeps this document and the package in
 step: a layer that appears in the tree without a row here fails the suite.

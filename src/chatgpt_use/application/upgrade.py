@@ -20,20 +20,12 @@ from packaging.version import InvalidVersion, Version
 
 from ..domain.errors import RequestStatus
 from ..domain.models import CommandOutcome
+from ..domain.skills import SkillInstall
 from .requests import UpgradeRequest
 
 __all__ = ["NAME", "Report", "SkillInstall", "UpgradePorts", "is_newer", "run", "status_line"]
 
 NAME = "chatgpt-use"
-
-
-@dataclass(frozen=True, slots=True)
-class SkillInstall:
-    """One installed copy of the skill and the command that refreshes it."""
-
-    channel: str  # claude-plugin | git | copy
-    path: str
-    update: str
 
 
 @dataclass(frozen=True, slots=True)

@@ -206,6 +206,48 @@ def test_an_unknown_field_is_ignored() -> None:
     assert response.json() == SERVE["response"]["text"]
 
 
+# -- the types of the wire ---------------------------------------------------
+
+
+def test_a_coerced_field_is_a_bad_request() -> None:
+    """The types the wire names are the types the endpoint accepts.
+
+    `stream` is a bool: the string "true" is not one, and the endpoint does
+    not guess what the caller meant.
+    """
+    response = _bad_request({**REQUEST, "stream": "true"})
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_a_model_that_is_not_a_string_is_a_bad_request() -> None:
+    """`model` is a string: a number is not one."""
+    response = _bad_request({**REQUEST, "model": 42})
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_a_message_with_content_blocks_is_accepted() -> None:
+    """The content of a message is a string or an array of blocks."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(
+        lambda: _call(
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            },
+            turn=turn,
+        )
+    )
+    assert response.status_code == 200
+    assert seen == ["hello"]
+
+
 def test_an_unknown_endpoint_is_a_not_found() -> None:
     """The 404 route of the contract."""
     response = _run(lambda: _call(None, method="GET", path="/nope"))

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
-from ..application.upgrade import SkillInstall
+from ..domain.skills import SkillInstall
 
 __all__ = [
     "PACKAGE_NAME",

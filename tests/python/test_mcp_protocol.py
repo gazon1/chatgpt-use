@@ -67,6 +67,18 @@ def RUNNER(name, arguments, cancelled):
     return {"status": "completed"}
 """
 
+#: A runner that writes the arguments it received to stderr.
+ECHO_RUNNER = """
+import json
+import sys
+
+
+def RUNNER(name, arguments, cancelled):
+    sys.stderr.write("ARGS " + json.dumps(arguments, sort_keys=True) + "\\n")
+    sys.stderr.flush()
+    return {"status": "completed"}
+"""
+
 #: A runner that runs until the call is cancelled.
 SLOW_RUNNER = """
 import sys
@@ -502,6 +514,56 @@ def test_an_unknown_tool_is_rejected() -> None:
         transport.close()
     assert answer["error"]["code"] == -32602
     assert "unknown tool" in answer["error"]["message"]
+
+
+# -- the validated arguments are the ones the runner gets --------------------
+
+
+def test_a_string_timeout_is_rejected() -> None:
+    """The types of the catalog are the types the server accepts.
+
+    The schema says `timeout_secs` is an integer. A coercing validator would
+    let the string "30" through and hand the runner a string it never asked
+    for, so the models are strict.
+    """
+    transport = _Transport()
+    try:
+        transport.handshake()
+        answer = _call(transport, {"prompt": "hi", "timeout_secs": "30"})
+    finally:
+        transport.close()
+    assert answer["error"]["code"] == -32602
+    assert "valid integer" in answer["error"]["message"]
+
+
+def test_the_runner_receives_the_validated_arguments() -> None:
+    """The runner gets the arguments the validator accepted.
+
+    The runner is the implementation the adapter injects: it has to receive
+    the validated arguments, not the dictionary the caller happened to send.
+    """
+    transport = _Transport(_command(ECHO_RUNNER))
+    try:
+        transport.handshake()
+        _call(transport, {"prompt": "hello"})
+        assert transport.wait_for_stderr('ARGS {"prompt": "hello"}')
+    finally:
+        transport.close()
+
+
+def test_an_argument_the_caller_omitted_is_not_passed_to_the_runner() -> None:
+    """What the caller did not send is not there; what it sent is.
+
+    `exclude_unset` keeps the difference between an argument that was left
+    out and one that was sent as null.
+    """
+    transport = _Transport(_command(ECHO_RUNNER))
+    try:
+        transport.handshake()
+        _call(transport, {"prompt": "hello", "context": None})
+        assert transport.wait_for_stderr('ARGS {"context": null, "prompt": "hello"}')
+    finally:
+        transport.close()
 
 
 # -- the raw transport ------------------------------------------------------

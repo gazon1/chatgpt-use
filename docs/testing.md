@@ -98,7 +98,11 @@ driven by a real client.
   line that is not JSON with the contract's parse error. The arguments of the
   tools are **Pydantic models**, and they are the single source both for the
   advertised schema and for the validation: the server cannot advertise a
-  constraint it does not enforce.
+  constraint it does not enforce. The models are **strict** — the types of the
+  catalog are the types the server accepts, so a `"timeout_secs": "30"` is a
+  bad request and not a string the runner has to guess about. What the runner
+  receives is the **validated** arguments (`exclude_unset`, so an argument the
+  caller left out is not there and one it sent as null is).
   `tests/python/test_mcp_protocol.py` drives it with the **official MCP SDK
   client** (`stdio_client` + `ClientSession`) over a subprocess, and with raw
   JSON-RPC for the cases the SDK cannot send (a parse error, a notification,
@@ -111,7 +115,10 @@ driven by a real client.
   `POST /v1/messages`, the message and the error bodies, and the SSE stream.
   The body is validated with **Pydantic** (ADR 0001): a request whose model,
   messages or content do not fit the contract is a 400 with the contract's
-  `invalid_request_error` body, and the turn is not started.
+  `invalid_request_error` body, and the turn is not started. The models are
+  **strict** — the types of the wire are the types the endpoint accepts, so
+  `"stream": "true"` is a bad request; the unknown fields are still ignored,
+  as the contract says.
   `tests/python/test_http_protocol.py` drives it with **`httpx`** and compares
   the answers with `contract.json` → `serve`, the SSE body event by event.
 
@@ -132,7 +139,8 @@ the test has to **import** the adapter, **use** what it imports inside a
 test, and drive it through the client the issue names — the official MCP SDK
 for MCP, `httpx` for HTTP — and to **use and call** that client too. A
 placeholder that only mentions the adapter in a string or a comment, or
-imports the client and never calls it, does not satisfy the gate.
+imports the client and never calls it, does not satisfy the gate — and neither
+does a call in a helper the test never reaches.
 
 ## The contract map
 
@@ -156,6 +164,15 @@ boundaries of [the map](architecture.md) are really enforced. It breaks each
 edge of the boundary table on purpose — in a copy of the package, never in the
 tree — and expects the contract that names it to break. A boundary that
 nothing breaks is a boundary that is not enforced.
+
+`tests/python/test_layer_dependencies.py` writes the same map as an
+**allowlist** — for every layer, the layers it may depend on — and checks it
+against the import graph of the tree (`grimp`, the graph `import-linter`
+reads). A layer that depends on something the map does not allow fails, and a
+new module at the root of the package is a layer of its own until the map
+names it. The same test checks that the forbidden lists of `pyproject.toml`
+cover every layer the allowlist does not allow: the lists cannot fall behind
+the map.
 
 ## The DOM harness
 

@@ -27,7 +27,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from chatgpt_use.domain.errors import AppError
+from ...domain.errors import AppError
 
 __all__ = ["MESSAGE_ID", "MODEL_ID", "Turn", "create_app", "sse_body"]
 
@@ -180,7 +180,7 @@ def _tools_text(tools: Any) -> str:
 class _Message(BaseModel):
     """One message of a request."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", strict=True)
 
     role: str
     content: str | list[dict[str, Any]]
@@ -192,9 +192,13 @@ class _Request(BaseModel):
     `contract.json` → `serve.endpoint.request`: the model and the messages are
     required, the content of a message is a string or an array of blocks, and
     the unknown fields are ignored.
+
+    The models are strict: the wire says what the fields are, so a value of
+    another type is a bad request instead of a silent coercion. The unknown
+    fields are still ignored — the contract says so.
     """
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", strict=True)
 
     model: str
     messages: list[_Message]

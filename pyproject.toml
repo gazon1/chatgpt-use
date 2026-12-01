@@ -7,6 +7,9 @@ requires-python = ">=3.12,<4"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
+    # The MCP adapter serves the protocol with the official SDK (ADR 0001) and
+    # drives its threads with anyio; both are imported at runtime.
+    "anyio>=4,<5",
     # PEP 440 version order for `chatgpt-use upgrade`; the stdlib has no
     # version parser.
     "packaging>=24,<27",
@@ -40,6 +43,7 @@ chatgpt-use = "chatgpt_use.cli:main"
 [dependency-groups]
 dev = [
     "basedpyright>=1.31",
+    "grimp>=3.20",
     "httpx>=0.29.0",
     "hypothesis>=6.100",
     "import-linter>=2",

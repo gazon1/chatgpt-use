@@ -108,6 +108,9 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_mcp_protocol.py::test_a_call_without_a_progress_token_reports_no_progress",
         "test_mcp_protocol.py::test_a_progress_token_that_is_not_a_string_or_a_number_is_invalid",
         "test_mcp_protocol.py::test_the_progress_interval_is_the_one_the_contract_fixes",
+        "test_mcp_protocol.py::test_a_string_timeout_is_rejected",
+        "test_mcp_protocol.py::test_the_runner_receives_the_validated_arguments",
+        "test_mcp_protocol.py::test_an_argument_the_caller_omitted_is_not_passed_to_the_runner",
     ),
     "paths.auth": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
     "paths.home": (
@@ -163,6 +166,9 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_http_protocol.py::test_a_channel_failure_is_a_message_with_the_error_text",
         "test_http_protocol.py::test_a_tool_use_answer_is_a_tool_use_message",
         "test_http_protocol.py::test_the_sse_stream_has_the_events_of_the_contract_in_order",
+        "test_http_protocol.py::test_a_coerced_field_is_a_bad_request",
+        "test_http_protocol.py::test_a_model_that_is_not_a_string_is_a_bad_request",
+        "test_http_protocol.py::test_a_message_with_content_blocks_is_accepted",
     ),
 }
 

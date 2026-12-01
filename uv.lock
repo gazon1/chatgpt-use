@@ -315,6 +315,7 @@ wheels = [
 name = "chatgpt-use"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "mcp" },
     { name = "packaging" },
     { name = "pydantic" },
@@ -325,6 +326,7 @@ dependencies = [
 dev = [
     { name = "basedpyright" },
     { name = "deptry" },
+    { name = "grimp" },
     { name = "httpx" },
     { name = "hypothesis" },
     { name = "import-linter" },
@@ -335,6 +337,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4,<5" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "packaging", specifier = ">=24,<27" },
     { name = "pydantic", specifier = ">=2.7,<3" },
@@ -345,6 +348,7 @@ requires-dist = [
 dev = [
     { name = "basedpyright", specifier = ">=1.31" },
     { name = "deptry", specifier = ">=0.22" },
+    { name = "grimp", specifier = ">=3.20" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "hypothesis", specifier = ">=6.100" },
     { name = "import-linter", specifier = ">=2" },
