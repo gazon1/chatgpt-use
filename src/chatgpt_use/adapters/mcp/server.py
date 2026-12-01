@@ -267,6 +267,10 @@ class McpStdioServer:
         self._runner = runner or unavailable_runner
         self._notify = notify
         self._progress_interval = progress_interval
+        # The calls that run right now, and the ones that were cancelled
+        # while they ran. A cancellation of an id that is not running is a
+        # no-op, as the MCP protocol says — so the set cannot grow forever.
+        self._in_flight: set[Any] = set()
         self._cancelled: set[Any] = set()
         self._lock = threading.Lock()
 
@@ -281,15 +285,17 @@ class McpStdioServer:
         if not isinstance(message, Mapping):
             return _error(None, -32600, "invalid request")
         request_id = message.get("id")
-        is_notification = "id" not in message
-        if message.get("jsonrpc") != "2.0":
-            return _error(request_id, -32600, 'jsonrpc must be "2.0"')
         method = message.get("method")
+        # A message without an id and with a method is a notification: it is
+        # never answered, not even with an error.
+        is_notification = "id" not in message and method is not None
+        if message.get("jsonrpc") != "2.0":
+            return None if is_notification else _error(request_id, -32600, 'jsonrpc must be "2.0"')
         if not isinstance(method, str) or not method:
             return _error(request_id, -32600, "invalid request")
         params = message.get("params") or {}
         if not isinstance(params, Mapping):
-            return _error(request_id, -32602, "invalid params")
+            return None if is_notification else _error(request_id, -32602, "invalid params")
 
         if method == "initialize":
             return None if is_notification else _result(request_id, self._initialize(params))
@@ -305,7 +311,9 @@ class McpStdioServer:
             if is_notification:
                 return None
             return self._call(request_id, params)
-        return _error(request_id, -32601, f"method not found: {method}")
+        return (
+            None if is_notification else _error(request_id, -32601, f"method not found: {method}")
+        )
 
     # -- the pieces ----------------------------------------------------------
 
@@ -326,10 +334,17 @@ class McpStdioServer:
 
     def _cancel(self, params: Mapping[str, Any]) -> None:
         """`notifications/cancelled` stops the matching call, which then gets
-        NO response."""
+        NO response.
+
+        Only a call that is running can be stopped: a cancellation of an id
+        that is not in flight is a no-op, and it is forgotten, so the ids of
+        finished calls can be reused.
+        """
         request_id = params.get("requestId")
-        if request_id is not None:
-            with self._lock:
+        if request_id is None:
+            return
+        with self._lock:
+            if request_id in self._in_flight:
                 self._cancelled.add(request_id)
 
     def _is_cancelled(self, request_id: Any) -> bool:
@@ -340,8 +355,28 @@ class McpStdioServer:
         """Was this call cancelled? A cancelled call gets NO response."""
         return self._is_cancelled(request_id)
 
-    def _call(self, request_id: Any, params: Mapping[str, Any]) -> dict[str, Any]:
-        """`tools/call`: the tool result, or the error the contract names."""
+    def begin(self, request_id: Any) -> None:
+        """The call with this id starts running.
+
+        The transport says it before it hands the call over, so a
+        cancellation that arrives while the call waits for its worker is not
+        lost.
+        """
+        with self._lock:
+            self._in_flight.add(request_id)
+
+    def forget(self, request_id: Any) -> None:
+        """This id says nothing anymore: the call it named is over."""
+        with self._lock:
+            self._cancelled.discard(request_id)
+            self._in_flight.discard(request_id)
+
+    def _call(self, request_id: Any, params: Mapping[str, Any]) -> dict[str, Any] | None:
+        """`tools/call`: the tool result, or the error the contract names.
+
+        `None` means the call was cancelled: a cancelled call gets NO
+        response.
+        """
         name = params.get("name")
         if not isinstance(name, str) or not name:
             return _error(request_id, -32602, "tools/call: missing required param 'name'")
@@ -360,12 +395,19 @@ class McpStdioServer:
 
         stop = threading.Event()
         ticker = self._start_progress(token, stop)
+        self.begin(request_id)
         try:
             envelope = dict(self._runner(name, arguments, lambda: self._is_cancelled(request_id)))
         finally:
             stop.set()
             if ticker is not None:
                 ticker.join(timeout=1)
+        if self.cancelled(request_id):
+            # The call was stopped: it is never answered, and its id is free
+            # again for the next request.
+            self.forget(request_id)
+            return None
+        self.forget(request_id)
         text = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
         status = envelope.get("status")
         return _result(
@@ -439,13 +481,11 @@ def answer(server: McpStdioServer, message: Mapping[str, Any]) -> dict[str, Any]
     """
     request_id = message.get("id") if isinstance(message, Mapping) else None
     if request_id is not None and server.cancelled(request_id):
+        # The call was cancelled before it started: it is not answered, and
+        # the id is free again.
+        server.forget(request_id)
         return None
-    response = server.handle(message)
-    if response is None:
-        return None
-    if request_id is not None and server.cancelled(request_id):
-        return None
-    return response
+    return server.handle(message)
 
 
 def serve_stdio(server: McpStdioServer | None = None) -> None:
@@ -487,6 +527,9 @@ def serve_stdio(server: McpStdioServer | None = None) -> None:
                 write(_error(None, -32600, "invalid request"))
                 continue
             if message.get("method") == "tools/call" and "id" in message:
+                # The call starts running now, so a cancellation that arrives
+                # before the worker picks it up is not lost.
+                server.begin(message.get("id"))
                 workers.submit(run_call, message)
                 continue
             response = answer(server, message)

@@ -235,6 +235,42 @@ def test_the_sse_stream_has_the_events_of_the_contract_in_order() -> None:
     assert _events(response.text) == _events(SERVE["sse"]["body"])
 
 
+def test_the_sse_stream_carries_a_tool_use() -> None:
+    """A streamed tool use carries its input as JSON pieces."""
+
+    async def turn(prompt: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "tool_use",
+                "id": "call_1",
+                "name": "read_file",
+                "input": {"path": "src/main.rs"},
+            }
+        ]
+
+    async def body() -> httpx.Response:
+        return await _call({**REQUEST, "stream": True}, turn=turn)
+
+    response = _run(body)
+    assert response.status_code == 200
+    events = _events(response.text)
+    assert [name for name, _ in events] == [
+        "message_start",
+        "content_block_start",
+        "ping",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    start = events[1][1]["content_block"]
+    assert start == {"type": "tool_use", "id": "call_1", "name": "read_file", "input": {}}
+    delta = events[3][1]["delta"]
+    assert delta["type"] == "input_json_delta"
+    assert json.loads(delta["partial_json"]) == {"path": "src/main.rs"}
+    assert events[5][1]["delta"]["stop_reason"] == "tool_use"
+
+
 def test_the_sse_body_is_the_body_of_the_contract() -> None:
     """The stream the endpoint writes is the one the contract spells out."""
     assert _events(sse_body("the answer")) == _events(SERVE["sse"]["body"])

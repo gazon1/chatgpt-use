@@ -101,8 +101,20 @@ def sse_body(blocks: str | Sequence[Mapping[str, Any]]) -> str:
         ),
     ]
     for index, block in enumerate(content):
-        # The text of a text block arrives in the delta, not in the start.
-        start = {"type": "text", "text": ""} if block.get("type") == "text" else block
+        # The payload of a block arrives in the delta, not in the start: the
+        # text of a text block, the input of a tool use.
+        kind = block.get("type")
+        if kind == "text":
+            start = {"type": "text", "text": ""}
+        elif kind == "tool_use":
+            start = {
+                "type": "tool_use",
+                "id": block.get("id", ""),
+                "name": block.get("name", ""),
+                "input": {},
+            }
+        else:
+            start = block
         events.append(
             (
                 "content_block_start",
@@ -111,17 +123,23 @@ def sse_body(blocks: str | Sequence[Mapping[str, Any]]) -> str:
         )
     events.append(("ping", {"type": "ping"}))
     for index, block in enumerate(content):
-        if block.get("type") == "text":
-            events.append(
-                (
-                    "content_block_delta",
-                    {
-                        "type": "content_block_delta",
-                        "index": index,
-                        "delta": {"type": "text_delta", "text": block.get("text", "")},
-                    },
-                )
+        kind = block.get("type")
+        if kind == "text":
+            delta = {"type": "text_delta", "text": block.get("text", "")}
+        elif kind == "tool_use":
+            # The Anthropic stream carries the tool input as JSON pieces.
+            delta = {
+                "type": "input_json_delta",
+                "partial_json": json.dumps(block.get("input", {}), separators=(",", ":")),
+            }
+        else:
+            continue
+        events.append(
+            (
+                "content_block_delta",
+                {"type": "content_block_delta", "index": index, "delta": delta},
             )
+        )
     for index, _ in enumerate(content):
         events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
     events.append(

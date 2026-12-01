@@ -236,6 +236,12 @@ def test_a_notification_is_never_answered() -> None:
     assert answers == []
 
 
+def test_an_unknown_notification_is_not_answered() -> None:
+    """A notification is never answered, not even with an error."""
+    answers = _speak([json.dumps({"jsonrpc": "2.0", "method": "no/such/method"})])
+    assert answers == []
+
+
 def test_an_unknown_method_is_a_method_not_found() -> None:
     """-32601: the method is not one the server serves."""
     answers = _speak([json.dumps({"jsonrpc": "2.0", "id": 1, "method": "no/such/method"})])
@@ -251,6 +257,8 @@ def test_a_wrong_jsonrpc_version_is_an_invalid_request() -> None:
 def test_a_cancelled_call_gets_no_response() -> None:
     """`notifications/cancelled` stops the matching call: no answer comes."""
     server = McpStdioServer()
+    # The transport says the call starts before it hands it to its worker.
+    server.begin(7)
     server.handle(
         {
             "jsonrpc": "2.0",
@@ -271,6 +279,63 @@ def test_a_cancelled_call_gets_no_response() -> None:
         )
         is None
     )
+
+
+def test_a_cancelled_id_can_be_used_again() -> None:
+    """A finished call frees its id: the next request with it is answered."""
+    server = McpStdioServer()
+    server.begin(7)
+    server.handle(
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 7},
+        }
+    )
+    answer(
+        server,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "ask", "arguments": {"prompt": "hello"}},
+        },
+    )
+    assert server.cancelled(7) is False
+    response = answer(
+        server,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "ask", "arguments": {"prompt": "hello"}},
+        },
+    )
+    assert response is not None
+    assert response["id"] == 7
+
+
+def test_a_cancellation_of_an_unknown_id_is_forgotten() -> None:
+    """Cancelling an id that does not run is a no-op, as MCP says."""
+    server = McpStdioServer()
+    server.handle(
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 404},
+        }
+    )
+    assert server.cancelled(404) is False
+    response = answer(
+        server,
+        {
+            "jsonrpc": "2.0",
+            "id": 404,
+            "method": "tools/call",
+            "params": {"name": "ask", "arguments": {"prompt": "hello"}},
+        },
+    )
+    assert response is not None
 
 
 def test_a_cancellation_while_the_call_runs_kills_the_answer() -> None:
