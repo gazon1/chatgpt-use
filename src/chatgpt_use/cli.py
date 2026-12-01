@@ -11,6 +11,7 @@ application layer. They own no browser, no filesystem and no server.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -62,7 +63,8 @@ from .domain.enums import (
     McpProfile,
     PermissionMode,
 )
-from .domain.models import valid_request_id
+from .domain.models import CommandOutcome, valid_request_id
+from .infrastructure.lifecycle import coordinator
 
 __all__ = ["app", "main"]
 
@@ -117,9 +119,15 @@ def _root(
 
 
 def _dispatch(runtime: Runtime, request: CommandRequest) -> None:
-    """Hand the request to the application layer and report what came back."""
+    """Hand the request to the application layer and report what came back.
+
+    The dispatch is where this process owns SIGTERM (#36): a signal cancels
+    the run so the child it started is stopped and reaped, and only then does
+    the shutdown run — the previous handler if the host installed one, the
+    default disposition otherwise.
+    """
     try:
-        outcome = runtime.execute(request)
+        outcome = asyncio.run(_execute(runtime, request))
     except PendingPortError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -128,6 +136,17 @@ def _dispatch(runtime: Runtime, request: CommandRequest) -> None:
     else:
         typer.echo(json.dumps(outcome.to_json()))
     raise typer.Exit(code=outcome.exit_code)
+
+
+async def _execute(runtime: Runtime, request: CommandRequest) -> CommandOutcome:
+    """Run the request under the lifecycle owner.
+
+    Async because the hold ends only after the abandoned cleanups are done:
+    giving the disposition back — and closing the loop — earlier would let the
+    parent exit over a child that is still being created (#36, #38).
+    """
+    async with coordinator.running():
+        return runtime.execute(request)
 
 
 def _channel(
