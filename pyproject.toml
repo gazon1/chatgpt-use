@@ -157,6 +157,22 @@ type = "forbidden"
 source_modules = ["chatgpt_use.adapters.browser", "chatgpt_use.adapters.tools"]
 forbidden_modules = ["chatgpt_use.application"]
 
+# The browser and the tools are separate outside things: neither one is
+# implemented by the other.
+[[tool.importlinter.contracts]]
+name = "the browser adapter does not import the tool adapter"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters.browser"]
+forbidden_modules = ["chatgpt_use.adapters.tools"]
+
+# The tools are driven by the use cases and talk to the domain; the durable
+# state belongs to the infrastructure, not to them.
+[[tool.importlinter.contracts]]
+name = "the tool adapter does not import the browser adapter or the infrastructure"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters.tools"]
+forbidden_modules = ["chatgpt_use.adapters.browser", "chatgpt_use.infrastructure"]
+
 # Targeted mutation testing of the pure, high-risk logic. Opt-in: it is run
 # on demand (`mise run mutation`), never in the gate.
 [tool.mutmut]

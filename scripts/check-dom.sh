@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 DEPS=target/dom-check
 if [ ! -d "$DEPS/node_modules/jsdom" ]; then
   mkdir -p "$DEPS"
-  npm install --silent --no-audit --no-fund --prefix "$DEPS" jsdom@26 >/dev/null
+  npm install --silent --no-audit --no-fund --prefix "$DEPS" jsdom@26.1.0 >/dev/null
 fi
 cp scripts/dom-fixtures.mjs "$DEPS/dom-fixtures.mjs"
 node "$DEPS/dom-fixtures.mjs" scripts/probe-js

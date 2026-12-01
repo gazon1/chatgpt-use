@@ -74,7 +74,7 @@ def test_only_the_contract_alphabet_is_accepted(text: str) -> None:
         assert all(char.isascii() and (char.isalnum() or char in "._-") for char in text)
 
 
-@given(st.integers(min_value=1, max_value=128))
+@given(st.integers(min_value=1, max_value=200))
 def test_the_length_rule_is_the_contract_length_rule(length: int) -> None:
     """The id may be exactly 128 characters long, and not one more."""
     request_id = "a" * length
