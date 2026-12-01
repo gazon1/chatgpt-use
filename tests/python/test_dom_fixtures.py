@@ -108,12 +108,25 @@ def test_the_probes_agree_with_the_dom_fixtures(tmp_path: Path, jsdom: Path) -> 
     assert "FAIL" not in result.stdout, result.stdout
 
 
+#: Probes the port deliberately does NOT share with the reference, and why.
+#: A divergence here is a decision, so it is listed rather than tolerated: the
+#: parity test below stays strict for everything else.
+DELIBERATE_DIVERGENCE = {
+    "tag_upload.js": (
+        "the reference clears existing attachment tiles; the port refuses a "
+        "non-empty composer instead, because it cannot tell a user's files "
+        "from its own leftovers"
+    ),
+}
+
+
 def test_the_probes_are_the_rust_reference_probes_byte_for_byte(tmp_path: Path) -> None:
     """The port's probes are the reference's probes, not a rewrite of them.
 
     The reference probes are checked in (`scripts/probe-js`, refreshed from
     the Rust source of truth by `scripts/update-probes.sh`); where the port
-    has the probe, the two must match byte for byte.
+    has the probe, the two must match byte for byte — except the ones named in
+    `DELIBERATE_DIVERGENCE`, whose difference is the point.
     """
     reference = REFERENCE
 
@@ -131,6 +144,11 @@ def test_the_probes_are_the_rust_reference_probes_byte_for_byte(tmp_path: Path) 
         if not port_probe.exists():
             # A probe the port does not have: a declared gap, pinned by the
             # test below — not a silent skip.
+            continue
+        if rust_probe.name in DELIBERATE_DIVERGENCE:
+            # The port's version must still be its own file, not a copy: it
+            # differs, and the reason is recorded above.
+            assert port_probe.read_bytes() != rust_probe.read_bytes(), rust_probe.name
             continue
         assert port_probe.read_bytes() == rust_probe.read_bytes(), rust_probe.name
 

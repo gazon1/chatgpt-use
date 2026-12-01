@@ -463,11 +463,17 @@ class PageReading:
 class RejectionReading:
     """What the page says back about the message just typed.
 
-    `text` is every distinct notice, joined. `counts` is how many times each
-    one is on the page: the same refusal can appear twice — the old notice
-    stays and the next attempt is refused with identical wording — and a count
-    is the only thing that tells a new refusal from a stale one (issue #33,
-    review round five).
+    One snapshot, not two loosely-related values: `counts` is the state that
+    decisions are made from, and `text` is what a human reads in a message.
+    Keeping them together is what stops a baseline from being rebuilt out of
+    the display text while the current reading is compared by its keys — the
+    two would disagree exactly when a notice is long enough to be truncated
+    (PR #48 review, round six).
+
+    `counts` is how many times each notice is on the page: the same refusal can
+    appear twice — the old notice stays and the next attempt is refused with
+    identical wording — and a count is the only thing that tells a new refusal
+    from a stale one (issue #33).
     """
 
     text: str = ""

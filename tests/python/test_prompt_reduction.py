@@ -29,7 +29,13 @@ from chatgpt_use.domain.reduction import (
     fenced,
     reduce_message,
 )
-from chatgpt_use.domain.turn import Deadline
+from chatgpt_use.domain.turn import Deadline, RejectionReading
+
+
+def reading(text: str, counts: dict[str, int] | None = None) -> RejectionReading:
+    """A page snapshot: the notices it shows, and how many of each."""
+    return RejectionReading(text=text, counts=counts or {})
+
 
 # ---------------------------------------------------------------------------
 # Fakes
@@ -160,10 +166,12 @@ def test_case_8_1_reducing_on_a_different_error_is_forbidden() -> None:
 def test_case_8_2_a_stale_rejection_reduces_nothing() -> None:
     """8.2 — a similar-looking rejection from a PREVIOUS turn is not evidence
     about this one, so the current attempt is left alone."""
-    assert classify_rejection("too long ago the previous turn was rejected", before="") is None
+    assert classify_rejection(reading("too long ago the previous turn was rejected")) is None
     stale = "The message you submitted was too long, please edit it and resubmit"
-    assert classify_rejection(stale, before=stale) is None, "the same text was already there"
-    fresh = classify_rejection(stale, before="")
+    assert classify_rejection(reading(stale), baseline=reading(stale)) is None, (
+        "the same text was already there"
+    )
+    fresh = classify_rejection(reading(stale))
     assert fresh is not None
     assert "too long" in fresh.evidence
 
@@ -177,7 +185,7 @@ def test_case_8_3_a_max_tokens_reply_is_not_a_prompt_rejection() -> None:
         judge_record(ServerTurn(done=True, text="half an answer", finish="max_tokens"))
     assert caught.value.kind is ErrorKind.incomplete
     # That text carries no rejection phrase, so no classifier sees one.
-    assert classify_rejection("half an answer", before="") is None
+    assert classify_rejection(reading("half an answer")) is None
 
 
 def test_case_8_4_a_timeout_cancel_or_transport_failure_never_resends() -> None:
@@ -399,9 +407,12 @@ def test_an_unrelated_notice_next_to_an_old_rejection_is_not_a_new_rejection() -
     """#48/6: only the refusal phrases are compared, not the whole page text."""
     stale = "The message you submitted was too long, please edit it and resubmit"
     # The old refusal is still there, and a different notice appeared beside it.
-    assert classify_rejection(f"{stale}\n\nYou have 3 credits left", before=stale) is None
+    assert (
+        classify_rejection(reading(f"{stale}\n\nYou have 3 credits left"), baseline=reading(stale))
+        is None
+    )
     # A genuinely new refusal is still seen.
-    fresh = classify_rejection(stale, before="You have 3 credits left")
+    fresh = classify_rejection(reading(stale), baseline=reading("You have 3 credits left"))
     assert fresh is not None
 
 
@@ -409,7 +420,7 @@ def test_a_rejection_carrying_only_whitespace_is_not_a_second_refusal() -> None:
     """#48/6: the same phrase, reflowed, is the same refusal."""
     one = "The message you submitted was too long, please edit it and resubmit"
     two = "The message you submitted was   too long,\nplease edit it and resubmit"
-    assert classify_rejection(two, before=one) is None
+    assert classify_rejection(reading(two), baseline=reading(one)) is None
 
 
 # ---------------------------------------------------------------------------
@@ -426,22 +437,29 @@ def test_an_identical_second_refusal_is_fresh() -> None:
     so the retry schedule stopped after a single reduction even though every
     smaller attempt was refused too.
     """
-    assert classify_rejection(_TOO_LONG, before=_TOO_LONG, seen={_TOO_LONG: 1}) is None
-    second = classify_rejection(_TOO_LONG, before=_TOO_LONG, seen={_TOO_LONG: 2})
+    assert (
+        classify_rejection(
+            reading(_TOO_LONG, {_TOO_LONG: 1}), baseline=reading(_TOO_LONG, {_TOO_LONG: 1})
+        )
+        is None
+    )
+    second = classify_rejection(
+        reading(_TOO_LONG, {_TOO_LONG: 2}), baseline=reading(_TOO_LONG, {_TOO_LONG: 1})
+    )
     assert second is not None, "the page now shows the refusal twice"
 
 
 def test_the_same_node_with_new_text_is_fresh() -> None:
     """One alert, re-filled: the count is unchanged but the page changed."""
-    fresh = classify_rejection("The message you submitted was too long", before="")
+    fresh = classify_rejection(reading("The message you submitted was too long"))
     assert fresh is not None
 
 
 def test_an_old_notice_alone_is_not_a_refusal() -> None:
     """Nothing new happened, so nothing may be reduced."""
-    assert classify_rejection(_TOO_LONG, before=_TOO_LONG) is None
-    assert classify_rejection("", before="") is None
-    assert classify_rejection("a different notice", before="") is None
+    assert classify_rejection(reading(_TOO_LONG), baseline=reading(_TOO_LONG)) is None
+    assert classify_rejection(reading("")) is None
+    assert classify_rejection(reading("a different notice")) is None
 
 
 def test_the_probe_counts_every_occurrence_rather_than_deduplicating() -> None:

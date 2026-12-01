@@ -179,6 +179,11 @@ class FakePage:
         self.rejection_error: BaseException | None = None
         #: The image paths the turn uploaded.
         self.uploaded: list[str] = []
+        #: The tiles the composer already holds, and what stamping returns.
+        self.upload_tiles = 0
+        self.tag_upload_result = True
+        self.tagged: list[bool] = []
+        self.upload_error: AppError | None = None
         #: Set to make the next insert fail.
         self.insert_error: AppError | None = None
         #: Set to make the next Enter press fail.
@@ -330,13 +335,22 @@ class FakePage:
         return RejectionReading(text=self.rejection_text, counts=dict(self.rejection_counts))
 
     async def tag_upload(self, timeout: float) -> bool:
-        return True
+        self.tagged.append(True)
+        return self.tag_upload_result
 
     async def upload_state(self, names: Sequence[str], timeout: float) -> Mapping[str, Any]:
-        return {"form": True, "tiles": 0, "uploading": 0, "failed": 0}
+        return {
+            "form": self.tag_upload_result,
+            "tiles": self.upload_tiles,
+            "uploading": 0,
+            "failed": 0,
+        }
 
     async def upload(self, paths: Sequence[str], timeout: float) -> None:
+        if self.upload_error is not None:
+            raise self.upload_error
         self.uploaded.extend(paths)
+        self.upload_tiles = len(self.uploaded)
 
     async def blocking_dialog(self, timeout: float) -> str:
         if self.blocking_dialog_error is not None:
@@ -1429,3 +1443,65 @@ def test_a_cancel_during_the_submit_ladder_stops_the_fallbacks() -> None:
     # button, and it must not be pressed after a cancellation.
     assert SEND_BUTTON_SELECTOR not in page.clicks, "no send-button fallback"
     assert page.dispatches == 0, "no synthetic Enter after a cancellation"
+
+
+# ---------------------------------------------------------------------------
+# Review round six: an upload never clears somebody else's attachments
+# ---------------------------------------------------------------------------
+
+
+def test_an_upload_refuses_a_composer_that_already_holds_attachments() -> None:
+    """The tiles may be the user's, and this tool cannot tell them apart.
+
+    The old code clicked whatever it guessed were remove buttons, which
+    silently deleted hand-attached files before sending (PR #48 review,
+    round six).
+    """
+    page = FakePage()
+    page.upload_tiles = 1  # the composer already holds something
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5, images=["shot.png"]))
+
+    assert caught.value.kind is ErrorKind.error
+    assert "already holds attachments" in caught.value.message
+    assert page.presses == 0, "nothing is sent"
+    assert page.uploaded == [], "and nothing is uploaded over it"
+    assert page.tagged == [], "the composer is not even touched"
+
+
+def test_an_upload_on_an_empty_composer_works() -> None:
+    page = FakePage()
+    page.upload_tiles = 0
+    runner = _runner(page)
+
+    runner_pages = asyncio.run(runner.run("hello", budget=5, images=["a.png", "b.png"]))
+    assert runner_pages == "the reply"
+    assert page.uploaded == ["a.png", "b.png"]
+    assert page.tagged != [], "the input is stamped before the upload"
+    assert page.presses == 1, "and the message is sent exactly once"
+
+
+def test_a_refused_upload_leaves_the_composer_untouched_for_the_next_run() -> None:
+    """A failed run must not leave a state the next run clears."""
+    page = FakePage()
+    page.upload_tiles = 2
+    runner = _runner(page)
+
+    with pytest.raises(AppError):
+        asyncio.run(runner.run("hello", budget=5, images=["a.png"]))
+
+    assert page.upload_tiles == 2, "the page still holds what it held"
+    assert page.uploaded == []
+
+
+def test_an_upload_that_fails_never_sends() -> None:
+    page = FakePage()
+    page.upload_tiles = 0
+    page.upload_error = AppError(ErrorKind.error, "the upload failed")
+    runner = _runner(page)
+
+    with pytest.raises(AppError):
+        asyncio.run(runner.run("hello", budget=5, images=["a.png"]))
+    assert page.presses == 0, "a failed upload is not a message to send"

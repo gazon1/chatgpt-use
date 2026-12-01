@@ -22,11 +22,11 @@ a pure function over the message, so the whole policy is decided offline
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
 from .errors import AppError, ErrorKind, Submitted
+from .turn import RejectionReading
 
 __all__ = [
     "REDUCTION_SCHEDULE",
@@ -268,34 +268,24 @@ class Rejection:
 
 
 def classify_rejection(
-    visible: str, *, before: str = "", seen: Mapping[str, int] | None = None
+    reading: RejectionReading, *, baseline: RejectionReading | None = None
 ) -> Rejection | None:
     """The rejection this page is showing, if it belongs to the current attempt.
 
-    `before` is what the page showed before this attempt was typed: a refusal
-    that was already there belongs to a previous turn, and reducing because of
-    it would cut the current, unrejected prompt (corpus case 8.2).
+    Both sides are snapshots of one state — the page before this attempt was
+    typed, and now — so a decision can never compare a truncated display text
+    against full phrase keys. `baseline=None` means nothing was on the page
+    before, which is the first attempt.
 
     Two things are compared, and both matter:
 
     - the refusal **phrases**, so an unrelated notice appearing next to an old
-      refusal is not read as one (review round two);
+      refusal is not read as one;
     - how many times each phrase is on the page, so a **second identical
-      refusal** is seen even when the old notice never went away. Comparing
-      texts alone made that case indistinguishable from a stale one, and the
-      retry schedule stopped after a single reduction (review round five).
-
-    `seen` is the page's own counts, when the probe reports them; without it,
-    occurrences are counted in `visible`, so a plain string still classifies.
+      refusal** is seen even when the old notice never went away.
     """
-    # `seen` comes from the page as displayed; the comparison is normalised on
-    # both sides, so case and reflowing are not a difference.
-    counts = (
-        {_normalise(phrase): count for phrase, count in seen.items()}
-        if seen is not None
-        else _counts(visible)
-    )
-    earlier = _counts(before)
+    counts = _snapshot_counts(reading)
+    earlier = _snapshot_counts(baseline) if baseline is not None else {}
     raised = [
         (phrase, count)
         for phrase, count in counts.items()
@@ -304,6 +294,17 @@ def classify_rejection(
     if not raised:
         return None
     return Rejection(evidence=max(raised, key=lambda item: item[1])[0][:400])
+
+
+def _snapshot_counts(reading: RejectionReading) -> dict[str, int]:
+    """One snapshot's counts, normalised, from whichever representation it has.
+
+    The probe reports whole notices; a hand-built snapshot may carry only the
+    display text. The counts win when present, because they are not truncated.
+    """
+    if reading.counts:
+        return {_normalise(phrase): count for phrase, count in reading.counts.items()}
+    return _counts(reading.text)
 
 
 def _counts(text: str) -> dict[str, int]:

@@ -182,12 +182,11 @@ class TurnRunner:
         #: Whether the prompt reached ChatGPT. Set the moment the submit is
         #: accepted; every later failure is "incomplete", never "not sent".
         self.submitted = False
-        #: What the page said back before this turn typed anything, so a
-        #: refusal left over from a previous turn is not read as this one's.
-        self._rejection_before = ""
-        #: How many times each notice was on the page at that moment. A second
-        #: identical refusal is only visible as a larger count.
-        self._rejection_counts: dict[str, int] = {}
+        #: What the page said back before this turn typed anything. One
+        #: snapshot, so the baseline and the next reading are the same kind of
+        #: thing — comparing a truncated text against full keys would invent a
+        #: refusal that never happened.
+        self._rejection_before: RejectionReading | None = None
 
     @property
     def conversation_id(self) -> str | None:
@@ -523,9 +522,7 @@ class TurnRunner:
         # What the page already said, read before Enter: a refusal can only
         # appear after it, so a phrase that was there beforehand is a previous
         # turn's and must not reduce this one (corpus case 8.2).
-        before = await self._rejection_reading()
-        self._rejection_before = before.text
-        self._rejection_counts = dict(before.counts)
+        self._rejection_before = await self._rejection_reading()
         try:
             await self.page.press("Enter", budget)
             await self._ladder(baseline_users, deadline)
@@ -1003,24 +1000,24 @@ class TurnRunner:
         if not images:
             return
         names = [path.replace("\\", "/").rsplit("/", 1)[-1] for path in images]
+        # A composer that already holds attachments is somebody's state, and
+        # this tool does not get to guess which of them are its own: clearing
+        # the composer is how a user's hand-attached files silently vanish.
+        # So the check comes FIRST, before anything on the page is touched
+        # (PR #48 review, round six).
+        before = await self.page.upload_state(names, deadline.remaining("reading the composer"))
+        if before.get("tiles") != 0:
+            raise AppError(
+                ErrorKind.error,
+                "cannot attach images: the ChatGPT composer already holds attachments, and "
+                "they are not this run's to remove. Send that message, or remove them in the "
+                f"composer, then run the command again ({before})",
+                submitted=Submitted.no,
+            )
         if not await self.page.tag_upload(deadline.remaining("finding the composer's file input")):
             raise AppError(
                 ErrorKind.error,
                 "cannot attach images: the composer's file input was not found",
-                submitted=Submitted.no,
-            )
-        # Start from an empty composer, confirmed, so every tile counted below
-        # is one of ours.
-        empty_by = min(time.monotonic() + 3.0, deadline.at)
-        before = await self.page.upload_state(names, deadline.remaining("reading the composer"))
-        while before.get("tiles") != 0 and time.monotonic() < empty_by:
-            await asyncio.sleep(0.3)
-            before = await self.page.upload_state(names, deadline.remaining("reading the composer"))
-        if before.get("tiles") != 0:
-            raise AppError(
-                ErrorKind.error,
-                "cannot attach images: the composer already holds attachments that could not "
-                f"be removed ({before})",
                 submitted=Submitted.no,
             )
         await self.page.upload(images, deadline.bounded(120.0, "uploading the images"))
@@ -1129,9 +1126,8 @@ class TurnRunner:
         a prompt ChatGPT never refused (corpus case 8.2). A read that fails is
         not evidence of a rejection, so nothing is retried on it.
         """
-        reading = await self._rejection_reading()
         rejection = classify_rejection(
-            reading.text, before=self._rejection_before, seen=reading.counts or None
+            await self._rejection_reading(), baseline=self._rejection_before
         )
         if rejection is None:
             return None
