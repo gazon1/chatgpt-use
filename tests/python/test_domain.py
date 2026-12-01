@@ -36,6 +36,12 @@ DOMAIN_PATH = Path(__file__).resolve().parents[2] / "src" / "chatgpt_use" / "dom
 
 #: The domain layer may not know the CLI, the application layer, the servers or
 #: the browser.
+#:
+#: Pydantic is not on this list and is an accepted dependency of the domain:
+#: ADR 0001 puts Pydantic v2 at the external boundaries, and
+#: `chatgpt_use.domain.packets` holds exactly that — the payloads parsed from
+#: untrusted text or from another process. The internal domain state stays
+#: plain dataclasses.
 FORBIDDEN_IMPORTS = ("typer", "litestar", "mcp", "playwright", "selenium", "chrome_use")
 
 
@@ -61,7 +67,14 @@ def test_an_unknown_kind_falls_back_to_failed() -> None:
     assert error.exit_code == by_status("failed")
 
 
-def test_the_domain_layer_imports_nothing_from_the_outside() -> None:
+def test_the_domain_layer_imports_no_framework_and_nothing_from_the_project() -> None:
+    """The domain layer depends on no framework and on nothing of the project.
+
+    This is the whole guarantee the architecture gives, so the test states it
+    exactly: no forbidden framework is imported, and no module of
+    `chatgpt_use` is imported either. Pydantic is allowed on purpose (see
+    `FORBIDDEN_IMPORTS`).
+    """
     for path in sorted(DOMAIN_PATH.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

@@ -2,8 +2,12 @@
 """Prepare an automatic release from conventional commits since the last tag.
 
 Prints the new tag after bumping every version file, or nothing when no commit
-is releasable. feat -> minor, fix -> patch; everything else is ignored, which
-also skips the bot's own chore(release) commits. CI commits, tags and pushes.
+is releasable. The bump policy is: feat -> minor, fix -> patch, and a breaking
+change (`feat!:` or `fix!:`) -> minor as well, because the project is still 0.x
+and a 1.0.0 would claim a compatibility promise it has not made yet; decide
+about the major bump when the project reaches 1.0.0. Everything else is ignored,
+which also skips the bot's own chore(release) commits. CI commits, tags and
+pushes.
 """
 
 import re
