@@ -12,10 +12,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 DEPS=target/dom-check
-if [ ! -d "$DEPS/node_modules/jsdom" ]; then
-  mkdir -p "$DEPS"
+# The lockfile is authoritative: the installed tree is reused only while it
+# still matches the lockfile, so a changed package.json/package-lock.json
+# never leaves the probes running against stale dependencies. The key is the
+# hash of the lockfile itself, computed with git (always present here).
+LOCK_KEY=$(git hash-object scripts/dom/package-lock.json)
+mkdir -p "$DEPS"
+if [ ! -d "$DEPS/node_modules/jsdom" ] ||
+  [ "$(cat "$DEPS/.lock-key" 2>/dev/null || true)" != "$LOCK_KEY" ]; then
   cp scripts/dom/package.json scripts/dom/package-lock.json "$DEPS/"
   npm ci --silent --no-audit --no-fund --prefix "$DEPS" >/dev/null
+  printf '%s\n' "$LOCK_KEY" > "$DEPS/.lock-key"
 fi
 cp scripts/dom-fixtures.mjs "$DEPS/dom-fixtures.mjs"
 node "$DEPS/dom-fixtures.mjs" scripts/probe-js

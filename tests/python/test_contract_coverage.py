@@ -169,6 +169,9 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_http_protocol.py::test_a_coerced_field_is_a_bad_request",
         "test_http_protocol.py::test_a_model_that_is_not_a_string_is_a_bad_request",
         "test_http_protocol.py::test_a_message_with_content_blocks_is_accepted",
+        "test_http_protocol.py::test_the_transcript_keeps_the_roles_of_the_messages",
+        "test_http_protocol.py::test_a_tool_block_of_a_message_reaches_the_channel",
+        "test_http_protocol.py::test_a_body_that_is_too_large_is_a_bad_request",
     ),
 }
 

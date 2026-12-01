@@ -6,7 +6,8 @@ runs on node alone — no cargo, no Rust build.
 
 This test is the guard against a stale set: a probe the harness runs but the
 tree does not have would fail with a file-not-found error at run time, far
-from the change that caused it.
+from the change that caused it. The other direction is guarded too: a probe
+the tree has but the harness never runs is a probe nobody tests.
 """
 
 from __future__ import annotations
@@ -45,3 +46,16 @@ def test_the_checked_in_probes_are_one_expression_each() -> None:
         text = path.read_text(encoding="utf-8").strip()
         assert text.startswith("(() =>"), path.name
         assert text.endswith(")()"), path.name
+
+
+def test_every_checked_in_probe_is_run_by_the_harness() -> None:
+    """A probe the harness never runs is a probe nobody tests.
+
+    The other direction is checked above (a probe the harness runs must be
+    checked in); this one closes the inverse: a probe added to the tree and
+    forgotten in the harness would stay green here and be untested there.
+    """
+    harness = FIXTURES.read_text(encoding="utf-8")
+    for path in sorted(PROBES.glob("*.js")):
+        name = path.stem
+        assert f'"{name}"' in harness, f"{path.name} is never run by the harness"

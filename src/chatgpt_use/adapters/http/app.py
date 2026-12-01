@@ -29,11 +29,15 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ...domain.errors import AppError
 
-__all__ = ["MESSAGE_ID", "MODEL_ID", "Turn", "create_app", "sse_body"]
+__all__ = ["MAX_BODY_BYTES", "MESSAGE_ID", "MODEL_ID", "Turn", "create_app", "sse_body"]
 
 #: The model the endpoint answers with, and the message id it hands out.
 MODEL_ID = "claude-sonnet-4-5"
 MESSAGE_ID = "msg_0000000000000001"
+
+#: How big a request body the endpoint accepts. A body above it is refused
+#: instead of buffered: one client must not be able to exhaust the process.
+MAX_BODY_BYTES = 1_000_000
 
 #: The `/v1/models` entry — the endpoint is the model.
 MODEL_ENTRY = {
@@ -215,7 +219,13 @@ def _invalid(error: ValidationError) -> str:
 
 
 def _prompt(request: _Request) -> str:
-    """The prompt of a request: the system text, the messages, the tools."""
+    """The prompt of a request: the system text, the messages, the tools.
+
+    The transcript keeps the roles: a request that alternates a user and an
+    assistant message reaches the channel as distinct parts, so a reply of
+    the assistant is never read as an instruction of the user. The Rust
+    reference prefixes a message with its role (`src/cmd/serve.rs`).
+    """
     parts: list[str] = []
     system = request.system
     if isinstance(system, str):
@@ -223,29 +233,80 @@ def _prompt(request: _Request) -> str:
     elif isinstance(system, list):
         parts.extend(str(block.get("text", "")) for block in system if isinstance(block, Mapping))
     for message in request.messages:
-        content = message.content
-        if isinstance(content, str):
-            parts.append(content)
-        else:
-            parts.extend(
-                str(block.get("text", ""))
-                for block in content
-                if isinstance(block, Mapping) and block.get("type") == "text"
-            )
+        body = _message_text(message)
+        if body:
+            parts.append(f"[{message.role.upper()}]\n{body}")
     tools = _tools_text(request.tools)
     if tools:
         parts.append(tools)
     return "\n\n".join(part for part in parts if part)
 
 
+def _message_text(message: _Message) -> str:
+    """The text of a message: the string itself, or its blocks.
+
+    A block that is not a text block is still rendered as text, the way the
+    Rust reference does it (`src/cmd/serve.rs`): a tool call and a tool
+    result are part of the transcript and must not disappear from it.
+    """
+    content = message.content
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, Mapping):
+            continue
+        kind = block.get("type")
+        if kind == "text":
+            parts.append(str(block.get("text", "")))
+        elif kind == "tool_use":
+            parts.append(
+                f"[assistant called tool {block.get('name', '')} (id={block.get('id', '')})]\n"
+                f"Input: {json.dumps(block.get('input', {}), sort_keys=True)}"
+            )
+        elif kind == "tool_result":
+            parts.append(
+                f"[tool result for id={block.get('tool_use_id', '')}]\n"
+                f"{_tool_result_text(block.get('content', ''))}"
+            )
+    return "\n\n".join(part for part in parts if part)
+
+
+def _tool_result_text(content: Any) -> str:
+    """The text of a tool result: a string, or the text of its blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(block.get("text", ""))
+            for block in content
+            if isinstance(block, Mapping) and block.get("type") == "text"
+        )
+    return ""
+
+
+class _BodyTooLarge(Exception):
+    """The request body is bigger than the endpoint accepts."""
+
+
 async def _read_body(receive: Callable[[], Awaitable[Mapping[str, Any]]]) -> bytes:
-    """The body of the request."""
+    """The body of the request.
+
+    The body is read up to `MAX_BODY_BYTES` and no further: an endpoint that
+    buffers whatever arrives can be exhausted by one client, so a bigger body
+    is refused before it is kept in memory.
+    """
     chunks: list[bytes] = []
+    size = 0
     while True:
         message = await receive()
         if message["type"] == "http.disconnect":
             break
-        chunks.append(message.get("body", b""))
+        chunk = message.get("body", b"")
+        size += len(chunk)
+        if size > MAX_BODY_BYTES:
+            raise _BodyTooLarge
+        chunks.append(chunk)
         if not message.get("more_body", False):
             break
     return b"".join(chunks)
@@ -303,7 +364,20 @@ def create_app(turn: Turn) -> Callable[..., Awaitable[None]]:
             return
 
         if method == "POST" and path == "/v1/messages":
-            raw = await _read_body(receive)
+            try:
+                raw = await _read_body(receive)
+            except _BodyTooLarge:
+                # The contract's bad request: a body the endpoint cannot take
+                # is a 400 with the error shape, not a buffer that grows.
+                await _send_json(
+                    send,
+                    400,
+                    _error(
+                        "Failed to parse request body: the body is too large",
+                        "invalid_request_error",
+                    ),
+                )
+                return
             try:
                 body = json.loads(raw or b"")
             except json.JSONDecodeError as error:

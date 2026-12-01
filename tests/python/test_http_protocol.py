@@ -21,6 +21,7 @@ import anyio
 import httpx
 
 from chatgpt_use.adapters.http.app import (
+    MAX_BODY_BYTES,
     MESSAGE_ID,
     MODEL_ID,
     create_app,
@@ -106,7 +107,99 @@ def test_the_system_text_and_the_messages_become_one_prompt() -> None:
         )
 
     _run(body)
-    assert seen == ["be brief\n\nhello"]
+    assert seen == ["be brief\n\n[USER]\nhello"]
+
+
+def test_the_transcript_keeps_the_roles_of_the_messages() -> None:
+    """A multi-turn request stays a transcript: who said what is visible.
+
+    Without the roles the assistant's answer and the next instruction of the
+    user are the same kind of text, and the channel cannot tell them apart.
+    """
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {"role": "user", "content": "the question"},
+                    {"role": "assistant", "content": "the answer"},
+                    {"role": "user", "content": "the next question"},
+                ],
+            },
+            turn=turn,
+        )
+
+    _run(body)
+    assert seen == ["[USER]\nthe question\n\n[ASSISTANT]\nthe answer\n\n[USER]\nthe next question"]
+
+
+def test_a_tool_block_of_a_message_reaches_the_channel() -> None:
+    """A tool call and its result are part of the transcript."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "call_1",
+                                "name": "read_file",
+                                "input": {"path": "a.txt"},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "call_1", "content": "the file"}
+                        ],
+                    },
+                ],
+            },
+            turn=turn,
+        )
+
+    _run(body)
+    assert "read_file" in seen[0]
+    assert "the file" in seen[0]
+
+
+def test_a_body_that_is_too_large_is_a_bad_request() -> None:
+    """The endpoint does not buffer a body without a limit."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": "x" * (MAX_BODY_BYTES + 1)}],
+            },
+            turn=turn,
+        )
+
+    response = _run(body)
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert seen == []
 
 
 def test_the_tools_are_advertised_in_the_prompt() -> None:
@@ -245,7 +338,7 @@ def test_a_message_with_content_blocks_is_accepted() -> None:
         )
     )
     assert response.status_code == 200
-    assert seen == ["hello"]
+    assert seen == ["[USER]\nhello"]
 
 
 def test_an_unknown_endpoint_is_a_not_found() -> None:

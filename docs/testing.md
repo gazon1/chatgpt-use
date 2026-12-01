@@ -121,6 +121,11 @@ driven by a real client.
   as the contract says.
   `tests/python/test_http_protocol.py` drives it with **`httpx`** and compares
   the answers with `contract.json` → `serve`, the SSE body event by event.
+  The prompt keeps the **roles** of the messages, so a multi-turn request
+  stays a transcript: the answer of the assistant and the next instruction
+  of the user are not the same kind of text. A body above
+  `MAX_BODY_BYTES` is a 400 instead of a buffer that grows: the endpoint
+  reads what it accepts and refuses the rest.
 
 What is behind the wire is not here: the tool runner answers with the
 envelope of a port that has no browser channel yet, and the endpoint's turn
@@ -190,7 +195,14 @@ that breaks its behavior fails CI, not just a local run.
 
 The dependencies are pinned: `scripts/dom/package.json` and
 `scripts/dom/package-lock.json` hold the exact jsdom tree, and the harness
-installs it with `npm ci`. The node version is pinned by `mise.toml`.
+installs it with `npm ci`. The installed tree is reused only while it still
+matches the lockfile (the harness stamps the hash of the lockfile), so a
+changed dependency file is reinstalled instead of silently ignored. The node
+version is pinned by `mise.toml`.
+
+`tests/python/test_dom_probes.py` guards the set of probes in both
+directions: a probe the harness runs must be checked in, and a checked-in
+probe must be run by the harness — otherwise it is a probe nobody tests.
 
 `scripts/update-probes.sh` refreshes the checked-in copies from the Rust
 source of truth; it is the only step that needs cargo. When the probes move
