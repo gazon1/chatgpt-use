@@ -74,12 +74,21 @@ from chatgpt_use.infrastructure.surface_lock import SurfaceLock
 
 
 async def main():
-    lock_path, log, ready, go, release = (Path(arg) for arg in sys.argv[1:6])
+    lock_path, log, ready, go, release, contended = (Path(arg) for arg in sys.argv[1:7])
     ready.mkdir(parents=True, exist_ok=True)
     (ready / str(os.getpid())).write_text("ready")
     while not go.exists():
         time.sleep(0.02)
-    lock = SurfaceLock(lock_path)
+    contended.mkdir(parents=True, exist_ok=True)
+
+    def probe():
+        # The callback is polled only inside the contention loop, so a marker
+        # written here proves that this session tried to take the lock and
+        # was blocked by the other one.
+        (contended / str(os.getpid())).write_text("contended")
+        return False
+
+    lock = SurfaceLock(lock_path, cancelled=probe)
     await lock.acquire()
     with log.open("a") as handle:
         handle.write(f"start {os.getpid()}\n")
@@ -296,6 +305,57 @@ def _start_holder(tmp_path: Path, lock_path: Path) -> tuple[subprocess.Popen[byt
         raise
 
 
+def _start_sessions(
+    tmp_path: Path, lock_path: Path
+) -> tuple[list[subprocess.Popen[bytes]], Path, Path, Path, Path]:
+    """Start the two fake sessions and wait until both are ready.
+
+    A session that dies on the way up is our failure, not a timeout: the
+    test says so instead of waiting for a marker that will never come.
+    """
+    script = tmp_path / "session.py"
+    script.write_text(SESSION)
+    log = tmp_path / "log"
+    ready = tmp_path / "ready"
+    go = tmp_path / "go"
+    release = tmp_path / "release"
+    contended = tmp_path / "contended"
+    processes = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(script),
+                str(lock_path),
+                str(log),
+                str(ready),
+                str(go),
+                str(release),
+                str(contended),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        for _ in range(2)
+    ]
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if ready.is_dir() and len(list(ready.iterdir())) >= 2:
+                return processes, log, go, release, contended
+            for process in processes:
+                if process.poll() is not None:
+                    error = process.stderr.read().decode(errors="replace") if process.stderr else ""
+                    raise AssertionError(f"a session died before it was ready: {error}")
+            time.sleep(0.02)
+        raise AssertionError("the sessions never became ready")
+    except BaseException:
+        # The sessions are ours: a failed startup must not leave them running.
+        for process in processes:
+            process.kill()
+            process.wait(timeout=20)
+        raise
+
+
 def test_the_lock_is_free_again_after_the_holder_exits_normally(tmp_path: Path) -> None:
     """A holder that lets go leaves the lock free for the next one."""
     lock_path = tmp_path / "surface.lock"
@@ -484,39 +544,18 @@ def test_two_sessions_serialize_globally(tmp_path: Path) -> None:
     """Two sessions driving the surface take turns, never both at once.
 
     The two sessions are released together and the first one holds the
-    surface until the test lets go, so the second one is *known* to be
-    waiting: the test cannot pass by the sessions simply not overlapping.
+    surface until the test lets go. The other one says when it has been
+    blocked, so the test knows it really tried to get in: without that, a
+    session that was simply not scheduled yet would let a broken
+    implementation pass.
     """
     lock_path = tmp_path / "surface.lock"
-    log = tmp_path / "log"
-    ready = tmp_path / "ready"
-    go = tmp_path / "go"
-    release = tmp_path / "release"
-    script = tmp_path / "session.py"
-    script.write_text(SESSION)
-    processes = [
-        subprocess.Popen(
-            [
-                sys.executable,
-                str(script),
-                str(lock_path),
-                str(log),
-                str(ready),
-                str(go),
-                str(release),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        for _ in range(2)
-    ]
+    processes, log, go, release, contended = _start_sessions(tmp_path, lock_path)
     try:
-        # Both sessions are ready: they start together and contend.
-        _wait_for_count(ready, 2)
         go.write_text("go")
-        # One of them is on the surface. The other one is waiting for it.
+        # One of them is on the surface; the other one is waiting for it.
         _wait_for_lines(log, 1)
-        time.sleep(1.0)
+        _wait_for_count(contended, 1)
         assert len(log.read_text().splitlines()) == 1, "two sessions were on the surface at once"
         # Let go: the second one gets in only after the first one is out.
         release.write_text("go")
@@ -533,6 +572,40 @@ def test_two_sessions_serialize_globally(tmp_path: Path) -> None:
     assert [line.split()[0] for line in lines] == ["start", "end", "start", "end"]
     assert lines[0].split()[1] == lines[1].split()[1]
     assert lines[2].split()[1] == lines[3].split()[1]
+
+
+def test_a_wait_limit_that_is_not_a_number_of_seconds_is_refused(tmp_path: Path) -> None:
+    """A wait that never ends is a mistake, and it is refused.
+
+    `inf` would queue forever and `nan` compares false against everything:
+    both would turn the wait off without saying so.
+    """
+    lock_path = tmp_path / "surface.lock"
+
+    for wait_limit in (float("inf"), float("nan"), -float("inf")):
+        with pytest.raises(ValueError):
+            SurfaceLock(lock_path, wait_limit=wait_limit)
+
+
+def test_a_deadlock_is_not_contention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A lock that fails with a deadlock is broken, not busy.
+
+    Only the errors a lock reports for "somebody else holds it" are
+    contention; anything else is a failure of the lock itself, and the
+    browser must not be touched on it.
+    """
+    lock_path = tmp_path / "surface.lock"
+
+    def deadlocked(_fd: int) -> bool:
+        raise OSError(errno.EDEADLK, "the lock is in a deadlock")
+
+    monkeypatch.setattr(surface_lock, "_try_lock", deadlocked)
+
+    with pytest.raises(AppError) as caught:
+        _run(SurfaceLock(lock_path, wait_limit=1.0).acquire())
+
+    assert caught.value.kind is ErrorKind.error
+    assert "surface lock" in caught.value.message
 
 
 def test_the_lock_file_is_never_deleted(tmp_path: Path) -> None:

@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import math
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -62,7 +63,7 @@ class SurfaceLock:
     ) -> None:
         self.path = path
         self.busy_fail = busy_fail
-        self.wait_limit = wait_limit
+        self.wait_limit = _wait_limit(wait_limit)
         self.cancelled = cancelled
         self._fd: int | None = None
 
@@ -152,6 +153,20 @@ class SurfaceLock:
         self.release()
 
 
+def _wait_limit(wait_limit: float) -> float:
+    """The wait limit in seconds. It has to be a real number of seconds.
+
+    A limit that is not finite is not a limit: `inf` would queue forever and
+    `nan` compares false against everything, so both would turn the wait off
+    without saying so. A caller that passes one has made a mistake, and a
+    mistake is worth a loud error.
+    """
+    value = float(wait_limit)
+    if not math.isfinite(value):
+        raise ValueError(f"wait_limit must be a finite number of seconds, not {wait_limit!r}")
+    return max(value, 0.0)
+
+
 def holder_label(contents: str) -> str:
     """Describe whoever holds the lock, from the file's first line.
 
@@ -209,8 +224,15 @@ def _try_lock(fd: int) -> bool:
 
 
 def _is_contention(exc: OSError) -> bool:
-    """Is this "somebody else holds it", or a failure of the lock itself?"""
-    if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+    """Is this "somebody else holds it", or a failure of the lock itself?
+
+    Only the errors a lock *can* report for "the lock is taken" count. On
+    POSIX a non-blocking `flock` reports `EWOULDBLOCK` (which is `EAGAIN`);
+    `EACCES` is the same story on some systems and on Windows' `msvcrt`.
+    `EDEADLK` is a deadlock, not a contention, and a filesystem that fails
+    with it has a broken lock, not a busy surface.
+    """
+    if exc.errno in (errno.EACCES, errno.EAGAIN):
         return True
     # Windows reports a locked region as ERROR_LOCK_VIOLATION (33) or
     # ERROR_SHARING_VIOLATION (32), whatever the errno says.

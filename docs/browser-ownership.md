@@ -59,7 +59,7 @@ The consequences that the rest of this document depends on:
 | Holder line | `chatgpt-use <pid>\n`, written at offset 0, best effort | `src/channel.rs:3731` |
 | Never | the lock file is **not** deleted; the OS releases the lock when the descriptor closes | `src/channel.rs:3885` |
 | Open failure | the run **fails** (`error`): no lock, no browser. The Rust reference warns and continues instead — see §9 | `src/chatgpt_use/infrastructure/surface_lock.py` |
-| Lock failure | a lock error that is **not** contention (a filesystem that does not lock, a bad descriptor) also **fails** (`error`). Contention alone is `busy` | `src/chatgpt_use/infrastructure/surface_lock.py` (`_try_lock`, `_is_contention`) |
+| Lock failure | a lock error that is **not** contention (a filesystem that does not lock, a bad descriptor, a deadlock) also **fails** (`error`). Contention alone — `EACCES`/`EAGAIN`, or the Windows lock and sharing violations — is `busy` | `src/chatgpt_use/infrastructure/surface_lock.py` (`_try_lock`, `_is_contention`) |
 
 The file is not deleted for a reason: `flock` and `LockFileEx` live on the
 inode. Unlinking it would let a third process lock a *new* inode while the
@@ -159,7 +159,7 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 | I2 | The lock is taken before the browser is touched; a waiter never opens a tab. | the order inside `Channel::connect` | `test_a_contended_lock_gives_up_with_busy` (the waiter is refused without a browser) |
 | I3 | The lock is released when the channel closes, and the lock file is never deleted. | the `SurfaceLock` value's lifetime | `test_the_lock_file_is_never_deleted`, `test_the_lock_is_free_again_after_the_holder_exits_normally` |
 | I4 | A holder that is killed leaves no stale lock. | the OS, on descriptor close | `test_the_os_releases_the_lock_when_the_holder_is_killed` |
-| I5 | The wait for the lock is bounded and reports `busy`, naming the holder. | `lock_wait_limit`, the poll loop | `test_a_contended_lock_gives_up_with_busy` |
+| I5 | The wait for the lock is bounded and reports `busy`, naming the holder; a wait limit that is not a finite number of seconds is refused. | `lock_wait_limit`, the poll loop, `_wait_limit` | `test_a_contended_lock_gives_up_with_busy`, `test_a_wait_limit_that_is_not_a_number_of_seconds_is_refused` |
 | I6 | A queued run that is cancelled stops waiting and has sent nothing. | the cancel check in the poll loop | `test_a_queued_caller_that_is_cancelled_stops_waiting`, `test_a_queued_caller_that_is_cancelled_as_a_task_stops_waiting`, `test_a_cancelled_waiter_does_not_leak_its_descriptor` |
 | I7 | A deadline stops the invocation-owned child within deadline + grace. | `proc::run`, the Python `run_process` | `test_a_hung_child_times_out_within_the_deadline_plus_the_grace` |
 | I8 | A child that ignores the terminate is killed and reaped. | `TERM_GRACE` → `SIGKILL` → reap | `test_a_child_that_ignores_terminate_is_killed_and_reaped` |
@@ -171,8 +171,9 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 | I14 | A runaway child cannot exhaust our memory: at most 4 MiB of each output stream is kept, the rest is drained and dropped. | the bounded drain in `run_process` | `test_a_runaway_child_cannot_eat_our_memory` |
 | I15 | The deadline covers the output collection: a child whose pipes outlive it is stopped by the deadline, not by patience. | the deadline in `_collect` | `test_the_deadline_covers_the_output_collection` |
 | I16 | A second cancellation, arriving during the cleanup, does not skip the reaping. | the shielded cleanup in `_shielded` | `test_a_second_cancellation_does_not_skip_the_cleanup` |
-| I17 | A lock error that is not contention fails closed; only contention is `busy`. | `_is_contention` in the surface lock | `test_a_lock_that_cannot_be_taken_fails_closed` |
+| I17 | A lock error that is not contention fails closed; only contention is `busy`, and a deadlock is not contention. | `_is_contention` in the surface lock | `test_a_lock_that_cannot_be_taken_fails_closed`, `test_a_deadlock_is_not_contention` |
 | I18 | A cancelled child is reported as `submitted: unknown` — the adapter does not guess whether the prompt landed. | `ProcessCancelled` | `test_the_cancel_flag_stops_a_running_child` |
+| I19 | The cleanup stops the child this call started and nothing below it: a descendant of that child is still running after the deadline. | `proc.terminate()` on the direct child only, in `_reap` | `test_the_deadline_covers_the_output_collection` (the descendant is asserted alive after the timeout) |
 
 I13 is the one guarantee without a Python test yet: `status` and `cancel` are
 not ported (#16). It is listed here because the design depends on it, and
@@ -196,6 +197,7 @@ because the port has to keep the split.
 | R12 | The lock file cannot be opened | the run fails with `error` and never touches the browser. There is no "go anyway" | I1 |
 | R13 | The lock cannot be *taken* (a filesystem that does not lock, a bad descriptor) | the run fails with `error`, not `busy`: contention is a busy surface, a broken lock is a broken lock | I17 |
 | R14 | A child leaves a descendant holding its pipes | the deadline ends the run: the child is gone, but the pipes are not, and only the deadline says so | I15 |
+| R15 | A child leaves a descendant that outlives the timeout | the descendant keeps running: the cleanup stops the child this call started and nothing below it. The tree is #3's business | I19, I7 |
 
 ## 8. The recommendation on the lock's scope
 
@@ -265,6 +267,7 @@ reference this document describes.
 | The output cap is 4 MiB **per stream** | intended decision (Rust parity: `read_capped` is per file) | up to ~8 MiB of text is kept | a chatty child keeps more than a single combined cap would | not needed |
 | The lock fails closed | implicit decision, taken from rule 4 | a broken lock path stops the run instead of racing | a user with an unwritable home cannot run at all | needed — see the follow-up above |
 | Only contention is `busy`; a lock error fails closed | implicit decision, taken from rule 4 | a filesystem that does not lock stops the run instead of reporting a busy surface | a locked-by-something-else filesystem reports `error` where `busy` was reported before | not needed |
+| A wait limit that is not finite is refused | implicit decision (the same rule as the deadline: `inf` and `nan` are not limits) | `inf` and `nan` are a `ValueError`, not a wait that never ends | a caller that passed one has to fix it | not needed |
 | A cancelled child is `submitted: unknown` | intended decision (rule 6) | the envelope says "unknown" until the layer above knows | the caller has to look the state up instead of being told "no" | needed — the Rust side owes the same |
 | Only the direct child is stopped | intended decision (#3 owns the tree) | helpers of `chrome-use` may outlive the call | work of a timed-out invocation may continue | needed — owed by #3 |
 
@@ -279,6 +282,10 @@ cargo test --locked  # the Rust suite, including the cross-implementation check
 All of them are offline: the children are fake executables written by the test,
 and nothing in them reaches Chrome, chatgpt.com or the user's browser. The tests
 consume no ChatGPT quota.
+
+They synchronise through markers, not through sleeps: a waiting session says
+when it has been blocked, and the cleanup says when it has started, so a test
+cannot pass because the machine happened to be idle.
 
 The cross-implementation check is in the **Rust** suite, because it needs both
 implementations: `the_rust_lock_and_the_python_lock_exclude_each_other` runs

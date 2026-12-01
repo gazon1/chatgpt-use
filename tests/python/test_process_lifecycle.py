@@ -130,6 +130,9 @@ def _still_running(pid: int) -> bool:
     POSIX asks the kernel; Windows asks for the process handle and reads its
     exit code — `os.kill(pid, 0)` is not a query on Windows, it terminates
     the process, which is the opposite of what this function is for.
+
+    A zombie is not running: it is already dead and only waiting to be
+    collected.
     """
     if os.name == "nt":
         return _still_running_windows(pid)
@@ -139,7 +142,30 @@ def _still_running(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    return not _is_zombie(pid)
+
+
+def _is_zombie(pid: int) -> bool:
+    """Is this process a zombie? Only Linux says in a file we can read."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        # No /proc (macOS, Windows): init collects a zombie at once.
+        return False
+    # "<pid> (<command>) <state> ..." — the state is the field after the
+    # command, and the command may itself contain brackets.
+    fields = stat.rsplit(")", 1)[-1].split()
+    return bool(fields) and fields[0] == "Z"
+
+
+def _wait_for_exit(pid: int, seconds: float = 20) -> None:
+    """Wait until the process is gone. The wait is bounded."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not _still_running(pid):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"the process {pid} is still running")
 
 
 def _still_running_windows(pid: int) -> bool:
@@ -239,15 +265,29 @@ def test_a_cancelled_caller_cleans_the_child_up_and_the_cancellation_propagates(
     assert not _still_running(pid)
 
 
-def test_a_second_cancellation_does_not_skip_the_cleanup(tmp_path: Path) -> None:
+def test_a_second_cancellation_does_not_skip_the_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A cancellation during the cleanup does not leave the child running.
 
     The child ignores the terminate, so the cleanup takes its whole grace
     period: that is the window in which a second cancellation arrives, and it
     must not cut the reaping short.
+
+    The window is entered when the child is asked to stop, not after a
+    guessed pause: the test watches for the terminate itself.
     """
     script = _script(tmp_path)
     pid_file = tmp_path / "child.pid"
+    cleanup_started = tmp_path / "cleanup.started"
+    original_terminate = asyncio.subprocess.Process.terminate
+
+    def marked_terminate(self: asyncio.subprocess.Process) -> None:
+        # The cleanup has started when the child is asked to stop.
+        cleanup_started.write_text(str(self.pid))
+        original_terminate(self)
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "terminate", marked_terminate)
 
     async def scenario() -> int:
         task = asyncio.create_task(
@@ -255,7 +295,7 @@ def test_a_second_cancellation_does_not_skip_the_cleanup(tmp_path: Path) -> None
         )
         await _await_file(pid_file)
         task.cancel()  # the first cancellation: the cleanup starts
-        await asyncio.sleep(0.3)  # the cleanup is running
+        await _await_file(cleanup_started)  # the cleanup is running
         task.cancel()  # the second one, in the middle of it
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -293,6 +333,10 @@ def test_the_deadline_covers_the_output_collection(tmp_path: Path) -> None:
     A child that exits but leaves a descendant holding its stdout and stderr
     has not finished: our reader waits for the pipes to close, and only the
     deadline ends that wait.
+
+    The descendant is not ours to kill, and it has to survive: a cleanup
+    that took the whole process group would take the shared browser daemon
+    with it, if `chrome-use` had started one.
     """
     script = _script(tmp_path)
     pid_file = tmp_path / "grandchild.pid"
@@ -305,9 +349,14 @@ def test_the_deadline_covers_the_output_collection(tmp_path: Path) -> None:
         elapsed = time.monotonic() - started
 
         assert elapsed < 1.0 + TERM_GRACE + REAP_WAIT + 2
+        _wait_for_file(pid_file)
+        descendant = int(pid_file.read_text())
+        assert _still_running(descendant), "the descendant of our child was killed"
     finally:
         if pid_file.exists():
-            _kill(int(pid_file.read_text()))
+            descendant = int(pid_file.read_text())
+            _kill(descendant)
+            _wait_for_exit(descendant)
 
 
 def test_a_deadline_that_is_not_a_number_of_seconds_is_refused() -> None:
