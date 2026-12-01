@@ -42,6 +42,22 @@ FETCH_TIMEOUT_SECS = 10
 SKILL_RESOURCE = ("skill", "SKILL.md")
 
 
+def _uv_cache(paths: list[Path]) -> bool:
+    """Whether a path lives in the uv cache, where an ephemeral run lives.
+
+    The cache directory names an archive or an environment, but only a `uv`
+    directory above it makes it the uv cache and not some other project.
+    """
+    for path in paths:
+        parts = [part.lower() for part in path.parts]
+        for index, part in enumerate(parts):
+            if (part.startswith("archive-") or part.startswith("environments")) and (
+                "uv" in parts[:index]
+            ):
+                return True
+    return False
+
+
 def route_for(executable: Path, interpreter: Path | None = None) -> str:
     """How the running command was installed, judged from where it lives.
 
@@ -57,9 +73,7 @@ def route_for(executable: Path, interpreter: Path | None = None) -> str:
         return "pipx"
     if any("uv/tools/" in text and f"/{PACKAGE_NAME}/" in text for text in texts):
         return "uv-tool"
-    if any(part.startswith("archive-") or part.startswith("environments") for part in parts) or (
-        "uvx" in parts
-    ):
+    if _uv_cache(paths) or "uvx" in parts:
         return "uvx"
     if any(part == ".venv" for part in parts) or any("site-packages" in text for text in texts):
         return "source"

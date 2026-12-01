@@ -207,6 +207,17 @@ def test_the_route_survives_the_windows_layout(
     assert route_for(Path(executable), Path(interpreter)) == route
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/home/user/archive-project/.venv/bin/chatgpt-use",
+        "/home/user/environments-of-my-own/.venv/bin/chatgpt-use",
+    ],
+)
+def test_a_directory_that_only_looks_like_the_uv_cache_is_a_checkout(path: str) -> None:
+    assert route_for(Path(path)) == "source"
+
+
 def test_a_windows_uv_tool_install_upgrades_through_uv() -> None:
     calls: list[tuple[str, ...]] = []
 
