@@ -25,6 +25,8 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, ValidationError
+
 from chatgpt_use.domain.errors import AppError
 
 __all__ = ["MESSAGE_ID", "MODEL_ID", "Turn", "create_app", "sse_body"]
@@ -175,28 +177,58 @@ def _tools_text(tools: Any) -> str:
     return "You can use these tools:\n" + "\n".join(lines)
 
 
-def _prompt(body: Mapping[str, Any]) -> str:
+class _Message(BaseModel):
+    """One message of a request."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    role: str
+    content: str | list[dict[str, Any]]
+
+
+class _Request(BaseModel):
+    """The body of a `/v1/messages` request.
+
+    `contract.json` → `serve.endpoint.request`: the model and the messages are
+    required, the content of a message is a string or an array of blocks, and
+    the unknown fields are ignored.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    model: str
+    messages: list[_Message]
+    stream: bool = False
+    system: str | list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = None
+
+
+def _invalid(error: ValidationError) -> str:
+    """The first problem of a request body, in one line."""
+    first = error.errors()[0]
+    where = ".".join(str(part) for part in first["loc"])
+    return f"{where}: {first['msg']}" if where else str(first["msg"])
+
+
+def _prompt(request: _Request) -> str:
     """The prompt of a request: the system text, the messages, the tools."""
     parts: list[str] = []
-    system = body.get("system")
+    system = request.system
     if isinstance(system, str):
         parts.append(system)
     elif isinstance(system, list):
         parts.extend(str(block.get("text", "")) for block in system if isinstance(block, Mapping))
-    messages = body.get("messages")
-    for message in messages or []:
-        if not isinstance(message, Mapping):
-            continue
-        content = message.get("content")
+    for message in request.messages:
+        content = message.content
         if isinstance(content, str):
             parts.append(content)
-        elif isinstance(content, list):
+        else:
             parts.extend(
                 str(block.get("text", ""))
                 for block in content
                 if isinstance(block, Mapping) and block.get("type") == "text"
             )
-    tools = _tools_text(body.get("tools"))
+    tools = _tools_text(request.tools)
     if tools:
         parts.append(tools)
     return "\n\n".join(part for part in parts if part)
@@ -284,26 +316,27 @@ def create_app(turn: Turn) -> Callable[..., Awaitable[None]]:
                     _error("Failed to parse request body: not an object", "invalid_request_error"),
                 )
                 return
-            if not body.get("model") or not body.get("messages"):
+            try:
+                request = _Request.model_validate(body)
+            except ValidationError as error:
                 await _send_json(
                     send,
                     400,
                     _error(
-                        "Failed to parse request body: 'model' and 'messages' are required",
-                        "invalid_request_error",
+                        f"Failed to parse request body: {_invalid(error)}", "invalid_request_error"
                     ),
                 )
                 return
 
             try:
-                answer = await turn(_prompt(body))
+                answer = await turn(_prompt(request))
             except AppError as error:
                 # A channel failure is a 200 with an explanatory text block:
                 # the caller sees it in the conversation instead of crashing.
                 answer = f"[chatgpt-use serve error] {error.message}"
 
             blocks = _blocks(answer)
-            if body.get("stream"):
+            if request.stream:
                 await _send_text(send, 200, sse_body(blocks), b"text/event-stream")
                 return
             await _send_json(send, 200, _message(blocks))

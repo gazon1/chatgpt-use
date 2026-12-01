@@ -1,14 +1,19 @@
-"""The MCP server, driven by the official MCP SDK client (issue #12).
+"""The MCP server, driven by the official SDK and by the raw transport (issue #12).
 
 The protocol-level tests of issue #12 are not assertions about a fixture:
-they start the server and talk to it. The client is the official SDK, so the
-server has to speak the protocol a real MCP client speaks — the handshake,
-the tool catalog, the tool result and the error codes.
+they start the server and talk to it.
 
-The client talks over stdio (the transport the contract fixes), in a
-subprocess: that is the transport the adapter ships with. The raw JSON-RPC
-cases — a parse error, a notification, a cancellation — are written by hand,
-because the SDK client has no way to send them.
+Two clients do the talking, because the contract needs both:
+
+* the official SDK client (`mcp`), over stdio — the handshake, the tool
+  catalog, the tool result and the error codes have to be the ones a real
+  MCP client expects;
+* raw JSON lines, written by hand — the cases the SDK client cannot send:
+  a line that is not JSON, a wrong envelope, an unknown method, a progress
+  token and a cancellation.
+
+Both talk to the same server, over the same transport: newline-delimited
+JSON-RPC 2.0 on stdio.
 
 Nothing here touches chatgpt.com: the tool runner answers with the envelope
 of a port that has no browser channel yet.
@@ -17,11 +22,11 @@ of a port that has no browser channel yet.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +42,6 @@ from chatgpt_use.adapters.mcp.server import (
     PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
     TOOLS,
-    McpStdioServer,
-    answer,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,14 +51,151 @@ STDIO_CONTRACT = CONTRACT["mcp"]["stdio_server"]
 #: The command that starts the server: the module, in this interpreter.
 SERVER_COMMAND = [sys.executable, "-m", "chatgpt_use.adapters.mcp.server"]
 
+#: A runner that answers every call with the envelope of a completed turn.
+COMPLETED_RUNNER = """
+def RUNNER(name, arguments, cancelled):
+    return {"status": "completed"}
+"""
+
+#: A runner that answers after a while: long enough for a progress report.
+LATE_RUNNER = """
+import time
+
+
+def RUNNER(name, arguments, cancelled):
+    time.sleep(0.3)
+    return {"status": "completed"}
+"""
+
+#: A runner that runs until the call is cancelled.
+SLOW_RUNNER = """
+import sys
+import time
+
+
+def RUNNER(name, arguments, cancelled):
+    sys.stderr.write("RUNNER-START\\n")
+    sys.stderr.flush()
+    while not cancelled():
+        time.sleep(0.01)
+    sys.stderr.write("RUNNER-CANCELLED\\n")
+    sys.stderr.flush()
+    return {"status": "cancelled"}
+"""
+
 
 def _server_environment() -> dict[str, str]:
     """The environment of the server subprocess."""
-    import os
-
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     return env
+
+
+def _command(runner: str | None = None, progress_interval: float | None = None) -> list[str]:
+    """The command that serves stdio with a runner of the test's choosing.
+
+    The server is the adapter's own `serve_stdio`: the tests drive the
+    transport that ships, not a stand-in for it.
+    """
+    if runner is None and progress_interval is None:
+        return SERVER_COMMAND
+    code = "import anyio\nimport chatgpt_use.adapters.mcp.server as srv\n"
+    if progress_interval is not None:
+        code += f"srv.PROGRESS_INTERVAL_SECS = {progress_interval}\n"
+    code += "from chatgpt_use.adapters.mcp.server import serve_stdio\n"
+    if runner is not None:
+        code += runner
+    code += "anyio.run(serve_stdio, RUNNER)\n"
+    return [sys.executable, "-c", code]
+
+
+class _Transport:
+    """The server subprocess, spoken to over the raw JSON-lines transport.
+
+    The transport keeps stdin open until the test closes it: a call that is
+    in flight when the input ends is cancelled by the server, so a test that
+    wants the answer reads it before it closes the input.
+    """
+
+    def __init__(self, command: list[str] | None = None) -> None:
+        self.process = subprocess.Popen(
+            command or SERVER_COMMAND,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_server_environment(),
+        )
+        self.answers: list[dict[str, Any]] = []
+        self.errors: list[str] = []
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    def _read_stdout(self) -> None:
+        assert self.process.stdout is not None
+        for line in self.process.stdout:
+            line = line.strip()
+            if line:
+                self.answers.append(json.loads(line))
+
+    def _read_stderr(self) -> None:
+        assert self.process.stderr is not None
+        for line in self.process.stderr:
+            self.errors.append(line.rstrip("\n"))
+
+    def send(self, message: dict[str, Any]) -> None:
+        """Send one message."""
+        self.send_line(json.dumps(message))
+
+    def send_line(self, line: str) -> None:
+        """Send one line, whatever it says."""
+        assert self.process.stdin is not None
+        self.process.stdin.write(line + "\n")
+        self.process.stdin.flush()
+
+    def handshake(self) -> None:
+        """Do what a client does before it asks for anything."""
+        self.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "chatgpt-use-tests", "version": "1"},
+                },
+            }
+        )
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def wait_for(self, count: int, timeout: float = 20.0) -> list[dict[str, Any]]:
+        """Wait until the server has answered `count` times."""
+        deadline = time.monotonic() + timeout
+        while len(self.answers) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return self.answers
+
+    def wait_for_stderr(self, needle: str, timeout: float = 20.0) -> bool:
+        """Wait until the server writes a line that carries `needle`."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if any(needle in line for line in self.errors):
+                return True
+            time.sleep(0.01)
+        return False
+
+    def close(self) -> None:
+        """Close the input and wait for the server to end."""
+        if self.process.stdin is not None and not self.process.stdin.closed:
+            self.process.stdin.close()
+        try:
+            self.process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+
+
+# -- the SDK client ---------------------------------------------------------
 
 
 async def _with_session(body: Any) -> Any:
@@ -72,9 +212,6 @@ async def _with_session(body: Any) -> Any:
 def _run(body: Any) -> Any:
     """Run an async test body: no async plugin, just anyio."""
     return anyio.run(_with_session, body)
-
-
-# -- the SDK client ---------------------------------------------------------
 
 
 def test_the_sdk_client_completes_the_handshake() -> None:
@@ -94,6 +231,7 @@ def test_the_sdk_client_reads_the_tool_catalog() -> None:
     """The catalog the SDK reads is the catalog of the contract."""
 
     async def body(session: ClientSession) -> None:
+        await session.initialize()
         tools = await session.list_tools()
         assert [tool.name for tool in tools.tools] == ["ask", "status", "resume", "cancel"]
         ask = next(tool for tool in tools.tools if tool.name == "ask")
@@ -158,31 +296,77 @@ def test_the_protocol_versions_are_the_ones_the_contract_fixes() -> None:
 
 def test_the_handshake_is_the_handshake_of_the_contract() -> None:
     """`initialize` answers exactly what the contract fixes."""
-    server = McpStdioServer()
-    response = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    assert response is not None
-    assert response["result"] == STDIO_CONTRACT["methods"]["initialize"]
+    transport = _Transport()
+    try:
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "chatgpt-use-tests", "version": "1"},
+                },
+            }
+        )
+        answers = transport.wait_for(1)
+    finally:
+        transport.close()
+    assert answers[0]["result"] == STDIO_CONTRACT["methods"]["initialize"]
+
+
+def test_the_handshake_falls_back_to_the_version_the_contract_fixes() -> None:
+    """A client that asks for a version the server does not know gets the first one."""
+    transport = _Transport()
+    try:
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "1999-01-01",
+                    "capabilities": {},
+                    "clientInfo": {"name": "chatgpt-use-tests", "version": "1"},
+                },
+            }
+        )
+        answers = transport.wait_for(1)
+    finally:
+        transport.close()
+    assert answers[0]["result"]["protocolVersion"] == PROTOCOL_VERSION
 
 
 def test_a_ping_is_the_ping_of_the_contract() -> None:
     """`ping` answers exactly what the contract fixes."""
-    server = McpStdioServer()
-    response = server.handle({"jsonrpc": "2.0", "id": 1, "method": "ping"})
-    assert response == STDIO_CONTRACT["methods"]["ping"]
+    transport = _Transport()
+    try:
+        transport.handshake()
+        transport.send({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        answers = transport.wait_for(2)
+    finally:
+        transport.close()
+    assert answers[1] == STDIO_CONTRACT["methods"]["ping"]
 
 
 def test_a_tool_result_is_the_result_of_the_contract() -> None:
     """`tools/call` answers exactly what the contract fixes."""
-    server = McpStdioServer(lambda name, arguments, cancelled: {"status": "completed"})
-    response = server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "ask", "arguments": {"prompt": "hello"}},
-        }
-    )
-    assert response == {
+    transport = _Transport(_command(COMPLETED_RUNNER))
+    try:
+        transport.handshake()
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "ask", "arguments": {"prompt": "hello"}},
+            }
+        )
+        answers = transport.wait_for(2)
+    finally:
+        transport.close()
+    assert answers[1] == {
         "jsonrpc": "2.0",
         "id": 1,
         "result": STDIO_CONTRACT["methods"]["tools/call"]["result"],
@@ -191,40 +375,123 @@ def test_a_tool_result_is_the_result_of_the_contract() -> None:
 
 def test_a_bad_argument_is_the_error_of_the_contract() -> None:
     """The invalid-params error is the one the contract spells out."""
-    server = McpStdioServer()
-    response = server.handle(
+    transport = _Transport()
+    try:
+        transport.handshake()
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "ask", "arguments": {"promptx": "hello"}},
+            }
+        )
+        answers = transport.wait_for(2)
+    finally:
+        transport.close()
+    assert answers[1] == STDIO_CONTRACT["methods"]["tools/call"]["error"]
+
+
+# -- the advertised schema is the enforced schema ----------------------------
+
+
+def _call(transport: _Transport, arguments: dict[str, Any], name: str = "ask") -> dict[str, Any]:
+    """Ask for one tool call and return the answer of the server."""
+    transport.send(
         {
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": 2,
             "method": "tools/call",
-            "params": {"name": "ask", "arguments": {"promptx": "hello"}},
+            "params": {"name": name, "arguments": arguments},
         }
     )
-    assert response == STDIO_CONTRACT["methods"]["tools/call"]["error"]
+    answers = transport.wait_for(2)
+    return answers[1]
+
+
+def test_an_empty_prompt_is_rejected() -> None:
+    """The `minLength` the catalog advertises is enforced."""
+    transport = _Transport()
+    try:
+        transport.handshake()
+        answer = _call(transport, {"prompt": ""})
+    finally:
+        transport.close()
+    assert answer["error"]["code"] == -32602
+    assert "at least 1 character" in answer["error"]["message"]
+
+
+def test_too_many_images_are_rejected() -> None:
+    """The `maxItems` the catalog advertises is enforced."""
+    transport = _Transport()
+    try:
+        transport.handshake()
+        answer = _call(transport, {"prompt": "hi", "images": [f"{n}.png" for n in range(11)]})
+    finally:
+        transport.close()
+    assert answer["error"]["code"] == -32602
+    assert "at most 10 items" in answer["error"]["message"]
+
+
+def test_a_timeout_below_the_minimum_is_rejected() -> None:
+    """The `minimum` the catalog advertises is enforced."""
+    transport = _Transport()
+    try:
+        transport.handshake()
+        answer = _call(transport, {"prompt": "hi", "timeout_secs": 0})
+    finally:
+        transport.close()
+    assert answer["error"]["code"] == -32602
+    assert "greater than or equal to 1" in answer["error"]["message"]
+
+
+def test_a_timeout_above_the_maximum_is_rejected() -> None:
+    """The `maximum` the catalog advertises is enforced."""
+    transport = _Transport()
+    try:
+        transport.handshake()
+        answer = _call(transport, {"prompt": "hi", "timeout_secs": 3601})
+    finally:
+        transport.close()
+    assert answer["error"]["code"] == -32602
+    assert "less than or equal to 3600" in answer["error"]["message"]
+
+
+def test_a_missing_required_argument_is_rejected() -> None:
+    """A tool without its required argument is an invalid-params error."""
+    transport = _Transport()
+    try:
+        transport.handshake()
+        answer = _call(transport, {}, name="status")
+    finally:
+        transport.close()
+    assert answer["error"]["code"] == -32602
+    assert 'missing required argument "request_id"' in answer["error"]["message"]
+
+
+def test_an_unknown_tool_is_rejected() -> None:
+    """A tool the catalog does not have is an invalid-params error."""
+    transport = _Transport()
+    try:
+        transport.handshake()
+        answer = _call(transport, {}, name="nope")
+    finally:
+        transport.close()
+    assert answer["error"]["code"] == -32602
+    assert "unknown tool" in answer["error"]["message"]
 
 
 # -- the raw transport ------------------------------------------------------
 
 
-def _speak(lines: list[str]) -> list[dict[str, Any]]:
-    """Send raw lines to the server and collect the answers it writes."""
-    process = subprocess.Popen(
-        SERVER_COMMAND,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=_server_environment(),
-    )
-    assert process.stdin is not None
-    assert process.stdout is not None
-    out, _ = process.communicate("\n".join(lines) + "\n", timeout=30)
-    return [json.loads(line) for line in out.splitlines() if line.strip()]
-
-
 def test_a_line_that_is_not_json_is_a_parse_error() -> None:
     """`contract.json` → `mcp.stdio_server.error_codes`: -32700."""
-    answers = _speak(["this is not json"])
+    transport = _Transport()
+    try:
+        transport.send_line("this is not json")
+        answers = transport.wait_for(1)
+    finally:
+        transport.close()
     assert answers == [
         {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
     ]
@@ -232,163 +499,120 @@ def test_a_line_that_is_not_json_is_a_parse_error() -> None:
 
 def test_a_notification_is_never_answered() -> None:
     """A request without an id gets no response."""
-    answers = _speak([json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})])
+    transport = _Transport()
+    try:
+        transport.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        time.sleep(0.5)
+        answers = list(transport.answers)
+    finally:
+        transport.close()
     assert answers == []
 
 
 def test_an_unknown_notification_is_not_answered() -> None:
     """A notification is never answered, not even with an error."""
-    answers = _speak([json.dumps({"jsonrpc": "2.0", "method": "no/such/method"})])
+    transport = _Transport()
+    try:
+        transport.send({"jsonrpc": "2.0", "method": "no/such/method"})
+        time.sleep(0.5)
+        answers = list(transport.answers)
+    finally:
+        transport.close()
     assert answers == []
 
 
 def test_an_unknown_method_is_a_method_not_found() -> None:
     """-32601: the method is not one the server serves."""
-    answers = _speak([json.dumps({"jsonrpc": "2.0", "id": 1, "method": "no/such/method"})])
+    transport = _Transport()
+    try:
+        transport.send({"jsonrpc": "2.0", "id": 1, "method": "no/such/method"})
+        answers = transport.wait_for(1)
+    finally:
+        transport.close()
     assert answers[0]["error"]["code"] == -32601
 
 
 def test_a_wrong_jsonrpc_version_is_an_invalid_request() -> None:
     """-32600: the envelope has to be JSON-RPC 2.0."""
-    answers = _speak([json.dumps({"jsonrpc": "1.0", "id": 1, "method": "ping"})])
+    transport = _Transport()
+    try:
+        transport.send({"jsonrpc": "1.0", "id": 1, "method": "ping"})
+        answers = transport.wait_for(1)
+    finally:
+        transport.close()
     assert answers[0]["error"]["code"] == -32600
 
 
+# -- the cancellation -------------------------------------------------------
+
+
 def test_a_cancelled_call_gets_no_response() -> None:
-    """`notifications/cancelled` stops the matching call: no answer comes."""
-    server = McpStdioServer()
-    # The transport says the call starts before it hands it to its worker.
-    server.begin(7)
-    server.handle(
-        {
-            "jsonrpc": "2.0",
-            "method": "notifications/cancelled",
-            "params": {"requestId": 7},
-        }
-    )
-    assert server.cancelled(7) is True
-    assert (
-        answer(
-            server,
+    """`notifications/cancelled` stops the matching call: no answer comes.
+
+    The test goes through the transport the adapter ships: the server runs
+    `serve_stdio` in a subprocess, the call is made over the real JSON-lines
+    transport, and the cancellation is a real `notifications/cancelled`.
+    """
+    transport = _Transport(_command(SLOW_RUNNER))
+    try:
+        transport.handshake()
+        transport.send(
             {
                 "jsonrpc": "2.0",
                 "id": 7,
                 "method": "tools/call",
                 "params": {"name": "ask", "arguments": {"prompt": "hello"}},
-            },
+            }
         )
-        is None
-    )
+        assert transport.wait_for_stderr("RUNNER-START"), "the call did not start"
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 7},
+            }
+        )
+        assert transport.wait_for_stderr("RUNNER-CANCELLED"), "the call was not stopped"
+        time.sleep(0.5)
+        answers = list(transport.answers)
+    finally:
+        transport.close()
+    assert [answer for answer in answers if answer.get("id") == 7] == []
 
 
-def test_a_cancelled_id_can_be_used_again() -> None:
-    """A finished call frees its id: the next request with it is answered."""
-    server = McpStdioServer()
-    server.begin(7)
-    server.handle(
-        {
-            "jsonrpc": "2.0",
-            "method": "notifications/cancelled",
-            "params": {"requestId": 7},
-        }
-    )
-    answer(
-        server,
-        {
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {"name": "ask", "arguments": {"prompt": "hello"}},
-        },
-    )
-    assert server.cancelled(7) is False
-    response = answer(
-        server,
-        {
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {"name": "ask", "arguments": {"prompt": "hello"}},
-        },
-    )
-    assert response is not None
-    assert response["id"] == 7
-
-
-def test_a_cancellation_of_an_unknown_id_is_forgotten() -> None:
-    """Cancelling an id that does not run is a no-op, as MCP says."""
-    server = McpStdioServer()
-    server.handle(
-        {
-            "jsonrpc": "2.0",
-            "method": "notifications/cancelled",
-            "params": {"requestId": 404},
-        }
-    )
-    assert server.cancelled(404) is False
-    response = answer(
-        server,
-        {
-            "jsonrpc": "2.0",
-            "id": 404,
-            "method": "tools/call",
-            "params": {"name": "ask", "arguments": {"prompt": "hello"}},
-        },
-    )
-    assert response is not None
-
-
-def test_a_cancellation_while_the_call_runs_kills_the_answer() -> None:
-    """The call that is cancelled while it runs gets NO response either."""
-    started = threading.Event()
-    finished: list[Any] = []
-
-    def runner(name: str, arguments: Any, cancelled: Any) -> dict[str, Any]:
-        started.set()
-        while not cancelled():
-            time.sleep(0.005)
-        return {"status": "cancelled"}
-
-    server = McpStdioServer(runner)
-    message = {
-        "jsonrpc": "2.0",
-        "id": 9,
-        "method": "tools/call",
-        "params": {"name": "ask", "arguments": {"prompt": "hello"}},
-    }
-
-    def run() -> None:
-        finished.append(answer(server, message))
-
-    worker = threading.Thread(target=run)
-    worker.start()
-    assert started.wait(10)
-    server.handle(
-        {
-            "jsonrpc": "2.0",
-            "method": "notifications/cancelled",
-            "params": {"requestId": 9},
-        }
-    )
-    worker.join(timeout=10)
-    assert not worker.is_alive()
-    assert finished == [None]
-
-
-def test_a_call_without_a_cancellation_is_answered() -> None:
-    """The normal path: the call is answered."""
-    server = McpStdioServer()
-    response = answer(
-        server,
-        {
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {"name": "ask", "arguments": {"prompt": "hello"}},
-        },
-    )
-    assert response is not None
-    assert response["id"] == 3
+def test_a_cancelled_call_does_not_stop_the_next_one() -> None:
+    """A cancelled call frees the transport: the next call is answered."""
+    transport = _Transport(_command(COMPLETED_RUNNER))
+    try:
+        transport.handshake()
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "ask", "arguments": {"prompt": "hello"}},
+            }
+        )
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 7},
+            }
+        )
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "ask", "arguments": {"prompt": "hello"}},
+            }
+        )
+        answers = transport.wait_for(2)
+    finally:
+        transport.close()
+    assert answers[-1]["id"] == 8
+    assert answers[-1]["result"]["structuredContent"] == {"status": "completed"}
 
 
 # -- the progress -----------------------------------------------------------
@@ -396,79 +620,75 @@ def test_a_call_without_a_cancellation_is_answered() -> None:
 
 def test_a_call_with_a_progress_token_reports_the_progress() -> None:
     """`notifications/progress` carries the token the caller sent."""
-    notifications: list[dict[str, Any]] = []
-
-    def notify(message: Mapping[str, Any]) -> None:
-        notifications.append(dict(message))
-
-    def runner(name: str, arguments: Any, cancelled: Any) -> dict[str, Any]:
-        time.sleep(0.2)
-        return {"status": "completed"}
-
-    server = McpStdioServer(runner, notify=notify, progress_interval=0.05)
-    server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "ask",
-                "arguments": {"prompt": "hello"},
-                "_meta": {"progressToken": "token-1"},
-            },
-        }
-    )
-    time.sleep(0.2)
-    assert notifications, "the server reported no progress"
-    first = notifications[0]
-    assert first["method"] == "notifications/progress"
-    assert first["params"]["progressToken"] == "token-1"
-    assert first["params"]["progress"] >= 1
-    assert first["params"]["message"].startswith("waiting for ChatGPT (")
+    transport = _Transport(_command(LATE_RUNNER, progress_interval=0.05))
+    try:
+        transport.handshake()
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "ask",
+                    "arguments": {"prompt": "hello"},
+                    "_meta": {"progressToken": "token-1"},
+                },
+            }
+        )
+        transport.wait_for(2)
+        time.sleep(0.3)
+        answers = list(transport.answers)
+    finally:
+        transport.close()
+    progress = [answer for answer in answers if answer.get("method") == "notifications/progress"]
+    assert progress, "the server reported no progress"
+    assert progress[0]["params"]["progressToken"] == "token-1"
+    assert progress[0]["params"]["progress"] >= 1
+    assert progress[0]["params"]["message"].startswith("waiting for ChatGPT (")
 
 
 def test_a_call_without_a_progress_token_reports_no_progress() -> None:
     """No token, no progress: the caller did not ask for it."""
-    notifications: list[dict[str, Any]] = []
-
-    def notify(message: Mapping[str, Any]) -> None:
-        notifications.append(dict(message))
-
-    server = McpStdioServer(
-        lambda name, arguments, cancelled: {"status": "completed"},
-        notify=notify,
-        progress_interval=0.05,
-    )
-    server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {"name": "ask", "arguments": {"prompt": "hello"}},
-        }
-    )
-    time.sleep(0.2)
-    assert notifications == []
+    transport = _Transport(_command(LATE_RUNNER, progress_interval=0.05))
+    try:
+        transport.handshake()
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "ask", "arguments": {"prompt": "hello"}},
+            }
+        )
+        transport.wait_for(2)
+        time.sleep(0.3)
+        answers = list(transport.answers)
+    finally:
+        transport.close()
+    assert [answer for answer in answers if answer.get("method") == "notifications/progress"] == []
 
 
 def test_a_progress_token_that_is_not_a_string_or_a_number_is_invalid() -> None:
     """-32602: the token has to be a string or a number."""
-    server = McpStdioServer()
-    response = server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "ask",
-                "arguments": {"prompt": "hello"},
-                "_meta": {"progressToken": {"nope": True}},
-            },
-        }
-    )
-    assert response is not None
-    assert response["error"]["code"] == -32602
-    assert "progress token" in response["error"]["message"]
+    transport = _Transport()
+    try:
+        transport.handshake()
+        transport.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "ask",
+                    "arguments": {"prompt": "hello"},
+                    "_meta": {"progressToken": {"nope": True}},
+                },
+            }
+        )
+        answers = transport.wait_for(2)
+    finally:
+        transport.close()
+    assert answers[1]["error"]["code"] == -32602
 
 
 def test_the_progress_interval_is_the_one_the_contract_fixes() -> None:

@@ -162,6 +162,50 @@ def test_a_request_without_a_model_is_a_bad_request() -> None:
     assert response.json()["error"]["type"] == "invalid_request_error"
 
 
+def _bad_request(body: Any) -> httpx.Response:
+    """Send a body the endpoint has to refuse."""
+    return _run(lambda: _call(body))
+
+
+def test_a_request_with_malformed_messages_is_a_bad_request() -> None:
+    """`messages` is an array of messages: a string is not one."""
+    response = _bad_request({"model": MODEL_ID, "messages": "invalid"})
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["type"] == "error"
+    assert payload["error"]["type"] == "invalid_request_error"
+    assert payload["error"]["message"].startswith("Failed to parse request body: ")
+
+
+def test_a_message_without_a_role_is_a_bad_request() -> None:
+    """Every message carries a role and a content."""
+    response = _bad_request({"model": MODEL_ID, "messages": [{"content": "hello"}]})
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_a_message_with_a_content_that_is_not_text_is_a_bad_request() -> None:
+    """The content of a message is a string or an array of blocks."""
+    response = _bad_request({"model": MODEL_ID, "messages": [{"role": "user", "content": 42}]})
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_an_unknown_field_is_ignored() -> None:
+    """`contract.json` → `serve.endpoint.request.unknown_fields`: ignored."""
+    response = _run(
+        lambda: _call(
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": "hello"}],
+                "unknown_field": "ignored",
+            }
+        )
+    )
+    assert response.status_code == 200
+    assert response.json() == SERVE["response"]["text"]
+
+
 def test_an_unknown_endpoint_is_a_not_found() -> None:
     """The 404 route of the contract."""
     response = _run(lambda: _call(None, method="GET", path="/nope"))

@@ -1,24 +1,22 @@
-"""The caller-facing MCP server on stdio (issue #12).
+"""The caller-facing MCP server on stdio, on the official SDK (issue #12).
 
 `docs/contract/contract.json` → `mcp.stdio_server` is the arbiter: the
 transport (newline-delimited JSON-RPC 2.0 on stdio), the methods, the error
 codes and the shape of a tool result.
 
-This module is the **protocol layer** of the adapter. It speaks JSON-RPC and
-knows the tool catalog; it does not know how a turn is executed. What executes
-a tool is injected (`ToolRunner`), because the browser channel lands with
-#15 and the request layer with #16 — the protocol does not wait for them.
+The protocol is the official SDK's (`mcp`), as ADR 0001 asks: the handshake,
+the dispatch, the cancellation and the error codes are the SDK's. What stays
+here is what the contract fixes and the SDK does not have: the tool catalog
+with its argument schemas, the three protocol versions the server speaks, and
+the framing that answers a line that is not JSON with the contract's parse
+error.
 
 The Rust reference is `src/cmd/agent_mcp.rs`; this is its port, and the
 protocol-level tests in `tests/python/test_mcp_protocol.py` drive this server
 through the official MCP SDK client.
 
-The wire is written against the frozen contract, not against a framework: the
-contract fixes the exact error strings, the exact capabilities and the three
-protocol versions, and a framework that negotiates its own versions cannot
-reproduce them byte for byte. ADR 0001 wants the official SDK for the final
-servers — #18 builds the MCP HTTP server on it and puts the browser channel
-behind this wire; the protocol tests below stay valid either way.
+What executes a tool is injected (`ToolRunner`): the browser channel lands with
+#15 and the request layer with #16 — the protocol does not wait for them.
 """
 
 from __future__ import annotations
@@ -26,10 +24,25 @@ from __future__ import annotations
 import json
 import sys
 import threading
-import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+
+import anyio
+from anyio.streams.memory import MemoryObjectSendStream
+from mcp.server.lowlevel import Server
+from mcp.shared.exceptions import MCPError
+from mcp.shared.message import SessionMessage
+from mcp.types import (
+    CallToolResult,
+    ListToolsResult,
+    ProgressNotification,
+    ProgressNotificationParams,
+    TextContent,
+    Tool,
+    jsonrpc_message_adapter,
+)
+from mcp_types import ErrorData, JSONRPCError, RequestParams
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from chatgpt_use import __version__
 from chatgpt_use.domain.errors import RequestStatus
@@ -39,14 +52,18 @@ __all__ = [
     "PROTOCOL_VERSION",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "TOOLS",
-    "McpStdioServer",
     "ToolRunner",
-    "answer",
+    "create_server",
     "main",
     "serve_stdio",
+    "unavailable_runner",
 ]
 
 #: The protocol version the server speaks, and the ones it accepts.
+#:
+#: `contract.json` → `mcp.stdio_server.protocol_versions`: the same three
+#: versions the Rust reference speaks, in the same order — the first one is
+#: the answer for a client that asks for a version the server does not know.
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -62,142 +79,165 @@ INSTRUCTIONS = (
     "the call is lost use status / resume with it instead of asking again."
 )
 
-#: The tool catalog, transcribed from `contract.json` → `mcp.stdio_server`.
-#:
-#: The schemas are the frozen ones: the port has to serve the same tools with
-#: the same arguments, and a test checks this list against the contract.
-TOOLS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "ask",
-        "description": (
-            "Send one prompt to ChatGPT in the user's browser and wait for the reply. "
-            "Returns an envelope: status completed with result.text (or the validated value "
-            "when output_schema is given), or a failure status with error.kind and "
-            "error.submitted."
-        ),
-        "inputSchema": {
-            "additionalProperties": False,
-            "properties": {
-                "context": {
-                    "description": "Context text sent before the prompt.",
-                    "type": "string",
-                },
-                "files": {
-                    "description": "Paths whose contents are sent as context.",
-                    "items": {"type": "string"},
-                    "type": "array",
-                },
-                "images": {
-                    "description": (
-                        "Image paths (png, jpg, gif, webp) uploaded as attachments ChatGPT can see."
-                    ),
-                    "items": {"type": "string"},
-                    "maxItems": 10,
-                    "type": "array",
-                },
-                "model": {
-                    "description": "instant | medium | high | extra high | pro, or a model name.",
-                    "type": "string",
-                },
-                "output_schema": {
-                    "description": (
-                        "A self-contained JSON Schema; the reply must be one JSON value that "
-                        "validates against it."
-                    ),
-                    "type": "object",
-                },
-                "project": {
-                    "description": "ChatGPT Project to file the chat under; empty for none.",
-                    "type": "string",
-                },
-                "prompt": {"minLength": 1, "type": "string"},
-                "request_id": {
-                    "description": (
-                        "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
-                    ),
-                    "type": "string",
-                },
-                "timeout_secs": {
-                    "maximum": 3600,
-                    "minimum": 1,
-                    "type": "integer",
-                },
-            },
-            "required": ["prompt"],
-            "type": "object",
-        },
-    },
-    {
-        "name": "status",
-        "description": "Report a request from its receipt without touching the browser.",
-        "inputSchema": {
-            "additionalProperties": False,
-            "properties": {
-                "request_id": {
-                    "description": (
-                        "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
-                    ),
-                    "type": "string",
-                }
-            },
-            "required": ["request_id"],
-            "type": "object",
-        },
-    },
-    {
-        "name": "resume",
-        "description": (
-            "Wait for the reply of a request whose caller lost it, without sending anything again."
-        ),
-        "inputSchema": {
-            "additionalProperties": False,
-            "properties": {
-                "output_schema": {
-                    "description": (
-                        "A self-contained JSON Schema; the reply must be one JSON value that "
-                        "validates against it."
-                    ),
-                    "type": "object",
-                },
-                "request_id": {
-                    "description": (
-                        "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
-                    ),
-                    "type": "string",
-                },
-            },
-            "required": ["request_id"],
-            "type": "object",
-        },
-    },
-    {
-        "name": "cancel",
-        "description": (
-            "Stop a request's generation. Reports cancelled only once the conversation record "
-            "confirms it."
-        ),
-        "inputSchema": {
-            "additionalProperties": False,
-            "properties": {
-                "request_id": {
-                    "description": (
-                        "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
-                    ),
-                    "type": "string",
-                }
-            },
-            "required": ["request_id"],
-            "type": "object",
-        },
-    },
-)
-
 #: What executes a tool call: the name, the arguments, and whether the call
 #: was cancelled while it ran. It returns the envelope of the turn.
 ToolRunner = Callable[[str, Mapping[str, Any], Callable[[], bool]], Mapping[str, Any]]
 
-#: What writes a JSON-RPC notification to the transport.
-Notify = Callable[[Mapping[str, Any]], None]
+
+# -- the arguments of the tools ----------------------------------------------
+#
+# The schemas the catalog advertises are the schemas these models validate
+# with: one source, so the server cannot advertise a constraint it does not
+# enforce. ADR 0001 asks for Pydantic at the boundaries, and the MCP tool
+# arguments are a boundary.
+
+
+class AskArguments(BaseModel):
+    """The arguments of the `ask` tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(min_length=1)
+    context: str | None = Field(default=None, description="Context text sent before the prompt.")
+    files: list[str] | None = Field(
+        default=None, description="Paths whose contents are sent as context."
+    )
+    images: list[str] | None = Field(
+        default=None,
+        max_length=10,
+        description=("Image paths (png, jpg, gif, webp) uploaded as attachments ChatGPT can see."),
+    )
+    model: str | None = Field(
+        default=None, description="instant | medium | high | extra high | pro, or a model name."
+    )
+    output_schema: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "A self-contained JSON Schema; the reply must be one JSON value that "
+            "validates against it."
+        ),
+    )
+    project: str | None = Field(
+        default=None, description="ChatGPT Project to file the chat under; empty for none."
+    )
+    request_id: str | None = Field(
+        default=None,
+        description="Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128).",
+    )
+    timeout_secs: int | None = Field(default=None, ge=1, le=3600)
+
+
+class StatusArguments(BaseModel):
+    """The arguments of the `status` tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(
+        description="Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
+    )
+
+
+class ResumeArguments(BaseModel):
+    """The arguments of the `resume` tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(
+        description="Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
+    )
+    output_schema: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "A self-contained JSON Schema; the reply must be one JSON value that "
+            "validates against it."
+        ),
+    )
+
+
+class CancelArguments(BaseModel):
+    """The arguments of the `cancel` tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(
+        description="Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
+    )
+
+
+#: The arguments of every tool, by name.
+ARGUMENTS: dict[str, type[BaseModel]] = {
+    "ask": AskArguments,
+    "status": StatusArguments,
+    "resume": ResumeArguments,
+    "cancel": CancelArguments,
+}
+
+#: The descriptions of the tools, by name.
+DESCRIPTIONS: dict[str, str] = {
+    "ask": (
+        "Send one prompt to ChatGPT in the user's browser and wait for the reply. "
+        "Returns an envelope: status completed with result.text (or the validated value "
+        "when output_schema is given), or a failure status with error.kind and "
+        "error.submitted."
+    ),
+    "status": "Report a request from its receipt without touching the browser.",
+    "resume": (
+        "Wait for the reply of a request whose caller lost it, without sending anything again."
+    ),
+    "cancel": (
+        "Stop a request's generation. Reports cancelled only once the conversation record "
+        "confirms it."
+    ),
+}
+
+
+def _schema(model: type[BaseModel]) -> dict[str, Any]:
+    """The schema the catalog advertises for the arguments of a tool.
+
+    Pydantic spells a schema in its own way: the model carries a title and a
+    description, the optional fields are `anyOf` with null, and the defaults
+    are noise for a client. The contract's schemas spell an optional string as
+    `type: string` and carry no title, no description and no defaults — so
+    the translation drops them.
+    """
+    schema = _translate(model.model_json_schema())
+    schema.pop("description", None)
+    return schema
+
+
+def _translate(node: Any) -> Any:
+    """The schema of Pydantic in the spelling of the contract."""
+    if isinstance(node, dict):
+        translated: dict[str, Any] = {}
+        for key, value in node.items():
+            if key in ("title", "default"):
+                continue
+            if key == "anyOf":
+                branches = [branch for branch in value if branch.get("type") != "null"]
+                if len(branches) == 1 and len(value) == 2:
+                    translated.update(_translate(branches[0]))
+                    continue
+            if key == "additionalProperties" and value is True:
+                continue
+            translated[key] = _translate(value)
+        return translated
+    if isinstance(node, list):
+        return [_translate(item) for item in node]
+    return node
+
+
+#: The tool catalog, transcribed from `contract.json` → `mcp.stdio_server`.
+#:
+#: The schemas are the frozen ones: the port has to serve the same tools with
+#: the same arguments, and a test checks this list against the contract.
+TOOLS: tuple[dict[str, Any], ...] = tuple(
+    {
+        "name": name,
+        "description": DESCRIPTIONS[name],
+        "inputSchema": _schema(ARGUMENTS[name]),
+    }
+    for name in ARGUMENTS
+)
 
 
 def unavailable_runner(
@@ -217,331 +257,255 @@ def unavailable_runner(
     }
 
 
-def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
-    """A JSON-RPC error envelope."""
-    return {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "error": {"code": code, "message": message},
-    }
+def _reason(error: ValidationError) -> str:
+    """The first argument problem, in the words of the contract.
+
+    `contract.json` → `mcp.stdio_server.methods.tools/call.error`: an unknown
+    argument is `unknown argument "promptx"`, a missing one is
+    `missing required argument "prompt"`.
+    """
+    first = next((item for item in error.errors() if item["type"] == "extra_forbidden"), None)
+    if first is None:
+        first = error.errors()[0]
+    kind = first["type"]
+    where = first["loc"][0] if first["loc"] else ""
+    if kind == "extra_forbidden":
+        return f'unknown argument "{where}"'
+    if kind == "missing":
+        return f'missing required argument "{where}"'
+    return str(first["msg"])
 
 
-def _result(request_id: Any, result: Mapping[str, Any]) -> dict[str, Any]:
-    """A JSON-RPC result envelope."""
-    return {"jsonrpc": "2.0", "id": request_id, "result": dict(result)}
+class ToolCallParams(RequestParams):
+    """The params of a `tools/call` request.
+
+    The name and the arguments are optional here on purpose: the SDK validates
+    the params against this model, and the contract's answer for a request
+    without a name is ours to write.
+    """
+
+    name: str | None = None
+    arguments: dict[str, Any] | None = None
 
 
-def _progress_token(params: Mapping[str, Any]) -> tuple[Any, str | None]:
-    """The progress token of a call, and the problem with it, if any.
+def _progress_token(ctx: Any) -> Any:
+    """The progress token of the request, if the caller asked for progress.
 
     `contract.json` → `mcp.stdio_server.progress.request`: the token lives in
-    `params._meta.progressToken` and is a string or a number. Anything else is
-    an invalid param.
+    `params._meta.progressToken` and is a string or a number.
     """
-    meta = params.get("_meta")
-    if meta is None:
-        return None, None
-    if not isinstance(meta, Mapping) or "progressToken" not in meta:
-        return None, None
-    token = meta["progressToken"]
+    meta = getattr(ctx, "meta", None)
+    if not meta:
+        return None
+    token = meta.get("progressToken", meta.get("progress_token"))
     if isinstance(token, str) or (isinstance(token, int | float) and not isinstance(token, bool)):
-        return token, None
-    return None, "invalid progress token: it has to be a string or a number"
-
-
-class McpStdioServer:
-    """The MCP server, speaking JSON-RPC 2.0 over a stream of messages.
-
-    The server is transport-agnostic on purpose: `handle` takes one message
-    and returns the response (or `None` for a notification), so the protocol
-    can be tested without a pipe, and `serve_stdio` puts it on stdio.
-    """
-
-    def __init__(
-        self,
-        runner: ToolRunner | None = None,
-        *,
-        notify: Notify | None = None,
-        progress_interval: float = PROGRESS_INTERVAL_SECS,
-    ) -> None:
-        self._runner = runner or unavailable_runner
-        self._notify = notify
-        self._progress_interval = progress_interval
-        # The calls that run right now, and the ones that were cancelled
-        # while they ran. A cancellation of an id that is not running is a
-        # no-op, as the MCP protocol says — so the set cannot grow forever.
-        self._in_flight: set[Any] = set()
-        self._cancelled: set[Any] = set()
-        self._lock = threading.Lock()
-
-    # -- the methods ---------------------------------------------------------
-
-    def handle(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Answer one JSON-RPC message.
-
-        `None` means the message was a notification: a notification is never
-        answered.
-        """
-        if not isinstance(message, Mapping):
-            return _error(None, -32600, "invalid request")
-        request_id = message.get("id")
-        method = message.get("method")
-        # A message without an id and with a method is a notification: it is
-        # never answered, not even with an error.
-        is_notification = "id" not in message and method is not None
-        if message.get("jsonrpc") != "2.0":
-            return None if is_notification else _error(request_id, -32600, 'jsonrpc must be "2.0"')
-        if not isinstance(method, str) or not method:
-            return _error(request_id, -32600, "invalid request")
-        params = message.get("params") or {}
-        if not isinstance(params, Mapping):
-            return None if is_notification else _error(request_id, -32602, "invalid params")
-
-        if method == "initialize":
-            return None if is_notification else _result(request_id, self._initialize(params))
-        if method in ("notifications/initialized", "notifications/cancelled"):
-            if method == "notifications/cancelled":
-                self._cancel(params)
-            return None
-        if method == "ping":
-            return None if is_notification else _result(request_id, {})
-        if method == "tools/list":
-            return None if is_notification else _result(request_id, {"tools": list(TOOLS)})
-        if method == "tools/call":
-            if is_notification:
-                return None
-            return self._call(request_id, params)
-        return (
-            None if is_notification else _error(request_id, -32601, f"method not found: {method}")
-        )
-
-    # -- the pieces ----------------------------------------------------------
-
-    def _initialize(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        """The handshake of the MCP protocol."""
-        requested = params.get("protocolVersion")
-        version = (
-            requested
-            if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS
-            else PROTOCOL_VERSION
-        )
-        return {
-            "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "chatgpt-use", "version": __version__},
-            "instructions": INSTRUCTIONS,
-        }
-
-    def _cancel(self, params: Mapping[str, Any]) -> None:
-        """`notifications/cancelled` stops the matching call, which then gets
-        NO response.
-
-        Only a call that is running can be stopped: a cancellation of an id
-        that is not in flight is a no-op, and it is forgotten, so the ids of
-        finished calls can be reused.
-        """
-        request_id = params.get("requestId")
-        if request_id is None:
-            return
-        with self._lock:
-            if request_id in self._in_flight:
-                self._cancelled.add(request_id)
-
-    def _is_cancelled(self, request_id: Any) -> bool:
-        with self._lock:
-            return request_id in self._cancelled
-
-    def cancelled(self, request_id: Any) -> bool:
-        """Was this call cancelled? A cancelled call gets NO response."""
-        return self._is_cancelled(request_id)
-
-    def begin(self, request_id: Any) -> None:
-        """The call with this id starts running.
-
-        The transport says it before it hands the call over, so a
-        cancellation that arrives while the call waits for its worker is not
-        lost.
-        """
-        with self._lock:
-            self._in_flight.add(request_id)
-
-    def forget(self, request_id: Any) -> None:
-        """This id says nothing anymore: the call it named is over."""
-        with self._lock:
-            self._cancelled.discard(request_id)
-            self._in_flight.discard(request_id)
-
-    def _call(self, request_id: Any, params: Mapping[str, Any]) -> dict[str, Any] | None:
-        """`tools/call`: the tool result, or the error the contract names.
-
-        `None` means the call was cancelled: a cancelled call gets NO
-        response.
-        """
-        name = params.get("name")
-        if not isinstance(name, str) or not name:
-            return _error(request_id, -32602, "tools/call: missing required param 'name'")
-        tool = next((tool for tool in TOOLS if tool["name"] == name), None)
-        if tool is None:
-            return _error(request_id, -32602, f"tools/call: unknown tool '{name}'")
-        arguments = params.get("arguments") or {}
-        if not isinstance(arguments, Mapping):
-            return _error(request_id, -32602, f"invalid arguments for {name}: not an object")
-        problem = _invalid_argument(tool, arguments)
-        if problem is not None:
-            return _error(request_id, -32602, f"invalid arguments for {name}: {problem}")
-        token, token_problem = _progress_token(params)
-        if token_problem is not None:
-            return _error(request_id, -32602, f"tools/call: {token_problem}")
-
-        stop = threading.Event()
-        ticker = self._start_progress(token, stop)
-        self.begin(request_id)
-        try:
-            envelope = dict(self._runner(name, arguments, lambda: self._is_cancelled(request_id)))
-        finally:
-            stop.set()
-            if ticker is not None:
-                ticker.join(timeout=1)
-        if self.cancelled(request_id):
-            # The call was stopped: it is never answered, and its id is free
-            # again for the next request.
-            self.forget(request_id)
-            return None
-        self.forget(request_id)
-        text = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
-        status = envelope.get("status")
-        return _result(
-            request_id,
-            {
-                "content": [{"type": "text", "text": text}],
-                "isError": status != str(RequestStatus.completed),
-                "structuredContent": envelope,
-            },
-        )
-
-    def _start_progress(self, token: Any, stop: threading.Event) -> threading.Thread | None:
-        """The thread that reports the progress of a call, if it is asked to.
-
-        `contract.json` → `mcp.stdio_server.progress`: the server sends
-        `notifications/progress` every `interval_secs` while the call runs,
-        but only when the caller asked for it with a progress token.
-        """
-        notify = self._notify
-        if token is None or notify is None:
-            return None
-        ticker = threading.Thread(
-            target=self._report_progress,
-            args=(token, stop, notify),
-            name="mcp-progress",
-            daemon=True,
-        )
-        ticker.start()
-        return ticker
-
-    def _report_progress(self, token: Any, stop: threading.Event, notify: Notify) -> None:
-        """The progress notifications of one call."""
-        count = 0
-        started = time.monotonic()
-        while not stop.wait(self._progress_interval):
-            count += 1
-            elapsed = max(1, round(time.monotonic() - started))
-            notify(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "notifications/progress",
-                    "params": {
-                        "message": f"waiting for ChatGPT ({elapsed}s)",
-                        "progress": count,
-                        "progressToken": token,
-                    },
-                }
-            )
-
-
-def _invalid_argument(tool: Mapping[str, Any], arguments: Mapping[str, Any]) -> str | None:
-    """The first argument problem, in the words of the contract."""
-    schema = tool.get("inputSchema") or {}
-    properties = schema.get("properties") or {}
-    if schema.get("additionalProperties") is False:
-        for key in arguments:
-            if key not in properties:
-                return f'unknown argument "{key}"'
-    for key in schema.get("required") or []:
-        if key not in arguments:
-            return f'missing required argument "{key}"'
+        return token
     return None
 
 
-def answer(server: McpStdioServer, message: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The response of one message — or `None` when there must be none.
+async def _report_progress(ctx: Any, token: Any) -> None:
+    """The progress notifications of one call.
 
-    A notification is never answered, and a cancelled call gets NO response:
-    neither the one that was cancelled before it started, nor the one that was
-    cancelled while it ran.
+    `contract.json` → `mcp.stdio_server.progress`: the server reports that it
+    is still waiting every `interval_secs`, and only when the caller asked for
+    it with a progress token.
     """
-    request_id = message.get("id") if isinstance(message, Mapping) else None
-    if request_id is not None and server.cancelled(request_id):
-        # The call was cancelled before it started: it is not answered, and
-        # the id is free again.
-        server.forget(request_id)
-        return None
-    return server.handle(message)
+    count = 0
+    while True:
+        await anyio.sleep(PROGRESS_INTERVAL_SECS)
+        count += 1
+        await ctx.session.send_notification(
+            ProgressNotification(
+                params=ProgressNotificationParams(
+                    progress_token=token,
+                    progress=count,
+                    message=f"waiting for ChatGPT ({count * PROGRESS_INTERVAL_SECS}s)",
+                )
+            )
+        )
 
 
-def serve_stdio(server: McpStdioServer | None = None) -> None:
+async def _tell_cancelled(cancelled: threading.Event) -> None:
+    """Set the flag the runner watches, when the call ends.
+
+    The call ends when the client cancels it or when it is over: either way
+    the runner is told, so a runner that waits for the flag stops.
+    """
+    try:
+        await anyio.sleep_forever()
+    finally:
+        cancelled.set()
+
+
+async def _run_call(
+    run: ToolRunner,
+    name: str,
+    arguments: Mapping[str, Any],
+    cancelled: threading.Event,
+    ctx: Any,
+    token: Any,
+) -> Mapping[str, Any]:
+    """Run one tool call, report the progress, and stop when it is cancelled.
+
+    The call runs in a worker thread, so a cancellation reaches the runner
+    (`cancelled()` tells it) instead of blocking the event loop. A cancelled
+    call gets NO response.
+    """
+    envelope: Mapping[str, Any] = {}
+    async with anyio.create_task_group() as group:
+        if token is not None:
+            group.start_soon(_report_progress, ctx, token)
+        group.start_soon(_tell_cancelled, cancelled)
+        envelope = await anyio.to_thread.run_sync(
+            lambda: dict(run(name, arguments, cancelled.is_set)),
+            abandon_on_cancel=True,
+        )
+        group.cancel_scope.cancel()
+    return envelope
+
+
+def create_server(runner: ToolRunner | None = None) -> Server[Any]:
+    """The MCP server: the official SDK's, with the contract's catalog.
+
+    The SDK does the protocol; the catalog, the argument validation and the
+    shape of a tool result are the contract's.
+    """
+    run = runner or unavailable_runner
+
+    async def list_tools(ctx: Any, params: Any) -> ListToolsResult:
+        return ListToolsResult(
+            tools=[
+                Tool(
+                    name=tool["name"],
+                    description=tool["description"],
+                    input_schema=tool["inputSchema"],
+                )
+                for tool in TOOLS
+            ]
+        )
+
+    async def call_tool(ctx: Any, params: ToolCallParams) -> CallToolResult:
+        name = params.name
+        if not isinstance(name, str) or not name:
+            raise MCPError(-32602, "tools/call: missing required param 'name'")
+        model = ARGUMENTS.get(name)
+        if model is None:
+            raise MCPError(-32602, f"tools/call: unknown tool '{name}'")
+        arguments = params.arguments or {}
+        try:
+            model.model_validate(arguments)
+        except ValidationError as error:
+            raise MCPError(-32602, f"invalid arguments for {name}: {_reason(error)}") from error
+
+        cancelled = threading.Event()
+        envelope = await _run_call(run, name, arguments, cancelled, ctx, _progress_token(ctx))
+
+        text = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)],
+            structured_content=envelope,
+            is_error=str(envelope.get("status")) != str(RequestStatus.completed),
+        )
+
+    server: Server[Any] = Server(
+        "chatgpt-use",
+        version=__version__,
+        instructions=INSTRUCTIONS,
+        on_list_tools=list_tools,
+    )
+    server.add_request_handler("tools/call", ToolCallParams, call_tool)
+    return server
+
+
+def _pin_version(message: Any) -> Any:
+    """The request with the protocol version the server answers with.
+
+    The contract fixes the three versions the server speaks and the version it
+    falls back to; the SDK negotiates its own set, so the framing pins the
+    offer to the contract's.
+    """
+    if not isinstance(message, dict) or message.get("method") != "initialize":
+        return message
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return message
+    asked = params.get("protocolVersion")
+    version = asked if asked in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
+    return {**message, "params": {**params, "protocolVersion": version}}
+
+
+async def serve_stdio(runner: ToolRunner | None = None) -> None:
     """Serve the MCP protocol on stdio until the input ends.
 
-    stdout carries JSON lines only — the transport the contract fixes.
+    stdout carries JSON lines only — the transport the contract fixes. The
+    framing is ours: it answers a line that is not JSON with the contract's
+    parse error, and it pins the handshake version. Everything else is the
+    SDK's.
 
-    A tool call runs in a worker, so the reader keeps reading while it runs:
-    a `notifications/cancelled` that arrives meanwhile stops the call, and the
-    cancelled call gets NO response.
+    When the input ends, the calls that are still running are cancelled and
+    get no answer: the same as the Rust reference (`src/cmd/agent_mcp.rs`).
     """
-    write_lock = threading.Lock()
-    workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-tool")
+    server = create_server(runner)
+    read_writer, read_stream = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    write_stream, write_reader = anyio.create_memory_object_stream[SessionMessage](0)
 
-    def write(response: Mapping[str, Any]) -> None:
-        with write_lock:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
-            sys.stdout.flush()
+    async def read_stdin() -> None:
+        async with read_writer:
+            async for line in anyio.wrap_file(sys.stdin):
+                await _handle_line(line, read_writer, write_stream)
 
-    # The server writes its progress notifications to the same stream.
-    server = server or McpStdioServer(notify=write)
+    async def write_stdout() -> None:
+        async with write_reader:
+            async for message in write_reader:
+                sys.stdout.write(message.message.model_dump_json(by_alias=True, exclude_unset=True))
+                sys.stdout.write("\n")
+                sys.stdout.flush()
 
-    def run_call(message: Mapping[str, Any]) -> None:
-        response = answer(server, message)
-        if response is not None:
-            write(response)
+    async with anyio.create_task_group() as group:
+        group.start_soon(read_stdin)
+        group.start_soon(write_stdout)
+        await server.run(read_stream, write_stream, server.create_initialization_options())
 
+
+async def _handle_line(
+    line: str,
+    read_writer: MemoryObjectSendStream[SessionMessage | Exception],
+    write_stream: MemoryObjectSendStream[SessionMessage],
+) -> None:
+    """One line of the transport: a message for the SDK, or an error."""
+    line = line.strip()
+    if not line:
+        return
     try:
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                write(_error(None, -32700, "parse error"))
-                continue
-            if not isinstance(message, Mapping):
-                write(_error(None, -32600, "invalid request"))
-                continue
-            if message.get("method") == "tools/call" and "id" in message:
-                # The call starts running now, so a cancellation that arrives
-                # before the worker picks it up is not lost.
-                server.begin(message.get("id"))
-                workers.submit(run_call, message)
-                continue
-            response = answer(server, message)
-            if response is not None:
-                write(response)
-    finally:
-        workers.shutdown(wait=True)
+        message = json.loads(line)
+    except json.JSONDecodeError:
+        await _write_error(write_stream, None, -32700, "parse error")
+        return
+    try:
+        parsed = jsonrpc_message_adapter.validate_python(_pin_version(message))
+    except Exception:
+        await _write_error(write_stream, None, -32600, "invalid request")
+        return
+    await read_writer.send(SessionMessage(parsed))
+
+
+async def _write_error(
+    write_stream: MemoryObjectSendStream[SessionMessage],
+    request_id: Any,
+    code: int,
+    message: str,
+) -> None:
+    """The JSON-RPC error the framing writes itself."""
+    await write_stream.send(
+        SessionMessage(
+            JSONRPCError(jsonrpc="2.0", id=request_id, error=ErrorData(code=code, message=message))
+        )
+    )
 
 
 def main() -> None:
     """`python -m chatgpt_use.adapters.mcp.server` — the server on stdio."""
-    serve_stdio()
+    anyio.run(serve_stdio)
 
 
 if __name__ == "__main__":

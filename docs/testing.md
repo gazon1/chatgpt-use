@@ -89,20 +89,29 @@ Issue #12 asks for protocol-level tests of the MCP and the HTTP adapters. The
 criterion is **closed**: both protocol layers are in the tree, and both are
 driven by a real client.
 
-- `src/chatgpt_use/adapters/mcp/server.py` is the MCP server on stdio: the
-  newline-delimited JSON-RPC 2.0 transport, the handshake, the tool catalog,
-  the error codes, the cancellation and the progress notifications. It is
-  transport-agnostic (`handle` takes one message, `serve_stdio` puts it on
-  stdio), so the protocol can be driven in process and over a pipe.
+- `src/chatgpt_use/adapters/mcp/server.py` is the MCP server on stdio: it runs
+  on the **official MCP SDK** (`mcp`, the low-level `Server`), so the
+  handshake, the dispatch, the cancellation and the error codes are the SDK's
+  (ADR 0001). What stays in the adapter is what the contract fixes and the SDK
+  does not have: the tool catalog with its argument schemas, the three
+  protocol versions the server speaks, and the stdio framing that answers a
+  line that is not JSON with the contract's parse error. The arguments of the
+  tools are **Pydantic models**, and they are the single source both for the
+  advertised schema and for the validation: the server cannot advertise a
+  constraint it does not enforce.
   `tests/python/test_mcp_protocol.py` drives it with the **official MCP SDK
   client** (`stdio_client` + `ClientSession`) over a subprocess, and with raw
   JSON-RPC for the cases the SDK cannot send (a parse error, a notification,
-  a cancellation). The handshake, the tool catalog, the tool result and the
-  invalid-params error are compared with `contract.json` → `mcp.stdio_server`
-  itself, field by field.
+  an unknown method, a progress token, a cancellation — the last one through
+  the real `serve_stdio` transport). The handshake, the tool catalog, the tool
+  result and the invalid-params error are compared with `contract.json` →
+  `mcp.stdio_server` itself, field by field.
 - `src/chatgpt_use/adapters/http/app.py` is the Anthropic-compatible
   endpoint: a plain ASGI application with `GET /v1/models` and
   `POST /v1/messages`, the message and the error bodies, and the SSE stream.
+  The body is validated with **Pydantic** (ADR 0001): a request whose model,
+  messages or content do not fit the contract is a 400 with the contract's
+  `invalid_request_error` body, and the turn is not started.
   `tests/python/test_http_protocol.py` drives it with **`httpx`** and compares
   the answers with `contract.json` → `serve`, the SSE body event by event.
 
@@ -202,6 +211,10 @@ equivalent mutant, not a hole in the tests.
 - The MCP HTTP server does not exist yet (#18), so the JSON-RPC over HTTP —
   its routes, its token modes and its OAuth endpoints — is still unproven.
   Only the stdio server is implemented and driven by a real client.
+- When the stdio input ends, a call that is still running is cancelled and
+  gets no answer, and the transport does not drain it. The Rust reference
+  behaves the same, and the contract does not name the case; a client that
+  wants the answer has to read it before it closes the input.
 - The protocol layers have no browser channel behind them: the MCP tool
   runner answers `unavailable`, and the endpoint's turn answers a fixed
   reply. What the channel does is #15's business and is not proven here.
