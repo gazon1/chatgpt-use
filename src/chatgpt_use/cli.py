@@ -63,6 +63,7 @@ from .domain.enums import (
     PermissionMode,
 )
 from .domain.models import valid_request_id
+from .lifecycle import coordinator
 
 __all__ = ["app", "main"]
 
@@ -117,9 +118,16 @@ def _root(
 
 
 def _dispatch(runtime: Runtime, request: CommandRequest) -> None:
-    """Hand the request to the application layer and report what came back."""
+    """Hand the request to the application layer and report what came back.
+
+    The dispatch is where this process owns SIGTERM (#36): a signal cancels
+    the run so the child it started is stopped and reaped, and only then does
+    the shutdown run — the previous handler if the host installed one, the
+    default disposition otherwise.
+    """
     try:
-        outcome = runtime.execute(request)
+        with coordinator.running():
+            outcome = runtime.execute(request)
     except PendingPortError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc

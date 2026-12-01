@@ -31,18 +31,6 @@ pub enum Open {
     Failed(io::Error),
 }
 
-impl Open {
-    /// Whether the kernel is simply too old for pidfds.
-    pub fn is_unsupported(&self) -> bool {
-        matches!(self, Open::Unsupported)
-    }
-
-    /// Whether the process is simply gone.
-    pub fn is_gone(&self) -> bool {
-        matches!(self, Open::Gone)
-    }
-}
-
 impl std::fmt::Display for Open {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -111,6 +99,10 @@ impl PidFd {
     /// `Some(true)` — it is running. `Some(false)` — it is gone: the kernel
     /// says so, and that is the only answer that counts as proof. `None` —
     /// the kernel did not answer, and that is not evidence of anything.
+    ///
+    /// The cleanup itself goes by the status the child leaves behind; this is
+    /// how a handle is shown to refer to one process and to no other.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn probe(&self) -> Option<bool> {
         match self.signal(0) {
             Ok(()) => Some(true),
@@ -165,26 +157,20 @@ mod tests {
         let pid = child.id();
         child.wait().expect("the child is over");
         let error = PidFd::open(pid).expect_err("a handle to nothing");
-        assert!(error.is_gone(), "the process is gone");
-        assert!(!error.is_unsupported(), "the kernel does know pidfds");
+        assert!(matches!(error, Open::Gone), "the process is gone: {error}");
     }
 
     /// A kernel that is too old is told apart from a failure: the first one
-    /// is expected and needs no report, the second one weakens the signal
-    /// and does.
+    /// is expected, the second one weakens the signal and is worth a word.
     #[test]
     fn a_kernel_without_pidfds_is_told_from_a_failure() {
         assert!(
-            classify(libc::ENOSYS).is_unsupported(),
+            matches!(classify(libc::ENOSYS), Open::Unsupported),
             "an old kernel is not a failure"
         );
         assert!(
-            !classify(libc::EMFILE).is_unsupported(),
-            "a failure is not an old kernel"
-        );
-        assert!(
-            !classify(libc::EMFILE).is_gone(),
-            "a failure is not a gone process"
+            matches!(classify(libc::EMFILE), Open::Failed(_)),
+            "a failure is not an old kernel, and not a gone process"
         );
     }
 }

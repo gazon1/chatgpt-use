@@ -1,0 +1,188 @@
+"""The one owner of SIGTERM for the process: stop our children, then shut down.
+
+Issue #36. A SIGTERM to the parent must not leave a `chrome-use` child driving
+the shared browser with nobody watching. That is a policy about how the
+*process* ends, so it belongs to the application lifecycle, not to a
+subprocess adapter: a host that owns its own shutdown — a server, an MCP host,
+anything embedded — has to keep it.
+
+The order is the contract:
+
+1. the signal cancels every run that owns a child;
+2. each run stops and reaps the child it started (its own bounded cleanup);
+3. and only then does the host's own shutdown semantics run: its SIGTERM
+   handler if it has one, the default disposition otherwise — so the exit
+   status still says why the process stopped.
+
+A parent that is stopped in a way no code can observe — a POSIX SIGKILL, a
+Windows `TerminateProcess` — leaves the child behind on every platform. This
+layer does not narrow that boundary; it is the same statement as before.
+
+A process that does not run this layer — a library user that never calls
+`running()`, or a run in a thread that is not the main one — has no bridge:
+the signal takes the default disposition and the child is left behind. That
+is a documented, tested story (§1.2 of `docs/browser-ownership.md`), not a
+silent gap: the adapter registers what it owns, and nothing here installs a
+handler unless the lifecycle owner asks for one.
+
+The registry belongs to the process, not to a run: a signal handler is
+process-wide, so concurrent runs share one registration. A run that finishes
+early gives nothing back while another run still owns a child, and the host's
+shutdown runs once, when the last of them is done. (#15 grows this module into
+the channel layer that owns the process lifecycle.)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import signal
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+__all__ = ["ShutdownCoordinator", "coordinator"]
+
+#: A signal handler as `signal.getsignal` hands it out: `SIG_DFL`, `SIG_IGN`,
+#: the callable a host installed, or `None` when nobody knows.
+_Handler = Any
+
+
+class ShutdownCoordinator:
+    """Owns the process-wide SIGTERM disposition while runs own children.
+
+    `running()` installs the handler and gives it back; `owning()` is what a
+    run uses to say "a child of mine is alive, stop it first". Both are
+    no-ops when this layer cannot take the disposition: on Windows, and in a
+    thread that is not the main one, `signal.signal` is not available to us.
+    """
+
+    def __init__(self) -> None:
+        self._tasks: list[asyncio.Task[Any] | None] = []
+        self._previous: _Handler = None
+        self._signalled: tuple[int, Any] | None = None
+        self._installed = False
+
+    def install(self) -> bool:
+        """Take the SIGTERM disposition. Returns whether it is ours.
+
+        The previous disposition is remembered and is what runs once the
+        children are stopped: the host's own handler, or the default — never
+        silently dropped.
+        """
+        if self._installed:
+            return True
+        if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+            # shortcut: a hard-killed Windows parent leaves the child behind
+            # (TerminateProcess runs no handler), and `signal.signal` is main
+            # thread only; upgrade when a Windows ownership mechanism exists
+            return False
+        try:
+            previous = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, self._on_term)
+        except (OSError, ValueError):
+            return False
+        self._previous = previous
+        self._installed = True
+        return True
+
+    def uninstall(self) -> None:
+        """Give the disposition back. The children are not touched."""
+        if not self._installed:
+            return
+        self._restore()
+        self._signalled = None
+
+    def register(self, task: asyncio.Task[Any] | None) -> None:
+        """A run owns a child: a SIGTERM has to reach it."""
+        self._tasks.append(task)
+
+    def unregister(self, task: asyncio.Task[Any] | None) -> None:
+        """A run is done with its child. The last one out shuts the host down."""
+        if task in self._tasks:
+            self._tasks.remove(task)
+        if not self._tasks:
+            self._finish()
+
+    @contextmanager
+    def running(self) -> Iterator[None]:
+        """Hold the SIGTERM disposition for the length of the host's work."""
+        self.install()
+        try:
+            yield
+        finally:
+            self.uninstall()
+
+    @contextmanager
+    def owning(self, task: asyncio.Task[Any] | None) -> Iterator[None]:
+        """Say that `task` owns a child, for the length of the `with` block.
+
+        A run leaves this block only after it has stopped and reaped its
+        child, which is what makes "the children are stopped before the
+        host's shutdown runs" true rather than hopeful.
+        """
+        self.register(task)
+        try:
+            yield
+        finally:
+            self.unregister(task)
+
+    def _on_term(self, signum: int, frame: Any) -> None:
+        """A SIGTERM to the parent: cancel every run that owns a child.
+
+        The handler does not stop anything itself: each run's cleanup is the
+        one path that stops a child, and the host's shutdown waits for the
+        last of them.
+        """
+        self._signalled = (signum, frame)
+        for task in list(self._tasks):
+            if task is not None:
+                task.cancel()
+        if not self._tasks:
+            # Nobody owns a child: there is nothing to wait for, and the
+            # signal must not be swallowed while the host's work goes on.
+            self._finish()
+
+    def _finish(self) -> None:
+        """Every child is stopped: let the host's own shutdown run, once."""
+        if not self._installed or self._signalled is None:
+            return
+        signum, frame = self._signalled
+        self._signalled = None
+        previous = self._previous
+        self._restore()
+        if previous is signal.SIG_IGN:
+            # The host asked for the signal to be ignored: it is not ours to
+            # turn into a death.
+            return
+        if callable(previous):
+            previous(signum, frame)
+            return
+        self._die_of_the_signal()
+
+    def _restore(self) -> None:
+        """Put back what was there before this layer took over."""
+        previous = self._previous
+        self._previous = None
+        self._installed = False
+        if previous is not None:
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(signal.SIGTERM, previous)
+
+    @staticmethod
+    def _die_of_the_signal() -> None:
+        """Exit the way a host with no handler of its own exits: of the signal.
+
+        The default disposition is restored first, so the status the parent
+        leaves behind is the signal's — it still says why the process stopped.
+        """
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+#: The coordinator of this process. One signal handler, one registry: a run
+#: imports this and says what it owns (`owning`).
+coordinator = ShutdownCoordinator()

@@ -10,32 +10,32 @@ The rules, in one place:
 - **One deadline.** It covers the whole invocation — the creation of the
   process included — and the child's whole life, the output collection
   included, not just the wait for the exit status. A child that was started
-  late does not get a fresh budget. The deadline *accounts* for the creation
-  but cannot interrupt it: the creation is shielded, so a spawn that stalls
-  overruns the budget instead of being cancelled halfway — and the timeout
-  error says how far it overran.
+  late does not get a fresh budget. A creation that stalls cannot hold the
+  caller past the budget either: the run returns within the budget plus
+  `SPAWN_GRACE`, and the child that appears afterwards is stopped by a
+  background cleanup as soon as it exists (#38).
 - **One cleanup path.** On every exit after the spawn — a timeout, a
   cancellation, or an unexpected error — the child *this call spawned* is
   terminated, given a bounded grace period, killed if it is still there, and
   reaped. Nothing else is signalled: not the shared Chrome, not the browser
-  daemon, not the profile, not another session's tab. The one other signal
-  is the parent's own: at the end of a shutdown bridge the parent sends
-  itself the SIGTERM it was sent, so its exit status still says why it
-  stopped.
-- **The parent cannot be shut down over the child's head.** A SIGTERM to the
-  parent becomes a cancellation of the run, so the child is stopped and
-  reaped before the parent dies; the child sits in its own session, so a
-  signal aimed at the parent's process group never reaches it. The bridge
-  goes up *before* the child is created, and the creation itself survives a
-  cancellation: a child that exists is a child we stop. The handler is the
-  process's, so concurrent runs share it: one that finishes early cannot
-  take the bridge away from a run that still owns a child.
+  daemon, not the profile, not another session's tab.
+- **The parent cannot be shut down over the child's head — and that is not
+  this module's decision.** A SIGTERM to the parent becomes a cancellation of
+  the run, so the child is stopped and reaped before the parent dies; the
+  child sits in its own session, so a signal aimed at the parent's process
+  group never reaches it. The process-wide disposition belongs to
+  `chatgpt_use.lifecycle`, not to a subprocess adapter (#36): this module
+  says which child it owns, and stops it when its run is cancelled. The
+  registration goes up *before* the child is created, so a signal in that one
+  moment still finds a cleanup; the creation itself is never lost to a
+  cancellation, so a child that exists is a child we stop.
 - **The promise has a boundary, and it is the same on every platform.** The
   child is stopped when the parent is stopped in a way the parent can
   observe: a SIGTERM on POSIX, a Ctrl-C anywhere. A stop the process cannot
   observe — a POSIX SIGKILL, a Windows `TerminateProcess` — leaves the child
-  behind on every platform; this adapter installs no Windows shutdown
-  handler, so a forced `TerminateProcess` reaches no code at all.
+  behind on every platform, and so does a parent that never runs the
+  lifecycle owner (a library user, a run in a thread that is not the main
+  one). Both are written down in `docs/browser-ownership.md` §1.2.
 - **The cleanup is shielded.** A cancellation that arrives while the cleanup
   runs must not skip the reaping; a child that is not reaped is a child that
   keeps running behind our back.
@@ -63,19 +63,19 @@ import asyncio
 import contextlib
 import math
 import os
-import signal
-import threading
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
 from ...domain.errors import AppError, ErrorKind, Submitted
+from ...lifecycle import coordinator
 
 __all__ = [
     "MAX_OUTPUT",
     "MIN_TIMEOUT",
     "POLL",
     "REAP_WAIT",
+    "SPAWN_GRACE",
     "TERM_GRACE",
     "ProcessCancelled",
     "ProcessError",
@@ -97,6 +97,12 @@ REAP_WAIT = 1.0
 
 #: How often the deadline and the cancel flag are looked at.
 POLL = 0.02
+
+#: How far past its budget a run may be held by the creation of its child
+#: before it gives up on the creation and returns (#38). The creation cannot
+#: be interrupted — that is what keeps a child from being lost — so it is
+#: bounded instead, and the child it produces is stopped when it appears.
+SPAWN_GRACE = 1.0
 
 #: How much of a child's output is kept in memory, per stream. The rest is
 #: drained and dropped, so a runaway child cannot eat our memory.
@@ -126,9 +132,14 @@ class ProcessTimeout(ProcessError):
     """
 
     def __init__(
-        self, message: str, *, pid: int | None = None, returncode: int | None = None
+        self,
+        message: str,
+        *,
+        pid: int | None = None,
+        returncode: int | None = None,
+        submitted: Submitted | None = None,
     ) -> None:
-        super().__init__(ErrorKind.timeout, message)
+        super().__init__(ErrorKind.timeout, message, submitted=submitted)
         self.pid = pid
         self.returncode = returncode
 
@@ -202,139 +213,8 @@ class _CancelFlag(Exception):
     """The caller asked for the run to stop."""
 
 
-#: The signal handler belongs to the process, not to one run: a handler is
-#: process-wide, so two concurrent runs would fight over it. The ownership is
-#: therefore process-wide too — one registration, counted. Every run that owns
-#: a child registers its task here; a SIGTERM cancels all of them, and the last
-#: one out gives the handler back and dies of the signal.
-_SHUTDOWN_TASKS: list[asyncio.Task[Any] | None] = []
-
-#: The handler that was installed before the first run took over.
-_SHUTDOWN_PREVIOUS: Any = None
-
-#: Whether the parent was told to stop.
-_SHUTDOWN_SIGNALLED = False
-
-
-def _on_term(_signum: int, _frame: object) -> None:
-    """A SIGTERM to the parent: stop every child we own, then die.
-
-    The handler cancels the runs that own a child, so each of them cleans
-    up the child it started. The parent dies of the signal once the last of
-    them is done — not before, or a sibling's child would be left running.
-    """
-    global _SHUTDOWN_SIGNALLED
-    _SHUTDOWN_SIGNALLED = True
-    for task in list(_SHUTDOWN_TASKS):
-        if task is not None:
-            task.cancel()
-
-
-def _install_shutdown(task: asyncio.Task[Any] | None) -> bool:
-    """Register the run that owns a child, and take the signal handler.
-
-    The first run installs the handler and remembers what was there before;
-    every later run joins the one that is already installed. The handler is
-    given back only when the last run is done, so a run that finishes early
-    cannot take the bridge away from a run that still owns a child.
-
-    Returns whether the handler is ours.
-    """
-    global _SHUTDOWN_PREVIOUS
-    if os.name == "nt" or threading.current_thread() is not threading.main_thread():
-        # shortcut: on Windows a hard-killed parent leaves the child
-        # behind — TerminateProcess runs no handler, and the only Windows
-        # mechanism that would stop it (a job object with kill-on-close)
-        # would take the session daemon with it; upgrade when the channel
-        # (#15) owns the signal wiring and the daemon's ownership is settled
-        return False
-    _SHUTDOWN_TASKS.append(task)
-    if len(_SHUTDOWN_TASKS) > 1:
-        # The handler is installed already, and it is ours.
-        return True
-    try:
-        _SHUTDOWN_PREVIOUS = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, _on_term)
-    except (OSError, ValueError):
-        _SHUTDOWN_PREVIOUS = None
-        _SHUTDOWN_TASKS.clear()
-        return False
-    return True
-
-
-def _release_shutdown(task: asyncio.Task[Any] | None) -> None:
-    """Give the signal handler back when the last child-owning run is done."""
-    global _SHUTDOWN_PREVIOUS
-    if task in _SHUTDOWN_TASKS:
-        _SHUTDOWN_TASKS.remove(task)
-    if _SHUTDOWN_TASKS:
-        # Another run still owns a child: the handler stays ours.
-        return
-    if _SHUTDOWN_PREVIOUS is not None:
-        with contextlib.suppress(OSError, ValueError):
-            signal.signal(signal.SIGTERM, _SHUTDOWN_PREVIOUS)
-        _SHUTDOWN_PREVIOUS = None
-    _die_of_the_signal()
-
-
-def _die_of_the_signal() -> None:
-    """Exit the way the signal asked: the default disposition, then the signal.
-
-    Only when the signal is what stopped us. A cancellation from anywhere
-    else is the caller's business, not ours.
-    """
-    if not _SHUTDOWN_SIGNALLED:
-        return
-    with contextlib.suppress(OSError, ValueError):
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    os.kill(os.getpid(), signal.SIGTERM)
-
-
-class _ParentShutdown:
-    """A SIGTERM to the parent stops the child instead of orphaning it.
-
-    The child sits in its own session, so a signal aimed at the parent's
-    process group never reaches it: without this, `kill` of the parent would
-    leave the chrome-use child running, driving the shared browser after we
-    are gone. The handler cancels the run — the cleanup that follows is the
-    one a timeout gets — and the parent then dies of the signal it was sent,
-    so its exit status still says why.
-
-    Only SIGTERM is handled. A Ctrl-C reaches us as a cancellation of the
-    task (`asyncio.run` does that) or as a `KeyboardInterrupt`, and both
-    clean the child up on their own.
-
-    The bridge is up before the child exists, and the creation of the child
-    is shielded against a cancellation: a child that was created is a child
-    we own, so it is stopped before the cancellation is re-raised.
-
-    The handler is the process's, not this run's: concurrent runs share one
-    registration and one handler (`_install_shutdown`).
-
-    A stop the process cannot observe is out of reach on every platform: a
-    POSIX SIGKILL runs no handler, and a Windows `TerminateProcess` runs no
-    handler either — this adapter installs no Windows shutdown handler, so a
-    forced stop reaches no code at all. The guarantee is therefore the same
-    everywhere: the child is stopped when the parent is stopped observably,
-    and left behind when it is not.
-    """
-
-    def __init__(self, task: asyncio.Task[Any] | None) -> None:
-        self._task = task
-        self._installed = False
-
-    def __enter__(self) -> _ParentShutdown:
-        self._installed = _install_shutdown(self._task)
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        if not self._installed:
-            return
-        self._installed = False
-        # The run is done with the handler: the last one out gives it back,
-        # and the parent dies of the signal — on every exit path, so the
-        # exit status says why it stopped.
-        _release_shutdown(self._task)
+class _Stalled(Exception):
+    """The creation of the child outlasted the budget; the run gives up on it."""
 
 
 async def run_process(
@@ -350,11 +230,11 @@ async def run_process(
     `argv` is a list of arguments, never a command string: there is no shell
     between the caller and the child, so nothing in it can be read as shell
     syntax. `timeout` is in seconds and covers the whole run — the creation
-    of the process included. The creation itself cannot be interrupted: it
-    is shielded, so a creation that stalls holds the call past its budget,
-    and the timeout error says how far it overran. `cancelled` is polled
-    while the child runs — it is how a cancel marker reaches a subprocess
-    that is already in flight.
+    of the process included. A creation that stalls does not hold the caller
+    past the budget plus `SPAWN_GRACE`: the run gives up on it and a
+    background cleanup stops the child if it ever appears. `cancelled` is
+    polled while the child runs — it is how a cancel marker reaches a
+    subprocess that is already in flight.
     """
     args = _args(argv)
     seconds = _seconds(timeout)
@@ -363,13 +243,16 @@ async def run_process(
     # child never gets a fresh budget after a slow start.
     deadline = loop.time() + seconds
     started = loop.time()
-    # The shutdown bridge goes up before the child exists: a SIGTERM that
-    # arrives while the child is being created must find the cleanup waiting
-    # for it, not the default disposition. The creation itself is shielded
-    # against the cancellation that signal causes.
-    shutdown = _ParentShutdown(asyncio.current_task())
-    with shutdown:
-        proc = await _spawn_guarded(args, env=env, cwd=cwd)
+    task = asyncio.current_task()
+    # The run says what it owns before the child exists: the lifecycle owner
+    # cancels this task on a SIGTERM, and the cleanup below is what stops the
+    # child. The creation itself is shielded, so a cancellation that lands
+    # while the child is being made cannot lose it.
+    with coordinator.owning(task):
+        try:
+            proc = await _spawn_guarded(args, env=env, cwd=cwd, give_up_at=deadline + SPAWN_GRACE)
+        except _Stalled:
+            raise _stalled(args, seconds, deadline, loop) from None
         created = loop.time()
         collect = asyncio.ensure_future(_collect_output(proc))
         if created >= deadline:
@@ -461,27 +344,97 @@ async def _spawn_guarded(
     *,
     env: Mapping[str, str] | None,
     cwd: str | os.PathLike[str] | None,
+    give_up_at: float | None = None,
 ) -> asyncio.subprocess.Process:
-    """Start the child, and survive a cancellation that lands while it starts.
+    """Start the child, survive a cancellation, and bound a stalled creation.
 
     The creation of the child is the one moment when the parent may hold a
     running process it cannot yet stop: a SIGTERM to the parent cancels the
     run, and the cancellation can be delivered while the child is being
     created. The child would then be left driving the shared browser with
-    nobody watching.
+    nobody watching. The spawn is therefore shielded: it finishes even when
+    the wait for it is cancelled, and whatever it produced is stopped before
+    the cancellation is re-raised — a child that exists is a child we own.
 
-    The spawn is therefore shielded: it finishes even when the wait for it
-    is cancelled. Whatever it produced is then stopped before the
-    cancellation is re-raised — a child that exists is a child we own.
+    Shielded is not unbounded (#38): once `give_up_at` (the budget plus
+    `SPAWN_GRACE`) has passed, the caller stops waiting and gets
+    `_Stalled` — the global lock it holds goes with it. The creation keeps
+    running in the background, and the child it produces is stopped by
+    `_abandon` the moment it exists. A caller that gives up does not give up
+    ownership.
     """
     spawn = asyncio.ensure_future(_spawn(args, env=env, cwd=cwd))
+    while not spawn.done():
+        try:
+            await asyncio.wait({spawn}, timeout=_until(give_up_at))
+        except asyncio.CancelledError:
+            proc = await _settle(spawn)
+            if proc is not None:
+                await _stop(proc, asyncio.ensure_future(_collect_output(proc)))
+            raise
+        late = give_up_at is not None and asyncio.get_running_loop().time() >= give_up_at
+        if late and not spawn.done():
+            _abandon(spawn)
+            raise _Stalled from None
+    if spawn.cancelled():
+        raise ProcessSpawnError(f"could not start {args[0]!r}: the creation was cancelled")
     try:
-        return await asyncio.shield(spawn)
-    except asyncio.CancelledError:
-        proc = await _settle(spawn)
-        if proc is not None:
-            await _stop(proc, asyncio.ensure_future(_collect_output(proc)))
+        return spawn.result()
+    except ProcessSpawnError:
         raise
+    except Exception as exc:
+        raise ProcessSpawnError(f"could not start {args[0]!r}: {exc}") from exc
+
+
+def _until(give_up_at: float | None) -> float | None:
+    """How long to wait for one look at the creation. `None` is 'until done'."""
+    if give_up_at is None:
+        return None
+    return max(give_up_at - asyncio.get_running_loop().time(), 0.0)
+
+
+def _abandon(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
+    """Stop a child that is created after the caller gave up on it.
+
+    The creation is still running: a caller that returned on time does not
+    give up ownership of what it produces. The child is stopped and reaped as
+    soon as it exists, on a task of its own — the caller is already gone.
+    """
+    later: set[asyncio.Task[Any]] = set()
+
+    def stop_it(task: asyncio.Task[asyncio.subprocess.Process]) -> None:
+        # A creation that failed or was cancelled produced nothing to stop.
+        if task.cancelled() or task.exception() is not None:
+            return
+        proc = task.result()
+        cleanup = task.get_loop().create_task(
+            _stop(proc, asyncio.ensure_future(_collect_output(proc)))
+        )
+        later.add(cleanup)
+        cleanup.add_done_callback(later.discard)
+
+    spawn.add_done_callback(stop_it)
+
+
+def _stalled(
+    args: tuple[str, ...], seconds: float, deadline: float, loop: asyncio.AbstractEventLoop
+) -> ProcessTimeout:
+    """The error for a run whose child never came up in time.
+
+    It has to be told apart from an ordinary deadline: the budget was not
+    kept, the creation is what overran it, and the child had not run when the
+    caller gave up. Whether anything was submitted is still `unknown`, not
+    `no`: the creation may yet produce a child, and that child is stopped the
+    moment it exists — but it existed, and what it managed to do before the
+    signal is not something this adapter can see (§38).
+    """
+    overrun = loop.time() - deadline
+    return ProcessTimeout(
+        f"{args[0]} timed out after {seconds:.1f}s: the process was never created"
+        f" ({overrun:.1f}s past the budget plus the {SPAWN_GRACE:.1f}s grace,"
+        " and it was given up on; the child will be stopped if it appears)",
+        submitted=Submitted.unknown,
+    )
 
 
 async def _settle(task: asyncio.Task[Any]) -> asyncio.subprocess.Process | None:
@@ -661,12 +614,11 @@ async def _reap(proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[st
 
 
 def _overran(creation: float, seconds: float) -> str:
-    """Say that the creation of the child ran past the deadline.
+    """Say that the child came up after its budget was gone.
 
-    The deadline cannot interrupt the creation of the process — the creation
-    is shielded, so a child that exists is a child we can stop. A creation
-    that stalls therefore holds the caller past its budget, and the error
-    says so instead of reporting a timeout as if the budget had been kept.
+    The deadline cannot interrupt the creation of the process, so the child
+    is stopped the moment it exists; what the caller is owed is the truth
+    about the budget, not a timeout reported as if the budget had held.
     """
     if creation <= seconds:
         return ""
