@@ -1,0 +1,422 @@
+"""The turn state machine's states, and the rules that move between them.
+
+Nothing here knows about Chrome, `chrome-use` or the DOM: these are the states
+a turn passes through and the pure rules that decide them. They are what the
+failure corpus (`docs/failure-semantics-corpus.md`) is decided by, so they can
+be tested without a browser — and they are the part of the old
+`src/channel.rs` monolith that had to be exactly right.
+
+The rules are transcribed from the Rust reference, not reinvented:
+
+- `convo_drift` — fail closed when the tab is not showing the pinned chat.
+- `user_turn_rose` — the evidence that a prompt was accepted, by identity when
+  the page offers it and by count otherwise.
+- `reattach_after` / `unpinned_page_lost` — when a lost tab is a lost tab.
+- `judge_record` — when the server's record says the reply is complete.
+- `classify` — what a failure says about whether the prompt was sent.
+- `composer_fingerprint` — the Rust twin of the page's own fingerprint.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+from .errors import AppError, ErrorKind, Submitted
+
+__all__ = [
+    "LOST_POLLS_BEFORE_REATTACH",
+    "UNPINNED_DIPS_BEFORE_LOST",
+    "ComposerState",
+    "Fingerprint",
+    "LoginProbe",
+    "PageState",
+    "RefreshOutcome",
+    "SendOptions",
+    "ServerTurn",
+    "SubmitFailure",
+    "SubmitFailureKind",
+    "UserTurns",
+    "classify",
+    "composer_fingerprint",
+    "convo_drift",
+    "judge_record",
+    "reattach_after",
+    "strip_private_markers",
+    "unpinned_page_lost",
+    "user_turn_rose",
+]
+
+#: Consecutive unreadable polls before the channel reattaches to its pinned
+#: conversation. One missed poll is a hiccup, not a lost tab (corpus 2.3).
+LOST_POLLS_BEFORE_REATTACH = 3
+
+#: Polls in a row the turn-one count must stay down before the page counts as
+#: replaced.
+UNPINNED_DIPS_BEFORE_LOST = 3
+
+
+@dataclass(frozen=True, slots=True)
+class SendOptions:
+    """How patient the turn observation has to be.
+
+    `stable_needed` is how many consecutive polls must show the same text
+    before the reply counts as finished; `idle_limit` is the hard ceiling of
+    polls that show a quiet page. The one-shot defaults confirm a reply in
+    about four seconds of silence; `work` waits longer, because a working turn
+    is quiet for minutes at a time.
+    """
+
+    stable_needed: int = 2
+    idle_limit: int = 30
+
+    @classmethod
+    def one_shot(cls) -> SendOptions:
+        """The defaults of a plain `ask`."""
+        return cls(stable_needed=2, idle_limit=30)
+
+    @classmethod
+    def work(cls) -> SendOptions:
+        """The defaults of `work`: minutes per turn, not seconds."""
+        return cls(stable_needed=3, idle_limit=90)
+
+
+@dataclass(frozen=True, slots=True)
+class UserTurns:
+    """The user turns the page is showing.
+
+    `ids` is the identity of each rendered user turn (`group:<turn-key>` →
+    `unit:<search-unit-key>` → a bare turn id) and `known` is every turn
+    identity the page still holds, virtualized ones included. When every
+    rendered turn has an identity the two are compared by identity, which is
+    what makes "this turn" distinguishable from "the previous turn".
+    """
+
+    count: int = 0
+    ids: tuple[str, ...] = ()
+    known: tuple[str, ...] = ()
+
+
+def user_turn_rose(base: UserTurns, now: UserTurns) -> bool:
+    """Did a new user turn appear since `base`?
+
+    Identity-based when every rendered turn of both sides has an identity;
+    by count otherwise. This is the submit evidence of corpus case 3.1 and 4.1:
+    the composer being empty is not evidence, a new user turn is.
+    """
+    identified = len(base.ids) == base.count and len(now.ids) == now.count
+    if not identified:
+        return now.count > base.count
+    seen = set(base.ids) | set(base.known)
+    return any(turn_id not in seen for turn_id in now.ids)
+
+
+@dataclass(frozen=True, slots=True)
+class ServerTurn:
+    """What the conversation record says about the last turn."""
+
+    done: bool = False
+    text: str = ""
+    finish: str | None = None
+    reason: str | None = None
+
+
+def judge_record(turn: ServerTurn) -> str | None:
+    """The reply the record holds, or `None` when it holds no finished reply.
+
+    A turn that was interrupted or cut off by the length limit is a failure,
+    not a reply: its text is partial and must not be returned as one
+    (corpus case 4.1). An unknown finish type is a normal finish.
+    """
+    if turn.finish in ("interrupted", "max_tokens"):
+        if turn.finish == "max_tokens":
+            why = "hit its length limit and was cut off"
+        elif turn.reason:
+            why = f"was interrupted ({turn.reason})"
+        else:
+            why = "was interrupted"
+        raise AppError(
+            ErrorKind.incomplete,
+            f"ChatGPT's reply {why} before it finished; the {len(turn.text)} characters "
+            "so far are partial, so they are not returned as a reply",
+            submitted=Submitted.yes,
+        )
+    if turn.done and turn.text.strip():
+        return turn.text
+    return None
+
+
+class SubmitFailureKind(StrEnum):
+    """The two ways a submit can fail — and only two.
+
+    `before_submit` is safe to retry once; `ambiguous` is never retried,
+    because the prompt may or may not have reached ChatGPT.
+    """
+
+    before_submit = "before_submit"
+    ambiguous = "ambiguous"
+
+
+@dataclass(frozen=True)
+class SubmitFailure(Exception):
+    """A submit that failed, and what is known about it.
+
+    It is an exception because the submit is the one step that can fail in
+    two very different ways, and the caller has to tell them apart before it
+    decides whether to retry.
+    """
+
+    kind: SubmitFailureKind
+    message: str
+    cause: AppError | None = None
+
+    def into_error(self) -> AppError:
+        """The error this failure is reported as.
+
+        A failure before the prompt was sent keeps the error it had — it is
+        still "not sent", and the classification says so. An ambiguous one is
+        `submit_unknown` with `submitted: unknown` — and nothing may ever
+        downgrade that to "no" (corpus case 3.1).
+        """
+        if self.kind is SubmitFailureKind.before_submit:
+            # A failure before the prompt was sent keeps the error it had. It
+            # stays untyped unless it was typed already, and the classification
+            # is what turns it into "not submitted" (corpus case 3.1).
+            if self.cause is not None:
+                return self.cause
+            return AppError(ErrorKind.error, self.message)
+        if self.cause is not None and _is_typed(self.cause):
+            self.cause.submitted = Submitted.unknown
+            return self.cause
+        detail = self.cause.message if self.cause is not None else self.message
+        return AppError(
+            ErrorKind.submit_unknown,
+            f"the prompt may or may not have been sent: {detail}",
+            submitted=Submitted.unknown,
+        )
+
+
+def classify(exc: BaseException, submitted: bool) -> AppError:
+    """The error a failure is reported as, given what is known about the prompt.
+
+    A typed error keeps its kind and takes `submitted` from the flag — except
+    `unknown`, which nothing may downgrade. An untyped failure becomes
+    `not_submitted` or `incomplete`, depending on the same flag.
+    """
+    phase = Submitted.yes if submitted else Submitted.no
+    if isinstance(exc, AppError) and _is_typed(exc):
+        if exc.submitted is not Submitted.unknown:
+            exc.submitted = phase
+        return exc
+    if submitted:
+        return AppError(
+            ErrorKind.incomplete,
+            f"the prompt was sent but the reply did not complete: {exc}",
+            submitted=Submitted.yes,
+        )
+    return AppError(
+        ErrorKind.not_submitted,
+        f"the prompt was not sent: {exc}",
+        submitted=Submitted.no,
+    )
+
+
+def _is_typed(exc: AppError) -> bool:
+    """Is this error a typed one?
+
+    The `error` kind is the untyped one: in the Rust reference a plain
+    `anyhow` error — a `chrome-use` that exited non-zero, say — carries no
+    kind, and the classification is what gives it one.
+    """
+    return exc.kind is not ErrorKind.error
+
+
+def convo_drift(pinned: str | None, current: str | None) -> str | None:
+    """Has the tab drifted off the pinned conversation?
+
+    `None` means it is still the right chat and the turn may go ahead. A
+    message means the turn must NOT proceed, and it names both chats
+    (corpus case 1.3). Fail-closed by design: the multi-turn modes rely on
+    the context accumulated in the pinned chat.
+
+    A `None` pin means "not latched yet" — a fresh chat, turn one. ChatGPT
+    only puts `/c/<id>` in the URL once the first turn is persisted, so there
+    is nothing to be drifted from and the turn must go through (case 1.1).
+    """
+    if pinned is None:
+        return None
+    if current is None:
+        return (
+            f"the browser tab is no longer showing conversation {pinned} "
+            "(it's on a new/blank chat) — refusing to continue the turn there."
+        )
+    if current == pinned:
+        return None
+    return (
+        f"the browser tab moved to a different ChatGPT conversation "
+        f"(expected {pinned}, found {current}) — this channel's context lives in "
+        "the original chat. Leave the tab alone while it runs, or start a new run."
+    )
+
+
+def reattach_after(lost_polls: int) -> bool:
+    """Have the missed polls been enough to call the tab lost?"""
+    return lost_polls >= LOST_POLLS_BEFORE_REATTACH
+
+
+def unpinned_page_lost(
+    pinned: bool, users_now: int | None, baseline: int, dips: int
+) -> tuple[bool, int]:
+    """Has the unpinned page been replaced by another one?
+
+    Without a pinned id there is nothing to reconnect to, so the only signal
+    is the user-turn count staying down. Any read that is not a dip resets
+    the counter. Once pinned, the count never decides.
+    """
+    if not pinned and users_now is not None and users_now <= baseline:
+        dips += 1
+    else:
+        dips = 0
+    return dips >= UNPINNED_DIPS_BEFORE_LOST, dips
+
+
+def composer_fingerprint(text: str) -> tuple[int, int]:
+    r"""The Rust twin of the page's composer fingerprint.
+
+    A non-whitespace count plus an order-sensitive FNV-1a hash over UTF-16
+    code units. Must stay equivalent to the JS: the whitespace set is
+    spelled out for the same reason it is there in JavaScript —
+    `str.isspace()` and JavaScript's `\s` classify U+0085 and U+FEFF
+    differently, and disagreeing by one character fails an otherwise perfect
+    prompt.
+    """
+    count = 0
+    digest = 0x811C9DC5
+    for code in _utf16_units(text):
+        if _is_wire_ws(code):
+            continue
+        count += 1
+        digest = ((digest ^ (code & 0xFF)) * 0x01000193) & 0xFFFFFFFF
+        digest = ((digest ^ (code >> 8)) * 0x01000193) & 0xFFFFFFFF
+    return count, digest
+
+
+def _utf16_units(text: str) -> list[int]:
+    """The UTF-16 code units of `text`, surrogate pairs included."""
+    units: list[int] = []
+    for char in text:
+        point = ord(char)
+        if point > 0xFFFF:
+            point -= 0x10000
+            units.append(0xD800 + (point >> 10))
+            units.append(0xDC00 + (point & 0x3FF))
+        else:
+            units.append(point)
+    return units
+
+
+def _is_wire_ws(code: int) -> bool:
+    """The whitespace set the page's fingerprint skips."""
+    return (
+        0x09 <= code <= 0x0D
+        or code == 0x20
+        or code == 0x85
+        or code == 0xA0
+        or code == 0x1680
+        or 0x2000 <= code <= 0x200A
+        or code == 0x2028
+        or code == 0x2029
+        or code == 0x202F
+        or code == 0x205F
+        or code == 0x3000
+        or code == 0xFEFF
+    )
+
+
+def strip_private_markers(text: str) -> str:
+    """Remove the markers the page shows but a reader never sees.
+
+    Citation spans delimited by U+E200/U+E201 with U+E202 separators
+    (`\ue200cite\ue202turn0search4\ue201`) and the occasional bare private-use
+    character. Whole delimited spans go, since their contents are internal
+    ids; stray private-use characters go too.
+    """
+    out: list[str] = []
+    depth = 0
+    for char in text:
+        if char == "\ue200":
+            depth += 1
+        elif char == "\ue201":
+            depth = max(0, depth - 1)
+        elif depth > 0 or "\ue000" <= char <= "\uf8ff":
+            continue
+        else:
+            out.append(char)
+    collapsed = "".join(out)
+    while "\n\n\n" in collapsed:
+        collapsed = collapsed.replace("\n\n\n", "\n\n")
+    return collapsed.rstrip()
+
+
+@dataclass(frozen=True, slots=True)
+class PageState:
+    """One observation of the page: what it is showing right now."""
+
+    stop: bool = False
+    tool_active: bool = False
+    convo: str = ""
+    user_count: int = 0
+    assistant_count: int = 0
+    limited: bool = False
+    atext: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ComposerState:
+    """Is there a composer to type into, and is the page rate-limited?"""
+
+    composer: bool = False
+    limited: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Fingerprint:
+    """What the composer holds: a count and an order-sensitive hash."""
+
+    n: int = 0
+    h: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class LoginProbe:
+    """What the open page is, when the composer never appeared.
+
+    A login claim needs positive evidence: an unreadable page counts as "not
+    a login page".
+    """
+
+    login: bool = False
+    path: str = ""
+    title: str = ""
+    readable: bool = True
+
+    def describe(self) -> str:
+        """A short description for an error message."""
+        if not self.readable:
+            return "page unreadable"
+        return f'path "{self.path}", title "{self.title}"'
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshOutcome:
+    """What a connector refresh did.
+
+    `controls` is what the page actually showed, so a miss can be finished by
+    hand instead of being a dead end.
+    """
+
+    ok: bool = False
+    connector: str = ""
+    refresh: str = ""
+    step: str = ""
+    controls: tuple[str, ...] = ()

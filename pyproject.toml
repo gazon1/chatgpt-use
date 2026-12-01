@@ -41,6 +41,9 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 [tool.ruff.lint.per-file-ignores]
 # Typer declares the options in the argument defaults; that is the idiom.
 "src/chatgpt_use/cli.py" = ["B008"]
+# The page probes are the Rust reference's JavaScript, byte for byte: a
+# reformatted probe is a different probe. Their long lines stay.
+"src/chatgpt_use/adapters/browser/page.py" = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]

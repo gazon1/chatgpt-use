@@ -1,0 +1,598 @@
+"""The turn state machine: submit, observe, complete.
+
+This is the heart of the port — the part the old monolith made impossible to
+test. It is a small, explicit state machine over three things:
+
+- **the submit.** A prompt is typed, the composer is checked against what
+  was typed, and the prompt is submitted with a *ladder* of fallbacks. The
+  evidence of a submit is a new user turn in the page, never an empty
+  composer: an empty composer races React's clear and misreads in both
+  directions.
+- **the observation.** The page is polled until the reply has settled: no
+  stop button, no active tool, a NEW assistant turn, and text that stopped
+  changing.
+- **the completion.** The reply comes from the conversation record when
+  there is one, and from the page otherwise.
+
+The submission evidence is typed — `not submitted`, `submitted`, `unknown` —
+and an ambiguous submit is never retried, because the prompt may or may not
+already be on the server.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from collections.abc import Awaitable, Callable
+
+from ...domain.errors import AppError, ErrorKind, Submitted
+from ...domain.turn import (
+    SendOptions,
+    ServerTurn,
+    SubmitFailure,
+    SubmitFailureKind,
+    UserTurns,
+    composer_fingerprint,
+    convo_drift,
+    judge_record,
+    reattach_after,
+    strip_private_markers,
+    unpinned_page_lost,
+    user_turn_rose,
+)
+from .conversation import RATE_LIMIT_MSG, Conversation
+from .page import SEND_BUTTON_SELECTOR, Page
+
+__all__ = ["INSERT_CHUNK_CHARS", "POLL_INTERVAL", "SERVER_CHECK_EVERY", "TurnRunner"]
+
+#: How long the text is inserted in one go. A very long prompt in one
+#: `insertText` is a big enough single command to be judged unresponsive.
+INSERT_CHUNK_CHARS = 1500
+
+#: How often the page is polled while a turn runs.
+POLL_INTERVAL = 2.0
+
+#: How often the conversation record is consulted instead of the page
+#: (every tenth poll, so roughly every twenty seconds).
+SERVER_CHECK_EVERY = 10
+
+#: The backoff ladder for a page that is rate-limiting mid-turn.
+_RATE_LIMIT_BACKOFF = (20.0, 45.0, 90.0)
+
+#: How long the composer may be busy before the page is reloaded.
+_IDLE_WAIT = 10.0
+
+#: How often the composer is checked while waiting for it to be idle.
+_IDLE_POLL = 0.5
+
+#: How many times the composer is emptied before the turn is refused.
+_CLEAR_ATTEMPTS = 5
+
+#: How long a cancel waits for the record to confirm the reply stopped.
+_STOP_GIVE_UP = 20.0
+
+
+class TurnRunner:
+    """Send one message and return ChatGPT's completed reply."""
+
+    def __init__(
+        self,
+        page: Page,
+        conversation: Conversation,
+        *,
+        options: SendOptions | None = None,
+        progress: Callable[[str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        poll_interval: float = POLL_INTERVAL,
+    ) -> None:
+        self.page = page
+        self.conversation = conversation
+        self.options = options or SendOptions.one_shot()
+        self.progress = progress or (lambda _message: None)
+        self.cancelled = cancelled
+        self.poll_interval = poll_interval
+        #: Whether the prompt reached ChatGPT. Set the moment the submit is
+        #: accepted; every later failure is "incomplete", never "not sent".
+        self.submitted = False
+
+    async def run(self, message: str, *, budget: float) -> str:
+        """Send `message` and return the reply.
+
+        `budget` is the seconds left for the whole turn; the deadline it
+        implies covers filling, submitting and observing alike.
+        """
+        deadline = time.monotonic() + budget
+        await self.conversation.verify(budget)
+        await self._file_pending_project(budget)
+
+        baseline_users = await self._user_turns(budget)
+        baseline_count = await self._assistant_count(budget)
+
+        try:
+            await self._fill_and_submit(message, baseline_users, budget)
+        except SubmitFailure as failure:
+            if failure.kind is SubmitFailureKind.ambiguous:
+                raise failure.into_error() from None
+            # A failure before the prompt was sent is safe to retry once: the
+            # tab can vanish between turns, and the conversation itself is
+            # still on the server.
+            self.progress(f"submit failed: {failure.message}")
+            if self.conversation.convo_id is not None:
+                await self.conversation.reopen_pinned(budget)
+            else:
+                await self.conversation.reopen_fresh(budget)
+            users_now = await self._user_turns(budget)
+            if self.conversation.convo_id is not None and user_turn_rose(baseline_users, users_now):
+                self.progress("the message had already been submitted; observing that turn")
+            else:
+                try:
+                    await self._fill_and_submit(message, users_now, budget)
+                except SubmitFailure as again:
+                    raise again.into_error() from None
+                baseline_users = users_now
+
+        # Past this point the prompt is on the server: any failure from here
+        # on means an incomplete turn, never "not sent, safe to resend".
+        self.submitted = True
+        # A reattach makes the pre-crash assistant count meaningless: the
+        # reloaded page reflects the server's view.
+        baseline_count = min(baseline_count, await self._assistant_count(budget))
+        return await self._observe(deadline, baseline_count, baseline_users.count, budget)
+
+    # -- the submit ---------------------------------------------------------
+
+    async def _fill_and_submit(
+        self, message: str, baseline_users: UserTurns, budget: float
+    ) -> None:
+        """Type the message and submit it."""
+        try:
+            await self._fill_composer(message, budget)
+        except AppError as exc:
+            raise SubmitFailure(SubmitFailureKind.before_submit, exc.message, exc) from None
+        await self._submit(baseline_users, budget)
+
+    async def _fill_composer(self, message: str, budget: float) -> None:
+        """Put the message into the composer, and check that it is all there."""
+        if not await self._wait_idle(budget):
+            self.progress(
+                "the page is stuck mid-generation; reloading the conversation to free the composer"
+            )
+            if self.conversation.convo_id is not None:
+                await self.conversation.reopen_pinned(budget)
+            if not await self._wait_idle(budget):
+                raise AppError(
+                    ErrorKind.error,
+                    "the ChatGPT page is still busy generating; the composer cannot be used",
+                )
+        state = await self.page.composer(budget)
+        if not state.composer:
+            raise AppError(
+                ErrorKind.error,
+                "no single visible ChatGPT composer to type into",
+            )
+        await self.page.click("[data-cgu-composer]", budget)
+        await self._clear_composer(budget)
+        await self._insert_text(message, budget)
+        await self._check_fingerprint(message, budget)
+
+    async def _wait_idle(self, budget: float) -> bool:
+        """Wait until the page is not generating anything."""
+        until = time.monotonic() + _IDLE_WAIT
+        while True:
+            state = await self.page.state(budget)
+            if state is None or not (state.stop or state.tool_active):
+                return True
+            if time.monotonic() >= until:
+                return False
+            await asyncio.sleep(_IDLE_POLL)
+
+    async def _clear_composer(self, budget: float) -> None:
+        """Empty the composer — leftover text would be prepended to the message."""
+        for _ in range(_CLEAR_ATTEMPTS):
+            await self.page.clear_composer(budget)
+            fingerprint = await self.page.fingerprint(budget)
+            if fingerprint is not None and fingerprint.n == 0:
+                return
+            await asyncio.sleep(0.3)
+        raise AppError(
+            ErrorKind.error,
+            "could not empty the ChatGPT composer — leftover text would be prepended "
+            "to the message",
+        )
+
+    async def _insert_text(self, message: str, budget: float) -> None:
+        """Insert the message, in chunks the editor can take."""
+        for start in range(0, len(message), INSERT_CHUNK_CHARS):
+            chunk = message[start : start + INSERT_CHUNK_CHARS]
+            if not await self.page.insert_text(chunk, budget):
+                raise AppError(
+                    ErrorKind.error,
+                    "could not insert text into the ChatGPT composer",
+                )
+
+    async def _check_fingerprint(self, message: str, budget: float) -> None:
+        """Check that the composer holds exactly what was typed.
+
+        Fails closed: a probe that errored or returned no count is not a
+        pass, or the one check that catches a truncated, polluted or scrambled
+        prompt would be skipped exactly when the page has changed under us.
+        """
+        want_n, want_h = composer_fingerprint(message)
+        try:
+            got = await self.page.fingerprint(budget)
+        except AppError:
+            got = None
+        if got is None:
+            raise AppError(
+                ErrorKind.error,
+                "could not read the composer back to check it (no reply) — refusing to "
+                "submit a prompt that was not verified",
+            )
+        if got.n != want_n:
+            raise AppError(
+                ErrorKind.error,
+                f"composer content doesn't match the message to send ({got.n} "
+                f"non-whitespace chars present, {want_n} expected) — refusing to "
+                "submit a truncated or polluted prompt",
+            )
+        if got.h != want_h:
+            raise AppError(
+                ErrorKind.error,
+                f"composer holds the right number of characters ({got.n}) but not in "
+                f"the right order (fingerprint {got.h:#x}, expected {want_h:#x}) — "
+                "refusing to submit a scrambled prompt",
+            )
+
+    async def _submit(self, baseline_users: UserTurns, budget: float) -> None:
+        """Submit the prompt, with the fallback ladder.
+
+        The send button is never skipped: it is *naturally inert* once the
+        submit landed, because the button then becomes the stop button.
+        """
+        try:
+            await self.page.press("Enter", budget)
+        except AppError as exc:
+            raise SubmitFailure(SubmitFailureKind.ambiguous, exc.message, exc) from None
+        if await self._await_user_turn(baseline_users, 3.0, budget):
+            return
+        await self._ignore(self.page.click(SEND_BUTTON_SELECTOR, budget))
+        if await self._await_user_turn(baseline_users, 5.0, budget):
+            return
+        await self._ignore(self.page.dispatch_enter(budget))
+        if await self._await_user_turn(baseline_users, 5.0, budget):
+            return
+        raise SubmitFailure(
+            SubmitFailureKind.ambiguous,
+            "the message was never submitted: no new user turn appeared after pressing "
+            "Enter, clicking the send button, and dispatching fallback Enter. The "
+            "composer may be disabled (rate limit, expired session) or the page "
+            "layout changed.",
+        )
+
+    async def _await_user_turn(self, baseline: UserTurns, within: float, budget: float) -> bool:
+        """Did a new user turn appear within `within` seconds?"""
+        until = time.monotonic() + within
+        while True:
+            now = await self._user_turns(budget)
+            if user_turn_rose(baseline, now):
+                return True
+            if time.monotonic() >= until:
+                return False
+            await asyncio.sleep(0.3)
+
+    async def _ignore(self, action: Awaitable[object]) -> None:
+        """Do something whose failure does not matter."""
+        with contextlib.suppress(AppError):
+            await action
+
+    # -- the observation ----------------------------------------------------
+
+    async def _observe(
+        self, deadline: float, baseline_count: int, baseline_users: int, budget: float
+    ) -> str:
+        """Watch the page until the reply has settled."""
+        stable_needed = max(1, self.options.stable_needed)
+        idle_limit = max(1, self.options.idle_limit)
+        last_atext = ""
+        idle_count = 0
+        prev_stable = ""
+        stable_polls = 0
+        lost_polls = 0
+        unpinned_dips = 0
+        polls = 0
+        limited_waits = 0
+        started = time.monotonic()
+        last_beat = 0.0
+        self.progress("[   0.0s] submitted; waiting for reply")
+
+        while True:
+            if time.monotonic() >= deadline:
+                # Before giving up, ask the server. The DOM going quiet is an
+                # inference; `end_turn` is not.
+                text = await self._server_verdict(min(30.0, budget))
+                if text is not None and text.strip():
+                    self.progress(
+                        "the page stopped updating, but the server says this turn finished "
+                        "— taking the reply from the conversation record"
+                    )
+                    return await self._finish(text, deadline)
+                dialog = await self._blocking_dialog()
+                if dialog:
+                    raise AppError(
+                        ErrorKind.page_blocked,
+                        f"the reply did not complete after {budget:.0f}s and ChatGPT is "
+                        f"showing a dialog: {dialog!r}",
+                    )
+                raise AppError(
+                    ErrorKind.incomplete,
+                    f"timed out after {budget:.0f}s waiting for ChatGPT to complete the reply",
+                )
+
+            await self._nap(self.poll_interval)
+            if self._cancel_requested():
+                return await self._stop_generation(self._remaining(deadline))
+
+            read = await self.page.state(self._remaining(deadline))
+            seen_convo = read.convo or None if read is not None else None
+            users_now = read.user_count if read is not None else None
+
+            if self.conversation.convo_id is None and seen_convo is not None:
+                self.progress(f"pinned to conversation {seen_convo}")
+                self.conversation.latch(seen_convo)
+                lost_polls = 0
+            elif (
+                self.conversation.convo_id is not None and seen_convo == self.conversation.convo_id
+            ):
+                lost_polls = 0
+            elif self.conversation.convo_id is not None:
+                # Pinned, but the page is showing something else (or nothing).
+                # The generation is still running server-side; only our view of
+                # it was lost.
+                lost_polls += 1
+                if reattach_after(lost_polls):
+                    await self.conversation.reopen_pinned(self._remaining(deadline))
+                    lost_polls = 0
+                continue
+
+            lost, unpinned_dips = unpinned_page_lost(
+                self.conversation.convo_id is not None,
+                users_now,
+                baseline_users,
+                unpinned_dips,
+            )
+            if lost:
+                raise AppError(
+                    ErrorKind.error,
+                    "the ChatGPT page was replaced while the first turn was still "
+                    "running, and ChatGPT does not put a conversation id in the URL "
+                    "until that turn finishes — so there is no conversation to "
+                    "reattach to. The reply may still have completed in your "
+                    "browser; rerun the command.",
+                )
+            if unpinned_dips > 0:
+                continue
+
+            if read is None:
+                # An unreadable poll is skipped.
+                continue
+
+            if read.limited:
+                limited_waits += 1
+                backoff = _RATE_LIMIT_BACKOFF[min(limited_waits, len(_RATE_LIMIT_BACKOFF)) - 1]
+                if time.monotonic() + backoff >= deadline:
+                    raise AppError(
+                        ErrorKind.rate_limited,
+                        f"{RATE_LIMIT_MSG} The prompt was already submitted; check the "
+                        "conversation or retry in a few minutes.",
+                    )
+                self.progress(
+                    f"[{time.monotonic() - started:5.0f}s] rate-limited by the page; "
+                    f"waiting {backoff:.0f}s (attempt {limited_waits}) — the reply may "
+                    "still be arriving server-side"
+                )
+                await self._ignore(self.page.dismiss_dialog(self._remaining(deadline)))
+                await self._nap(backoff)
+                text = await self._server_verdict(min(30.0, self._remaining(deadline)))
+                if text is not None and text.strip():
+                    self.progress(
+                        "the turn completed despite the throttle; taking it from the record"
+                    )
+                    return await self._finish(text, deadline)
+                continue
+
+            atext = read.atext
+            polls += 1
+            if polls % SERVER_CHECK_EVERY == 0 and self.conversation.convo_id is not None:
+                text = await self._server_verdict(min(30.0, self._remaining(deadline)))
+                if text is not None and text.strip():
+                    self.progress(
+                        f"[{time.monotonic() - started:5.0f}s] server reports the turn "
+                        "closed; taking the reply from the conversation record"
+                    )
+                    return await self._finish(text, deadline)
+
+            elapsed = time.monotonic() - started
+            if elapsed >= last_beat + 5.0:
+                last_beat = elapsed
+                phase = (
+                    "running a tool"
+                    if read.tool_active
+                    else "generating"
+                    if read.stop
+                    else "waiting for reply"
+                )
+                self.progress(
+                    f"[{elapsed:5.0f}s] {phase} (msgs={read.assistant_count}, len={len(atext)})"
+                )
+
+            if atext:
+                last_atext = atext
+
+            if read.stop or read.tool_active:
+                # Streaming, or a connector tool call is mid-flight.
+                idle_count = 0
+                stable_polls = 0
+                continue
+
+            # Require a NEW assistant turn, not merely "some assistant message
+            # exists": otherwise the PREVIOUS turn's text is scraped as this
+            # turn's answer (corpus case 4.1).
+            if read.assistant_count > baseline_count:
+                if atext and atext == prev_stable:
+                    stable_polls += 1
+                    if stable_polls >= stable_needed:
+                        break
+                else:
+                    prev_stable = atext
+                    stable_polls = 0
+                idle_count += 1
+                if idle_count >= idle_limit:
+                    break
+
+        # The DOM has settled. Prefer the SERVER's copy of the reply anyway.
+        text = await self._server_verdict(min(30.0, self._remaining(deadline)))
+        if text is not None and text.strip():
+            return await self._finish(text, deadline)
+        scraped = ""
+        try:
+            scraped = await self.page.last_assistant(self._remaining(deadline))
+        except AppError:
+            scraped = ""
+        return await self._finish(scraped or last_atext, deadline)
+
+    async def _stop_generation(self, budget: float) -> str:
+        """Honour a cancel mid-turn: press stop, and report `cancelled` only
+        once the conversation record confirms the reply stopped.
+
+        Stop is pressed only while the tab shows OUR pinned conversation: the
+        stop button acts on whatever page is open, and a cancel must never
+        stop somebody else's reply.
+        """
+        self.progress("cancel requested; stopping this conversation's reply")
+        give_up = time.monotonic() + _STOP_GIVE_UP
+        while True:
+            current = await self.conversation.current_id(10.0)
+            if convo_drift(self.conversation.convo_id, current) is None:
+                await self._ignore(self.page.click_stop(10.0))
+            if self.conversation.convo_id is None and current is not None:
+                self.conversation.latch(current)
+            turn = await self._server_final(10.0)
+            if turn is not None:
+                if turn.finish == "interrupted":
+                    raise AppError(
+                        ErrorKind.cancelled,
+                        "cancelled: the conversation record confirms the reply stopped "
+                        f"({len(turn.text)} characters were generated)",
+                        submitted=Submitted.yes,
+                    )
+                text = judge_record(turn)
+                if text is not None:
+                    self.progress("the reply finished before the stop took effect")
+                    return await self._finish(text, budget)
+            if time.monotonic() >= give_up:
+                raise AppError(
+                    ErrorKind.cancel_requested,
+                    "pressed stop, but the conversation record has not confirmed it; "
+                    "the reply may still be generating",
+                    submitted=Submitted.yes,
+                )
+            await asyncio.sleep(2.0)
+
+    async def _finish(self, reply_text: str, deadline: float) -> str:
+        """Everything a completed turn owes, whichever way it completed."""
+        if not reply_text.strip():
+            raise AppError(ErrorKind.error, "scraped an empty reply from ChatGPT")
+        if self.conversation.convo_id is None:
+            found = await self.conversation.current_id(self._remaining(deadline))
+            if found is not None:
+                self.progress(f"pinned to conversation {found}")
+                self.conversation.latch(found)
+        return reply_text
+
+    async def _file_pending_project(self, budget: float) -> None:
+        """File the conversation into its project, before this turn types.
+
+        Filing re-routes the open conversation to its project URL and the
+        composer is gone for that moment, so it has to happen at the START of
+        a turn — never in the middle of one.
+        """
+        gizmo = self.conversation.pending_project
+        convo_id = self.conversation.convo_id
+        if gizmo is None or convo_id is None:
+            return
+        if await self.page.file_into_project(convo_id, gizmo, budget):
+            self.progress(f"filed conversation into project {self.conversation.project!r}")
+            self.conversation.pending_project = None
+        else:
+            self.progress(
+                f"warning: could not file the conversation into "
+                f"{self.conversation.project!r}; it stays in a plain chat"
+            )
+
+    # -- the record ---------------------------------------------------------
+
+    async def _server_final(self, timeout: float) -> ServerTurn | None:
+        """What the conversation record holds about the last turn."""
+        if self.conversation.convo_id is None:
+            return None
+        try:
+            turn = await self.page.server_final(self.conversation.convo_id, timeout)
+        except AppError:
+            return None
+        return None if turn is None else _scrubbed(turn)
+
+    async def _server_verdict(self, timeout: float) -> str | None:
+        """The reply the conversation record holds, if the turn has finished."""
+        turn = await self._server_final(timeout)
+        if turn is None:
+            return None
+        return judge_record(turn)
+
+    async def _blocking_dialog(self) -> str:
+        """The text of a visible dialog, if there is one."""
+        try:
+            return await self.page.blocking_dialog(10.0)
+        except AppError:
+            return ""
+
+    # -- helpers ------------------------------------------------------------
+
+    async def _user_turns(self, budget: float) -> UserTurns:
+        try:
+            return await self.page.user_turns(budget)
+        except AppError:
+            return UserTurns()
+
+    async def _assistant_count(self, budget: float) -> int:
+        try:
+            state = await self.page.state(budget)
+        except AppError:
+            return 0
+        return state.assistant_count if state is not None else 0
+
+    def _remaining(self, deadline: float) -> float:
+        """The seconds left, never below two."""
+        return max(2.0, deadline - time.monotonic())
+
+    def _cancel_requested(self) -> bool:
+        return self.cancelled is not None and self.cancelled()
+
+    async def _nap(self, seconds: float) -> None:
+        """Sleep, in slices, so a cancellation is noticed quickly."""
+        until = time.monotonic() + seconds
+        while not self._cancel_requested():
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(0.2, remaining))
+
+
+def _scrubbed(turn: ServerTurn) -> ServerTurn:
+    """The record's turn, without the markers the page shows and a reader does not."""
+    return ServerTurn(
+        done=turn.done,
+        text=strip_private_markers(turn.text),
+        finish=turn.finish,
+        reason=turn.reason,
+    )

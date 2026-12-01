@@ -1,5 +1,6 @@
 """The application layer: the use cases and the requests they receive."""
 
+from .channel import Channel
 from .requests import (
     AgentMcpRequest,
     AskRequest,
@@ -18,12 +19,14 @@ from .requests import (
     UpgradeRequest,
     WorkRequest,
 )
-from .use_cases import PendingPortError, execute
+from .use_cases import ChannelFactory, PendingPortError, execute
 
 __all__ = [
     "AgentMcpRequest",
     "AskRequest",
     "CancelRequest",
+    "Channel",
+    "ChannelFactory",
     "ChannelOptions",
     "CommandRequest",
     "HandoffRequest",
