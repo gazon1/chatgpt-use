@@ -410,3 +410,79 @@ def test_a_rejection_carrying_only_whitespace_is_not_a_second_refusal() -> None:
     one = "The message you submitted was too long, please edit it and resubmit"
     two = "The message you submitted was   too long,\nplease edit it and resubmit"
     assert classify_rejection(two, before=one) is None
+
+
+# ---------------------------------------------------------------------------
+# Review round five: an identical second refusal is not a stale one
+# ---------------------------------------------------------------------------
+
+_TOO_LONG = "The message you submitted was too long, please edit it and resubmit"
+
+
+def test_an_identical_second_refusal_is_fresh() -> None:
+    """The old notice stays and the same wording is refused again.
+
+    Comparing only the texts made this indistinguishable from a stale notice,
+    so the retry schedule stopped after a single reduction even though every
+    smaller attempt was refused too.
+    """
+    assert classify_rejection(_TOO_LONG, before=_TOO_LONG, seen={_TOO_LONG: 1}) is None
+    second = classify_rejection(_TOO_LONG, before=_TOO_LONG, seen={_TOO_LONG: 2})
+    assert second is not None, "the page now shows the refusal twice"
+
+
+def test_the_same_node_with_new_text_is_fresh() -> None:
+    """One alert, re-filled: the count is unchanged but the page changed."""
+    fresh = classify_rejection("The message you submitted was too long", before="")
+    assert fresh is not None
+
+
+def test_an_old_notice_alone_is_not_a_refusal() -> None:
+    """Nothing new happened, so nothing may be reduced."""
+    assert classify_rejection(_TOO_LONG, before=_TOO_LONG) is None
+    assert classify_rejection("", before="") is None
+    assert classify_rejection("a different notice", before="") is None
+
+
+def test_the_probe_counts_every_occurrence_rather_than_deduplicating() -> None:
+    """The count is what makes the case above visible at all."""
+    from chatgpt_use.domain.reduction import _counts
+
+    assert _counts(_TOO_LONG) == {_TOO_LONG.lower(): 1}
+    assert _counts(f"{_TOO_LONG}\n\n{_TOO_LONG}") == {_TOO_LONG.lower(): 2}
+
+
+def test_a_second_identical_refusal_allows_the_next_reduction_step() -> None:
+    """End to end: two identical refusals, two reductions, then acceptance."""
+    message = Message(
+        (
+            Segment(
+                label="file:big.txt",
+                text="x" * 6000,
+                kind=SegmentKind.context,
+                priority=0,
+                header="Context file: big.txt\n",
+            ),
+            Segment(label="prompt", text="do it", kind=SegmentKind.required),
+        )
+    )
+
+    class Repeating(FakePrompt):
+        """A page that keeps the old notice and adds an identical one."""
+
+        def __init__(self) -> None:
+            super().__init__(too_long(), too_long(), too_long(), "the answer")
+            self.counts: dict[str, int] = {}
+
+        async def send(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
+            self.counts[_TOO_LONG] = self.counts.get(_TOO_LONG, 0) + 1
+            return await super().send(message, budget=budget, images=images)
+
+    prompt = Repeating()
+    reply = asyncio.run(
+        send_with_reduction(message, run(message, prompt), deadline=Deadline.in_seconds(120))
+    )
+    assert reply == "the answer"
+    assert len(prompt.sent) == 4, "three reductions were needed, so three retries ran"
+    sizes = [len(sent) for sent in prompt.sent]
+    assert all(later < earlier for earlier, later in pairwise(sizes)), sizes

@@ -21,7 +21,8 @@ The rules are transcribed from the Rust reference, not reinvented:
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 from .errors import AppError, ErrorKind, Submitted
@@ -38,6 +39,7 @@ __all__ = [
     "PageState",
     "ReadingKind",
     "RefreshOutcome",
+    "RejectionReading",
     "SendOptions",
     "ServerTurn",
     "SubmitFailure",
@@ -455,6 +457,21 @@ class PageReading:
     kind: ReadingKind = ReadingKind.ok
     state: PageState | None = None
     detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RejectionReading:
+    """What the page says back about the message just typed.
+
+    `text` is every distinct notice, joined. `counts` is how many times each
+    one is on the page: the same refusal can appear twice — the old notice
+    stays and the next attempt is refused with identical wording — and a count
+    is the only thing that tells a new refusal from a stale one (issue #33,
+    review round five).
+    """
+
+    text: str = ""
+    counts: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

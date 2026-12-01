@@ -709,12 +709,22 @@ test("rejection: hidden alerts are not read", () => {
   assert.equal(run("rejection").text, "");
 });
 
-test("rejection: every distinct visible refusal is reported once", () => {
+test("rejection: the same phrase twice is counted twice", () => {
+  // The old notice stays on the page and the next attempt is refused with
+  // identical wording. A count is what makes the second refusal visible.
   const run = page(`
     <form><div data-cgu-composer contenteditable="true"></div></form>
     <div role="alert">${TOO_LONG}</div>
     <div role="alert">${TOO_LONG}</div>`);
-  assert.equal(run("rejection").text, TOO_LONG, "the same phrase is not repeated");
+  assert.equal(run("rejection").text, TOO_LONG, "the phrase is listed once");
+  assert.equal(run("rejection").counts[TOO_LONG], 2, "but counted twice");
+});
+
+test("rejection: one notice reads as one", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert">${TOO_LONG}</div>`);
+  assert.equal(run("rejection").counts[TOO_LONG], 1);
 });
 
 let failed = 0;

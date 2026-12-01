@@ -36,6 +36,7 @@ from ...domain.turn import (
     PageState,
     ReadingKind,
     RefreshOutcome,
+    RejectionReading,
     ServerTurn,
     UserTurns,
 )
@@ -288,13 +289,17 @@ class Page(Protocol):
         """The text of a visible dialog, if any."""
         ...
 
-    async def rejection(self, timeout: float) -> str:
+    async def rejection(self, timeout: float) -> RejectionReading:
         """What the page says back about the message just typed.
 
         The inline refusal next to the composer, or an alert. Empty when the
         page says nothing. Issue #33's evidence: read right after a submit, so
         a phrase that was already on the page is not mistaken for this
         attempt's answer.
+
+        `counts` is how many times each distinct notice is on the page, which
+        is what separates a *second identical* refusal from the old one that
+        never went away.
         """
         ...
 
@@ -494,10 +499,16 @@ class ChromeUsePage:
         data = _mapping(value) or {}
         return _text(data.get("text"))
 
-    async def rejection(self, timeout: float) -> str:
+    async def rejection(self, timeout: float) -> RejectionReading:
         value = await self.chrome.eval(JS_REJECTION, timeout=timeout)
         data = _mapping(value) or {}
-        return _text(data.get("text"))
+        raw = data.get("counts")
+        counts = (
+            {str(key): int(count) for key, count in raw.items() if isinstance(count, int)}
+            if isinstance(raw, dict)
+            else {}
+        )
+        return RejectionReading(text=_text(data.get("text")), counts=counts)
 
     async def tag_upload(self, timeout: float) -> bool:
         value = await self.chrome.eval(JS_TAG_UPLOAD, timeout=timeout)

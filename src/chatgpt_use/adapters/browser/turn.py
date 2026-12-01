@@ -35,6 +35,7 @@ from ...domain.turn import (
     PageReading,
     PageState,
     ReadingKind,
+    RejectionReading,
     SendOptions,
     ServerTurn,
     SubmitFailure,
@@ -184,6 +185,9 @@ class TurnRunner:
         #: What the page said back before this turn typed anything, so a
         #: refusal left over from a previous turn is not read as this one's.
         self._rejection_before = ""
+        #: How many times each notice was on the page at that moment. A second
+        #: identical refusal is only visible as a larger count.
+        self._rejection_counts: dict[str, int] = {}
 
     @property
     def conversation_id(self) -> str | None:
@@ -519,7 +523,9 @@ class TurnRunner:
         # What the page already said, read before Enter: a refusal can only
         # appear after it, so a phrase that was there beforehand is a previous
         # turn's and must not reduce this one (corpus case 8.2).
-        self._rejection_before = await self._rejection_text()
+        before = await self._rejection_reading()
+        self._rejection_before = before.text
+        self._rejection_counts = dict(before.counts)
         try:
             await self.page.press("Enter", budget)
             await self._ladder(baseline_users, deadline)
@@ -532,6 +538,12 @@ class TurnRunner:
             # retry policy cannot tell a refusal from a lost tab (#33).
             raise
         except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                # A cancel is not an ambiguous submit: the user asked to stop,
+                # and reporting `unknown` would invite the caller to retry the
+                # very prompt they stopped. The turn ends here (corpus case
+                # 8.4 keeps cancellation out of every retry path).
+                raise
             raise SubmitFailure(SubmitFailureKind.ambiguous, exc.message, exc) from None
         except Exception as exc:
             raise SubmitFailure(
@@ -1117,23 +1129,34 @@ class TurnRunner:
         a prompt ChatGPT never refused (corpus case 8.2). A read that fails is
         not evidence of a rejection, so nothing is retried on it.
         """
-        rejection = classify_rejection(await self._rejection_text(), before=self._rejection_before)
+        reading = await self._rejection_reading()
+        rejection = classify_rejection(
+            reading.text, before=self._rejection_before, seen=reading.counts or None
+        )
         if rejection is None:
             return None
         self.progress(f"ChatGPT refused the message as too long: {rejection.evidence!r}")
         return rejection.error()
 
-    async def _rejection_text(self) -> str:
+    async def _rejection_reading(self) -> RejectionReading:
         """What the page says back about a message, best effort.
 
         A read that fails is "the page said nothing": a timeout here is not a
         refusal, and treating it as one would make the turn retry a prompt
         nobody rejected.
+
+        A cancellation is the exception, and it must not be swallowed here.
+        This is read before Enter is pressed: a run the user asked to stop must
+        not go on to send the prompt, and one cancelled during the submit
+        ladder must not keep pressing send. `_server_final` and
+        `_blocking_dialog` already have exactly this policy.
         """
         try:
             return await self.page.rejection(_REJECTION_READ)
-        except AppError:
-            return ""
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                raise
+            return RejectionReading()
 
     # -- helpers ------------------------------------------------------------
 

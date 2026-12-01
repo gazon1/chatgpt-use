@@ -12,6 +12,7 @@ CLI and again inside `refresh`, which is a loop inside a loop.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -121,11 +122,16 @@ async def execute(
     if isinstance(request, StatusRequest):
         return lifecycle.status(request.request_id, receipts=_receipts(ports))
     if isinstance(request, ResumeRequest):
+        try:
+            schema = _schema(request.output_schema)
+        except AppError as exc:
+            # The same `schema_error` envelope `ask` reports, and no browser.
+            return _failure(exc)
         return await lifecycle.resume(
             request.request_id,
             receipts=_receipts(ports),
             channel=channel(_resume_options(request)),
-            schema=_schema(request.output_schema),
+            schema=schema,
         )
     if isinstance(request, CancelRequest):
         return await lifecycle.cancel(
@@ -146,13 +152,45 @@ def _receipts(ports: Ports | None) -> lifecycle.Receipts:
 
 
 def _schema(path: object) -> Schema | None:
-    """The caller's `--output-schema`, or a typed refusal if it will not load."""
+    """The caller's `--output-schema`, or `None` when none was given.
+
+    Raises `AppError` for every way the file can be wrong — missing, unreadable,
+    not JSON, not a usable schema — so a caller can report it as the contract's
+    `schema_error` instead of letting a traceback escape. It runs before the
+    browser is opened: a bad schema must not cost a page load (PR #48 review,
+    finding 3 of round five).
+    """
     if path is None:
         return None
     from pathlib import Path
 
-    text = Path(str(path)).read_text(encoding="utf-8")
-    return load_schema(__import__("json").loads(text))
+    try:
+        text = Path(str(path)).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise AppError(
+            ErrorKind.schema_error,
+            f"cannot read schema {path}: {exc}",
+            submitted=Submitted.no,
+            status=RequestStatus.schema_error,
+        ) from None
+    try:
+        source = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise AppError(
+            ErrorKind.schema_error,
+            f"schema {path} is not valid JSON: {exc}",
+            submitted=Submitted.no,
+            status=RequestStatus.schema_error,
+        ) from None
+    try:
+        return load_schema(source)
+    except ValueError as exc:
+        raise AppError(
+            ErrorKind.schema_error,
+            f"schema {path}: {exc}",
+            submitted=Submitted.no,
+            status=RequestStatus.schema_error,
+        ) from None
 
 
 # `resume` and `cancel` open a plain chat: no project, no model picker, so the

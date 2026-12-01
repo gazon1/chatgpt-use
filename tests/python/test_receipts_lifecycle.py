@@ -34,6 +34,7 @@ from chatgpt_use.application.ask import (
 from chatgpt_use.application.ask import (
     execute as run_ask,
 )
+from chatgpt_use.application.requests import AskRequest, ResumeRequest
 from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from chatgpt_use.domain.models import CommandOutcome, Receipt, ReceiptState
 from chatgpt_use.domain.reduction import PromptRejectedTooLong
@@ -1188,3 +1189,86 @@ def test_a_receipt_without_an_id_is_its_file_name(store: ReceiptStore) -> None:
     receipt, unreadable = store.load_unreadable("pr-1")
     assert receipt is not None and not unreadable
     assert receipt.request_id == "pr-1"
+
+
+@pytest.mark.parametrize(
+    ("content", "label"),
+    [
+        (None, "missing file"),
+        (b"not json at all", "invalid JSON"),
+        (b'{"type": "nonsense"}', "invalid schema"),
+        (b'{"$ref": "https://example.com/s.json"}', "remote $ref"),
+        (b"\xff\xfe", "not UTF-8"),
+    ],
+)
+def test_a_bad_schema_is_a_schema_error_not_a_traceback(
+    tmp_path: Path, content: bytes | None, label: str
+) -> None:
+    """#48/3: `resume --output-schema` must report the contract's envelope.
+
+    The loader used to raise out of the use case, so a caller got a traceback
+    instead of a `schema_error` — and `ask` reported the same input cleanly,
+    which is the inconsistency this removes.
+    """
+    from chatgpt_use.application.use_cases import Ports, execute
+    from chatgpt_use.composition import build_channel  # noqa: F401 - only for typing
+    from chatgpt_use.infrastructure.upgrade import SystemUpgrade
+
+    schema = tmp_path / "schema.json"
+    if content is not None:
+        schema.write_bytes(content)
+
+    store = ReceiptStore(Paths(home=tmp_path))
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
+
+    def refuse(_options: object) -> object:
+        pytest.fail("a bad schema must be reported before the browser is opened")
+
+    outcome = asyncio.run(
+        execute(
+            ResumeRequest(request_id="pr-1", output_schema=schema),
+            channel=refuse,  # type: ignore[arg-type]
+            ports=Ports(upgrade=SystemUpgrade(), receipts=store),
+        )
+    )
+
+    assert outcome.status is RequestStatus.schema_error, label
+    assert outcome.exit_code == 8, label
+    assert outcome.error is not None
+    assert outcome.error.kind is ErrorKind.schema_error, label
+    assert outcome.error.submitted is Submitted.no, label
+
+
+def test_ask_and_resume_report_a_bad_schema_the_same_way(tmp_path: Path) -> None:
+    """One loader, one envelope: the two commands cannot drift."""
+    from chatgpt_use.application.use_cases import Ports, execute
+    from chatgpt_use.infrastructure.upgrade import SystemUpgrade
+
+    schema = tmp_path / "schema.json"
+    schema.write_text("not json", encoding="utf-8")
+    store = ReceiptStore(Paths(home=tmp_path))
+
+    asked = asyncio.run(
+        execute(
+            AskRequest(prompt="hi", output_schema=schema, json_output=True),
+            channel=lambda _options: pytest.fail("no browser"),  # type: ignore[arg-type,return-value]
+            ports=Ports(upgrade=SystemUpgrade(), receipts=store),
+        )
+    )
+    resumed = asyncio.run(
+        execute(
+            ResumeRequest(request_id="pr-1", output_schema=schema),
+            channel=lambda _options: pytest.fail("no browser"),  # type: ignore[arg-type,return-value]
+            ports=Ports(upgrade=SystemUpgrade(), receipts=store),
+        )
+    )
+    assert asked.status is resumed.status is RequestStatus.schema_error
+    assert asked.error is not None and resumed.error is not None
+    assert asked.error.kind is resumed.error.kind is ErrorKind.schema_error

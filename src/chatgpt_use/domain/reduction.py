@@ -22,6 +22,7 @@ a pure function over the message, so the whole policy is decided offline
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
@@ -50,7 +51,12 @@ REDUCTION_SCHEDULE: tuple[float, ...] = (1.0, 0.5, 0.25, 0.125, 0.0)
 #: The phrase ChatGPT uses when it refuses an incoming message. It is NOT the
 #: assistant's `max_tokens` cut-off (`judge_record` owns that one, case 8.3),
 #: and it is not a generic page dialog: the whole phrase has to be there.
-_REJECTION = re.compile(r"the\s+message\s+you\s+submitted\s+was\s+too\s+long", re.IGNORECASE)
+#: The refusal, up to the end of its sentence. A line break inside the notice
+#: is whitespace, not the end of it: the page reflows the text.
+#: The opening words of the refusal. The notice that follows is cut at the
+#: first blank line or full stop, because the page reflows one notice across
+#: lines but never merges two notices into one paragraph.
+_REJECTION_START = re.compile(r"the\s+message\s+you\s+submitted\s+was\s+too\s+long", re.IGNORECASE)
 
 
 class SegmentKind(StrEnum):
@@ -261,23 +267,71 @@ class Rejection:
         )
 
 
-def classify_rejection(visible: str, *, before: str = "") -> Rejection | None:
+def classify_rejection(
+    visible: str, *, before: str = "", seen: Mapping[str, int] | None = None
+) -> Rejection | None:
     """The rejection this page is showing, if it belongs to the current attempt.
 
-    `before` is what the page showed before this attempt was typed. A refusal
+    `before` is what the page showed before this attempt was typed: a refusal
     that was already there belongs to a previous turn, and reducing because of
     it would cut the current, unrejected prompt (corpus case 8.2).
 
-    The comparison is over the refusal phrases themselves, not the whole page
-    text: an unrelated notice that appears next to an old rejection changes the
-    page but is not evidence that *this* message was refused.
+    Two things are compared, and both matter:
+
+    - the refusal **phrases**, so an unrelated notice appearing next to an old
+      refusal is not read as one (review round two);
+    - how many times each phrase is on the page, so a **second identical
+      refusal** is seen even when the old notice never went away. Comparing
+      texts alone made that case indistinguishable from a stale one, and the
+      retry schedule stopped after a single reduction (review round five).
+
+    `seen` is the page's own counts, when the probe reports them; without it,
+    occurrences are counted in `visible`, so a plain string still classifies.
     """
-    fresh = _rejections(visible) - _rejections(before)
-    if not fresh:
+    # `seen` comes from the page as displayed; the comparison is normalised on
+    # both sides, so case and reflowing are not a difference.
+    counts = (
+        {_normalise(phrase): count for phrase, count in seen.items()}
+        if seen is not None
+        else _counts(visible)
+    )
+    earlier = _counts(before)
+    raised = [
+        (phrase, count)
+        for phrase, count in counts.items()
+        if _REJECTION_START.search(phrase) and count > earlier.get(phrase, 0)
+    ]
+    if not raised:
         return None
-    return Rejection(evidence=sorted(fresh)[0][:400])
+    return Rejection(evidence=max(raised, key=lambda item: item[1])[0][:400])
 
 
-def _rejections(text: str) -> set[str]:
-    """Every too-long refusal in `text`, normalised so whitespace is not a difference."""
-    return {" ".join(match.group(0).split()).lower() for match in _REJECTION.finditer(text)}
+def _counts(text: str) -> dict[str, int]:
+    """How many times each too-long refusal appears in `text`.
+
+    Whitespace is normalised, so a reflowed notice is the same notice.
+    """
+    counts: dict[str, int] = {}
+    for match in _REJECTION_START.finditer(text):
+        phrase = _normalise(_notice_at(text, match.start()))
+        counts[phrase] = counts.get(phrase, 0) + 1
+    return counts
+
+
+def _notice_at(text: str, start: int) -> str:
+    """The notice beginning at `start`, up to its end.
+
+    It ends at a full stop, at a blank line, or at the end of the text. A
+    single line break is kept: the page reflows the sentence within a notice.
+    """
+    rest = text[start:]
+    for marker in (".", "\n\n"):
+        cut = rest.find(marker)
+        if cut != -1:
+            rest = rest[:cut]
+    return rest
+
+
+def _normalise(phrase: str) -> str:
+    """One refusal phrase, comparable: whitespace collapsed, lower case."""
+    return " ".join(phrase.split()).lower()

@@ -38,6 +38,7 @@ from chatgpt_use.domain.turn import (
     PageReading,
     PageState,
     ReadingKind,
+    RejectionReading,
     SendOptions,
     ServerTurn,
     SubmitFailure,
@@ -173,6 +174,8 @@ class FakePage:
         self.final_turn: ServerTurn | None = None
         #: What the page says back about the typed message (issue #33).
         self.rejection_text = ""
+        #: How many times each notice is on the page.
+        self.rejection_counts: dict[str, int] = {}
         self.rejection_error: BaseException | None = None
         #: The image paths the turn uploaded.
         self.uploaded: list[str] = []
@@ -318,11 +321,13 @@ class FakePage:
     async def login(self, timeout: float) -> LoginProbe:
         return LoginProbe()
 
-    async def rejection(self, timeout: float) -> str:
+    async def rejection(self, timeout: float) -> RejectionReading:
         """What the page says back about the message just typed."""
         if self.rejection_error is not None:
             raise self.rejection_error
-        return self.rejection_text
+        if callable(self.rejection_text):
+            return RejectionReading(text=self.rejection_text(), counts={})
+        return RejectionReading(text=self.rejection_text, counts=dict(self.rejection_counts))
 
     async def tag_upload(self, timeout: float) -> bool:
         return True
@@ -1375,3 +1380,52 @@ def test_a_broken_read_is_still_only_the_absence_of_a_verdict() -> None:
         asyncio.run(runner.run("hello", budget=0.2))
 
     assert caught.value.kind is ErrorKind.incomplete
+
+
+# ---------------------------------------------------------------------------
+# Review round five: a cancel must not be swallowed before anything is sent
+# ---------------------------------------------------------------------------
+
+
+def test_a_cancel_while_reading_the_rejection_stops_before_enter() -> None:
+    """A run the user stopped must not go on to send the prompt.
+
+    `_rejection_text` is read before Enter, so swallowing a cancellation there
+    would press Enter on a turn that was already cancelled.
+    """
+    page = FakePage()
+    page.rejection_error = AppError(ErrorKind.cancelled, "the run was cancelled")
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert page.presses == 0, "Enter must not be pressed after a cancellation"
+
+
+def test_a_cancel_during_the_submit_ladder_stops_the_fallbacks() -> None:
+    """The same policy inside the ladder: no further send attempts."""
+    page = FakePage()
+    page.press_raises = None
+    page.swallow_enter = True  # no user turn appears, so the ladder runs
+    # The first read (before Enter) succeeds, the ladder's read is cancelled.
+    reads = {"count": 0}
+
+    async def rejection(timeout: float) -> RejectionReading:
+        reads["count"] += 1
+        if reads["count"] > 1:
+            raise AppError(ErrorKind.cancelled, "cancelled while submitting")
+        return RejectionReading()
+
+    page.rejection = rejection  # type: ignore[method-assign]
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    # The composer click belongs to typing; the ladder's fallback is the send
+    # button, and it must not be pressed after a cancellation.
+    assert SEND_BUTTON_SELECTOR not in page.clicks, "no send-button fallback"
+    assert page.dispatches == 0, "no synthetic Enter after a cancellation"
