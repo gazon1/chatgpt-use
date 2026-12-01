@@ -440,8 +440,15 @@ async def _in_place(action: Coroutine[Any, Any, bool]) -> bool:
 
     A failed action is not an error: the caller falls back to a real
     navigation, which is slower but correct.
+
+    A cancellation and a timeout are not a failed action: the user asked
+    for the run to stop, and a browser that never answered must not be
+    answered with another navigation. Both are raised, so the caller does
+    not start a second browser operation behind the user's back.
     """
     try:
         return bool(await action)
-    except AppError:
+    except AppError as exc:
+        if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+            raise
         return False
