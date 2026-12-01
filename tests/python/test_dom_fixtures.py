@@ -24,6 +24,44 @@ REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "scripts" / "dom-fixtures.mjs"
 DUMP = REPO / "scripts" / "dump_probe_js.py"
 
+#: The probes the port has: the reference's probes, byte for byte, minus the
+#: ones it does not have yet.
+PORT_PROBES = frozenset(
+    {
+        "assistant_count.js",
+        "clear_composer.js",
+        "click_stop.js",
+        "composer.js",
+        "composer_fingerprint.js",
+        "dismiss_dialog.js",
+        "insert_hello.js",
+        "last_assistant.js",
+        "state.js",
+        "user_turns.js",
+    }
+)
+
+#: The reference probes the port does not have yet, and the reason for each:
+#: the file picker, the upload tiles, the model picker and the `@`-mention
+#: menu belong to features that are still Rust-only (#16-#19).
+#:
+#: This is a **declared** gap, not a silent one. The tests below pin both
+#: sides of it exactly: a probe that goes missing without being listed here,
+#: or one that is ported without being taken off this list, fails — so the
+#: parity of the port cannot quietly drift away from the reference.
+NOT_PORTED_YET = frozenset(
+    {
+        "click_radio_latest.js",  # the model picker
+        "connector_pill.js",  # the connector pill
+        "find_picker.js",  # the file picker
+        "mention_menu.js",  # the `@`-mention menu
+        "picker_menu.js",  # the file picker
+        "tag_upload.js",  # the upload tiles
+        "upload_state.js",  # the upload tiles
+        "upload_state_short.js",  # the upload tiles
+    }
+)
+
 
 @pytest.fixture(scope="module")
 def jsdom() -> Path:
@@ -86,5 +124,55 @@ def test_the_probes_are_the_rust_reference_probes_byte_for_byte(tmp_path: Path) 
     for rust_probe in sorted(reference.glob("*.js")):
         port_probe = probes / rust_probe.name
         if not port_probe.exists():
-            continue  # a probe the port does not have (picker, upload, mention)
+            # A probe the port does not have: a declared gap, pinned by the
+            # test below — not a silent skip.
+            continue
         assert port_probe.read_bytes() == rust_probe.read_bytes(), rust_probe.name
+
+
+def test_the_port_has_exactly_the_probes_it_declares(tmp_path: Path) -> None:
+    """The port's probe set is the one it declares, to the probe.
+
+    The port does not have every probe of the reference — the picker, the
+    upload and the `@`-mention probes belong to features that are still
+    Rust-only (#16-#19). That gap is stated as a list, so it cannot grow by
+    accident and cannot be forgotten: a probe that goes missing without
+    being declared, or one that is ported without being taken off the list,
+    fails this test.
+    """
+    probes = tmp_path / "probes"
+    dumped = subprocess.run(
+        [sys.executable, str(DUMP), str(probes)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dumped.returncode == 0, dumped.stdout + dumped.stderr
+
+    assert {probe.name for probe in probes.glob("*.js")} == PORT_PROBES
+
+
+def test_the_probes_the_port_does_not_have_are_the_declared_ones(tmp_path: Path) -> None:
+    """What the port lacks of the reference is exactly the declared gap.
+
+    Where the reference's probes are dumped, the two sets are compared: the
+    port's probes are the reference's, and the ones it does not have are the
+    ones this file declares — no more, no fewer.
+    """
+    reference = REPO / "target" / "probe-js"
+    if not reference.is_dir():
+        pytest.skip("the Rust probes are not dumped; run scripts/check-dom.sh")
+
+    probes = tmp_path / "probes"
+    dumped = subprocess.run(
+        [sys.executable, str(DUMP), str(probes)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dumped.returncode == 0, dumped.stdout + dumped.stderr
+
+    missing = {probe.name for probe in reference.glob("*.js")} - {
+        probe.name for probe in probes.glob("*.js")
+    }
+    assert missing == NOT_PORTED_YET

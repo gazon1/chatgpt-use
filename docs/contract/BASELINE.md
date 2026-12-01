@@ -209,6 +209,15 @@ probes are byte-for-byte the reference's probes for everything it does have
 same 26 the reference passes. The 28 are owed, and they are owed as fixtures
 the port passes — not as fixtures it skips.
 
+The gap is **declared, not silent**: the eight probes behind the 28 skipped
+fixtures are named in `tests/python/test_dom_fixtures.py` (`NOT_PORTED_YET`),
+together with the port's own probe set (`PORT_PROBES`). A probe that goes
+missing without being declared there, or one that is ported without being
+taken off the list, fails that test — so the gap cannot grow by accident and
+cannot be forgotten. The probes belong to features that are still Rust-only
+(#16–#19): the file picker, the upload tiles, the model picker, the
+`@`-mention menu and the connector pill.
+
 ## Related
 
 - [`README.md`](README.md) — what each contract file is, and the parity gates.
