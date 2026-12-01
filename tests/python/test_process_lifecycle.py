@@ -172,6 +172,53 @@ asyncio.run(main())
 '''
 
 
+#: A parent process that is signalled while its child is being created. The
+#: creation is held open on purpose, so the signal lands in the one moment
+#: where the parent holds a process it cannot yet stop.
+PARENT_SPAWN_RACE = r'''
+"""A parent process that is signalled while its child is being created."""
+import asyncio
+import os
+import sys
+
+from chatgpt_use.adapters.browser import process as adapter
+from chatgpt_use.adapters.browser.process import run_process
+
+spawn = adapter._spawn
+settle = adapter._settle
+
+
+async def slow_spawn(args, *, env, cwd):
+    """Hold the creation open until the test lets it through."""
+    with open(sys.argv[4], "w") as handle:
+        handle.write("pending")
+    while not os.path.exists(sys.argv[5]):
+        await asyncio.sleep(0.02)
+    proc = await spawn(args, env=env, cwd=cwd)
+    with open(sys.argv[3], "w") as handle:
+        handle.write(str(proc.pid))
+    return proc
+
+
+async def noted_settle(task):
+    """Say that the cancellation reached the creation."""
+    with open(sys.argv[6], "w") as handle:
+        handle.write("cancelled")
+    return await settle(task)
+
+
+adapter._spawn = slow_spawn
+adapter._settle = noted_settle
+
+
+async def main():
+    await run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
+
+
+asyncio.run(main())
+'''
+
+
 def _run[T](coro: Coroutine[Any, Any, T], seconds: float = 30) -> T:
     """Run a coroutine under an outer timeout, so a regression cannot hang CI."""
     return asyncio.run(asyncio.wait_for(coro, seconds))
@@ -674,12 +721,15 @@ def test_the_deadline_covers_the_creation_of_the_process(
     # The child finishes on its own, at once. It still is a timeout: the
     # budget was gone before it was up, and a deadline is not renewed by a
     # slow start.
-    with pytest.raises(ProcessTimeout):
+    with pytest.raises(ProcessTimeout) as caught:
         _run(run_process([sys.executable, str(script), "speak"], timeout=0.2))
 
     # The child was started and then stopped: it does not outlive the run.
     assert started, "the child was never started"
     assert started[0].returncode is not None
+    # The overrun is said out loud: the deadline cannot interrupt the
+    # creation, so a slow start holds the caller past its budget.
+    assert "the creation of the child took" in str(caught.value)
 
 
 def test_a_child_that_cannot_be_started_is_its_own_error(tmp_path: Path) -> None:
@@ -790,6 +840,65 @@ def test_the_shutdown_bridge_is_up_before_the_child_is_created(
 
     assert seen, "the child was never created"
     assert seen[0] is not signal.SIG_DFL, "the bridge was not up while the child was created"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+def test_a_sigterm_during_the_creation_stops_the_child_it_made(tmp_path: Path) -> None:
+    """A signal that lands while the child is being created still stops it.
+
+    The creation of the child is the one moment when the parent holds a
+    process it cannot yet stop: the SIGTERM cancels the run, and the
+    cancellation can be delivered while the child is still being created. The
+    child must not be lost that way — it is created, stopped and reaped
+    before the cancellation continues, and the parent still dies of the
+    signal it was sent.
+
+    The race is made deterministic: the creation is held open until the test
+    lets it through, and the test waits for the cancellation to reach the
+    creation before it does.
+    """
+    script = _script(tmp_path)
+    parent_script = tmp_path / "parent_spawn_race.py"
+    parent_script.write_text(PARENT_SPAWN_RACE)
+    fake_pid_file = tmp_path / "fake.pid"
+    child_pid_file = tmp_path / "child.pid"
+    pending = tmp_path / "spawn.pending"
+    release = tmp_path / "spawn.release"
+    cancelled = tmp_path / "spawn.cancelled"
+    parent = subprocess.Popen(
+        [
+            sys.executable,
+            str(parent_script),
+            str(script),
+            str(fake_pid_file),
+            str(child_pid_file),
+            str(pending),
+            str(release),
+            str(cancelled),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        # The creation is under way, and held open.
+        _wait_for_file(pending)
+        parent.send_signal(signal.SIGTERM)
+        # The cancellation reached the run while the creation was pending.
+        _wait_for_file(cancelled)
+        # Now the child may be created — and it must be stopped.
+        release.write_text("go")
+
+        assert parent.wait(timeout=30) == -signal.SIGTERM
+        assert child_pid_file.exists(), "the child was never created"
+        assert not _still_running(int(child_pid_file.read_text()))
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait(timeout=20)
+        # A failed test must not leave a child behind either.
+        for path in (child_pid_file, fake_pid_file):
+            if path.exists():
+                _kill(int(path.read_text()))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")

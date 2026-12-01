@@ -12,12 +12,16 @@ The rules, in one place:
   included, not just the wait for the exit status. A child that was started
   late does not get a fresh budget. The deadline *accounts* for the creation
   but cannot interrupt it: the creation is shielded, so a spawn that stalls
-  overruns the budget instead of being cancelled halfway.
+  overruns the budget instead of being cancelled halfway — and the timeout
+  error says how far it overran.
 - **One cleanup path.** On every exit after the spawn — a timeout, a
   cancellation, or an unexpected error — the child *this call spawned* is
   terminated, given a bounded grace period, killed if it is still there, and
   reaped. Nothing else is signalled: not the shared Chrome, not the browser
-  daemon, not the profile, not another session's tab.
+  daemon, not the profile, not another session's tab. The one other signal
+  is the parent's own: at the end of a shutdown bridge the parent sends
+  itself the SIGTERM it was sent, so its exit status still says why it
+  stopped.
 - **The parent cannot be shut down over the child's head.** A SIGTERM to the
   parent becomes a cancellation of the run, so the child is stopped and
   reaped before the parent dies; the child sits in its own session, so a
@@ -344,8 +348,11 @@ async def run_process(
     `argv` is a list of arguments, never a command string: there is no shell
     between the caller and the child, so nothing in it can be read as shell
     syntax. `timeout` is in seconds and covers the whole run — the creation
-    of the process included. `cancelled` is polled while the child runs — it
-    is how a cancel marker reaches a subprocess that is already in flight.
+    of the process included. The creation itself cannot be interrupted: it
+    is shielded, so a creation that stalls holds the call past its budget,
+    and the timeout error says how far it overran. `cancelled` is polled
+    while the child runs — it is how a cancel marker reaches a subprocess
+    that is already in flight.
     """
     args = _args(argv)
     seconds = _seconds(timeout)
@@ -353,6 +360,7 @@ async def run_process(
     # The deadline covers the whole invocation, process creation included: the
     # child never gets a fresh budget after a slow start.
     deadline = loop.time() + seconds
+    started = loop.time()
     # The shutdown bridge goes up before the child exists: a SIGTERM that
     # arrives while the child is being created must find the cleanup waiting
     # for it, not the default disposition. The creation itself is shielded
@@ -360,14 +368,16 @@ async def run_process(
     shutdown = _ParentShutdown(asyncio.current_task())
     with shutdown:
         proc = await _spawn_guarded(args, env=env, cwd=cwd)
+        created = loop.time()
         collect = asyncio.ensure_future(_collect_output(proc))
-        if loop.time() >= deadline:
+        if created >= deadline:
             # The budget was gone before the child was even up. The run is
             # over; the child is stopped at once rather than given a deadline
             # of its own.
             returncode, signalled = await _stop(proc, collect)
             raise ProcessTimeout(
                 f"{args[0]} timed out after {seconds:.1f}s"
+                f"{_overran(created - started, seconds)}"
                 f"{_stopped(returncode, signalled, was='and was killed')}",
                 pid=proc.pid,
                 returncode=returncode,
@@ -646,6 +656,19 @@ async def _reap(proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[st
             await collect
     _close_pipes(proc)
     return signalled
+
+
+def _overran(creation: float, seconds: float) -> str:
+    """Say that the creation of the child ran past the deadline.
+
+    The deadline cannot interrupt the creation of the process — the creation
+    is shielded, so a child that exists is a child we can stop. A creation
+    that stalls therefore holds the caller past its budget, and the error
+    says so instead of reporting a timeout as if the budget had been kept.
+    """
+    if creation <= seconds:
+        return ""
+    return f"; the creation of the child took {creation:.1f}s, past the {seconds:.1f}s budget"
 
 
 def _stopped(returncode: int | None, signalled: bool, *, was: str) -> str:
