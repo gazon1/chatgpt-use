@@ -522,8 +522,18 @@ def test_a_cancelled_waiter_does_not_leak_its_descriptor(tmp_path: Path) -> None
     process, _held, _release = _start_holder(tmp_path, lock_path)
 
     async def scenario() -> None:
-        task = asyncio.create_task(SurfaceLock(lock_path, wait_limit=60).acquire())
-        await asyncio.sleep(0.3)
+        polled = asyncio.Event()
+
+        def cancelled() -> bool:
+            # The callback is polled only inside the contention loop, so the
+            # event means the descriptor is open and the lock was tried.
+            polled.set()
+            return False
+
+        task = asyncio.create_task(
+            SurfaceLock(lock_path, wait_limit=60, cancelled=cancelled).acquire()
+        )
+        await asyncio.wait_for(polled.wait(), timeout=20)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
