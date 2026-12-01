@@ -16,6 +16,8 @@ import json
 from dataclasses import dataclass
 from typing import Protocol
 
+from packaging.version import InvalidVersion, Version
+
 from ..domain.errors import RequestStatus
 from ..domain.models import CommandOutcome
 from .requests import UpgradeRequest
@@ -69,7 +71,10 @@ class UpgradePorts(Protocol):
         ...
 
     def latest_version(self) -> str:
-        """The newest published version. Raises when the index cannot be read."""
+        """The newest published version, a PEP 440 version.
+
+        Raises when the index cannot be read.
+        """
         ...
 
     def skill_installs(self) -> list[SkillInstall]:
@@ -95,26 +100,25 @@ class UpgradePorts(Protocol):
         ...
 
 
-def parse_version(text: str) -> list[int] | None:
-    """`v1.2.3` / `1.2.3` → `[1, 2, 3]`; anything else → None."""
-    stripped = text.strip().removeprefix("v")
-    parts = stripped.split(".")
-    if not 2 <= len(parts) <= 4:
-        return None
+def _version(text: str) -> Version | None:
+    """`text` as a PEP 440 version, or None when it is not one."""
     try:
-        return [int(part) for part in parts]
-    except ValueError:
+        return Version(text.strip())
+    except InvalidVersion:
         return None
 
 
 def is_newer(latest: str, current: str) -> bool:
-    """Whether `latest` is a strictly newer version than `current`."""
-    left = parse_version(latest)
-    right = parse_version(current)
+    """Whether `latest` is a strictly newer version than `current`.
+
+    PEP 440 order (`packaging`), so a pre-release, an epoch or a four-part
+    version compare the way the index orders them.
+    """
+    left = _version(latest)
+    right = _version(current)
     if left is None or right is None:
         return False
-    width = max(len(left), len(right))
-    return left + [0] * (width - len(left)) > right + [0] * (width - len(right))
+    return left > right
 
 
 def status_line(current: str, latest: str) -> str:

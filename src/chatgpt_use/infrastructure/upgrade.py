@@ -18,12 +18,15 @@ import urllib.request
 from importlib import metadata
 from pathlib import Path
 
+from packaging.version import InvalidVersion, Version
+
 from ..application.upgrade import SkillInstall
 
 __all__ = [
     "PACKAGE_NAME",
     "SystemUpgrade",
     "find_skill_installs",
+    "installed_path",
     "plugin_installs",
     "route_for",
 ]
@@ -40,6 +43,9 @@ FETCH_TIMEOUT_SECS = 10
 
 #: Where the skill lives inside the installed package.
 SKILL_RESOURCE = ("skill", "SKILL.md")
+
+#: The project page, when the installed package does not name one.
+DEFAULT_HOMEPAGE = "https://github.com/gazon1/chatgpt-use"
 
 
 def _uv_cache(paths: list[Path]) -> bool:
@@ -58,26 +64,58 @@ def _uv_cache(paths: list[Path]) -> bool:
     return False
 
 
-def route_for(executable: Path, interpreter: Path | None = None) -> str:
-    """How the running command was installed, judged from where it lives.
+def installed_path() -> Path | None:
+    """Where the running package is installed (its site-packages), if it is.
 
-    `uv-tool`, `pipx`, `uvx` (ephemeral), `source` (a checkout) or `unknown`.
-
-    The interpreter counts as well: uv copies the executable into the tool bin
-    directory on Windows, so only the venv still shows which tool env it is.
+    `importlib.metadata` answers this for every installer: the distribution
+    lives where the installer put it.
     """
-    paths = [executable] if interpreter is None else [executable, interpreter]
-    texts = [str(path).replace("\\", "/").lower() for path in paths]
+    try:
+        distribution = metadata.distribution(PACKAGE_NAME)
+    except metadata.PackageNotFoundError:
+        return None
+    return Path(str(distribution.locate_file("")))
+
+
+def _route_of(paths: list[Path], installed: bool) -> str:
+    """The route the given paths show.
+
+    `installed` marks the path of the installed package: a plain
+    `site-packages` there is a system-wide install, not a checkout.
+    """
     parts = [part.lower() for path in paths for part in path.parts]
+    texts = [str(path).replace("\\", "/").lower() for path in paths]
     if any(part == "pipx" for part in parts) and any(part == "venvs" for part in parts):
         return "pipx"
     if any("uv/tools/" in text and f"/{PACKAGE_NAME}/" in text for text in texts):
         return "uv-tool"
     if _uv_cache(paths) or "uvx" in parts:
         return "uvx"
-    if any(part == ".venv" for part in parts) or any("site-packages" in text for text in texts):
+    if any(part == ".venv" for part in parts):
+        return "source"
+    if not installed and any("site-packages" in text for text in texts):
         return "source"
     return "unknown"
+
+
+def route_for(
+    executable: Path, interpreter: Path | None = None, installed: Path | None = None
+) -> str:
+    """How the running command was installed.
+
+    `uv-tool`, `pipx`, `uvx` (ephemeral), `source` (a checkout) or `unknown`.
+
+    The install path of the package comes first: it is what the installer
+    wrote. The executable and the interpreter are the fallback for a run where
+    the distribution cannot be found — uv copies the executable into the tool
+    bin directory on Windows, so only the venv still shows which tool env it
+    is.
+    """
+    if installed is not None:
+        route = _route_of([installed], installed=True)
+        if route != "unknown":
+            return route
+    return _route_of([path for path in (executable, interpreter) if path is not None], False)
 
 
 def plugin_installs(home: Path) -> list[SkillInstall]:
@@ -183,6 +221,21 @@ def packaged_skill() -> Path | None:
     return None
 
 
+def _index_version(body: object, url: str) -> str:
+    """The version the index names, checked against PEP 440."""
+    info = body.get("info") if isinstance(body, dict) else None
+    version = info.get("version") if isinstance(info, dict) else None
+    if not isinstance(version, str) or not version:
+        raise RuntimeError(f"{url} does not name a version")
+    try:
+        Version(version)
+    except InvalidVersion as exc:
+        raise RuntimeError(
+            f"{url} names a version that is not a PEP 440 version: {version}"
+        ) from exc
+    return version
+
+
 class SystemUpgrade:
     """The real ports: the index, the filesystem and the installer."""
 
@@ -191,12 +244,14 @@ class SystemUpgrade:
         home: Path | None = None,
         executable: Path | None = None,
         interpreter: Path | None = None,
+        installed: Path | None = None,
         runner=subprocess.run,
         index_url: str = INDEX_URL,
     ) -> None:
         self.home = home if home is not None else Path.home()
         self.executable = executable if executable is not None else self._executable()
         self.interpreter = interpreter if interpreter is not None else Path(sys.executable)
+        self.installed = installed if installed is not None else installed_path()
         self.runner = runner
         self.index_url = index_url
 
@@ -230,10 +285,7 @@ class SystemUpgrade:
                 body = json.loads(response.read().decode("utf-8"))
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
             raise RuntimeError(f"could not read {url}: {exc}") from exc
-        version = body.get("info", {}).get("version")
-        if not isinstance(version, str) or not version:
-            raise RuntimeError(f"{url} does not name a version")
-        return version
+        return _index_version(body, url)
 
     def skill_installs(self) -> list[SkillInstall]:
         return find_skill_installs(self.home)
@@ -243,15 +295,23 @@ class SystemUpgrade:
         return f"{homepage}/releases/tag/v{latest}"
 
     def homepage(self) -> str:
+        """The project page, from the metadata of the installed package."""
         try:
             meta = metadata.metadata(PACKAGE_NAME)
         except metadata.PackageNotFoundError:
-            return "https://github.com/gazon1/chatgpt-use"
-        return meta.get("Homepage") or "https://github.com/gazon1/chatgpt-use"
+            return DEFAULT_HOMEPAGE
+        page = meta.get("Home-page") or meta.get("Homepage")
+        if page:
+            return page
+        for entry in meta.get_all("Project-URL") or []:
+            label, _, url = entry.partition(",")
+            if label.strip().lower() in {"homepage", "home-page"}:
+                return url.strip()
+        return DEFAULT_HOMEPAGE
 
     def install(self, latest: str) -> tuple[bool, str]:
         """Install `latest` through the route this command was installed with."""
-        route = route_for(self.executable, self.interpreter)
+        route = route_for(self.executable, self.interpreter, self.installed)
         if route == "uv-tool":
             return self._run(
                 ("uv", "tool", "upgrade", PACKAGE_NAME),

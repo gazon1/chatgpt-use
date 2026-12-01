@@ -7,6 +7,9 @@ requires-python = ">=3.12,<4"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
+    # PEP 440 version order for `chatgpt-use upgrade`; the stdlib has no
+    # version parser.
+    "packaging>=24,<27",
     "pydantic>=2.7,<3",
     "typer>=0.12",
 ]

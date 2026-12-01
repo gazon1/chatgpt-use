@@ -130,6 +130,8 @@ Python package on PyPI):
 | Behavior | Pinned tree | Python port | Why it changed |
 |---|---|---|---|
 | `upgrade` when the latest version cannot be read (the index is unreachable) | Exits **2** | Exits **1** | The contract reserves `2` for usage errors (`clap`); a failed lookup is an ordinary failure, and `1` is what `exit_codes.by_status` gives `failed` |
+| `upgrade` version order | Dotted integers only, two to four parts: `1.0.0rc1` and `7` are not versions, so they never count as newer | PEP 440 order (PyPA `packaging`): a pre-release, a development release, an epoch and a one-part version are versions and compare the way the index orders them | The index publishes PEP 440 versions; the stdlib has no version parser, so the comparison uses `packaging` instead of a hand-rolled split |
+| `upgrade` install route | Judged from the path of the running executable (`cargo`, `cargo-binstall`, a checkout, unknown) | Judged from the path the package is installed at (`importlib.metadata`): `uv tool`, `pipx`, `uvx`, a checkout, unknown — the executable path is the fallback | The distribution moved from a GitHub Release binary to a Python package; the installers are now uv and pipx, and `importlib.metadata` says which one wrote the install |
 
 The Python port also reads the latest version from **PyPI** instead of the
 GitHub releases API, and refreshes a *copied* skill from the `SKILL.md` inside

@@ -619,7 +619,10 @@ chatgpt-use upgrade --json     # the same as JSON
 `uv tool upgrade chatgpt-use` for a uv tool install, `pipx upgrade chatgpt-use` for a pipx install —
 then refreshes each copy of the skill it finds: the Claude Code plugin (`claude plugin update`), git
 clones under `~/.agents/skills`, `~/.claude/skills` or `~/.codex/skills` (`git pull --ff-only`), and
-copied folders (it writes the skill shipped inside the package). Every other command checks for a
+copied folders (it writes the skill shipped inside the package). The route is read from where the
+package is installed (`importlib.metadata`), and versions are compared as PEP 440 versions, so a
+pre-release never looks newer than the release it precedes.
+Every other command checks for a
 newer release at most once a day and prints one line to stderr when there is one;
 `CHATGPT_USE_NO_UPDATE_CHECK=1`, the family-wide `USE_NO_UPDATE_CHECK=1` or `CI` turns that off.
 Nothing installs until you run `upgrade`.

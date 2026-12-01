@@ -203,6 +203,7 @@ wheels = [
 name = "chatgpt-use"
 source = { editable = "." }
 dependencies = [
+    { name = "packaging" },
     { name = "pydantic" },
     { name = "typer" },
 ]
@@ -218,6 +219,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "packaging", specifier = ">=24,<27" },
     { name = "pydantic", specifier = ">=2.7,<3" },
     { name = "typer", specifier = ">=0.12" },
 ]

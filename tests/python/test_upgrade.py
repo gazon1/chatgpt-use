@@ -24,7 +24,9 @@ from chatgpt_use.application.upgrade import (
 from chatgpt_use.domain.models import CommandOutcome
 from chatgpt_use.infrastructure.upgrade import (
     SystemUpgrade,
+    _index_version,
     find_skill_installs,
+    installed_path,
     plugin_installs,
     route_for,
 )
@@ -94,10 +96,23 @@ def test_status_line_says_where_the_command_stands() -> None:
         ("0.2", "0.1.0", True),
         ("0.2.0.1", "0.2.0", True),
         ("not-a-version", "0.1.0", False),
+        # PEP 440 order: a pre-release, a development release and an epoch.
+        ("1.0.0rc1", "0.1.0", True),
+        ("1.0.0", "1.0.0rc1", True),
+        ("0.2.0", "0.2.0.dev1", True),
+        ("1!0.1.0", "1.5.0", True),
     ],
 )
 def test_only_a_strictly_newer_version_counts(latest: str, current: str, newer: bool) -> None:
     assert is_newer(latest, current) is newer
+
+
+def test_the_index_version_must_be_a_pep_440_version() -> None:
+    assert _index_version({"info": {"version": "0.2.0"}}, "https://example.invalid") == "0.2.0"
+    with pytest.raises(RuntimeError, match="not a PEP 440 version"):
+        _index_version({"info": {"version": "not-a-version"}}, "https://example.invalid")
+    with pytest.raises(RuntimeError, match="does not name a version"):
+        _index_version({"info": {}}, "https://example.invalid")
 
 
 def test_the_json_report_has_the_documented_shape() -> None:
@@ -218,6 +233,53 @@ def test_a_directory_that_only_looks_like_the_uv_cache_is_a_checkout(path: str) 
     assert route_for(Path(path)) == "source"
 
 
+@pytest.mark.parametrize(
+    ("installed", "route"),
+    [
+        (
+            "/home/u/.local/share/uv/tools/chatgpt-use/lib/python3.12/site-packages",
+            "uv-tool",
+        ),
+        (
+            "/home/u/.local/pipx/venvs/chatgpt-use/lib/python3.12/site-packages",
+            "pipx",
+        ),
+        (
+            "/home/u/.cache/uv/environments-v2/chatgpt-use/lib/python3.12/site-packages",
+            "uvx",
+        ),
+        (
+            "/home/u/src/chatgpt-use/.venv/lib/python3.12/site-packages",
+            "source",
+        ),
+        ("/usr/lib/python3.12/site-packages", "unknown"),
+    ],
+)
+def test_the_install_route_comes_from_where_the_package_is_installed(
+    installed: str, route: str
+) -> None:
+    assert route_for(Path("/usr/local/bin/chatgpt-use"), None, Path(installed)) == route
+
+
+def test_the_install_path_wins_over_the_executable() -> None:
+    # uv copies the executable out of the tool env on Windows; the installed
+    # package still says which tool env it is.
+    assert (
+        route_for(
+            Path("C:/Users/u/AppData/Roaming/uv/bin/chatgpt-use.exe"),
+            None,
+            Path("C:/Users/u/AppData/Roaming/uv/tools/chatgpt-use/Lib/site-packages"),
+        )
+        == "uv-tool"
+    )
+
+
+def test_the_running_package_reports_where_it_is_installed() -> None:
+    path = installed_path()
+    assert path is not None
+    assert path.is_dir()
+
+
 def test_a_windows_uv_tool_install_upgrades_through_uv() -> None:
     calls: list[tuple[str, ...]] = []
 
@@ -229,6 +291,26 @@ def test_a_windows_uv_tool_install_upgrades_through_uv() -> None:
         home=Path("/nonexistent"),
         executable=Path("C:/Users/u/AppData/Roaming/uv/bin/chatgpt-use.exe"),
         interpreter=Path("C:/Users/u/AppData/Roaming/uv/tools/chatgpt-use/Scripts/python.exe"),
+        installed=Path("/nonexistent"),
+        runner=runner,
+    )
+    ok, message = upgrade.install("0.2.0")
+    assert ok
+    assert calls == [("uv", "tool", "upgrade", "chatgpt-use")]
+    assert "uv tool upgrade" in message
+
+
+def test_a_uv_tool_install_upgrades_through_uv_from_the_install_path() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+        calls.append(command)
+        return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    upgrade = SystemUpgrade(
+        home=Path("/nonexistent"),
+        executable=Path("/home/u/.local/bin/chatgpt-use"),
+        installed=Path("/home/u/.local/share/uv/tools/chatgpt-use/lib/python3.12/site-packages"),
         runner=runner,
     )
     ok, message = upgrade.install("0.2.0")
@@ -247,6 +329,7 @@ def test_a_uv_tool_install_upgrades_through_uv() -> None:
     upgrade = SystemUpgrade(
         home=Path("/nonexistent"),
         executable=Path("/home/u/.local/share/uv/tools/chatgpt-use/bin/chatgpt-use"),
+        installed=Path("/nonexistent"),
         runner=runner,
     )
     ok, message = upgrade.install("0.2.0")
@@ -259,6 +342,7 @@ def test_a_source_checkout_is_not_upgraded_by_itself() -> None:
     upgrade = SystemUpgrade(
         home=Path("/nonexistent"),
         executable=Path("/home/u/src/chatgpt-use/.venv/bin/chatgpt-use"),
+        installed=Path("/home/u/src/chatgpt-use/.venv/lib/python3.12/site-packages"),
     )
     ok, message = upgrade.install("0.2.0")
     assert not ok
