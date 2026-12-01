@@ -425,6 +425,48 @@ def test_a_contended_lock_gives_up_with_busy(tmp_path: Path) -> None:
         process.wait(timeout=20)
 
 
+def test_the_busy_policy_fails_at_once_and_never_waits(tmp_path: Path) -> None:
+    """`--busy fail` does not queue: it says the surface is busy and stops.
+
+    The wait limit is long on purpose: a caller that waited even a moment
+    would fail this test, and the whole point of the policy is that it does
+    not wait.
+    """
+    lock_path = tmp_path / "surface.lock"
+    process, _held, _release = _start_holder(tmp_path, lock_path)
+    try:
+        started = time.monotonic()
+        with pytest.raises(AppError) as caught:
+            _run(SurfaceLock(lock_path, busy_fail=True, wait_limit=60).acquire())
+        elapsed = time.monotonic() - started
+
+        assert caught.value.kind is ErrorKind.busy
+        assert elapsed < 5
+        assert "--busy fail" in caught.value.message
+    finally:
+        process.kill()
+        process.wait(timeout=20)
+
+
+def test_the_lock_is_released_when_the_run_it_guards_raises(tmp_path: Path) -> None:
+    """An exception inside the guarded run gives the lock back.
+
+    A lock that stayed taken would block every later run until the process
+    died — the surface would be busy for a reason nobody could see.
+    """
+    lock_path = tmp_path / "surface.lock"
+
+    async def scenario() -> None:
+        async with SurfaceLock(lock_path, wait_limit=5):
+            raise RuntimeError("the run failed")
+
+    with pytest.raises(RuntimeError):
+        _run(scenario())
+
+    # The lock is free again: the next run takes it.
+    _take(SurfaceLock(lock_path, wait_limit=5))
+
+
 def test_a_queued_caller_that_is_cancelled_stops_waiting(tmp_path: Path) -> None:
     """A cancel request reaches a run that is still queued."""
     lock_path = tmp_path / "surface.lock"

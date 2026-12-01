@@ -123,6 +123,102 @@ def _script(tmp_path: Path) -> Path:
     return path
 
 
+#: A parent process: it runs one child under a deadline, and it is the
+#: parent — not the child — that gets the signal.
+PARENT = r'''
+"""A parent process that runs one child under a deadline."""
+import asyncio
+import sys
+
+from chatgpt_use.adapters.browser.process import run_process
+
+
+async def main():
+    await run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
+
+
+asyncio.run(main())
+'''
+
+
+#: A parent process that runs two children at once: one that finishes right
+#: away, and one that hangs. The short one gives the signal handler back
+#: while the other still owns a child — the handler belongs to the process,
+#: not to a run.
+PARENT_TWO = r'''
+"""A parent process that runs two children at once."""
+import asyncio
+import sys
+
+from chatgpt_use.adapters.browser.process import run_process
+
+
+async def main():
+    short = asyncio.create_task(
+        run_process([sys.executable, sys.argv[1], "speak"], timeout=60)
+    )
+    hanging = asyncio.create_task(
+        run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
+    )
+    await short
+    # The short run is over. The hanging run still owns a child, and the
+    # signal handler is still ours: it belongs to the process.
+    with open(sys.argv[3], "w") as handle:
+        handle.write("done")
+    await hanging
+
+
+asyncio.run(main())
+'''
+
+
+#: A parent process that is signalled while its child is being created. The
+#: creation is held open on purpose, so the signal lands in the one moment
+#: where the parent holds a process it cannot yet stop.
+PARENT_SPAWN_RACE = r'''
+"""A parent process that is signalled while its child is being created."""
+import asyncio
+import os
+import sys
+
+from chatgpt_use.adapters.browser import process as adapter
+from chatgpt_use.adapters.browser.process import run_process
+
+spawn = adapter._spawn
+settle = adapter._settle
+
+
+async def slow_spawn(args, *, env, cwd):
+    """Hold the creation open until the test lets it through."""
+    with open(sys.argv[4], "w") as handle:
+        handle.write("pending")
+    while not os.path.exists(sys.argv[5]):
+        await asyncio.sleep(0.02)
+    proc = await spawn(args, env=env, cwd=cwd)
+    with open(sys.argv[3], "w") as handle:
+        handle.write(str(proc.pid))
+    return proc
+
+
+async def noted_settle(task):
+    """Say that the cancellation reached the creation."""
+    with open(sys.argv[6], "w") as handle:
+        handle.write("cancelled")
+    return await settle(task)
+
+
+adapter._spawn = slow_spawn
+adapter._settle = noted_settle
+
+
+async def main():
+    await run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
+
+
+asyncio.run(main())
+'''
+
+
 def _run[T](coro: Coroutine[Any, Any, T], seconds: float = 30) -> T:
     """Run a coroutine under an outer timeout, so a regression cannot hang CI."""
     return asyncio.run(asyncio.wait_for(coro, seconds))
@@ -625,12 +721,15 @@ def test_the_deadline_covers_the_creation_of_the_process(
     # The child finishes on its own, at once. It still is a timeout: the
     # budget was gone before it was up, and a deadline is not renewed by a
     # slow start.
-    with pytest.raises(ProcessTimeout):
+    with pytest.raises(ProcessTimeout) as caught:
         _run(run_process([sys.executable, str(script), "speak"], timeout=0.2))
 
     # The child was started and then stopped: it does not outlive the run.
     assert started, "the child was never started"
     assert started[0].returncode is not None
+    # The overrun is said out loud: the deadline cannot interrupt the
+    # creation, so a slow start holds the caller past its budget.
+    assert "the creation of the child took" in str(caught.value)
 
 
 def test_a_child_that_cannot_be_started_is_its_own_error(tmp_path: Path) -> None:
@@ -653,3 +752,257 @@ def test_the_arguments_are_not_read_as_shell_syntax(tmp_path: Path) -> None:
     result = _run(run_process([sys.executable, str(script), "echo-arg", "a; rm -rf /"], timeout=20))
 
     assert result.stdout.strip() == "a; rm -rf /"
+
+
+def test_an_independent_invocation_survives_another_ones_timeout(tmp_path: Path) -> None:
+    """Two runs at once: the timeout of one does not touch the other.
+
+    The cleanup stops the child it started — that exact process, not a name
+    and not a group — so another invocation's child keeps running.
+    """
+    script = _script(tmp_path)
+    mine = tmp_path / "mine.pid"
+    theirs = tmp_path / "theirs.pid"
+
+    async def scenario() -> None:
+        other = asyncio.ensure_future(
+            run_process([sys.executable, str(script), "hang", str(theirs)], timeout=60)
+        )
+        try:
+            with pytest.raises(ProcessTimeout):
+                await run_process([sys.executable, str(script), "hang", str(mine)], timeout=1.0)
+            await _await_file(theirs)
+            assert _still_running(int(theirs.read_text()))
+        finally:
+            other.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await other
+
+    _run(scenario())
+
+    # Our own child is gone, and so is theirs — by their own cleanup.
+    assert not _still_running(int(mine.read_text()))
+    assert not _still_running(int(theirs.read_text()))
+
+
+def test_a_keyboard_interrupt_stops_the_child(tmp_path: Path) -> None:
+    """A Ctrl-C that reaches the run stops the child.
+
+    An interrupt is not an `Exception`: a cleanup that caught only those
+    would leave the child running on the shared browser after the parent had
+    unwound.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "child.pid"
+
+    def interrupted() -> bool:
+        if pid_file.exists():
+            raise KeyboardInterrupt
+        return False
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(
+            run_process(
+                [sys.executable, str(script), "hang", str(pid_file)],
+                timeout=60,
+                cancelled=interrupted,
+            )
+        )
+
+    _wait_for_file(pid_file)
+    assert not _still_running(int(pid_file.read_text()))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+def test_the_shutdown_bridge_is_up_before_the_child_is_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bridge goes up before the child exists, not after it.
+
+    There is one moment when the parent holds a running process it cannot
+    yet stop: between the creation of the child and the reference to it. A
+    SIGTERM that lands there must find the bridge, not the default
+    disposition — otherwise the parent dies and the child is left driving the
+    shared browser with nobody watching.
+
+    The check is made where it matters: inside the spawn itself.
+    """
+    seen: list[object] = []
+    original = process_adapter._spawn
+
+    async def spy(args: tuple[str, ...], *, env: Any, cwd: Any) -> Any:
+        seen.append(signal.getsignal(signal.SIGTERM))
+        return await original(args, env=env, cwd=cwd)
+
+    monkeypatch.setattr(process_adapter, "_spawn", spy)
+    script = _script(tmp_path)
+    _run(run_process([sys.executable, str(script), "speak"], timeout=10))
+
+    assert seen, "the child was never created"
+    assert seen[0] is not signal.SIG_DFL, "the bridge was not up while the child was created"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+def test_a_sigterm_during_the_creation_stops_the_child_it_made(tmp_path: Path) -> None:
+    """A signal that lands while the child is being created still stops it.
+
+    The creation of the child is the one moment when the parent holds a
+    process it cannot yet stop: the SIGTERM cancels the run, and the
+    cancellation can be delivered while the child is still being created. The
+    child must not be lost that way — it is created, stopped and reaped
+    before the cancellation continues, and the parent still dies of the
+    signal it was sent.
+
+    The race is made deterministic: the creation is held open until the test
+    lets it through, and the test waits for the cancellation to reach the
+    creation before it does.
+    """
+    script = _script(tmp_path)
+    parent_script = tmp_path / "parent_spawn_race.py"
+    parent_script.write_text(PARENT_SPAWN_RACE)
+    fake_pid_file = tmp_path / "fake.pid"
+    child_pid_file = tmp_path / "child.pid"
+    pending = tmp_path / "spawn.pending"
+    release = tmp_path / "spawn.release"
+    cancelled = tmp_path / "spawn.cancelled"
+    parent = subprocess.Popen(
+        [
+            sys.executable,
+            str(parent_script),
+            str(script),
+            str(fake_pid_file),
+            str(child_pid_file),
+            str(pending),
+            str(release),
+            str(cancelled),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        # The creation is under way, and held open.
+        _wait_for_file(pending)
+        parent.send_signal(signal.SIGTERM)
+        # The cancellation reached the run while the creation was pending.
+        _wait_for_file(cancelled)
+        # Now the child may be created — and it must be stopped.
+        release.write_text("go")
+
+        assert parent.wait(timeout=30) == -signal.SIGTERM
+        assert child_pid_file.exists(), "the child was never created"
+        assert not _still_running(int(child_pid_file.read_text()))
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait(timeout=20)
+        # A failed test must not leave a child behind either.
+        for path in (child_pid_file, fake_pid_file):
+            if path.exists():
+                _kill(int(path.read_text()))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+def test_two_concurrent_runs_share_the_signal_handler(tmp_path: Path) -> None:
+    """A run that finishes early cannot take the bridge away from a sibling.
+
+    The signal handler belongs to the process, not to a run: two runs in the
+    same process share one registration. The short run here finishes first
+    and gives the handler back — if the ownership were per run, the hanging
+    run would lose its bridge, and the SIGTERM that follows would stop the
+    parent without stopping the child it owns.
+    """
+    script = _script(tmp_path)
+    parent_script = tmp_path / "parent_two.py"
+    parent_script.write_text(PARENT_TWO)
+    pid_file = tmp_path / "child.pid"
+    marker = tmp_path / "short.done"
+    parent = subprocess.Popen(
+        [sys.executable, str(parent_script), str(script), str(pid_file), str(marker)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        # The short run is over; the hanging one still owns a child.
+        _wait_for_file(marker)
+        _wait_for_file(pid_file)
+        child_pid = int(pid_file.read_text())
+
+        parent.send_signal(signal.SIGTERM)
+
+        assert parent.wait(timeout=30) == -signal.SIGTERM
+        assert not _still_running(child_pid)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait(timeout=20)
+        # A failed test must not leave a child behind either.
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+def test_a_sigterm_to_the_parent_stops_the_child_it_started(tmp_path: Path) -> None:
+    """A parent that is told to stop does not leave the child running.
+
+    The child sits in its own session, so the signal never reaches it:
+    without the shutdown bridge, the child would keep driving the shared
+    browser after the parent is gone. The parent still dies of the signal it
+    was sent, so its exit status says why — even when the signal arrives
+    twice, and even when the second one lands while the cleanup is running.
+    """
+    script = _script(tmp_path)
+    parent_script = tmp_path / "parent.py"
+    parent_script.write_text(PARENT)
+    pid_file = tmp_path / "child.pid"
+    parent = subprocess.Popen(
+        [sys.executable, str(parent_script), str(script), str(pid_file)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_for_file(pid_file)
+        child_pid = int(pid_file.read_text())
+
+        parent.send_signal(signal.SIGTERM)
+        parent.send_signal(signal.SIGTERM)
+
+        assert parent.wait(timeout=30) == -signal.SIGTERM
+        assert not _still_running(child_pid)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait(timeout=20)
+        # A failed test must not leave a child behind either.
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
+
+
+def test_the_cleanup_can_run_twice(tmp_path: Path) -> None:
+    """The cleanup is idempotent: a second pass finds nothing left to do.
+
+    The cleanup runs on more than one path — a timeout, then the tail that
+    checks the exit status — and it may run again when a cancellation lands
+    during it. A second pass must not signal anything a second time, and it
+    must not hang.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "child.pid"
+
+    async def scenario() -> None:
+        proc = await process_adapter._spawn(
+            (sys.executable, str(script), "hang", str(pid_file)), env=None, cwd=None
+        )
+        collect = asyncio.ensure_future(process_adapter._collect_output(proc))
+        await asyncio.sleep(0.3)
+
+        first = await process_adapter._stop(proc, collect)
+        second = await process_adapter._stop(proc, collect)
+
+        # The first pass signalled the child; the second found it gone.
+        assert first[1] is True
+        assert second[1] is False
+        assert proc.returncode is not None
+
+    _run(scenario())
+
+    assert not _still_running(int(pid_file.read_text()))

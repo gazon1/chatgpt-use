@@ -214,10 +214,17 @@ on and the constraints it may not violate.
 | The ChatGPT **account** — the thing that rate-limits | every process on the machine, and other tools in the family (`chatgpt-imagegen`) | nothing |
 | The **surface lock** at `~/.chatgpt-web.lock` | every process that wants a ChatGPT turn | nothing |
 | The Chrome **profile / daemon** | every `chrome-use` session on that profile | nothing — never killed |
+| The **`chrome-use` session daemon** | every invocation that names the same `--session`, and other agents' sessions | nothing — it belongs to the *session*, not to the invocation |
 | The **tab** | every invocation that names the same `--session` | nothing |
 | The `chrome-use` **CLI process** | nothing | yes — the only thing a timeout may kill |
 | A **receipt** at `~/.chatgpt-use/requests/<id>.json` | every process, by id | written by the owner |
 | A **cancel marker** `<id>.<token>.cancel` | the owner run and whoever cancels it | the token names one run |
+
+The daemon and the profile are two different things, and the difference decides
+whether a helper process may be stopped: the daemon is per `--session` name and
+outlives the invocation that started it, so it is session-owned and never
+killed. [`../browser-ownership.md`](../browser-ownership.md) §1.1 carries the
+ownership evidence.
 
 The consequence: `--session` selects a **tab**, and a tab is not a mutex.
 Two sessions are two tabs in one account. That is why the lock is on the
