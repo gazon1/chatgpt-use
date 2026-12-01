@@ -58,11 +58,11 @@ __all__ = [
     "ChatLoadRecovery",
 ]
 
-#: How many recovery episodes a turn may run. An episode is one pass down the
-#: ladder. Two, because the ladder itself is cheap and bounded (at most one
-#: Retry and one reattach); beyond that the page is not transient, and the turn
-#: says so instead of looping.
-MAX_ATTEMPTS = 2
+#: How many recovery episodes a turn may run. ONE, because every rung is
+#: already once-per-turn (one Retry, one reattach) — a second episode could only
+#: repeat what the first just proved would not work, and its reattach would be a
+#: second full navigation to the same chat.
+MAX_ATTEMPTS = 1
 
 #: The pause before the single reattach, in seconds. A tuple rather than a
 #: number so a caller can tune it, but only the FIRST entry is used: one
@@ -121,6 +121,12 @@ class ChatLoadRecovery:
         #: the safe one — a page that ignored the first press will ignore the
         #: second, and every press is a click in the user's browser.
         self.retried = False
+        #: How many times this turn has reattached. ONE owner of that budget:
+        #: `reopen_pinned()` may itself fall back to a full navigation, so a
+        #: second reattach would be a second navigation to the same chat — more
+        #: requests against a surface that throttles on them, for a page that
+        #: had just proved it would not load.
+        self.navigated = False
 
     def cancelled_error(self) -> AppError:
         """The error a cancel is reported as.
@@ -240,6 +246,13 @@ class ChatLoadRecovery:
             # persisted — and a pinned request is never recovered into another
             # chat. The caller reports what it saw.
             return False
+        if self.navigated:
+            # The budget is spent. This is checked HERE and not only by the
+            # episode count, so no future change to the ladder can quietly buy
+            # a second navigation.
+            self.progress("the pinned conversation was already reopened once; not navigating again")
+            return False
+        self.navigated = True
         pause = self.backoff[0] if self.backoff else 0.0
         if deadline.left() <= pause:
             return False

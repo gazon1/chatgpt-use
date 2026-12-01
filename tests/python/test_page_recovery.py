@@ -357,3 +357,34 @@ def test_the_settle_wait_spends_only_its_own_window() -> None:
     # No probe was given the whole 60s ceiling: each one is bounded by the
     # 0.3s settle window, and the last may be bounded by what is left of it.
     assert max(seen) <= 0.3 + 0.01, f"a probe asked for {max(seen):.2f}s"
+
+
+def test_the_navigation_budget_is_owned_by_the_recovery_not_the_episodes() -> None:
+    """ONE full navigation per turn, whoever asks.
+
+    `reopen_pinned()` may itself fall back to a full navigation, so a second
+    reattach would be a second navigation to the same chat. The budget is held
+    on the recovery object, so no number of episodes — or any future change to
+    the ladder — can buy another one.
+    """
+    page = FakePage()
+    page.limit = ChatLoading(loading=True, message=LIMIT, retry=False)
+    page.in_place = False  # the sidebar switch fails, so reopen_pinned navigates
+    opened: list[str] = []
+
+    async def opener(url: str, timeout: float, *, profile: str | None = None) -> None:
+        opened.append(url)
+
+    page.open = opener  # type: ignore[method-assign]
+    recovery, conversation = _recovery(page, max_attempts=5)
+    conversation.latch("chat-1")
+
+    asyncio.run(recovery.ensure_ready(Deadline.in_seconds(20.0)))
+
+    assert len(opened) == 1, f"navigated {len(opened)} times: {opened}"
+    assert recovery.navigated is True
+
+    # And a LATER episode — the shape a future ladder change could reintroduce —
+    # still cannot navigate: the budget is on the recovery, not on the count.
+    assert asyncio.run(recovery._reattach(Deadline.in_seconds(20.0))) is False
+    assert len(opened) == 1, f"a later episode navigated again: {opened}"
