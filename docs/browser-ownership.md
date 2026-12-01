@@ -100,14 +100,15 @@ What it buys, and where it stops:
 | SIGTERM (POSIX) | stopped and reaped first; the parent then dies of the signal, so the exit status still says why | I24 |
 | Ctrl-C (any platform) | stopped and reaped: the interrupt is a cancellation of the run, and the cleanup covers every `BaseException` | I25 |
 | SIGKILL (POSIX) | **left running** — no handler can run | below |
-| `TerminateProcess` (Windows) | **left running** — no handler can run | below |
+| `TerminateProcess` (Windows) | **left running** — no handler can run: this adapter installs no Windows shutdown handler | below |
 
 The last two rows are the boundary of the guarantee, and it is the **same on
 every platform**: the child is stopped when the parent is stopped *in a way
 the parent can observe*. A stop it cannot observe leaves the child behind,
-everywhere. Windows has no signal delivery to Python at all, so it has no
-observable stop to handle — that is a property of the platform, not a gap in
-the rule. The Rust reference has the same exposure on the same platforms.
+everywhere. On Windows this adapter installs no shutdown handler at all, so a
+forced `TerminateProcess` reaches no code — that is a property of the
+platform and of this implementation, not a gap in the rule. The Rust
+reference has the same exposure on the same platforms.
 
 Two limits of the bridge itself, both deliberate and both recorded in the
 decisions table (§9): it is installed on POSIX only, and only on the main
@@ -253,7 +254,7 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 | I19 | The cleanup stops the child this call started and nothing below it: a descendant of that child is still running after the deadline. | `proc.terminate()` on the direct child only, in `_reap` | `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone` (the descendant's heartbeat keeps advancing after the timeout) |
 | I20 | A child that cannot be confirmed reaped is reported as such: the message says it may still be running instead of claiming a cleanup that did not happen. A child that had already exited is reported as such too — it was never signalled. | `_reap`, `_stopped` | `test_a_child_that_cannot_be_confirmed_reaped_is_said_so`, `test_a_timeout_does_not_claim_it_killed_a_child_that_had_already_exited` |
 | I21 | Every exit after the spawn cleans the child up, including an unexpected one: a cancel callback that raises does not leave the child running behind our back. | the cleanup handler in `run_process` | `test_a_broken_cancel_callback_still_stops_the_child` |
-| I22 | The deadline covers the whole invocation, the creation of the process included: a child that is started late does not get a fresh budget, and a child that is up after the budget is gone is stopped at once. | the deadline in `run_process`, before `_spawn` | `test_the_deadline_covers_the_creation_of_the_process` |
+| I22 | The deadline covers the whole invocation, the creation of the process included: a child that is started late does not get a fresh budget, and a child that is up after the budget is gone is stopped at once. The deadline *accounts* for the creation but cannot interrupt it — the creation is shielded, so a spawn that stalls overruns the budget instead of being cancelled halfway. | the deadline in `run_process`, before `_spawn` | `test_the_deadline_covers_the_creation_of_the_process` |
 | I23 | The tree below the `chrome-use` CLI is not ours: the session daemon outlives the invocation and belongs to the session. The cleanup stops the child it started and nothing else — no group kill, no name matching, no descendant sweep (§1.1). | `proc.terminate()` on the direct child only, in `_reap` | `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone`, `test_an_independent_invocation_survives_another_ones_timeout` |
 | I28 | The cleanup is idempotent: a second pass finds nothing left to signal, and it does not hang. | `_reap` is guarded by `proc.returncode is None` | `test_the_cleanup_can_run_twice` |
 | I24 | A parent that is shut down **observably** does not orphan its child: a SIGTERM to the parent cancels the run, so the child is stopped and reaped before the parent dies — and the parent still dies of the signal it was sent. A stop the parent cannot observe (SIGKILL, Windows `TerminateProcess`) leaves the child behind on **every** platform — that is the boundary of the guarantee, not a gap in it (§1.2). Concurrent runs share one handler, so one that finishes early cannot take the bridge away from the other. | the shutdown bridge in `run_process` (`_ParentShutdown`), installed before the spawn, registered process-wide | `test_a_sigterm_to_the_parent_stops_the_child_it_started`, `test_the_shutdown_bridge_is_up_before_the_child_is_created`, `test_two_concurrent_runs_share_the_signal_handler` |

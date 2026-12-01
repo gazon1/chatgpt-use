@@ -10,7 +10,9 @@ The rules, in one place:
 - **One deadline.** It covers the whole invocation — the creation of the
   process included — and the child's whole life, the output collection
   included, not just the wait for the exit status. A child that was started
-  late does not get a fresh budget.
+  late does not get a fresh budget. The deadline *accounts* for the creation
+  but cannot interrupt it: the creation is shielded, so a spawn that stalls
+  overruns the budget instead of being cancelled halfway.
 - **One cleanup path.** On every exit after the spawn — a timeout, a
   cancellation, or an unexpected error — the child *this call spawned* is
   terminated, given a bounded grace period, killed if it is still there, and
@@ -28,8 +30,8 @@ The rules, in one place:
   child is stopped when the parent is stopped in a way the parent can
   observe: a SIGTERM on POSIX, a Ctrl-C anywhere. A stop the process cannot
   observe — a POSIX SIGKILL, a Windows `TerminateProcess` — leaves the child
-  behind on every platform; Windows has no signal delivery to Python at all,
-  so it has no observable stop to handle.
+  behind on every platform; this adapter installs no Windows shutdown
+  handler, so a forced `TerminateProcess` reaches no code at all.
 - **The cleanup is shielded.** A cancellation that arrives while the cleanup
   runs must not skip the reaping; a child that is not reaped is a child that
   keeps running behind our back.
@@ -304,10 +306,11 @@ class _ParentShutdown:
     registration and one handler (`_install_shutdown`).
 
     A stop the process cannot observe is out of reach on every platform: a
-    POSIX SIGKILL runs no handler, and on Windows `TerminateProcess` runs no
-    handler either — Windows has no signal delivery to Python at all. The
-    guarantee is therefore the same everywhere: the child is stopped when
-    the parent is stopped observably, and left behind when it is not.
+    POSIX SIGKILL runs no handler, and a Windows `TerminateProcess` runs no
+    handler either — this adapter installs no Windows shutdown handler, so a
+    forced stop reaches no code at all. The guarantee is therefore the same
+    everywhere: the child is stopped when the parent is stopped observably,
+    and left behind when it is not.
     """
 
     def __init__(self, task: asyncio.Task[Any] | None) -> None:
