@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -865,6 +865,7 @@ def test_a_resume_failure_does_not_make_a_running_request_terminal(store: Receip
             state=ReceiptState.submitted,
             submitted=Submitted.yes,
             conversation_id="c-1",
+            pid=999_999,  # the owner is gone: only the conversation is left
         )
     )
 
@@ -1272,3 +1273,214 @@ def test_ask_and_resume_report_a_bad_schema_the_same_way(tmp_path: Path) -> None
     assert asked.status is resumed.status is RequestStatus.schema_error
     assert asked.error is not None and resumed.error is not None
     assert asked.error.kind is resumed.error.kind is ErrorKind.schema_error
+
+
+# ---------------------------------------------------------------------------
+# Review round seven: state transitions are serialized and lossless
+# ---------------------------------------------------------------------------
+
+
+class _Interleaved(ReceiptStore):
+    """A store whose reader is overtaken by another writer, deterministically.
+
+    It is the interleaving the review describes, not a timing race: the value
+    read by one command is made stale by a second command before the first
+    writes, and the test asserts the newer value survives.
+    """
+
+    def __init__(self, paths: Paths) -> None:
+        super().__init__(paths)
+        self.overtaken = False
+        self.after_load: Callable[[], None] | None = None
+
+    def load(self, request_id: str) -> Receipt | None:
+        receipt = super().load(request_id)
+        # The first read of a command is the one that can be overtaken.
+        if self.after_load is not None and not self.overtaken:
+            self.overtaken = True
+            self.after_load()
+        return receipt
+
+
+def test_a_cancel_does_not_overwrite_a_state_recorded_meanwhile(tmp_path: Path) -> None:
+    """The late writer must not roll back a newer transition.
+
+    `cancel` reads the receipt, decides the request is finished, and another
+    command records a newer outcome in between. Writing the receipt the cancel
+    read would silently discard that outcome.
+    """
+    paths = Paths(home=tmp_path)
+    store = _Interleaved(paths)
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            pid=999_999,
+        )
+    )
+
+    def record_completion() -> None:
+        # Another run finishes the request while cancel is deciding.
+        store.save(
+            Receipt(
+                request_id="pr-1",
+                state=ReceiptState.completed,
+                submitted=Submitted.yes,
+                conversation_id="c-1",
+                outcome="completed",
+                pid=999_999,
+            )
+        )
+
+    store.after_load = record_completion
+    channel = FakeChannel()  # reports "nothing to stop"
+
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+
+    final = store.load("pr-1")
+    assert final is not None
+    assert final.state is ReceiptState.completed, "the newer outcome survived"
+    assert final.outcome == "completed"
+
+
+def test_a_resume_that_finishes_does_not_leave_its_own_pid_as_the_owner(
+    store: ReceiptStore,
+) -> None:
+    """After a failed wait the receipt is nobody's again.
+
+    Leaving this process's pid behind makes `status` report `running` and
+    makes `cancel` believe a live owner exists — so it signals this very
+    process instead of stopping the conversation.
+    """
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            pid=999_999,
+        )
+    )
+
+    class TimingOut(FakeChannel):
+        async def await_reply(self, conversation_id: str, *, budget: float) -> str:
+            raise AppError(ErrorKind.timeout, "the re-read timed out")
+
+    asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=TimingOut()))  # type: ignore[arg-type]
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.pid == 999_999, "the owner is the one it was, not this process"
+
+    # And a cancel therefore stops the conversation rather than signalling us.
+    channel = FakeChannel()
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert channel.stopped == ["c-1"]
+
+
+def test_a_completed_receipt_is_never_reopened_by_a_claim(store: ReceiptStore) -> None:
+    """Taking a settled request for a resume would un-finish it."""
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.completed,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            outcome="completed",
+            pid=999_999,
+        )
+    )
+    taken = store.claim_resume("pr-1")
+    assert taken is not None
+    assert taken.state is ReceiptState.completed, "the request stays over"
+    assert taken.outcome == "completed"
+
+
+# ---------------------------------------------------------------------------
+# Review round seven: the extractor serves every JSON Schema type
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected", "label"),
+    [
+        ('{"a": 1}', {"a": 1}, "object"),
+        ("[1, 2, 3]", [1, 2, 3], "array"),
+        ('"a string"', "a string", "string"),
+        ("42", 42, "number"),
+        ("true", True, "boolean"),
+        ("null", None, "null"),
+        ("Result: [1, 2, 3]", [1, 2, 3], "array in prose"),
+        ("count: 42", 42, "number in prose"),
+        ("verdict: true", True, "boolean in prose"),
+        ('name: "x"', "x", "string in prose"),
+        ("```json\n[1, 2]\n```", [1, 2], "fenced array"),
+    ],
+)
+def test_the_extractor_handles_every_json_value_type(
+    reply: str, expected: object, label: str
+) -> None:
+    """`Draft202012Validator` accepts any value, so extraction must too."""
+    from chatgpt_use.domain.structured import extract_value
+
+    assert extract_value(reply) == expected, label
+
+
+def test_a_schema_for_a_non_object_reply_completes() -> None:
+    """The whole `--output-schema` path, for an array schema."""
+    from chatgpt_use.application.ask import envelope_for
+    from chatgpt_use.domain.structured import load_schema
+
+    schema = load_schema({"type": "array", "items": {"type": "integer"}, "minItems": 2})
+    outcome = envelope_for("Result: [1, 2, 3]", schema)
+    assert outcome.status is RequestStatus.completed
+    assert outcome.result == {"value": [1, 2, 3]}
+
+
+def test_a_number_inside_a_sentence_is_not_an_answer() -> None:
+    """Extraction must not turn prose into a value nobody offered."""
+    from chatgpt_use.domain.structured import extract_value
+
+    with pytest.raises(ValueError):
+        extract_value("3 credits left")
+
+
+def test_a_truncated_value_still_says_so() -> None:
+    from chatgpt_use.domain.structured import extract_value
+
+    with pytest.raises(ValueError):
+        extract_value('{"a": [1, 2')
+
+
+def test_a_malformed_ledger_line_never_raises() -> None:
+    """Telemetry must not be able to stop a turn.
+
+    `count_recent` runs inside `Throttle.note_event`, right before the browser
+    is opened; a line that parses but is not an object used to raise
+    `AttributeError` there.
+    """
+    from chatgpt_use.infrastructure.ledger import count_recent
+
+    lines = [
+        "[]",
+        "null",
+        "42",
+        '"a string"',
+        '{"v": 1}',
+        '{"ts": "not a number"}',
+        '{"ts": 100, "kind": "page_load"}',
+        "a torn first line",
+    ]
+    assert count_recent(lines, "page_load", 200, 3600) == 1
+
+
+def test_a_fractional_cooldown_timestamp_is_damage(tmp_path: Path) -> None:
+    """Unix seconds are integers; `1234.9` is not a value anyone meant."""
+    from chatgpt_use.infrastructure.throttle import Throttle
+
+    throttle = Throttle(tmp_path / "throttle.json", tmp_path / "ledger.jsonl")
+    throttle.path.write_text('{"until": 1234.9}', encoding="utf-8")
+    state, unreadable = throttle.read()
+    assert state is None and unreadable
+    assert throttle.refuse_message() is not None, "and it still fails closed"

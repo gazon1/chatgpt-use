@@ -62,7 +62,14 @@ def count_recent(lines: list[str], kind: str, now: int, window: int) -> int:
     for line in lines:
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
+            continue
+        # The ledger is best-effort telemetry: a line that parses but is not an
+        # object — `[]`, `null`, `42` — must be skipped, not raised. This runs
+        # right before the browser is opened, so an exception here would stop a
+        # turn the telemetry has nothing to say about (PR #48 review, round
+        # seven).
+        if not isinstance(event, dict):
             continue
         stamp = event.get("ts")
         if event.get("kind") == kind and isinstance(stamp, int) and stamp >= since:

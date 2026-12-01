@@ -22,6 +22,7 @@ import json
 import os
 import signal
 import time
+from collections.abc import Callable
 from typing import Protocol
 
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
@@ -61,6 +62,15 @@ class Receipts(Protocol):
     def load(self, request_id: str) -> Receipt | None: ...
 
     def save(self, receipt: Receipt) -> None: ...
+
+    def update(self, request_id: str, change: Callable[[Receipt], Receipt]) -> Receipt | None:
+        """Read the CURRENT receipt, change it, write it — under the lock.
+
+        A caller must not build a receipt from an earlier read and save it:
+        the read and the write are then two decisions about two different
+        values, and a concurrent `resume` or `cancel` loses its transition.
+        """
+        ...
 
     def alive(self, pid: int) -> bool: ...
 
@@ -156,13 +166,24 @@ async def resume(
         # what the caller needs is whether the ORIGINAL request reached ChatGPT.
         outcome = _with_prior_submission(outcome, prior)
     if _replied(outcome):
-        receipts.save(_closed(prior, outcome, planned))
+        receipts.update(
+            request_id,
+            lambda current: _closed(current, outcome, planned),
+        )
     else:
-        # A timeout, a throttle or a lost transport during the re-read says
-        # nothing about the generation: it may still be running server-side.
-        # Writing `failed` here would make `cancel` treat the request as
-        # settled and never stop it (PR #48 review, finding 3).
-        receipts.save(prior)
+        # This process is done waiting, so it must stop looking like the
+        # request's owner: the receipt goes back to the pid it had, or to no
+        # owner at all. Otherwise a later `cancel` sees a live owner (us), and
+        # a later `status` reports `running` for work nobody is doing.
+        receipts.update(
+            request_id,
+            lambda current: Receipt(**{**_fields(current), "pid": prior.pid, "state": prior.state}),
+        )
+    # A timeout, a throttle or a lost transport during the re-read says
+    # nothing about the generation: it may still be running server-side, so
+    # the receipt is left exactly as it is (PR #48 review, round two). That is
+    # also why there is nothing to write here. Writing from `prior` would put
+    # a stale value over whatever another run recorded meanwhile (round seven).
     text = None if outcome.result is None else outcome.result.get("text")
     return _tagged(
         _with_conversation(outcome, planned, text=text if isinstance(text, str) else None),
@@ -265,23 +286,34 @@ def _record_stop(receipts: Receipts, receipt: Receipt, outcome: CommandOutcome) 
     )
     if not settled:
         return
-    receipts.save(
-        Receipt(
+    receipts.update(
+        receipt.request_id,
+        lambda current: Receipt(
             **{
-                **_fields(receipt),
+                **_fields(current),
+                # A request that ended between the read and this write keeps
+                # the outcome it recorded: a late cancel does not reopen it.
                 "state": (
-                    ReceiptState.completed
-                    if outcome.status is RequestStatus.already_finished
-                    else ReceiptState.failed
+                    current.state
+                    if current.state in (ReceiptState.completed, ReceiptState.failed)
+                    else (
+                        ReceiptState.completed
+                        if outcome.status is RequestStatus.already_finished
+                        else ReceiptState.failed
+                    )
                 ),
                 "outcome": (
-                    "completed"
-                    if outcome.status is RequestStatus.already_finished
-                    else str(outcome.status)
+                    current.outcome
+                    if current.state in (ReceiptState.completed, ReceiptState.failed)
+                    else (
+                        "completed"
+                        if outcome.status is RequestStatus.already_finished
+                        else str(outcome.status)
+                    )
                 ),
-                "conversation_id": receipt.conversation_id,
+                "conversation_id": current.conversation_id or receipt.conversation_id,
             }
-        )
+        ),
     )
 
 
@@ -303,6 +335,22 @@ def _mark_owner(receipts: Receipts, request_id: str, receipt: Receipt) -> Comman
 
 def _signal_owner(receipts: Receipts, request_id: str, pid: int) -> CommandOutcome:
     """Signal the live owner and wait for it to record how the cancel ended."""
+    if pid == os.getpid():
+        # Signalling ourselves would take this process down with the request
+        # it is trying to stop — and it is not the owner of that request in
+        # any useful sense: the receipt's pid is this command's own, left by a
+        # `resume` that has already returned. Stop the conversation here.
+        return CommandOutcome(
+            status=RequestStatus.unknown,
+            error=ErrorInfo(
+                kind=ErrorKind.error,
+                message=(
+                    f"request {quoted(request_id)} is recorded as owned by this process "
+                    "(pid %d), so there is nobody else to signal; stop it with a "
+                    "`cancel` from another shell once the run is gone" % pid
+                ),
+            ),
+        )
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError as exc:

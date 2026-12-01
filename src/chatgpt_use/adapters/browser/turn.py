@@ -22,7 +22,6 @@ already be on the server.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from enum import StrEnum
@@ -605,6 +604,11 @@ class TurnRunner:
             try:
                 now = await self._user_turns(deadline)
             except AppError as exc:
+                if exc.kind is ErrorKind.cancelled:
+                    # The user asked to stop. Nothing may run next, and the
+                    # outcome is not "unknown" for them to retry — it is the
+                    # cancellation they asked for.
+                    raise
                 raise SubmitFailure(
                     SubmitFailureKind.ambiguous,
                     "the page stopped answering after Enter was pressed, so the submit "
@@ -618,9 +622,19 @@ class TurnRunner:
             await asyncio.sleep(0.3)
 
     async def _ignore(self, action: Awaitable[object]) -> None:
-        """Do something whose failure does not matter."""
-        with contextlib.suppress(AppError):
+        """Do something whose failure does not matter — except a cancellation.
+
+        These run inside the submit ladder, after Enter. A click that fails is
+        worth continuing past; a run the user stopped is not, and continuing
+        can send the prompt a second time (PR #48 review, round seven).
+        """
+        try:
             await action
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                raise
+        except Exception:  # noqa: S110 - an ignored fallback, by design
+            pass
 
     # -- the observation ----------------------------------------------------
 

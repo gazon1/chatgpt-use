@@ -207,10 +207,14 @@ class ReceiptStore:
                 # two awaits on one conversation is exactly what this prevents.
                 if current.pid and owner_alive(current.pid):
                     return None
+                # A request that already ended is read, never re-opened: taking
+                # it would turn `completed` back into `submitted` and make a
+                # later `cancel` or `status` see work that is not happening.
+                settled = current.state in (ReceiptState.completed, ReceiptState.failed)
                 taken = Receipt(
                     **{
                         **_fields(current),
-                        "state": ReceiptState.submitted,
+                        "state": current.state if settled else ReceiptState.submitted,
                         "pid": os.getpid(),
                         "updated_at": now_secs(),
                     }

@@ -267,12 +267,14 @@ def _count(key: str, payload: dict[str, object]) -> int:
     if key not in payload:
         return 0
     value = payload[key]
-    if isinstance(value, bool) or not isinstance(value, int | float | str):
-        raise TypeError(f"{key} is not a number: {value!r}")
-    number = int(value)
-    if number < 0:
-        raise ValueError(f"{key} is negative: {number}")
-    return number
+    if isinstance(value, bool) or not isinstance(value, int):
+        # These are Unix seconds and counts. A float, a string or a nested
+        # object is a damaged file, not a value to coerce: `1234.9` is not the
+        # timestamp anyone meant (PR #48 review, round seven).
+        raise TypeError(f"{key} is not an integer: {value!r}")
+    if value < 0:
+        raise ValueError(f"{key} is negative: {value}")
+    return value
 
 
 def _env_flag(name: str) -> bool:
