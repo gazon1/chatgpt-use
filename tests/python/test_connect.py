@@ -14,6 +14,7 @@ try the next candidate.
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,6 +37,8 @@ class World:
     new_chat_ok: bool = False
     #: How long the in-place switch takes to answer.
     new_chat_delay: float = 0.0
+    #: How long a navigation takes to answer.
+    open_delay: float = 0.0
 
 
 class FakeChrome:
@@ -66,6 +69,8 @@ class FakeChrome:
     async def open(self, url: str, *, timeout: float, profile: str | None = None) -> None:
         self.calls.append(("open", url, profile))
         self.profile = profile
+        if self.world.open_delay:
+            await asyncio.sleep(self.world.open_delay)
         error = self.world.open_errors.get(profile)
         if error is not None:
             raise error
@@ -261,3 +266,56 @@ def test_no_usable_browser_is_a_session_error(rig: Rig) -> None:
         _connect("auto")
 
     assert caught.value.kind is ErrorKind.session_unavailable
+
+
+def test_a_spent_budget_buys_no_login_probe(rig: Rig) -> None:
+    """A budget that is gone when the composer never appears ends the call: the
+    probe for the signed-out page does not start on a fresh timeout, and the
+    candidate is not retried."""
+    rig.world.open_delay = 0.6
+
+    with pytest.raises(AppError) as caught:
+        _connect("relay", timeout=0.5)
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert not any("login-button" in js for js in rig.evals()), "the probe ran anyway"
+    assert len(rig.opens()) == 1, "the connect path retried anyway"
+
+
+def test_the_login_probe_spends_the_callers_budget(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The probe gets what is left of the caller's deadline — not a fresh ten
+    seconds of its own."""
+
+    async def never_ready(self: Any, deadline: Any, tries: int) -> bool:
+        return False
+
+    monkeypatch.setattr(conversation_module.Conversation, "wait_composer", never_ready)
+
+    with pytest.raises(AppError) as caught:
+        _connect("relay", timeout=5.0)
+
+    assert caught.value.kind is ErrorKind.session_unavailable
+    probe = rig.timeout_of("login-button")
+    assert 0.0 < probe < 10.0, "the probe was given a budget of its own"
+
+
+def test_the_retry_pause_does_not_outlive_the_budget(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pause before the second try is what is left of the deadline, so a
+    connect cannot spend its whole retry pause on top of the caller's budget."""
+
+    async def never_ready(self: Any, deadline: Any, tries: int) -> bool:
+        return False
+
+    monkeypatch.setattr(conversation_module.Conversation, "wait_composer", never_ready)
+    monkeypatch.setattr(conversation_module, "RETRY_PAUSE", 3.0)
+
+    started = time.monotonic()
+    with pytest.raises(AppError):
+        _connect("relay", timeout=1.0)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2.5, f"the connect spent {elapsed:.1f}s on a 1s budget"

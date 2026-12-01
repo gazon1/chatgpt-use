@@ -289,14 +289,14 @@ async def connect(
             # rerun seconds later worked. So a candidate whose page merely
             # failed to render gets one more try before we move on.
             say("the ChatGPT page never showed its composer; retrying once")
-            await page.close(15.0)
-            await asyncio.sleep(RETRY_PAUSE)
+            await page.close(deadline.bounded(15.0, "closing the page"))
+            await asyncio.sleep(min(RETRY_PAUSE, deadline.left()))
             opened = await _open_candidate(page, conversation, deadline, candidate)
         if opened.ready:
             say(f"using {label}")
             await enter_project(conversation, page, project, deadline, say)
             return Connected(chrome=chrome, page=page, conversation=conversation)
-        await page.close(15.0)
+        await page.close(deadline.bounded(15.0, "closing the page"))
         if opened.login:
             saw_login = True
         else:
@@ -329,7 +329,7 @@ async def _open_candidate(
             return _Open(detail=exc.message)
         # The session is bound to a tab chrome-use has lost. Closing the
         # session drops the dead binding; the next open gets a fresh tab.
-        await page.close(15.0)
+        await page.close(deadline.bounded(15.0, "closing the page"))
         try:
             await page.open(
                 WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening ChatGPT"), profile=profile
@@ -339,7 +339,16 @@ async def _open_candidate(
             return _Open(detail=again.message)
     if await conversation.wait_composer(deadline, 15):
         return _Open(ready=True)
-    probe = await page.login(10.0)
+    if deadline.expired():
+        # The budget is spent: a probe on a fresh timeout of its own would keep
+        # the call alive past the timeout the caller gave it — and a page that
+        # was never ready is not evidence that the profile is signed out.
+        raise AppError(
+            ErrorKind.timeout,
+            f"the connection budget of {deadline.budget:.0f}s is spent before the "
+            "ChatGPT page was ready",
+        )
+    probe = await page.login(deadline.bounded(10.0, "probing the login state"))
     if probe.login:
         return _Open(login=True, detail="the signed-out ChatGPT page")
     return _Open(
