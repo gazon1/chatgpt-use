@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -88,7 +89,18 @@ class SurfaceLock:
         deadline = loop.time() + self.wait_limit
         try:
             while True:
-                if _try_lock(fd):
+                try:
+                    taken = _try_lock(fd)
+                except OSError as exc:
+                    # Failing closed, like the open above: a lock that cannot
+                    # be taken is not a free surface, and the browser must not
+                    # be touched on the strength of a lock we do not hold.
+                    raise AppError(
+                        ErrorKind.error,
+                        f"could not take the surface lock {self.path}: {exc}; "
+                        "refusing to touch the shared ChatGPT surface",
+                    ) from exc
+                if taken:
                     self._fd = fd
                     _stamp(fd)
                     return
@@ -167,23 +179,42 @@ def _holder(path: Path) -> str:
 
 
 def _try_lock(fd: int) -> bool:
-    """Take the exclusive lock without waiting. False if somebody holds it."""
+    """Take the exclusive lock without waiting. False if somebody holds it.
+
+    Only contention is a "false". Any other error — a filesystem that does
+    not lock, a bad descriptor, a read-only mount — is a failure of the lock
+    itself and is raised, so the caller can refuse to touch the browser
+    instead of reporting a surface that is merely busy.
+    """
     if os.name == "nt":
         import msvcrt
 
         try:
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
+        except OSError as exc:
+            if _is_contention(exc):
+                return False
+            raise
         return True
     import fcntl
 
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
+    except OSError as exc:
+        if _is_contention(exc):
+            return False
+        raise
     return True
+
+
+def _is_contention(exc: OSError) -> bool:
+    """Is this "somebody else holds it", or a failure of the lock itself?"""
+    if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+        return True
+    # Windows reports a locked region as ERROR_LOCK_VIOLATION (33) or
+    # ERROR_SHARING_VIOLATION (32), whatever the errno says.
+    return getattr(exc, "winerror", None) in (32, 33)
 
 
 def _unlock(fd: int) -> None:

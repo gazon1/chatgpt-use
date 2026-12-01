@@ -8,11 +8,17 @@ profile.
 
 The waits are bounded and the synchronisation is through marker files, so
 the suite cannot hang CI.
+
+The check that the *Rust* lock and this lock exclude each other needs both
+implementations, so it lives in the Rust suite:
+`the_rust_lock_and_the_python_lock_exclude_each_other` in `src/channel.rs`
+runs this implementation as a child process.
 """
 
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import subprocess
 import sys
@@ -24,6 +30,7 @@ from typing import Any
 import pytest
 
 from chatgpt_use.domain.errors import AppError, ErrorKind
+from chatgpt_use.infrastructure import surface_lock
 from chatgpt_use.infrastructure.surface_lock import SurfaceLock, holder_label
 
 #: A fake holder: it takes the surface lock, says so, and holds it until it
@@ -53,7 +60,8 @@ asyncio.run(main())
 '''
 
 #: A fake session: it takes the lock, says that it started, works, and says
-#: that it is done.
+#: that it is done. It announces itself first and waits for the go, so the
+#: test starts the two of them together and they really do contend.
 SESSION = r'''
 """A fake session that drives the shared surface."""
 import asyncio
@@ -66,12 +74,19 @@ from chatgpt_use.infrastructure.surface_lock import SurfaceLock
 
 
 async def main():
-    lock_path, log = (Path(arg) for arg in sys.argv[1:3])
+    lock_path, log, ready, go, release = (Path(arg) for arg in sys.argv[1:6])
+    ready.mkdir(parents=True, exist_ok=True)
+    (ready / str(os.getpid())).write_text("ready")
+    while not go.exists():
+        time.sleep(0.02)
     lock = SurfaceLock(lock_path)
     await lock.acquire()
     with log.open("a") as handle:
         handle.write(f"start {os.getpid()}\n")
-    time.sleep(0.3)
+    # Hold the surface until the test lets go: the other session has to wait
+    # for us, and the test has to be able to see that it waits.
+    while not release.exists():
+        time.sleep(0.02)
     with log.open("a") as handle:
         handle.write(f"end {os.getpid()}\n")
     lock.release()
@@ -233,6 +248,26 @@ def _wait_for_file(path: Path, seconds: float = 20) -> None:
     raise AssertionError(f"{path} never appeared")
 
 
+def _wait_for_count(directory: Path, count: int, seconds: float = 20) -> None:
+    """Wait until the directory holds `count` files. The wait is bounded."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if directory.is_dir() and len(list(directory.iterdir())) >= count:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{directory} never held {count} files")
+
+
+def _wait_for_lines(path: Path, count: int, seconds: float = 20) -> None:
+    """Wait until the log holds `count` lines. The wait is bounded."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and len(path.read_text().splitlines()) >= count:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{path} never held {count} lines")
+
+
 def _start_holder(tmp_path: Path, lock_path: Path) -> tuple[subprocess.Popen[bytes], Path, Path]:
     """Start a fake holder and wait until it holds the lock."""
     script = tmp_path / "holder.py"
@@ -244,15 +279,21 @@ def _start_holder(tmp_path: Path, lock_path: Path) -> tuple[subprocess.Popen[byt
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if held.exists():
-            return process, held, release
-        if process.poll() is not None:
-            error = process.stderr.read().decode(errors="replace") if process.stderr else ""
-            raise AssertionError(f"the holder died before it held the lock: {error}")
-        time.sleep(0.02)
-    raise AssertionError("the holder never took the lock")
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if held.exists():
+                return process, held, release
+            if process.poll() is not None:
+                error = process.stderr.read().decode(errors="replace") if process.stderr else ""
+                raise AssertionError(f"the holder died before it held the lock: {error}")
+            time.sleep(0.02)
+        raise AssertionError("the holder never took the lock")
+    except BaseException:
+        # The holder is ours: a failed startup must not leave it running.
+        process.kill()
+        process.wait(timeout=20)
+        raise
 
 
 def test_the_lock_is_free_again_after_the_holder_exits_normally(tmp_path: Path) -> None:
@@ -314,10 +355,18 @@ def test_a_queued_caller_that_is_cancelled_stops_waiting(tmp_path: Path) -> None
     try:
 
         async def scenario() -> AppError:
+            polled = asyncio.Event()
+
+            def cancelled() -> bool:
+                # The waiter polls this inside the contention loop only, so
+                # the event means it is really waiting for the lock.
+                polled.set()
+                return marker.exists()
+
             task = asyncio.create_task(
-                SurfaceLock(lock_path, wait_limit=60, cancelled=marker.exists).acquire()
+                SurfaceLock(lock_path, wait_limit=60, cancelled=cancelled).acquire()
             )
-            await asyncio.sleep(0.3)
+            await asyncio.wait_for(polled.wait(), timeout=20)
             marker.write_text("cancel")
             with pytest.raises(AppError) as caught:
                 await task
@@ -341,8 +390,17 @@ def test_a_queued_caller_that_is_cancelled_as_a_task_stops_waiting(tmp_path: Pat
     try:
 
         async def scenario() -> None:
-            task = asyncio.create_task(SurfaceLock(lock_path, wait_limit=60).acquire())
-            await asyncio.sleep(0.3)
+            polled = asyncio.Event()
+
+            def cancelled() -> bool:
+                # See above: this is only polled inside the contention loop.
+                polled.set()
+                return False
+
+            task = asyncio.create_task(
+                SurfaceLock(lock_path, wait_limit=60, cancelled=cancelled).acquire()
+            )
+            await asyncio.wait_for(polled.wait(), timeout=20)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -367,6 +425,28 @@ def test_a_lock_that_cannot_be_opened_fails_closed(tmp_path: Path) -> None:
     lock_path = tmp_path / "surface.lock"
     # A directory cannot be opened as a lock file.
     lock_path.mkdir()
+
+    with pytest.raises(AppError) as caught:
+        _run(SurfaceLock(lock_path, wait_limit=1.0).acquire())
+
+    assert caught.value.kind is ErrorKind.error
+    assert "surface lock" in caught.value.message
+
+
+def test_a_lock_that_cannot_be_taken_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock error that is not contention is a failure, not a busy surface.
+
+    Reporting "busy" for a broken lock would send the caller round the loop
+    again and again; the browser must not be touched on a lock we do not hold.
+    """
+    lock_path = tmp_path / "surface.lock"
+
+    def broken(_fd: int) -> bool:
+        raise OSError(errno.EIO, "the filesystem does not lock")
+
+    monkeypatch.setattr(surface_lock, "_try_lock", broken)
 
     with pytest.raises(AppError) as caught:
         _run(SurfaceLock(lock_path, wait_limit=1.0).acquire())
@@ -401,20 +481,45 @@ def test_a_cancelled_waiter_does_not_leak_its_descriptor(tmp_path: Path) -> None
 
 
 def test_two_sessions_serialize_globally(tmp_path: Path) -> None:
-    """Two sessions driving the surface take turns, never both at once."""
+    """Two sessions driving the surface take turns, never both at once.
+
+    The two sessions are released together and the first one holds the
+    surface until the test lets go, so the second one is *known* to be
+    waiting: the test cannot pass by the sessions simply not overlapping.
+    """
     lock_path = tmp_path / "surface.lock"
     log = tmp_path / "log"
+    ready = tmp_path / "ready"
+    go = tmp_path / "go"
+    release = tmp_path / "release"
     script = tmp_path / "session.py"
     script.write_text(SESSION)
     processes = [
         subprocess.Popen(
-            [sys.executable, str(script), str(lock_path), str(log)],
+            [
+                sys.executable,
+                str(script),
+                str(lock_path),
+                str(log),
+                str(ready),
+                str(go),
+                str(release),
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
         for _ in range(2)
     ]
     try:
+        # Both sessions are ready: they start together and contend.
+        _wait_for_count(ready, 2)
+        go.write_text("go")
+        # One of them is on the surface. The other one is waiting for it.
+        _wait_for_lines(log, 1)
+        time.sleep(1.0)
+        assert len(log.read_text().splitlines()) == 1, "two sessions were on the surface at once"
+        # Let go: the second one gets in only after the first one is out.
+        release.write_text("go")
         for process in processes:
             process.wait(timeout=30)
         lines = log.read_text().splitlines()

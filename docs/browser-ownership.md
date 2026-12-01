@@ -37,6 +37,12 @@ The consequences that the rest of this document depends on:
   #3's job.
 - A timeout never decides whether a prompt was submitted. An ambiguous
   submission is never resolved by sending again.
+- A **cancelled child** is the same kind of ambiguity: the process adapter
+  knows that it killed the child, not whether the prompt it carried had
+  already reached ChatGPT. It reports `submitted: unknown` and the layer
+  above, which knows, says what it knows. Only a cancellation that happens
+  *before* the lock is taken may claim `submitted: no` — there the browser
+  was never touched.
 
 ## 2. The one lock
 
@@ -53,6 +59,7 @@ The consequences that the rest of this document depends on:
 | Holder line | `chatgpt-use <pid>\n`, written at offset 0, best effort | `src/channel.rs:3731` |
 | Never | the lock file is **not** deleted; the OS releases the lock when the descriptor closes | `src/channel.rs:3885` |
 | Open failure | the run **fails** (`error`): no lock, no browser. The Rust reference warns and continues instead — see §9 | `src/chatgpt_use/infrastructure/surface_lock.py` |
+| Lock failure | a lock error that is **not** contention (a filesystem that does not lock, a bad descriptor) also **fails** (`error`). Contention alone is `busy` | `src/chatgpt_use/infrastructure/surface_lock.py` (`_try_lock`, `_is_contention`) |
 
 The file is not deleted for a reason: `flock` and `LockFileEx` live on the
 inode. Unlinking it would let a third process lock a *new* inode while the
@@ -159,9 +166,13 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 | I9 | A cancelled caller cleans its child up and the cancellation propagates. | the shielded cleanup in `run_process` | `test_a_cancelled_caller_cleans_the_child_up_and_the_cancellation_propagates` |
 | I10 | The shared browser, the daemon and other tabs are never collateral damage. | the kill list is built from our own child | `test_an_unrelated_browser_process_survives_a_timeout` |
 | I11 | A failed child keeps its stderr and its exit status, and is classified apart from a timeout. | `ErrorKind::Timeout` / `Cancelled` / the non-zero exit branch | `test_a_child_that_exits_non_zero_keeps_its_stderr_and_exit_code`, `test_the_cancel_flag_stops_a_running_child` |
-| I12 | The lock is the primitive the Rust binary uses, so the two exclude each other. | ADR 0001 | `test_the_lock_is_a_flock_and_not_a_posix_record_lock`, `test_the_lock_excludes_the_windows_range_lock` (Windows) |
+| I12 | The lock is the primitive the Rust binary uses, so the two exclude each other. | ADR 0001 | `test_the_lock_is_a_flock_and_not_a_posix_record_lock` (the primitive), `test_the_lock_excludes_the_windows_range_lock` (the Windows primitive), `the_rust_lock_and_the_python_lock_exclude_each_other` (the Rust suite: the real Python implementation and the real Rust implementation, both ways round) |
 | I13 | `status` and `cancel` answer while the surface is held. | `status` reads the receipt; `cancel` only locks on the dead-owner route | owed by #16 (the Python `status`/`cancel`); the Rust side is `src/cmd/cancel.rs` |
 | I14 | A runaway child cannot exhaust our memory: at most 4 MiB of each output stream is kept, the rest is drained and dropped. | the bounded drain in `run_process` | `test_a_runaway_child_cannot_eat_our_memory` |
+| I15 | The deadline covers the output collection: a child whose pipes outlive it is stopped by the deadline, not by patience. | the deadline in `_collect` | `test_the_deadline_covers_the_output_collection` |
+| I16 | A second cancellation, arriving during the cleanup, does not skip the reaping. | the shielded cleanup in `_shielded` | `test_a_second_cancellation_does_not_skip_the_cleanup` |
+| I17 | A lock error that is not contention fails closed; only contention is `busy`. | `_is_contention` in the surface lock | `test_a_lock_that_cannot_be_taken_fails_closed` |
+| I18 | A cancelled child is reported as `submitted: unknown` — the adapter does not guess whether the prompt landed. | `ProcessCancelled` | `test_the_cancel_flag_stops_a_running_child` |
 
 I13 is the one guarantee without a Python test yet: `status` and `cancel` are
 not ported (#16). It is listed here because the design depends on it, and
@@ -183,6 +194,8 @@ because the port has to keep the split.
 | R10 | A third party deletes the lock file | mutual exclusion is lost. Nothing in this tool deletes it, and the file is never unlinked by the lock itself | I3 |
 | R11 | A child leaves helpers behind when it is killed | the helpers outlive the call. #3 owns the tree; until then the guarantee is "the child is stopped", not "the tree is stopped" | I7, I8 |
 | R12 | The lock file cannot be opened | the run fails with `error` and never touches the browser. There is no "go anyway" | I1 |
+| R13 | The lock cannot be *taken* (a filesystem that does not lock, a bad descriptor) | the run fails with `error`, not `busy`: contention is a busy surface, a broken lock is a broken lock | I17 |
+| R14 | A child leaves a descendant holding its pipes | the deadline ends the run: the child is gone, but the pipes are not, and only the deadline says so | I15 |
 
 ## 8. The recommendation on the lock's scope
 
@@ -227,18 +240,20 @@ lock is moved, narrowed or dropped:
 | The subprocess deadline, the cleanup and the typed outcomes | `src/chatgpt_use/adapters/browser/process.py` | done (#2) |
 | The cross-process lock and its waiting policy | `src/chatgpt_use/infrastructure/surface_lock.py` | the primitive and the policy are in (#4, #5); the semantics of #4 refine them |
 | The OS-level process and lock tests | `tests/python/test_process_lifecycle.py`, `tests/python/test_surface_lock.py` | done (#5) |
+| The cross-implementation check (the real Python lock against the real Rust lock) | `src/channel.rs`, `the_rust_lock_and_the_python_lock_exclude_each_other` | done (#5) |
 | The kill list below the child (the tree) | — | owed by #3 |
 | The DOM probes, the turn state machine, `ask`/`status`/`resume`/`cancel` | — | owed by #15, #16 |
 
 The Rust sources stay until the Python port reaches parity; they are the
 reference this document describes.
 
-### The two places where the Python port differs from the Rust reference
+### The three places where the Python port differs from the Rust reference
 
 | Difference | Rust reference | Python port | Why |
 |---|---|---|---|
 | The lock file cannot be opened | warns and continues without the lock (`src/channel.rs:3667`) | **fails**: `error`, "refusing to touch the shared ChatGPT surface" | The migration plan's rule 4 ("concurrency stays exactly 1") outranks the convenience of starting anyway. The contract (`contract.json`) is silent here, so the rule decides. The Rust side owes the same fix before the two implementations are declared at parity — a follow-up, not a silent divergence. |
 | The child's output | captured into two temporary files, read back capped (`src/proc.rs`, `Capture`) | captured from the pipes, drained with the same 4 MiB cap per stream | The guarantee is the same — the memory a child can take is bounded, and the child never blocks on a full pipe — but the mechanism differs. The pipes avoid temporary files; the Rust files avoid a reader thread per stream. |
+| A cancelled child | the message claims "nothing was sent" (`src/channel.rs:4022`); the channel's `classify` later corrects the `submitted` field | the adapter reports `submitted: unknown` and claims nothing; the layer above, which knows, decides | The adapter knows that it killed the child, not whether the prompt had already reached ChatGPT. Migration-plan rule 6: an ambiguity is never resolved by assuming. The Rust channel does correct the field afterwards (`classify`, `src/channel.rs:222`), but the message it prints first does assume. The Python port keeps the honest value and leaves the decision to the layer that has the facts. |
 
 ### The decisions the implementation made where the requirements said nothing
 
@@ -246,8 +261,11 @@ reference this document describes.
 |---|---|---|---|---|
 | The deadline starts **after** the spawn | intended decision (Rust parity: `src/proc.rs` sets the deadline after `spawn()`) | a slow process creation does not eat the caller's timeout | the total wall-clock of a call can exceed the requested budget by the spawn time | not needed |
 | The shortest deadline is 100 ms (`MIN_TIMEOUT`) | implicit decision | a caller asking for less gets 100 ms | a caller that wants an immediate expiry does not get one | not needed — the CLI default is 300 s |
+| A deadline that is not finite is refused | implicit decision | `inf` and `nan` are a `ValueError`, not a deadline that never expires | a caller that passed one has to fix it | not needed |
 | The output cap is 4 MiB **per stream** | intended decision (Rust parity: `read_capped` is per file) | up to ~8 MiB of text is kept | a chatty child keeps more than a single combined cap would | not needed |
 | The lock fails closed | implicit decision, taken from rule 4 | a broken lock path stops the run instead of racing | a user with an unwritable home cannot run at all | needed — see the follow-up above |
+| Only contention is `busy`; a lock error fails closed | implicit decision, taken from rule 4 | a filesystem that does not lock stops the run instead of reporting a busy surface | a locked-by-something-else filesystem reports `error` where `busy` was reported before | not needed |
+| A cancelled child is `submitted: unknown` | intended decision (rule 6) | the envelope says "unknown" until the layer above knows | the caller has to look the state up instead of being told "no" | needed — the Rust side owes the same |
 | Only the direct child is stopped | intended decision (#3 owns the tree) | helpers of `chrome-use` may outlive the call | work of a timed-out invocation may continue | needed — owed by #3 |
 
 ## 10. Running the tests
@@ -255,11 +273,22 @@ reference this document describes.
 ```bash
 mise run test-os     # the OS process and lock tests only
 mise run check       # the whole gate set, the tests included
+cargo test --locked  # the Rust suite, including the cross-implementation check
 ```
 
-Both are offline: the children are fake executables written by the test, and
-nothing in them reaches Chrome, chatgpt.com or the user's browser. The tests
+All of them are offline: the children are fake executables written by the test,
+and nothing in them reaches Chrome, chatgpt.com or the user's browser. The tests
 consume no ChatGPT quota.
+
+The cross-implementation check is in the **Rust** suite, because it needs both
+implementations: `the_rust_lock_and_the_python_lock_exclude_each_other` runs
+the real Python implementation as a child process and proves, both ways round,
+that it and the Rust lock exclude each other on the same file. It is skipped
+when `uv` is not installed, and it says so when it is.
+
+The two primitive tests — `flock` against `lockf` on POSIX, `msvcrt.locking`
+against `LockFileEx` on Windows — are *not* end-to-end Rust/Python tests: they
+compare the two locking primitives, not the two implementations.
 
 ## Links
 

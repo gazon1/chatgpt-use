@@ -21,6 +21,10 @@ The rules, in one place:
   memory before the deadline stops it.
 - **Four typed outcomes.** A timeout, a cancellation, a spawn failure and a
   non-zero exit are four different errors, not one "the command failed".
+- **No claims about the submission.** This adapter knows that a child was
+  killed; it does not know whether the prompt it carried had already reached
+  ChatGPT. A cancelled child is therefore reported as `submitted: unknown`,
+  and the layer above, which knows, says what it knows.
 
 The process tree below the child (a `chrome-use` that spawned helpers of its
 own) is #3's business; this module stops the child it started.
@@ -30,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import os
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
@@ -96,12 +101,23 @@ class ProcessTimeout(ProcessError):
 
 
 class ProcessCancelled(ProcessError):
-    """The caller cancelled. The owned child was terminated and reaped."""
+    """The caller cancelled. The owned child was terminated and reaped.
+
+    The submission state is `unknown`, not `no`: this adapter knows that the
+    child was killed, not whether the prompt it carried had already reached
+    ChatGPT. The layer above knows that, and it says so — a cancelled child
+    must not be reported as "nothing was sent" on the adapter's word alone.
+    """
 
     def __init__(
-        self, message: str, *, pid: int | None = None, returncode: int | None = None
+        self,
+        message: str,
+        *,
+        pid: int | None = None,
+        returncode: int | None = None,
+        submitted: Submitted = Submitted.unknown,
     ) -> None:
-        super().__init__(ErrorKind.cancelled, message, submitted=Submitted.no)
+        super().__init__(ErrorKind.cancelled, message, submitted=submitted)
         self.pid = pid
         self.returncode = returncode
 
@@ -165,7 +181,7 @@ async def run_process(
     subprocess that is already in flight.
     """
     args = _args(argv)
-    seconds = max(float(timeout), MIN_TIMEOUT)
+    seconds = _seconds(timeout)
     proc = await _spawn(args, env=env, cwd=cwd)
     collect = asyncio.ensure_future(_collect_output(proc))
     try:
@@ -180,7 +196,7 @@ async def run_process(
     except _CancelFlag:
         returncode = await _stop(proc, collect)
         raise ProcessCancelled(
-            f"{args[0]} was cancelled and killed; nothing was sent",
+            f"{args[0]} was cancelled and killed; whether it had already submitted is unknown",
             pid=proc.pid,
             returncode=returncode,
         ) from None
@@ -216,6 +232,20 @@ def _args(argv: Sequence[str]) -> tuple[str, ...]:
     return args
 
 
+def _seconds(timeout: float) -> float:
+    """The deadline in seconds. It has to be a real number of seconds.
+
+    A deadline that is not finite is not a deadline: `inf` would never expire
+    and `nan` compares false against everything, so both would turn the
+    deadline off without saying so. A caller that passes one has made a
+    mistake, and a mistake is worth a loud error.
+    """
+    value = float(timeout)
+    if not math.isfinite(value):
+        raise ValueError(f"timeout must be a finite number of seconds, not {timeout!r}")
+    return max(value, MIN_TIMEOUT)
+
+
 async def _spawn(
     args: tuple[str, ...],
     *,
@@ -240,7 +270,9 @@ async def _spawn(
             stderr=asyncio.subprocess.PIPE,
             **kwargs,
         )
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
+        # ValueError is what an argument vector with an embedded null byte
+        # gets; it is a spawn failure like any other.
         raise ProcessSpawnError(f"could not start {args[0]!r}: {exc}") from exc
 
 
@@ -343,6 +375,20 @@ async def _reap(proc: asyncio.subprocess.Process, collect: asyncio.Task[tuple[st
         collect.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await collect
+    _close_pipes(proc)
+
+
+def _close_pipes(proc: asyncio.subprocess.Process) -> None:
+    """Close the pipes nobody reads any more.
+
+    A descendant that inherited the write end keeps the pipe open after the
+    child is gone, so the read end has to be closed by us — otherwise the
+    transport is still there when the event loop goes, and it complains.
+    """
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        with contextlib.suppress(Exception):
+            transport.close()
 
 
 async def _shielded(coro: Coroutine[Any, Any, None]) -> None:

@@ -14,6 +14,7 @@ hang CI.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
@@ -42,6 +43,7 @@ FAKE_CHROME_USE = r'''
 """A fake chrome-use. It does what the test tells it to, and nothing else."""
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -78,6 +80,15 @@ elif mode == "flood":
     sys.stdout.flush()
 elif mode == "echo-arg":
     sys.stdout.write(sys.argv[2] + "\n")
+elif mode == "leave-pipe":
+    # We exit at once, but a descendant keeps our stdout and stderr open.
+    # The pipes stay open after we are gone, so a reader that waits for the
+    # end of the output is waiting for something that is not us.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    if len(sys.argv) > 2:
+        with open(sys.argv[2], "w") as handle:
+            handle.write(str(child.pid))
+    sys.exit(0)
 '''
 
 
@@ -114,7 +125,14 @@ def _wait_for_file(path: Path, seconds: float = 20) -> None:
 
 
 def _still_running(pid: int) -> bool:
-    """Is the process still there? POSIX only: the children we check are."""
+    """Is the process still there?
+
+    POSIX asks the kernel; Windows asks for the process handle and reads its
+    exit code — `os.kill(pid, 0)` is not a query on Windows, it terminates
+    the process, which is the opposite of what this function is for.
+    """
+    if os.name == "nt":
+        return _still_running_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -122,6 +140,48 @@ def _still_running(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _still_running_windows(pid: int) -> bool:
+    """Is the process still there? Windows: the exit code says."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    process_query_limited_information = 0x1000
+    still_active = 259
+    handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+    if not handle:
+        # It is gone: there is nothing left to ask.
+        return False
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _kill(pid: int) -> None:
+    """Stop a process we started, wherever it is."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.kill(pid, signal.SIGKILL)
 
 
 def test_a_hung_child_times_out_within_the_deadline_plus_the_grace(tmp_path: Path) -> None:
@@ -176,8 +236,33 @@ def test_a_cancelled_caller_cleans_the_child_up_and_the_cancellation_propagates(
         return int(pid_file.read_text())
 
     pid = _run(scenario())
-    if os.name != "nt":
-        assert not _still_running(pid)
+    assert not _still_running(pid)
+
+
+def test_a_second_cancellation_does_not_skip_the_cleanup(tmp_path: Path) -> None:
+    """A cancellation during the cleanup does not leave the child running.
+
+    The child ignores the terminate, so the cleanup takes its whole grace
+    period: that is the window in which a second cancellation arrives, and it
+    must not cut the reaping short.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "child.pid"
+
+    async def scenario() -> int:
+        task = asyncio.create_task(
+            run_process([sys.executable, str(script), "ignore-term", str(pid_file)], timeout=60)
+        )
+        await _await_file(pid_file)
+        task.cancel()  # the first cancellation: the cleanup starts
+        await asyncio.sleep(0.3)  # the cleanup is running
+        task.cancel()  # the second one, in the middle of it
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return int(pid_file.read_text())
+
+    pid = _run(scenario())
+    assert not _still_running(pid)
 
 
 def test_the_cancel_flag_stops_a_running_child(tmp_path: Path) -> None:
@@ -195,9 +280,53 @@ def test_the_cancel_flag_stops_a_running_child(tmp_path: Path) -> None:
         )
 
     assert caught.value.kind is ErrorKind.cancelled
-    assert caught.value.submitted is Submitted.no
-    if os.name != "nt":
-        assert not _still_running(int(pid_file.read_text()))
+    # The adapter killed the child; it cannot know whether the prompt it
+    # carried had already reached ChatGPT. It says so instead of guessing.
+    assert caught.value.submitted is Submitted.unknown
+    assert "nothing was sent" not in caught.value.message
+    assert not _still_running(int(pid_file.read_text()))
+
+
+def test_the_deadline_covers_the_output_collection(tmp_path: Path) -> None:
+    """The deadline ends a run whose pipes outlive the child.
+
+    A child that exits but leaves a descendant holding its stdout and stderr
+    has not finished: our reader waits for the pipes to close, and only the
+    deadline ends that wait.
+    """
+    script = _script(tmp_path)
+    pid_file = tmp_path / "grandchild.pid"
+    started = time.monotonic()
+    try:
+        with pytest.raises(ProcessTimeout):
+            _run(
+                run_process([sys.executable, str(script), "leave-pipe", str(pid_file)], timeout=1.0)
+            )
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 1.0 + TERM_GRACE + REAP_WAIT + 2
+    finally:
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
+
+
+def test_a_deadline_that_is_not_a_number_of_seconds_is_refused() -> None:
+    """A deadline that never expires is a mistake, and it is refused.
+
+    `inf` would wait forever and `nan` compares false against everything:
+    both would turn the deadline off without saying so.
+    """
+    for timeout in (float("inf"), float("nan"), -float("inf")):
+        with pytest.raises(ValueError):
+            _run(run_process([sys.executable, "-c", "pass"], timeout=timeout))
+
+
+def test_an_argument_with_a_null_byte_is_a_spawn_failure(tmp_path: Path) -> None:
+    """A bad argument vector is a typed failure, not a raw ValueError."""
+    with pytest.raises(ProcessSpawnError) as caught:
+        _run(run_process([str(tmp_path / "prog\0ram")], timeout=20))
+
+    assert caught.value.kind is ErrorKind.error
 
 
 def test_an_unrelated_browser_process_survives_a_timeout(tmp_path: Path) -> None:
