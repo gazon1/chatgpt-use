@@ -184,15 +184,30 @@ def test_an_envelope_surrounded_by_anything_stays_text(label: str, text: str) ->
     assert reply.text == text, "the caller still sees what the model wrote"
 
 
-def test_a_brace_inside_an_argument_does_not_break_the_scan() -> None:
-    """A tool argument holding `{` — a regex, a template, a code snippet — would
-    unbalance naive brace counting."""
-    text = '{"tool_calls": [{"name": "Bash", "input": {"command": "echo \\"{\\" ; }"}}]}'
+@pytest.mark.parametrize(
+    ("label", "arguments", "expected"),
+    [
+        ("a brace", {"command": 'echo "{"'}, {"command": 'echo "{"'}),
+        ("escaped quotes", {"command": 'echo "hi"'}, {"command": 'echo "hi"'}),
+        ("a nested object", {"o": {"a": 1}}, {"o": {"a": 1}}),
+        ("an array", {"xs": [1, 2]}, {"xs": [1, 2]}),
+        ("a closing brace in a string", {"re": "}"}, {"re": "}"}),
+    ],
+)
+def test_json_shape_inside_an_argument_is_parsed_by_json_itself(
+    label: str, arguments: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """The envelope is parsed with `json.JSONDecoder.raw_decode`, so nesting,
+    quotes and escapes inside an argument are not special cases this code can
+    get wrong — a hand-rolled brace counter could."""
+    import json
+
+    text = json.dumps({"tool_calls": [{"name": "Bash", "input": arguments}]})
 
     reply = parse_reply(text, tools=TOOLS)
 
-    assert reply.is_tool_use
-    assert reply.calls[0].input == {"command": 'echo "{" ; }'}
+    assert reply.is_tool_use, label
+    assert reply.calls[0].input == expected, label
 
 
 def test_an_example_of_the_protocol_in_prose_is_not_a_call_when_it_is_not_one() -> None:

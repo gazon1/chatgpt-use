@@ -264,17 +264,21 @@ def find_envelope(text: str) -> list[dict[str, Any]] | None:
     after an envelope (`parses_an_envelope_surrounded_by_prose`) because its
     own agent loop treats a text reply as "the task is done". Here the reply is
     relayed to another agentic loop, which acts on what it is given.
+
+    The parse is `json.JSONDecoder.raw_decode` rather than hand-rolled brace
+    counting: it already handles nesting, quotes and escapes — a tool argument
+    containing `{` or `\"` is not a special case it can get wrong — and it
+    reports where the document ended, which is how trailing text is detected.
     """
-    body = _unwrap(text)
-    if body is None or not body.startswith("{"):
-        return None
-    end = balanced_object_end(body, 0)
-    if end is None or body[end:].strip():
-        # Trailing content means this object was not the whole answer.
+    body = _envelope_text(text)
+    if body is None:
         return None
     try:
-        parsed = json.loads(body)
+        parsed, end = json.JSONDecoder().raw_decode(body)
     except ValueError:
+        return None
+    if body[end:].strip():
+        # Trailing content means this object was not the whole answer.
         return None
     if not isinstance(parsed, Mapping):
         return None
@@ -287,17 +291,17 @@ def find_envelope(text: str) -> list[dict[str, Any]] | None:
 
 
 #: A rendered code block still carrying its fence: ```json ... ``` or ``` ... ```.
-_FENCE = re.compile(r"^```[A-Za-z0-9_-]*\s*\n(.*?)\n?```$", re.DOTALL)
+_FENCE = re.compile(r"\A```[A-Za-z0-9_-]*\s*\n(.*?)\n?```\s*\Z", re.DOTALL)
 
 #: The language label the page renders in place of a fence, on its own line.
-_LABEL = re.compile(r"^[ \t]*(?:json|JSON)[ \t]*\n")
+_LABEL = re.compile(r"\A[ \t]*(?:json|JSON)[ \t]*\n")
 
 
-def _unwrap(text: str) -> str | None:
-    """The envelope text of a reply, once its fence or label is peeled off.
+def _envelope_text(text: str) -> str | None:
+    """The reply with its fence or label peeled off, or `None` if it is prose.
 
     `None` means the reply is not shaped like an envelope at all — which is the
-    common case, and the caller treats it as prose.
+    common case, and the caller treats it as an answer.
     """
     body = text.strip()
     if not body:
@@ -310,37 +314,6 @@ def _unwrap(text: str) -> str | None:
     if labelled is not None:
         return body[labelled.end() :].strip()
     return body
-
-
-def balanced_object_end(text: str, start: int) -> int | None:
-    """The index just past the `}` closing the object that opens at `start`.
-
-    Brace-counting alone is not enough: a brace inside a string literal (a tool
-    argument holding `{`, a regex, a code snippet) would unbalance the count, so
-    string literals and their escapes are skipped.
-    """
-    depth = 0
-    in_string = False
-    escaped = False
-    for index in range(start, len(text)):
-        char = text[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == '"':
-            in_string = True
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return index + 1
-    return None
 
 
 def _fits(arguments: dict[str, Any], schema: Mapping[str, Any]) -> bool:
