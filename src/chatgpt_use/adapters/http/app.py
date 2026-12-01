@@ -1,0 +1,300 @@
+"""The Anthropic-compatible endpoint (issue #12).
+
+`docs/contract/contract.json` → `serve` is the arbiter: the routes, the
+request shape, the message and the error bodies, and the order of the SSE
+events.
+
+This module is the **protocol layer** of the adapter. It knows the wire; it
+does not know how a turn is executed. What answers a request is injected
+(`Turn`), because the browser channel lands with #15 — the protocol does not
+wait for it.
+
+The Rust reference is `src/cmd/serve.rs`; this is its port, and the
+protocol-level tests in `tests/python/test_http_protocol.py` drive it with a
+real HTTP client.
+
+The endpoint is a plain ASGI application: the contract fixes the bodies byte
+for byte (the message, the error bodies, the SSE stream), and the channel
+behind it lands with #15. ADR 0001 wants Litestar for the full endpoint — #19
+builds it on the framework, with the same contract and the same tests.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any
+
+from chatgpt_use.domain.errors import AppError
+
+__all__ = ["MESSAGE_ID", "MODEL_ID", "Turn", "create_app", "sse_body"]
+
+#: The model the endpoint answers with, and the message id it hands out.
+MODEL_ID = "claude-sonnet-4-5"
+MESSAGE_ID = "msg_0000000000000001"
+
+#: The `/v1/models` entry — the endpoint is the model.
+MODEL_ENTRY = {
+    "id": "chatgpt-use-web",
+    "object": "model",
+    "created": 1700000000,
+    "owned_by": "chatgpt-use",
+}
+
+#: What answers a request: the prompt, and the answer.
+#:
+#: The answer is the text of the reply, or the content blocks of an Anthropic
+#: message (a tool use among them).
+Turn = Callable[[str], Awaitable[str | Sequence[Mapping[str, Any]]]]
+
+
+def _blocks(answer: str | Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The content blocks of an answer: a text answer is one text block."""
+    if isinstance(answer, str):
+        return [{"type": "text", "text": answer}]
+    return [dict(block) for block in answer]
+
+
+def _message(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """The Anthropic message the endpoint answers with."""
+    tool_use = any(block.get("type") == "tool_use" for block in blocks)
+    return {
+        "id": MESSAGE_ID,
+        "type": "message",
+        "role": "assistant",
+        "model": MODEL_ID,
+        "content": blocks,
+        "stop_reason": "tool_use" if tool_use else "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 0, "output_tokens": 0},
+    }
+
+
+def _error(message: str, kind: str) -> dict[str, Any]:
+    """The Anthropic error body."""
+    return {"type": "error", "error": {"type": kind, "message": message}}
+
+
+def sse_body(blocks: str | Sequence[Mapping[str, Any]]) -> str:
+    """The SSE stream of a message, in the order the contract fixes.
+
+    The whole reply is computed first, then every event is written at once.
+    """
+    content = _blocks(blocks)
+    stop_reason = "tool_use" if any(b.get("type") == "tool_use" for b in content) else "end_turn"
+    events: list[tuple[str, dict[str, Any]]] = [
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "type": "message",
+                    "id": MESSAGE_ID,
+                    "role": "assistant",
+                    "model": MODEL_ID,
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                },
+            },
+        ),
+    ]
+    for index, block in enumerate(content):
+        # The text of a text block arrives in the delta, not in the start.
+        start = {"type": "text", "text": ""} if block.get("type") == "text" else block
+        events.append(
+            (
+                "content_block_start",
+                {"type": "content_block_start", "index": index, "content_block": start},
+            )
+        )
+    events.append(("ping", {"type": "ping"}))
+    for index, block in enumerate(content):
+        if block.get("type") == "text":
+            events.append(
+                (
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "text_delta", "text": block.get("text", "")},
+                    },
+                )
+            )
+    for index, _ in enumerate(content):
+        events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+    events.append(
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "usage": {"output_tokens": 0},
+            },
+        )
+    )
+    events.append(("message_stop", {"type": "message_stop"}))
+    return "".join(
+        f"event: {name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+        for name, data in events
+    )
+
+
+def _tools_text(tools: Any) -> str:
+    """The tools of a request, advertised as text.
+
+    `contract.json` → `serve.endpoint.request.tools`: the tools reach the
+    channel through the text tool protocol, not through a native one.
+    """
+    lines = [
+        f"- {tool.get('name', '')}: {tool.get('description', '')}"
+        for tool in tools or []
+        if isinstance(tool, Mapping)
+    ]
+    if not lines:
+        return ""
+    return "You can use these tools:\n" + "\n".join(lines)
+
+
+def _prompt(body: Mapping[str, Any]) -> str:
+    """The prompt of a request: the system text, the messages, the tools."""
+    parts: list[str] = []
+    system = body.get("system")
+    if isinstance(system, str):
+        parts.append(system)
+    elif isinstance(system, list):
+        parts.extend(str(block.get("text", "")) for block in system if isinstance(block, Mapping))
+    messages = body.get("messages")
+    for message in messages or []:
+        if not isinstance(message, Mapping):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            parts.extend(
+                str(block.get("text", ""))
+                for block in content
+                if isinstance(block, Mapping) and block.get("type") == "text"
+            )
+    tools = _tools_text(body.get("tools"))
+    if tools:
+        parts.append(tools)
+    return "\n\n".join(part for part in parts if part)
+
+
+async def _read_body(receive: Callable[[], Awaitable[Mapping[str, Any]]]) -> bytes:
+    """The body of the request."""
+    chunks: list[bytes] = []
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            break
+        chunks.append(message.get("body", b""))
+        if not message.get("more_body", False):
+            break
+    return b"".join(chunks)
+
+
+async def _send_json(send: Callable[..., Awaitable[None]], status: int, body: Any) -> None:
+    payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": payload})
+
+
+async def _send_text(
+    send: Callable[..., Awaitable[None]], status: int, body: str, content_type: bytes
+) -> None:
+    payload = body.encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", content_type),
+                (b"content-length", str(len(payload)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": payload})
+
+
+def create_app(turn: Turn) -> Callable[..., Awaitable[None]]:
+    """The ASGI application of the Anthropic-compatible endpoint.
+
+    `turn` answers a prompt with the text of the reply. It is injected: the
+    endpoint is a protocol, and the channel behind it is #15's business.
+    """
+
+    async def app(
+        scope: Mapping[str, Any],
+        receive: Callable[[], Awaitable[Mapping[str, Any]]],
+        send: Callable[..., Awaitable[None]],
+    ) -> None:
+        method = scope.get("method", "GET")
+        path = scope.get("path", "/")
+
+        if method == "GET" and path == "/v1/models":
+            await _send_json(send, 200, {"object": "list", "data": [MODEL_ENTRY]})
+            return
+
+        if method == "POST" and path == "/v1/messages":
+            raw = await _read_body(receive)
+            try:
+                body = json.loads(raw or b"")
+            except json.JSONDecodeError as error:
+                await _send_json(
+                    send,
+                    400,
+                    _error(f"Failed to parse request body: {error}", "invalid_request_error"),
+                )
+                return
+            if not isinstance(body, Mapping):
+                await _send_json(
+                    send,
+                    400,
+                    _error("Failed to parse request body: not an object", "invalid_request_error"),
+                )
+                return
+            if not body.get("model") or not body.get("messages"):
+                await _send_json(
+                    send,
+                    400,
+                    _error(
+                        "Failed to parse request body: 'model' and 'messages' are required",
+                        "invalid_request_error",
+                    ),
+                )
+                return
+
+            try:
+                answer = await turn(_prompt(body))
+            except AppError as error:
+                # A channel failure is a 200 with an explanatory text block:
+                # the caller sees it in the conversation instead of crashing.
+                answer = f"[chatgpt-use serve error] {error.message}"
+
+            blocks = _blocks(answer)
+            if body.get("stream"):
+                await _send_text(send, 200, sse_body(blocks), b"text/event-stream")
+                return
+            await _send_json(send, 200, _message(blocks))
+            return
+
+        await _send_json(
+            send,
+            404,
+            _error(f"Unknown endpoint: {method} {path}", "not_found_error"),
+        )
+
+    return app

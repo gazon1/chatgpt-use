@@ -41,8 +41,11 @@ container, no service locator, no event bus and no plugin framework.
 The `adapters` package holds four subpackages, one per outside thing:
 `adapters/browser` (the ChatGPT window), `adapters/tools` (the local
 filesystem, shell and git), `adapters/mcp` and `adapters/http` (the two
-servers). All four are in the tree today; the tools, the servers and the
-browser contents land with #17, #18, #19 and #15.
+servers). All four are in the tree today. What is in them differs: the tools,
+the browser contents and the MCP HTTP server land with #17, #18 and #15, while
+the **wire** of the two protocol adapters is already here — the MCP server on
+stdio and the Anthropic-compatible endpoint, without the browser channel
+behind them.
 
 ### The enforced contracts
 

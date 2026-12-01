@@ -32,7 +32,7 @@ and Windows.
 | Adapter | The `chrome-use` subprocess against a fake executable, the temporary profiles and receipt directories. | `test_process_lifecycle.py`, `test_dom_probes.py` |
 | DOM fixtures | The page probes really run against the DOM fixtures of each known renderer (54 assertions, node + jsdom, in CI as its own job). | `scripts/check-dom.sh` (`mise run test-dom`) |
 | Process integration | Real child processes, a real cross-process lock, the timeout, the cancellation and the reaping. | `test_process_lifecycle.py`, `test_surface_lock.py` |
-| Protocol | The wire shapes the contract fixes: the JSON-RPC envelopes and codes, the MCP tool results, the Anthropic message and the SSE event order. The servers themselves arrive with #18 and #19 — see [The protocol layer](#the-protocol-layer). | `test_protocol_contract.py`, `test_protocol_gate.py` |
+| Protocol | The wire itself: the MCP server is driven by the official SDK client over stdio, the Anthropic-compatible endpoint by a real HTTP client. The shapes, the codes, the tool results, the message and the SSE event order are the contract's. | `test_mcp_protocol.py`, `test_http_protocol.py`, `test_protocol_contract.py`, `test_protocol_gate.py` |
 | Failure corpus | Every case of the corpus says who decides it, and the name is real. | `test_failure_corpus.py` |
 | Architecture | The layer map and the import direction. | `test_architecture.py`, `lint-imports` |
 | Contract coverage | Every part of `docs/contract/contract.json` is either decided by a test or owned by an issue. | `test_contract_coverage.py` |
@@ -85,29 +85,45 @@ machine takes them over with #15, which is the parity gate P6.
 
 ## The protocol layer
 
-Issue #12 asks for protocol-level tests of the MCP and the HTTP adapters: the
-official MCP SDK's in-memory client/server, and the HTTP contract tests. The
-adapters do not exist yet, so that criterion **cannot be closed here** — it is
-split into a tracked dependency, and the suite says so:
+Issue #12 asks for protocol-level tests of the MCP and the HTTP adapters. The
+criterion is **closed**: both protocol layers are in the tree, and both are
+driven by a real client.
 
-- `test_protocol_contract.py` pins the wire shapes the contract fixes: the
-  JSON-RPC envelopes and error codes, the MCP tool results and the structured
-  content, the Anthropic message and the SSE event order. These are
-  assertions about the contract, not about an implementation.
-- `test_protocol_gate.py` is the mandatory gate. An adapter with an
-  implementation and no protocol-level test is the one state it forbids: the
-  MCP adapter needs `test_mcp_protocol.py`, the HTTP adapter needs
-  `test_http_protocol.py`. The gate fails the moment an adapter lands without
-  them, and the contract map keeps `mcp` and `serve` owned by #18 and #19
-  until then.
+- `src/chatgpt_use/adapters/mcp/server.py` is the MCP server on stdio: the
+  newline-delimited JSON-RPC 2.0 transport, the handshake, the tool catalog,
+  the error codes, the cancellation and the progress notifications. It is
+  transport-agnostic (`handle` takes one message, `serve_stdio` puts it on
+  stdio), so the protocol can be driven in process and over a pipe.
+  `tests/python/test_mcp_protocol.py` drives it with the **official MCP SDK
+  client** (`stdio_client` + `ClientSession`) over a subprocess, and with raw
+  JSON-RPC for the cases the SDK cannot send (a parse error, a notification,
+  a cancellation). The handshake, the tool catalog, the tool result and the
+  invalid-params error are compared with `contract.json` → `mcp.stdio_server`
+  itself, field by field.
+- `src/chatgpt_use/adapters/http/app.py` is the Anthropic-compatible
+  endpoint: a plain ASGI application with `GET /v1/models` and
+  `POST /v1/messages`, the message and the error bodies, and the SSE stream.
+  `tests/python/test_http_protocol.py` drives it with **`httpx`** and compares
+  the answers with `contract.json` → `serve`, the SSE body event by event.
 
-  The gate reads the candidate module, not its name: the test has to **import**
-  the adapter, **use** what it imports inside a test, and drive it through the
-  client the issue names — the official MCP SDK for MCP, `httpx` for HTTP. A
-  placeholder that only mentions the adapter in a string or a comment, or
-  imports it and never calls it, does not satisfy the gate.
+What is behind the wire is not here: the tool runner answers with the
+envelope of a port that has no browser channel yet, and the endpoint's turn
+answers with a fixed reply. The channel lands with #15, the MCP HTTP server
+with #18, and the full endpoint with #19 — the protocol tests above stay
+valid when those replace the stubs.
 
-So the protocol criterion is open, tracked and enforced — not claimed.
+`test_protocol_contract.py` pins the wire shapes as data (the contract
+against itself), which is what the protocol tests are compared with.
+
+`test_protocol_gate.py` is the mandatory gate that keeps it that way. An
+adapter with an implementation and no protocol-level test is the one state it
+forbids: the MCP adapter needs `test_mcp_protocol.py`, the HTTP adapter needs
+`test_http_protocol.py`. The gate reads the candidate module, not its name:
+the test has to **import** the adapter, **use** what it imports inside a
+test, and drive it through the client the issue names — the official MCP SDK
+for MCP, `httpx` for HTTP — and to **use and call** that client too. A
+placeholder that only mentions the adapter in a string or a comment, or
+imports the client and never calls it, does not satisfy the gate.
 
 ## The contract map
 
@@ -183,10 +199,12 @@ equivalent mutant, not a hole in the tests.
 
 ## What the suite does not prove yet
 
-- The MCP servers and the HTTP/SSE endpoint have no Python implementation, so
-  they have no protocol-level tests of their own (#18, #19). The wire shapes
-  are pinned, and the gate above makes the tests mandatory the moment the
-  adapters land.
+- The MCP HTTP server does not exist yet (#18), so the JSON-RPC over HTTP —
+  its routes, its token modes and its OAuth endpoints — is still unproven.
+  Only the stdio server is implemented and driven by a real client.
+- The protocol layers have no browser channel behind them: the MCP tool
+  runner answers `unavailable`, and the endpoint's turn answers a fixed
+  reply. What the channel does is #15's business and is not proven here.
 - The browser-facing behavior is proven against fixtures and the pure
   decision functions only. If something can only be confirmed live, it stays
   marked unverified — nobody runs it against the user's account.
@@ -194,8 +212,10 @@ equivalent mutant, not a hole in the tests.
   corpus cases are owned, not decided, until the policies land.
 - The DOM harness proves the probes against the fixtures of the renderers it
   knows. A renderer that is not in the fixtures is not proven.
-- `respx` is not a dependency: no HTTPX client exists yet. It arrives with
-  the HTTP adapter.
+- The endpoint is driven through `httpx` against the ASGI application, so
+  what a socket adds (a real server, timeouts, a client that reconnects) is
+  not proven. `respx` is not a dependency: there is no second HTTP client to
+  disagree with `httpx`.
 
 ## Related
 

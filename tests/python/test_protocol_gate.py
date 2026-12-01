@@ -1,11 +1,10 @@
 """The gate the protocol tests have to pass (issue #12).
 
-Issue #12 asks for protocol-level tests of the MCP and the HTTP adapters:
-the official MCP SDK's in-memory client/server, and the HTTP contract tests.
-Neither adapter exists yet — they arrive with #18 and #19 — so the criterion
-cannot be closed here. What *can* be done offline is to make it impossible to
-forget: the moment an adapter has an implementation, this gate fails until
-the protocol tests that exercise it are in the tree.
+Issue #12 asks for protocol-level tests of the MCP and the HTTP adapters: the
+official MCP SDK client against the MCP server, and a real HTTP client against
+the Anthropic-compatible endpoint. Both protocol layers are in the tree now —
+the servers without the browser channel behind them — and this gate is what
+keeps the tests real.
 
 The gate is a tripwire, not a wish:
 
@@ -15,12 +14,12 @@ The gate is a tripwire, not a wish:
   *import* the adapter and use what it imports — a name in a comment or a
   string is not a test;
 * it has to drive the adapter through the protocol client the issue names:
-  the official MCP SDK for MCP, an HTTP client for HTTP;
+  the official MCP SDK for MCP, an HTTP client for HTTP — and it has to
+  *use* that client inside a test and *call* it, not only import it;
 * the same for the HTTP adapter and `tests/python/test_http_protocol.py`.
 
-While the adapters are empty, the gate passes and the criterion stays open —
-it is tracked in `docs/testing.md` and in the contract map, which owns those
-parts of the contract with #18 and #19.
+A stub adapter, or a test that only names the adapter or the client, is the
+state this gate exists to forbid.
 """
 
 from __future__ import annotations
@@ -102,6 +101,23 @@ def _uses(tree: ast.Module, names: set[str]) -> bool:
     return False
 
 
+def _calls(tree: ast.Module, names: set[str]) -> bool:
+    """Is any of the imported names called somewhere in the module?
+
+    The call may sit in a helper — what matters is that the client is really
+    driven, not only named.
+    """
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = node.func
+        while isinstance(callee, ast.Attribute):
+            callee = callee.value
+        if isinstance(callee, ast.Name) and callee.id in names:
+            return True
+    return False
+
+
 def _protocol_tests_exist(adapter: str, module_name: str, client: str) -> tuple[bool, str]:
     """Does the test module really exercise the adapter?
 
@@ -120,8 +136,13 @@ def _protocol_tests_exist(adapter: str, module_name: str, client: str) -> tuple[
         return False, f"{module_name} does not import {package}"
     if not _uses(tree, imported):
         return False, f"{module_name} imports {package} but never uses what it imports"
-    if not _imports_package(tree, client):
+    client_names = _imported_names(tree, client)
+    if not client_names:
         return False, f"{module_name} does not drive the adapter through {client}"
+    if not _uses(tree, client_names):
+        return False, f"{module_name} imports {client} but never uses it inside a test"
+    if not _calls(tree, client_names):
+        return False, f"{module_name} imports {client} but never calls it"
     return True, ""
 
 
@@ -169,3 +190,21 @@ def test_a_placeholder_does_not_satisfy_the_gate() -> None:
     assert not _imports_package(comment_only, "chatgpt_use.adapters.mcp")
     assert _imports_package(imported_but_unused, "chatgpt_use.adapters.mcp")
     assert not _uses(imported_but_unused, {"server"})
+
+
+def test_a_client_that_is_only_imported_does_not_satisfy_the_gate() -> None:
+    """The protocol client has to be used inside a test, and called.
+
+    A test that imports the client and never drives the adapter through it
+    is the same state in disguise.
+    """
+    imported_but_unused = ast.parse("import httpx\ndef test_nothing() -> None:\n    assert True\n")
+    used_but_not_called = ast.parse(
+        "import httpx\ndef test_nothing() -> None:\n    assert httpx is not None\n"
+    )
+    called = ast.parse("import httpx\ndef test_nothing() -> None:\n    httpx.AsyncClient()\n")
+    assert _imports_package(imported_but_unused, "httpx")
+    assert not _uses(imported_but_unused, {"httpx"})
+    assert _uses(used_but_not_called, {"httpx"})
+    assert not _calls(used_but_not_called, {"httpx"})
+    assert _calls(called, {"httpx"})

@@ -77,6 +77,24 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_contract_coverage.py::test_the_cli_and_the_package_are_the_contract_names",
     ),
     "package.version": ("test_cli_contract.py::test_version_matches_the_contract",),
+    "mcp.stdio_server": (
+        "test_mcp_protocol.py::test_the_sdk_client_completes_the_handshake",
+        "test_mcp_protocol.py::test_the_sdk_client_reads_the_tool_catalog",
+        "test_mcp_protocol.py::test_the_sdk_client_calls_a_tool_and_gets_the_envelope",
+        "test_mcp_protocol.py::test_the_sdk_client_sees_the_invalid_arguments_error",
+        "test_mcp_protocol.py::test_the_handshake_is_the_handshake_of_the_contract",
+        "test_mcp_protocol.py::test_a_ping_is_the_ping_of_the_contract",
+        "test_mcp_protocol.py::test_a_tool_result_is_the_result_of_the_contract",
+        "test_mcp_protocol.py::test_a_bad_argument_is_the_error_of_the_contract",
+        "test_mcp_protocol.py::test_a_line_that_is_not_json_is_a_parse_error",
+        "test_mcp_protocol.py::test_a_notification_is_never_answered",
+        "test_mcp_protocol.py::test_an_unknown_method_is_a_method_not_found",
+        "test_mcp_protocol.py::test_a_wrong_jsonrpc_version_is_an_invalid_request",
+        "test_mcp_protocol.py::test_a_cancelled_call_gets_no_response",
+        "test_mcp_protocol.py::test_a_cancellation_while_the_call_runs_kills_the_answer",
+        "test_mcp_protocol.py::test_a_call_with_a_progress_token_reports_the_progress",
+        "test_mcp_protocol.py::test_a_progress_token_that_is_not_a_string_or_a_number_is_invalid",
+    ),
     "paths.auth": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
     "paths.home": (
         "test_paths.py::test_the_home_directory_comes_from_the_environment",
@@ -116,15 +134,29 @@ COVERED: dict[str, tuple[str, ...]] = {
     "receipts.submission_semantics": (
         "test_property_domain.py::test_a_submission_is_never_downgraded",
     ),
+    "serve": (
+        "test_http_protocol.py::test_the_models_route_answers_with_the_contract_body",
+        "test_http_protocol.py::test_the_messages_route_answers_with_the_contract_message",
+        "test_http_protocol.py::test_the_system_text_and_the_messages_become_one_prompt",
+        "test_http_protocol.py::test_the_tools_are_advertised_in_the_prompt",
+        "test_http_protocol.py::test_a_body_that_is_not_json_is_a_bad_request",
+        "test_http_protocol.py::test_a_request_without_a_model_is_a_bad_request",
+        "test_http_protocol.py::test_an_unknown_endpoint_is_a_not_found",
+        "test_http_protocol.py::test_a_channel_failure_is_a_message_with_the_error_text",
+        "test_http_protocol.py::test_a_tool_use_answer_is_a_tool_use_message",
+        "test_http_protocol.py::test_the_sse_stream_has_the_events_of_the_contract_in_order",
+    ),
 }
 
 #: The parts that need a command that has not been ported yet, and the issue
 #: that owns them.
 #:
-#: The protocol layers are the split the acceptance criteria allow: the
-#: wire shapes are pinned by `test_protocol_contract.py`, but the servers
-#: themselves arrive with #18 and #19, and `test_protocol_gate.py` fails the
-#: suite if one of them lands without its protocol tests.
+#: The protocol layers are the split of the acceptance criteria: the stdio
+#: MCP server and the Anthropic-compatible endpoint are in the tree and are
+#: decided by their protocol tests (`test_mcp_protocol.py`,
+#: `test_http_protocol.py`), while the MCP HTTP server still arrives with
+#: #18. What is behind the protocol — the browser channel — is #15's business
+#: and is not part of the wire the contract fixes.
 PENDING = {
     "delegation.packet": "#15 — the packet parser",
     "delegation.prompts": "#15 — the prompt builder",
@@ -134,11 +166,10 @@ PENDING = {
     "envelopes.resume": "#16 — the resume route",
     "envelopes.status": "#16 — the receipt lifecycle",
     "environment": "#15 — the runtime environment",
-    "mcp": "#18 — the MCP servers",
+    "mcp.http_server": "#18 — the MCP HTTP server",
     "oauth": "#16 — the auth store",
     "output": "#16 — the per-command output shapes",
     "paths.cancel_marker": "#16 — the cancellation routes",
-    "serve": "#19 — the Anthropic-compatible endpoint",
     "tools": "#17 — the tool families",
 }
 
