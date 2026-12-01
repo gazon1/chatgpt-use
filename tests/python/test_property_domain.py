@@ -136,19 +136,50 @@ def test_an_error_object_is_never_empty(kind: ErrorKind, message: str) -> None:
     json.dumps(payload)  # the envelope is JSON
 
 
+#: The typed fields of a receipt: the extension may carry any name, and these
+#: are the names it may not take over.
+TYPED_RECEIPT_FIELDS = (
+    "request_id",
+    "state",
+    "submitted",
+    "outcome",
+    "conversation_id",
+    "pid",
+    "error",
+    "created_at",
+    "updated_at",
+)
+
+
 @given(
     st.sampled_from(list(ReceiptState)),
     st.dictionaries(st.text(min_size=1), JSON_VALUE, max_size=5),
+    st.dictionaries(st.sampled_from(TYPED_RECEIPT_FIELDS), JSON_VALUE, max_size=3),
 )
-def test_a_receipt_keeps_its_own_fields(state: ReceiptState, extra: dict[str, object]) -> None:
+def test_a_receipt_keeps_its_own_fields(
+    state: ReceiptState, extra: dict[str, object], shadowed: dict[str, object]
+) -> None:
     """The extension fields add to the typed ones; they never overwrite them."""
-    receipt = Receipt(request_id="pr-42", state=state, extra=extra)
+    receipt = Receipt(request_id="pr-42", state=state, extra={**extra, **shadowed})
     payload = receipt.to_json()
-    assert payload["request_id"] == "pr-42"
-    assert payload["state"] == str(state)
-    assert payload["submitted"] == "no"
-    for key, value in extra.items():
-        if key not in payload:
+    typed = {
+        "request_id": "pr-42",
+        "state": str(state),
+        "submitted": "no",
+        "outcome": None,
+        "conversation_id": None,
+        "pid": 0,
+        "error": None,
+        "created_at": 0,
+        "updated_at": 0,
+    }
+    for key, value in typed.items():
+        assert payload[key] == value
+    for key, value in receipt.extra.items():
+        if key in typed:
+            # The extension never overwrites a typed field.
+            assert payload[key] == typed[key]
+        else:
             assert payload[key] == value
     json.dumps(payload)
 

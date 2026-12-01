@@ -173,6 +173,19 @@ type = "forbidden"
 source_modules = ["chatgpt_use.adapters.tools"]
 forbidden_modules = ["chatgpt_use.adapters.browser", "chatgpt_use.infrastructure"]
 
+# The MCP and the HTTP servers serve the use cases: they may import the
+# application and the domain, never the browser or the tools, and never the
+# durable state of the infrastructure.
+[[tool.importlinter.contracts]]
+name = "the protocol adapters do not import the browser or the tool adapters"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters.mcp", "chatgpt_use.adapters.http"]
+forbidden_modules = [
+    "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.tools",
+    "chatgpt_use.infrastructure",
+]
+
 # Targeted mutation testing of the pure, high-risk logic. Opt-in: it is run
 # on demand (`mise run mutation`), never in the gate.
 [tool.mutmut]

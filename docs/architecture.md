@@ -41,8 +41,8 @@ container, no service locator, no event bus and no plugin framework.
 The `adapters` package holds four subpackages, one per outside thing:
 `adapters/browser` (the ChatGPT window), `adapters/tools` (the local
 filesystem, shell and git), `adapters/mcp` and `adapters/http` (the two
-servers). Two of them are in the tree today; the servers land with #18 and
-#19.
+servers). All four are in the tree today; the tools, the servers and the
+browser contents land with #17, #18, #19 and #15.
 
 ### The enforced contracts
 
@@ -59,6 +59,7 @@ servers). Two of them are in the tree today; the servers land with #18 and
 | the browser and tool adapters do not import the application | The MCP and HTTP adapters serve the use cases and may import them; the browser and the tools are driven by the use cases and may not. |
 | the browser adapter does not import the tool adapter | The browser and the tools are separate outside things; neither one is implemented by the other. |
 | the tool adapter does not import the browser adapter or the infrastructure | The tools talk to the domain; the durable state belongs to the infrastructure, and the browser is its own thing. |
+| the protocol adapters do not import the browser or the tool adapters | The MCP and HTTP servers serve the use cases: they may import the application and the domain, never the browser, the tools or the durable state. |
 
 `tests/python/test_architecture.py` keeps this document and the package in
 step: a layer that appears in the tree without a row here fails the suite.
