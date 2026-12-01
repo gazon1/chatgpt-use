@@ -633,7 +633,12 @@ def test_a_client_that_disconnects_cancels_the_turn() -> None:
 
 def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
     """The real lifecycle, not a mock: the CLI runs uvicorn inside its own event
-    loop, and a SIGINT has to end it cleanly — port released, no child left."""
+    loop, and a SIGINT has to end it cleanly — port released, no child left.
+
+    `--profile relay` is deliberate: the default `auto` scans Chrome's profile
+    directories for a signed-in cookie, and this test is about the server's
+    lifecycle, not about which browser profile is in use.
+    """
     import signal
     import socket
     import subprocess
@@ -647,7 +652,16 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
         port = probe.getsockname()[1]
 
     process = subprocess.Popen(
-        [sys.executable, "-m", "chatgpt_use", "serve", "--port", str(port)],
+        [
+            sys.executable,
+            "-m",
+            "chatgpt_use",
+            "serve",
+            "--port",
+            str(port),
+            "--profile",
+            "relay",
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,  # its own group, so the signal is ours to send
@@ -665,7 +679,14 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
                     break
             except (urllib.error.URLError, OSError):
                 time.sleep(0.2)
-        assert ready, "the endpoint never came up"
+        if not ready:
+            # The child's own words are the diagnosis.
+            process.kill()
+            said, _ = process.communicate(timeout=10.0)
+            raise AssertionError(
+                f"the endpoint never came up; the child said: "
+                f"{(said or b'').decode(errors='replace')[-2000:]}"
+            )
 
         # SIGINT the whole group, the way Ctrl-C reaches a foreground process.
         with __import__("contextlib").suppress(ProcessLookupError):
