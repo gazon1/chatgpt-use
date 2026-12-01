@@ -1,0 +1,577 @@
+"""The page: the DOM probes, and what they are allowed to say.
+
+This module knows how to *ask* the page and how to read the answer. It knows
+nothing about when to ask, what a turn is, or what a failure means — that is
+the conversation adapter's and the turn state machine's business.
+
+The probes below are the JavaScript of the Rust reference, byte for byte.
+They are behaviour, not cosmetics: a selector that changes is a selector that
+silently stops finding the composer. They live in the `js/` directory next to
+this module — one file per probe — and `js_assets` renders them.
+
+The `Page` protocol is what the turn state machine talks to. It is small
+enough to be faked — the failure corpus is decided by a fake page, with no
+browser anywhere near it.
+
+Every observation it hands over is typed, so a caller never has to guess what
+a missing answer meant: `state()` says whether the page answered, answered
+with nothing usable, or lost its tab; `composer()`, `login()`,
+`blocking_dialog()` and `chat_loading()` each say what they saw. Issue #32
+builds its recovery policy on this boundary, without reopening it.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Protocol
+
+from ...domain.errors import AppError, ErrorKind
+from ...domain.turn import (
+    ChatLoading,
+    ComposerState,
+    Fingerprint,
+    LoginProbe,
+    PageReading,
+    PageState,
+    ReadingKind,
+    RefreshOutcome,
+    ServerTurn,
+    UserTurns,
+)
+from .chrome_use import ChromeUse
+from .js_assets import json_value, render
+
+__all__ = [
+    "JS_ASSISTANT_COUNT",
+    "JS_BLOCKING_DIALOG",
+    "JS_CHAT_LOADING",
+    "JS_CLEAR_COMPOSER",
+    "JS_CLICK_STOP",
+    "JS_COMPOSER",
+    "JS_COMPOSER_FINGERPRINT",
+    "JS_CONVO_ID",
+    "JS_DISMISS_DIALOG",
+    "JS_DISPATCH_ENTER",
+    "JS_LAST_ASSISTANT",
+    "JS_NEW_CHAT_IN_PLACE",
+    "JS_STATE",
+    "JS_USER_TURNS",
+    "JS_WANTS_LOGIN",
+    "PILL_SELECTOR",
+    "RATE_LIMIT_RE",
+    "SEND_BUTTON_SELECTOR",
+    "ChromeUsePage",
+    "Page",
+    "js_ensure_project",
+    "js_file_into_project",
+    "js_insert_text",
+    "js_open_and_refresh",
+    "js_open_convo_in_place",
+    "js_open_project_in_place",
+    "js_project_ready",
+    "js_server_final",
+]
+
+#: The rate-limit phrase set, in every language ChatGPT says it in.
+RATE_LIMIT_RE = (
+    r"/too many requests|requests too quickly|太多请求|太多要求|过于频繁|過於頻繁|"
+    r"リクエストが多すぎます|リクエストの頻度が高すぎます|요청이 너무 많습니다|"
+    r"너무 많은 요청|요청을 너무 빠르게/i"
+)
+
+#: A connector pill in the composer is an @-mentioned app, not message text.
+PILL_SELECTOR = (
+    r"""'[data-id^="plugin:"][data-keyword], [app-mention-path^="app://"]"""
+    r"""[app-mention-display-name][contenteditable="false"]'"""
+)
+
+#: The send button. The loose (`*=`) selectors are scoped to the composer
+#: form; the exact test ids stay page-wide. There is deliberately no "stop"
+#: in here: once the send lands, the button becomes the stop button, and
+#: clicking it would stop the reply we are waiting for.
+SEND_BUTTON_SELECTOR = (
+    'button[data-testid="send-button"], '
+    'button[data-testid="fruitjuice-send-button"], '
+    "button#composer-submit-button, "
+    'form:has([data-cgu-composer]) button[data-testid*="send"], '
+    'form:has([data-cgu-composer]) button[aria-label*="Send" i], '
+    'form:has([data-cgu-composer]) button[aria-label*="发送"], '
+    'form[data-chatgpt-composer] button[type="submit"]'
+)
+
+#: The turn helpers: user turns, assistant turns, their text and identities.
+JS_TURN_HELPERS = render("turn_helpers.js")
+
+#: The composer helper: the one visible composer, if there is exactly one.
+JS_COMPOSER_HELPER = render("composer_helper.js")
+
+#: Synthetic Enter, for a page that swallowed the real one.
+JS_DISPATCH_ENTER = render("dispatch_enter.js")
+
+#: The stop button, for cancelling a generation.
+JS_CLICK_STOP = render("click_stop.js")
+
+#: Is this the signed-out page? Its login/sign-up buttons, or an auth URL.
+JS_WANTS_LOGIN = render("wants_login.js")
+
+#: The text of a visible dialog, if any. Read only once a turn has stalled, to
+#: report WHAT is blocking it rather than guess (a usage-limit notice, say).
+JS_BLOCKING_DIALOG = render("blocking_dialog.js")
+
+#: Is this chat refusing to load? The chat-specific temporary limit — not the
+#: account-wide throttle.
+JS_CHAT_LOADING = render("chat_loading.js")
+
+#: Composer presence + rate-limit dialog.
+JS_COMPOSER = render("composer.js", __CGU_RATE_LIMIT__=RATE_LIMIT_RE)
+
+#: Generation state: stop button present? newest assistant text? rate-limited?
+JS_STATE = render("state.js", __CGU_RATE_LIMIT__=RATE_LIMIT_RE)
+
+#: The full innerText of the last assistant message.
+JS_LAST_ASSISTANT = render("last_assistant.js")
+
+#: The conversation UUID this tab is showing, or "" on a not-yet-persisted new
+#: chat (the id only materializes after the first turn).
+JS_CONVO_ID = render("convo_id.js")
+
+#: How many assistant turns are rendered — the baseline the poll loop compares
+#: against.
+JS_ASSISTANT_COUNT = render("assistant_count.js")
+
+#: The user turns as a snapshot — count plus identities.
+JS_USER_TURNS = render("user_turns.js")
+
+#: Empty the composer.
+JS_CLEAR_COMPOSER = render("clear_composer.js")
+
+#: Dismiss the rate-limit dialog, if it is the one on screen.
+JS_DISMISS_DIALOG = render("dismiss_dialog.js", __CGU_RATE_LIMIT__=RATE_LIMIT_RE)
+
+#: What the composer holds: a count and an order-sensitive hash. The Rust twin
+#: is `domain.turn.composer_fingerprint`; the two must agree.
+JS_COMPOSER_FINGERPRINT = render("composer_fingerprint.js", __CGU_PILLS__=PILL_SELECTOR)
+
+#: The access token of the signed-in session, cached in the page for five
+#: minutes.
+JS_TOKEN_PRELUDE = render("token_prelude.js")
+
+#: Open a fresh chat through the app's own "New chat" control — one backend
+#: request instead of the forty-five a navigation costs.
+JS_NEW_CHAT_IN_PLACE = render("new_chat_in_place.js")
+
+
+def js_project_ready(gizmo_id: str) -> str:
+    """Is the composer the PROJECT's composer?
+
+    `chrome-use open` can return while the previous top-level page is still
+    showing its composer; a bare composer check passes against THAT, and the
+    next turn would then be composed outside the project. So the gate is the
+    URL as well: the project page is `/g/<gizmo_id>/project` and stays on that
+    path until the prompt is sent.
+    """
+    return render("project_ready.js", __CGU_GIZMO_ID__=json_value(gizmo_id))
+
+
+def js_open_and_refresh(name: str) -> str:
+    """Open the connector's detail pane and click its Refresh button.
+
+    One self-contained page script, because both buttons respond to a JS
+    `.click()`: the connector's own button opens the detail, and the detail's
+    `Refresh` button re-runs `tools/list` against our server.
+    """
+    return render("open_and_refresh.js", __CGU_NAME__=json_value(name))
+
+
+def js_insert_text(text: str) -> str:
+    """The script that puts `text` into the composer.
+
+    The text is inserted with `execCommand('insertText')` and never typed: a
+    typed newline in the ProseMirror editor is a submit.
+    """
+    return render("insert_text.js", __CGU_TEXT__=json_value(text))
+
+
+def js_open_convo_in_place(convo_id: str) -> str:
+    """Switch to an already-open conversation through the SPA's own sidebar
+    link, rather than navigating: nine backend requests instead of forty-five.
+    """
+    return render("open_convo_in_place.js", __CGU_CONVO_ID__=json_value(convo_id))
+
+
+def js_open_project_in_place(gizmo_id: str) -> str:
+    """Open a Project through its sidebar link instead of navigating to it."""
+    return render("open_project_in_place.js", __CGU_GIZMO_ID__=json_value(gizmo_id))
+
+
+def js_server_final(convo_id: str) -> str:
+    """What the conversation record says about the last turn.
+
+    The record is a TREE — editing a prompt or regenerating forks it — so the
+    live thread is `current_node`'s parent chain, not `Object.values(mapping)`.
+    The walk breaks at the first user message, which is what keeps the
+    previous turn's reply from being reported as this turn's answer.
+    """
+    return render("server_final.js", __CGU_CONVO_ID__=json_value(convo_id))
+
+
+def js_file_into_project(convo_id: str, gizmo_id: str) -> str:
+    """Move an existing conversation into a Project, server-side.
+
+    The escape hatch for when ChatGPT's project PAGE will not render: the
+    conversation can be created in a plain chat and filed afterwards.
+    """
+    return render(
+        "file_into_project.js",
+        __CGU_CONVO_ID__=json_value(convo_id),
+        __CGU_GIZMO_ID__=json_value(gizmo_id),
+    )
+
+
+def js_ensure_project(name: str) -> str:
+    """Resolve or create a ChatGPT Project by exact display name."""
+    return render("ensure_project.js", __CGU_NAME__=json_value(name))
+
+
+class Page(Protocol):
+    """What the turn state machine may ask of a page.
+
+    Every call carries the caller's remaining budget: a probe that outlives
+    the turn is a probe that has to be killed, and the budget is what says
+    how long that may take.
+    """
+
+    async def composer(self, timeout: float) -> ComposerState:
+        """Is there a composer to type into?"""
+        ...
+
+    async def state(self, timeout: float) -> PageReading:
+        """What is the page showing right now?
+
+        A typed reading: the page answered (`ok`), the page answered with
+        nothing usable (`unreadable`), or the tab is gone (`detached`).
+        """
+        ...
+
+    async def chat_loading(self, timeout: float) -> ChatLoading:
+        """Is this chat refusing to load with the temporary limit?"""
+        ...
+
+    async def user_turns(self, timeout: float) -> UserTurns:
+        """The user turns the page is showing."""
+        ...
+
+    async def fingerprint(self, timeout: float) -> Fingerprint | None:
+        """What the composer holds."""
+        ...
+
+    async def login(self, timeout: float) -> LoginProbe:
+        """Is this the signed-out page?"""
+        ...
+
+    async def blocking_dialog(self, timeout: float) -> str:
+        """The text of a visible dialog, if any."""
+        ...
+
+    async def last_assistant(self, timeout: float) -> str:
+        """The text of the last assistant message."""
+        ...
+
+    async def convo_id(self, timeout: float) -> str:
+        """The conversation id this tab is showing, or ""."""
+        ...
+
+    async def insert_text(self, text: str, timeout: float) -> bool:
+        """Put `text` into the composer."""
+        ...
+
+    async def clear_composer(self, timeout: float) -> bool:
+        """Empty the composer."""
+        ...
+
+    async def dispatch_enter(self, timeout: float) -> bool:
+        """Press Enter in the composer, synthetically."""
+        ...
+
+    async def click(self, selector: str, timeout: float) -> None:
+        """Click the first element matching `selector`."""
+        ...
+
+    async def click_stop(self, timeout: float) -> bool:
+        """Press the stop button — the only way to end a generation."""
+        ...
+
+    async def project_ready(self, gizmo_id: str, timeout: float) -> bool:
+        """Is the composer the project's own composer?"""
+        ...
+
+    async def press(self, key: str, timeout: float) -> None:
+        """Press a key."""
+        ...
+
+    async def new_chat_in_place(self, timeout: float) -> bool:
+        """Start a fresh chat through the app's own control."""
+        ...
+
+    async def open_convo_in_place(self, convo_id: str, timeout: float) -> bool:
+        """Switch to an open conversation through the sidebar."""
+        ...
+
+    async def open_project_in_place(self, gizmo_id: str, timeout: float) -> bool:
+        """Open a project through the sidebar."""
+        ...
+
+    async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
+        """The id of the project called `name`, creating it if needed."""
+        ...
+
+    async def file_into_project(self, convo_id: str, gizmo_id: str, timeout: float) -> bool:
+        """Move a conversation into a project, server-side."""
+        ...
+
+    async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
+        """What the conversation record says about the last turn."""
+        ...
+
+    async def dismiss_dialog(self, timeout: float) -> bool:
+        """Dismiss the rate-limit dialog."""
+        ...
+
+    async def open(self, url: str, timeout: float, *, profile: str | None = None) -> None:
+        """Open a URL in this tab."""
+        ...
+
+    async def close(self, timeout: float) -> None:
+        """Close this tab."""
+        ...
+
+
+class ChromeUsePage:
+    """A page driven through `chrome-use`."""
+
+    def __init__(self, chrome: ChromeUse) -> None:
+        self.chrome = chrome
+
+    async def composer(self, timeout: float) -> ComposerState:
+        value = await self.chrome.eval(JS_COMPOSER, timeout=timeout)
+        data = _mapping(value) or {}
+        return ComposerState(
+            composer=_bool(data.get("composer")),
+            limited=_bool(data.get("limited")),
+        )
+
+    async def state(self, timeout: float) -> PageReading:
+        """What the page is showing, as a typed reading.
+
+        A tab that chrome-use has lost is not an unreadable page: it is a
+        lost tab, and the two want different answers. The Rust reference has
+        one answer for both — "no state" — which is what made a dead tab
+        look like a quiet page.
+        """
+        try:
+            value = await self.chrome.eval(JS_STATE, timeout=timeout)
+        except AppError as exc:
+            if "driving is gone" in exc.message:
+                return PageReading(kind=ReadingKind.detached, detail=exc.message)
+            raise
+        data = _mapping(value)
+        if data is None:
+            return PageReading(kind=ReadingKind.unreadable)
+        return PageReading(
+            kind=ReadingKind.ok,
+            state=PageState(
+                stop=_bool(data.get("stop")),
+                tool_active=_bool(data.get("tool_active")),
+                convo=_text(data.get("convo")),
+                user_count=_int(data.get("user_count")),
+                assistant_count=_int(data.get("assistant_count")),
+                limited=_bool(data.get("limited")),
+                atext=_text(data.get("atext")),
+            ),
+        )
+
+    async def chat_loading(self, timeout: float) -> ChatLoading:
+        """Is this chat refusing to load with the temporary limit?"""
+        value = await self.chrome.eval(JS_CHAT_LOADING, timeout=timeout)
+        data = _mapping(value) or {}
+        return ChatLoading(
+            loading=_bool(data.get("loading")),
+            message=_text(data.get("message")),
+        )
+
+    async def user_turns(self, timeout: float) -> UserTurns:
+        """The user turns the page is showing.
+
+        A page that answers with nothing usable is an error, not an empty
+        snapshot: the submit evidence is a *new* user turn, and an empty one
+        would say the prompt never landed.
+        """
+        value = await self.chrome.eval(JS_USER_TURNS, timeout=timeout)
+        data = _mapping(value)
+        if data is None:
+            raise AppError(ErrorKind.error, "the page did not answer with its user turns")
+        return UserTurns(
+            count=_int(data.get("count")),
+            ids=tuple(_text(item) for item in _list(data.get("ids"))),
+            known=tuple(_text(item) for item in _list(data.get("known"))),
+        )
+
+    async def fingerprint(self, timeout: float) -> Fingerprint | None:
+        value = await self.chrome.eval(JS_COMPOSER_FINGERPRINT, timeout=timeout)
+        data = _mapping(value)
+        if data is None:
+            return None
+        return Fingerprint(n=_int(data.get("n")), h=_int(data.get("h")))
+
+    async def login(self, timeout: float) -> LoginProbe:
+        try:
+            value = await self.chrome.eval(JS_WANTS_LOGIN, timeout=timeout)
+        except AppError as exc:
+            if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+                # A timeout or a cancellation says the browser did not answer,
+                # not that the page is readable — it is not evidence about the
+                # page at all, so it is not swallowed. The Rust reference
+                # treats the same two as fatal (`fatal_eval_error`).
+                raise
+            # A login claim needs positive evidence: an unreadable page is not
+            # a login page.
+            return LoginProbe(readable=False)
+        except Exception:
+            return LoginProbe(readable=False)
+        data = _mapping(value)
+        if data is None:
+            return LoginProbe(readable=False)
+        return LoginProbe(
+            login=_bool(data.get("login")),
+            path=_text(data.get("path")),
+            title=_text(data.get("title")),
+        )
+
+    async def blocking_dialog(self, timeout: float) -> str:
+        value = await self.chrome.eval(JS_BLOCKING_DIALOG, timeout=timeout)
+        data = _mapping(value) or {}
+        return _text(data.get("text"))
+
+    async def last_assistant(self, timeout: float) -> str:
+        value = await self.chrome.eval(JS_LAST_ASSISTANT, timeout=timeout)
+        return _text(value)
+
+    async def convo_id(self, timeout: float) -> str:
+        value = await self.chrome.eval(JS_CONVO_ID, timeout=timeout)
+        return _text(value)
+
+    async def insert_text(self, text: str, timeout: float) -> bool:
+        value = await self.chrome.eval(js_insert_text(text), timeout=timeout)
+        return _bool((_mapping(value) or {}).get("ok"))
+
+    async def clear_composer(self, timeout: float) -> bool:
+        value = await self.chrome.eval(JS_CLEAR_COMPOSER, timeout=timeout)
+        return _bool((_mapping(value) or {}).get("ok"))
+
+    async def dispatch_enter(self, timeout: float) -> bool:
+        value = await self.chrome.eval(JS_DISPATCH_ENTER, timeout=timeout)
+        return _bool((_mapping(value) or {}).get("ok"))
+
+    async def click(self, selector: str, timeout: float) -> None:
+        await self.chrome.click(selector, timeout=timeout)
+
+    async def click_stop(self, timeout: float) -> bool:
+        value = await self.chrome.eval(JS_CLICK_STOP, timeout=timeout)
+        return _bool((_mapping(value) or {}).get("clicked"))
+
+    async def project_ready(self, gizmo_id: str, timeout: float) -> bool:
+        value = await self.chrome.eval(js_project_ready(gizmo_id), timeout=timeout)
+        data = _mapping(value) or {}
+        return _bool(data.get("composer")) and _bool(data.get("in_project"))
+
+    async def press(self, key: str, timeout: float) -> None:
+        await self.chrome.press(key, timeout=timeout)
+
+    async def new_chat_in_place(self, timeout: float) -> bool:
+        value = await self.chrome.eval(JS_NEW_CHAT_IN_PLACE, timeout=timeout)
+        return _bool((_mapping(value) or {}).get("ok"))
+
+    async def open_convo_in_place(self, convo_id: str, timeout: float) -> bool:
+        value = await self.chrome.eval(js_open_convo_in_place(convo_id), timeout=timeout)
+        return _bool((_mapping(value) or {}).get("ok"))
+
+    async def open_project_in_place(self, gizmo_id: str, timeout: float) -> bool:
+        value = await self.chrome.eval(js_open_project_in_place(gizmo_id), timeout=timeout)
+        return _bool((_mapping(value) or {}).get("ok"))
+
+    async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
+        value = await self.chrome.eval(js_ensure_project(name), timeout=timeout)
+        data = _mapping(value)
+        if data is None or not _bool(data.get("ok")):
+            return None
+        return _text(data.get("id")), _bool(data.get("created"))
+
+    async def file_into_project(self, convo_id: str, gizmo_id: str, timeout: float) -> bool:
+        value = await self.chrome.eval(js_file_into_project(convo_id, gizmo_id), timeout=timeout)
+        return _bool((_mapping(value) or {}).get("ok"))
+
+    async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
+        value = await self.chrome.eval(js_server_final(convo_id), timeout=timeout)
+        data = _mapping(value)
+        if data is None or not _bool(data.get("ok")):
+            return None
+        return ServerTurn(
+            done=_bool(data.get("done")),
+            text=_text(data.get("text")),
+            finish=_text(data.get("finish")) or None,
+            reason=_text(data.get("reason")) or None,
+        )
+
+    async def dismiss_dialog(self, timeout: float) -> bool:
+        value = await self.chrome.eval(JS_DISMISS_DIALOG, timeout=timeout)
+        return _bool((_mapping(value) or {}).get("ok"))
+
+    async def open(self, url: str, timeout: float, *, profile: str | None = None) -> None:
+        await self.chrome.open(url, timeout=timeout, profile=profile)
+
+    async def close(self, timeout: float) -> None:
+        await self.chrome.close(timeout)
+
+    async def refresh(self, connector: str, url: str, *, timeout: float) -> RefreshOutcome:
+        """Open the connector's settings page and click its Refresh button.
+
+        The bounds are the Rust reference's: a navigation and a page script
+        each get at most thirty seconds and at least five.
+        """
+        seconds = max(5.0, min(30.0, timeout))
+        await self.open(url, seconds)
+        value = await self.chrome.eval(js_open_and_refresh(connector), timeout=seconds)
+        data = _mapping(value) or {}
+        if _bool(data.get("ok")):
+            return RefreshOutcome(
+                ok=True,
+                connector=_text(data.get("connector")),
+                refresh=_text(data.get("refresh")) or "Refresh",
+            )
+        return RefreshOutcome(
+            ok=False,
+            step=_text(data.get("step")) or "unknown",
+            controls=tuple(_text(item) for item in _list(data.get("controls"))),
+        )
+
+
+def _mapping(value: Any) -> dict[str, Any] | None:
+    """The value as an object, or `None` when it is not one."""
+    if isinstance(value, dict):
+        return value
+    return None
+
+
+def _bool(value: Any) -> bool:
+    return bool(value) if isinstance(value, bool) else False
+
+
+def _int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []

@@ -157,7 +157,7 @@ A gate is a check, not a feeling. Each one is executable and offline.
 | P3 | The envelopes | The same outcome produces the same envelope shape, the same `status` and the same `error.kind` strings. |
 | P4 | The exit codes | The same status produces the same code, per `contract.json` → `exit_codes.by_status`; `cancel` forces 0 for `cancelled` and `already_finished` in both. |
 | P5 | The receipts | The same request id produces the same receipt fields, the same state names and the same "may this id be sent again" rule. |
-| P6 | The failure corpus | Every case marked `automated: true` in `failure-corpus.json` is decided by a passing test, and the corpus names that test — the Rust reference until the port owns the case, the Python tree after. A case nobody decides names the issue that owns it. |
+| P6 | The failure corpus | Every case marked `automated: true` in `failure-corpus.json` is decided by a passing test, and the corpus names that test — the Rust reference until the port owns the case, the Python tree after. Every case the port owns (sections 1–5) is decided by a test in the Python tree; the name of that test is in the same file, and `tests/python/test_corpus_coverage.py` fails if the name does not resolve to a real test. A case nobody decides names the issue that owns it. |
 | P7 | The delegation packets | The packet schema, the prompts and the verdicts match `contract.json` → `delegation`. |
 | P8 | The tools | The catalog, the input schemas, the permission policy and the result shape match `contract.json` → `tools`. |
 | P9 | The MCP servers | The routes, the JSON-RPC codes, the notifications, the progress and the cancellation match `contract.json` → `mcp`. |

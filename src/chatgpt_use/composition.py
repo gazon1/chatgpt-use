@@ -14,12 +14,25 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .application.requests import CommandRequest
+from .adapters.browser.chrome_use import find_binary
+from .adapters.browser.session import BrowserOpener
+from .application.channel import Channel
+from .application.requests import ChannelOptions, CommandRequest
 from .application.use_cases import Ports, execute
+from .domain.enums import BusyPolicy
+from .domain.errors import AppError, ErrorKind
 from .domain.models import CommandOutcome
+from .infrastructure.paths import Paths
+from .infrastructure.surface_lock import SurfaceLock
 from .infrastructure.upgrade import SystemUpgrade
 
-__all__ = ["Runtime", "build_runtime"]
+__all__ = ["Runtime", "build_channel", "build_runtime"]
+
+#: What the user is told when there is no `chrome-use` to drive.
+MISSING_BINARY = (
+    "`chrome-use` is not installed — install it (no npm, no token):\n"
+    "  curl -fsSL https://raw.githubusercontent.com/leeguooooo/chrome-use/main/install.sh | sh"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,5 +42,35 @@ class Runtime:
     execute: Callable[[CommandRequest], CommandOutcome]
 
 
+def build_channel(options: ChannelOptions) -> Channel:
+    """The channel a command drives the ChatGPT window through.
+
+    The lock is the Rust reference's: the same file, the same primitive, so
+    the two implementations exclude each other during the transition. The wait
+    limit is the command's own timeout — a run that waits longer than it
+    would have taken to do the work is not worth queueing for.
+    """
+    binary = find_binary()
+    if binary is None:
+        raise AppError(ErrorKind.error, MISSING_BINARY)
+    lock = SurfaceLock(
+        Paths.from_environment().surface_lock,
+        busy_fail=options.busy is BusyPolicy.fail,
+        wait_limit=float(max(options.timeout, 1)),
+    )
+    opener = BrowserOpener(
+        binary=binary,
+        session=options.session or "",
+        profile=options.profile,
+        project=options.project,
+        timeout=float(options.timeout),
+    )
+    return Channel(surface=lock, opener=opener, timeout=float(options.timeout))
+
+
 def build_runtime() -> Runtime:
-    return Runtime(execute=lambda request: execute(request, Ports(upgrade=SystemUpgrade())))
+    # The channel factory is handed in rather than imported: the application
+    # layer never builds a browser itself, and the composition root is the
+    # only place that knows how.
+    ports = Ports(upgrade=SystemUpgrade())
+    return Runtime(execute=lambda request: execute(request, channel=build_channel, ports=ports))

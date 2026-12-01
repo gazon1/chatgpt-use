@@ -48,8 +48,14 @@ jobs:
         with:
           version: "2026.11.16"
           install: true # runs `mise install`, i.e. the versions in mise.toml
+      - name: sync the locked environment
+        run: uv sync --locked
       - name: run the page probes against the DOM fixtures
         run: mise run test-dom
+      - name: run the DOM fixture tests
+        # jsdom is installed by the harness above, so the Python side of the
+        # DOM gate compares the port's probes with the reference's here.
+        run: uv run --locked pytest tests/python/test_dom_fixtures.py
 
   # pytest on the minimum supported Python version, plus a packaging smoke
   # test that installs the built wheel instead of the source tree.

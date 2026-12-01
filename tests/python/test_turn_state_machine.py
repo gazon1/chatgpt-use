@@ -1,0 +1,1356 @@
+"""The turn state machine, and the failure corpus it decides (issue #15).
+
+Two kinds of test live here:
+
+- **Corpus parity.** The cases the Rust suite decides offline
+  (`src/contract/corpus.rs`) are decided here too, with the same assertions.
+  A case that the Python port decides differently is a behaviour change, and
+  the corpus is what says a behaviour change is not allowed.
+- **The state machine itself.** A fake page answers the probes; no Chrome,
+  no chatgpt.com, no `chrome-use` session is ever touched.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable
+
+import pytest
+
+from chatgpt_use.adapters.browser.conversation import Conversation
+from chatgpt_use.adapters.browser.page import SEND_BUTTON_SELECTOR
+from chatgpt_use.adapters.browser.turn import (
+    EXPIRED_DIALOG_WINDOW,
+    EXPIRED_RECOVERY_GRACE,
+    EXPIRED_VERDICT_WINDOW,
+    TurnRunner,
+)
+from chatgpt_use.domain.errors import AppError, ErrorKind, Submitted
+from chatgpt_use.domain.turn import (
+    LOST_POLLS_BEFORE_REATTACH,
+    ChatLoading,
+    ComposerState,
+    Deadline,
+    Fingerprint,
+    LoginProbe,
+    PageReading,
+    PageState,
+    ReadingKind,
+    SendOptions,
+    ServerTurn,
+    SubmitFailure,
+    SubmitFailureKind,
+    UserTurns,
+    classify,
+    composer_fingerprint,
+    convo_drift,
+    judge_record,
+    reattach_after,
+    user_turn_rose,
+)
+
+# ---------------------------------------------------------------------------
+# The corpus, decided offline
+# ---------------------------------------------------------------------------
+
+
+def test_case_1_1_an_unpinned_turn_is_not_blocked() -> None:
+    """1.1 — a fresh chat has no conversation id yet, and that must not stop
+    the first turn: ChatGPT only puts `/c/<id>` in the URL once the first
+    turn is persisted."""
+    assert convo_drift(None, None) is None
+    assert convo_drift(None, "some-other-chat") is None
+
+
+def test_case_1_3_a_drifted_conversation_fails_closed() -> None:
+    """1.3 — the tab drifted off the pinned conversation: the turn must fail
+    closed, naming both conversations, instead of answering from the wrong
+    chat."""
+    message = convo_drift("A", "B")
+    assert message is not None
+    assert "A" in message and "B" in message, message
+    # A blank new chat is a drift too, not a place to continue.
+    message = convo_drift("A", None)
+    assert message is not None
+    assert "A" in message, message
+
+
+def test_case_2_3_one_miss_does_not_reattach() -> None:
+    """2.3 — one failed poll is a hiccup; only a run of them means the tab is
+    gone."""
+    assert LOST_POLLS_BEFORE_REATTACH == 3
+    assert not reattach_after(1)
+    assert not reattach_after(2)
+    assert reattach_after(3)
+
+
+def test_case_3_1_an_ambiguous_submit_is_typed_and_never_resent() -> None:
+    """3.1 — an ambiguous submit is typed as such and is never retried."""
+    error = SubmitFailure(SubmitFailureKind.ambiguous, "the page did not answer").into_error()
+    assert error.kind is ErrorKind.submit_unknown
+    assert error.submitted is Submitted.unknown
+
+    # A failure BEFORE the prompt was sent stays retryable: untyped, and the
+    # classification is what says "not sent".
+    before = SubmitFailure(SubmitFailureKind.before_submit, "the composer was gone").into_error()
+    assert before.kind is ErrorKind.error
+    typed = classify(before, False)
+    assert typed.kind is ErrorKind.not_submitted
+    assert typed.submitted is Submitted.no
+
+
+def test_case_4_1_an_unfinished_turn_yields_no_reply() -> None:
+    """4.1 — an unfinished turn yields no reply, so the previous turn's text is
+    never scraped as this turn's answer."""
+    previous = ServerTurn(done=False, text="the previous turn's text")
+    assert judge_record(previous) is None
+
+    finished = ServerTurn(done=True, text="this turn's text", finish="stop")
+    assert judge_record(finished) == "this turn's text"
+
+
+def test_an_interrupted_reply_is_a_failure_and_not_a_reply() -> None:
+    """A turn that was interrupted or cut off is partial text, not a reply."""
+    with pytest.raises(AppError) as caught:
+        judge_record(ServerTurn(done=True, text="half a reply", finish="interrupted"))
+    assert caught.value.kind is ErrorKind.incomplete
+    assert caught.value.submitted is Submitted.yes
+
+
+def test_a_new_user_turn_is_the_evidence_that_a_prompt_was_sent() -> None:
+    """The composer being empty is not evidence; a new user turn is."""
+    # A fresh chat.
+    assert user_turn_rose(UserTurns(count=0), UserTurns(count=1, ids=("u1",), known=("u1",)))
+    assert not user_turn_rose(UserTurns(count=0), UserTurns(count=0))
+    # An old turn that scrolls back into view keeps its identity, and is not
+    # a submit; a new one is, even when the count does not move.
+    base = UserTurns(count=1, ids=("u2",), known=("u1", "u2"))
+    assert not user_turn_rose(base, UserTurns(count=2, ids=("u1", "u2"), known=("u1", "u2")))
+    # Without identities on both sides the count decides.
+    assert user_turn_rose(UserTurns(count=2), UserTurns(count=3))
+    assert not user_turn_rose(UserTurns(count=2), UserTurns(count=2))
+    assert user_turn_rose(UserTurns(count=1, ids=("u1",)), UserTurns(count=2, ids=("u1",)))
+
+
+# ---------------------------------------------------------------------------
+# The state machine, over a fake page
+# ---------------------------------------------------------------------------
+
+
+class FakePage:
+    """A page that answers from a script, with no browser behind it."""
+
+    def __init__(
+        self,
+        *,
+        reply: str = "the reply",
+        convo: str = "chat-1",
+        assistant_count: int = 0,
+        atext: str = "",
+    ) -> None:
+        self.reply = reply
+        self.convo = convo
+        self.assistant_count = assistant_count
+        self.atext = atext
+        self.composer_present = True
+        self.text = ""
+        self.user_count = 0
+        self.presses = 0
+        self.inserts = 0
+        self.stops = 0
+        self.opened: list[str] = []
+        #: The profiles the navigations asked for.
+        self.opened_profiles: list[str | None] = []
+        #: The conversations the app's own sidebar was asked to switch to.
+        self.in_place_opens: list[str] = []
+        #: Whether switching through the sidebar works.
+        self.in_place_open = False
+        #: Whether a navigation brings the tab back to the conversation.
+        self.navigation_switches = True
+        #: What the conversation record holds about the last turn.
+        self.final_turn: ServerTurn | None = None
+        #: Set to make the next insert fail.
+        self.insert_error: AppError | None = None
+        #: Set to make the next Enter press fail.
+        self.press_error: AppError | None = None
+        #: Set to make the submit land without a reply coming back.
+        self.reply_on_submit = True
+        #: Set to make the page answer with something else than an exception.
+        self.press_raises: BaseException | None = None
+        #: Set to make the page raise something that is not an AppError.
+        self.user_turns_raises: BaseException | None = None
+        #: Set to make every read of the user turns fail.
+        self.user_turns_error: AppError | None = None
+        #: Set to make the page's state unreadable — the page answers, but
+        #: with nothing usable.
+        self.unreadable_state = False
+        #: The state the page shows from the moment the prompt was sent; the
+        #: argument counts the reads since then.
+        self.after_submit: Callable[[int], PageState] | None = None
+        #: The user turns the page SHOWS, as a function of the reads since
+        #: the prompt was sent: a submit whose receipt shows up late.
+        self.visible_users: Callable[[int], UserTurns] | None = None
+        #: Set to make the Enter press succeed without a new user turn: the
+        #: page swallowed the key (corpus case 3.2).
+        self.swallow_enter = False
+        #: The selectors the turn clicked.
+        self.clicks: list[str] = []
+        #: How many synthetic Enters were dispatched.
+        self.dispatches = 0
+        #: How many prompts actually reached the server. A second submit of
+        #: the same prompt is a duplicate, and a paid one.
+        self.prompts_sent = 0
+        #: How long the typing of the message takes.
+        self.insert_delay = 0.0
+        #: How long the Enter press takes before the browser gives up.
+        self.press_delay = 0.0
+        #: How long the page takes to answer once the prompt was sent.
+        self.hang_after_submit = 0.0
+        #: Every timeout the page was asked for.
+        self.timeouts: list[float] = []
+        #: The state the page shows, as a function of nothing — a scripted
+        #: page, for the cases the corpus is about (a page that is busy, a
+        #: page that is gone).
+        self.state_hook: Callable[[], PageState] | None = None
+        #: How many reads after the submit report a LOST TAB (corpus cases
+        #: 2.1, 5.3).
+        self.detached_reads = 0
+        #: How many reads of the user turns after the submit fail because the
+        #: tab is gone (corpus case 3.4).
+        self.detached_user_reads = 0
+        #: Set to make the FIRST read of the user turns fail because the tab
+        #: is gone — another process closed the browser before the turn
+        #: started (corpus case 5.2).
+        self.detached_baseline = False
+        #: How many fresh chats the app was asked for.
+        self.new_chats = 0
+        #: Set when a navigation does not bring the tab back to the
+        #: conversation — the conversation was deleted server-side (corpus
+        #: case 1.4).
+        self.navigation_lands_blank = False
+        #: Set to make the conversation record burn the whole window it was
+        #: given without answering (the recovery grace of an expired turn).
+        self.server_final_sleeps = False
+        #: The same for the blocking-dialog probe.
+        self.blocking_dialog_sleeps = False
+        #: Set to make the record read fail (a cancel, a timeout, a broken
+        #: page).
+        self.server_final_error: AppError | None = None
+        #: The same for the blocking-dialog probe.
+        self.blocking_dialog_error: AppError | None = None
+        #: Set to make the navigation to a conversation fail.
+        self.open_error: AppError | None = None
+        self._reads = 0
+        self._user_reads = 0
+        self._sent = False
+
+    # -- the probes the state machine asks for ------------------------------
+
+    async def composer(self, timeout: float) -> ComposerState:
+        self.timeouts.append(timeout)
+        return ComposerState(composer=self.composer_present)
+
+    async def state(self, timeout: float) -> PageReading:
+        self.timeouts.append(timeout)
+        if self.hang_after_submit and self._sent:
+            # The browser does not answer within the time it was given.
+            await asyncio.sleep(min(timeout, self.hang_after_submit))
+            raise AppError(ErrorKind.timeout, "chrome-use eval timed out")
+        if self.state_hook is not None:
+            return PageReading(kind=ReadingKind.ok, state=self.state_hook())
+        if self._sent and self.detached_reads > 0:
+            # The tab this run was driving is gone.
+            self.detached_reads -= 1
+            return PageReading(
+                kind=ReadingKind.detached,
+                detail="the tab this command was driving is gone",
+            )
+        if self.after_submit is not None and self._sent:
+            self._reads += 1
+            return PageReading(kind=ReadingKind.ok, state=self.after_submit(self._reads))
+        if self.unreadable_state:
+            return PageReading(kind=ReadingKind.unreadable)
+        return PageReading(
+            kind=ReadingKind.ok,
+            state=PageState(
+                convo=self.convo,
+                user_count=self.user_count,
+                assistant_count=self.assistant_count,
+                atext=self.atext,
+            ),
+        )
+
+    async def chat_loading(self, timeout: float) -> ChatLoading:
+        return ChatLoading()
+
+    async def user_turns(self, timeout: float) -> UserTurns:
+        self.timeouts.append(timeout)
+        if self.user_turns_error is not None:
+            raise self.user_turns_error
+        if self.detached_baseline:
+            # Another process closed the browser before the turn started.
+            self.detached_baseline = False
+            raise _detached_error()
+        if self._sent:
+            self._user_reads += 1
+            if self.user_turns_raises is not None:
+                raise self.user_turns_raises
+            if self.detached_user_reads > 0:
+                # The tab went away between Enter and the receipt.
+                self.detached_user_reads -= 1
+                raise _detached_error()
+            if self.visible_users is not None:
+                return self.visible_users(self._user_reads)
+        return UserTurns(count=self.user_count)
+
+    async def fingerprint(self, timeout: float) -> Fingerprint:
+        self.timeouts.append(timeout)
+        count, digest = composer_fingerprint(self.text)
+        return Fingerprint(n=count, h=digest)
+
+    async def login(self, timeout: float) -> LoginProbe:
+        return LoginProbe()
+
+    async def blocking_dialog(self, timeout: float) -> str:
+        if self.blocking_dialog_error is not None:
+            raise self.blocking_dialog_error
+        if self.blocking_dialog_sleeps:
+            # The probe burns the whole window it was given.
+            await asyncio.sleep(timeout)
+        return ""
+
+    async def last_assistant(self, timeout: float) -> str:
+        return self.reply
+
+    async def convo_id(self, timeout: float) -> str:
+        return self.convo
+
+    async def insert_text(self, text: str, timeout: float) -> bool:
+        self.inserts += 1
+        self.timeouts.append(timeout)
+        if self.insert_delay:
+            await asyncio.sleep(self.insert_delay)
+        if self.insert_error is not None:
+            error, self.insert_error = self.insert_error, None
+            raise error
+        self.text += text
+        return True
+
+    async def clear_composer(self, timeout: float) -> bool:
+        self.text = ""
+        return True
+
+    async def dispatch_enter(self, timeout: float) -> bool:
+        self.dispatches += 1
+        if self.prompts_sent == 0:
+            # The synthetic Enter submits only while the prompt is not on the
+            # server yet; afterwards it is inert.
+            self._submit()
+        return True
+
+    async def click(self, selector: str, timeout: float) -> None:
+        self.clicks.append(selector)
+        if selector == SEND_BUTTON_SELECTOR and self.prompts_sent == 0:
+            # The send button submits the prompt — but only while the prompt
+            # is not on the server. Once it is, the button has become the
+            # stop button, and clicking it would stop the reply.
+            self._submit()
+        return None
+
+    async def click_stop(self, timeout: float) -> bool:
+        self.stops += 1
+        return True
+
+    async def project_ready(self, gizmo_id: str, timeout: float) -> bool:
+        return True
+
+    async def press(self, key: str, timeout: float) -> None:
+        self.presses += 1
+        self.timeouts.append(timeout)
+        if self.press_delay:
+            # The browser takes too long, and the Enter may or may not have
+            # reached the page.
+            await asyncio.sleep(self.press_delay)
+            raise AppError(ErrorKind.timeout, "chrome-use press timed out")
+        if self.press_raises is not None:
+            raise self.press_raises
+        if self.press_error is not None:
+            raise self.press_error
+        if self.swallow_enter:
+            # The page swallowed the key: the press worked, but no user turn
+            # appeared (corpus case 3.2).
+            return
+        self._submit()
+
+    async def new_chat_in_place(self, timeout: float) -> bool:
+        self.new_chats += 1
+        return True
+
+    async def open_convo_in_place(self, convo_id: str, timeout: float) -> bool:
+        self.in_place_opens.append(convo_id)
+        if self.in_place_open:
+            self.convo = convo_id
+        return self.in_place_open
+
+    async def open_project_in_place(self, gizmo_id: str, timeout: float) -> bool:
+        return True
+
+    async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
+        return None
+
+    async def file_into_project(self, convo_id: str, gizmo_id: str, timeout: float) -> bool:
+        return True
+
+    async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
+        if self.server_final_error is not None:
+            raise self.server_final_error
+        if self.server_final_sleeps:
+            # The record burns the whole window it was given and answers
+            # nothing: the recovery grace of an expired turn, at full cost.
+            await asyncio.sleep(timeout)
+            return None
+        return self.final_turn
+
+    async def dismiss_dialog(self, timeout: float) -> bool:
+        return True
+
+    async def open(self, url: str, timeout: float, *, profile: str | None = None) -> None:
+        self.opened.append(url)
+        self.opened_profiles.append(profile)
+        if self.open_error is not None:
+            raise self.open_error
+        if "/c/" in url and self.navigation_switches and not self.navigation_lands_blank:
+            # A navigation to a conversation shows that conversation.
+            self.convo = url.rsplit("/c/", 1)[1]
+
+    async def close(self, timeout: float) -> None:
+        return None
+
+    # -- the script ---------------------------------------------------------
+
+    def _submit(self) -> None:
+        self._sent = True
+        self.prompts_sent += 1
+        self.user_count += 1
+        if not self.reply_on_submit:
+            return
+        self.assistant_count += 1
+        self.atext = self.reply
+
+
+def _detached_error() -> AppError:
+    """The error chrome-use raises when it lost the tab it was driving.
+
+    The wording is the browser's own: the port recognises it and answers it
+    the way the reference does — the conversation is on the server, so the tab
+    can be reopened.
+    """
+    return AppError(
+        ErrorKind.error,
+        'chrome-use ["open"] failed (exit 1): the tab this command was driving is gone',
+    )
+
+
+def _runner(page: FakePage, **kwargs: object) -> TurnRunner:
+    """A turn runner over a fake page.
+
+    The poll interval is small but not zero: a poll loop that never yields
+    would starve the event loop, and the test that lets a reply arrive while
+    the turn is watching would never see it.
+    """
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    return TurnRunner(
+        page,  # type: ignore[arg-type]
+        conversation,
+        poll_interval=0.01,
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+def test_a_turn_submits_the_message_and_returns_the_reply() -> None:
+    page = FakePage()
+    runner = _runner(page)
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert runner.submitted is True
+    assert page.text == "hello"
+    assert page.presses == 1
+
+
+def test_an_ambiguous_submit_is_typed_and_never_retried() -> None:
+    """The prompt may or may not be on the server: it is never resent."""
+    page = FakePage()
+    page.press_error = AppError(ErrorKind.error, "the page did not answer")
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.submit_unknown
+    assert caught.value.submitted is Submitted.unknown
+    assert page.presses == 1
+
+
+def test_a_failure_before_the_submit_is_retried_once() -> None:
+    """The tab can vanish between turns; the conversation is still on the
+    server, so the turn reconnects and tries once more."""
+    page = FakePage()
+    page.insert_error = AppError(ErrorKind.error, "the composer was gone")
+    runner = _runner(page)
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.inserts == 2
+    assert runner.submitted is True
+
+
+def test_a_drifted_conversation_fails_closed_before_anything_is_typed() -> None:
+    page = FakePage(convo="chat-B")
+    # Neither the sidebar nor a navigation brings the tab back to our chat.
+    page.in_place_open = False
+    page.navigation_switches = False
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-A")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    message = caught.value.message
+    assert "chat-A" in message and "chat-B" in message, message
+    assert runner.submitted is False
+    assert page.inserts == 0
+
+
+def test_an_unfinished_turn_yields_no_reply() -> None:
+    """The previous turn's text is never scraped as this turn's answer — not
+    even while the page is visibly generating."""
+    page = FakePage(
+        reply="the previous turn's text",
+        assistant_count=1,
+        atext="the previous turn's text",
+    )
+    page.reply_on_submit = False
+
+    def after_submit(reads: int) -> PageState:
+        # The page is generating: the stop button is there, and the only text
+        # on it is the PREVIOUS turn's.
+        return PageState(convo="chat-1", user_count=1, assistant_count=1, stop=True)
+
+    page.after_submit = after_submit
+    runner = _runner(page, options=SendOptions(stable_needed=2, idle_limit=30))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.5))
+
+    assert caught.value.kind is ErrorKind.incomplete
+    assert runner.submitted is True
+
+
+def test_case_4_3_a_quiet_but_generating_reply_is_not_a_timeout() -> None:
+    """A page that is generating says so: the turn waits for the generation
+    instead of failing on the quiet page (corpus case 4.3)."""
+    page = FakePage()
+    page.reply_on_submit = False
+    generating_until = [0.0]
+
+    def after_submit(reads: int) -> PageState:
+        if generating_until[0] == 0.0:
+            generating_until[0] = time.monotonic() + 0.3
+        if time.monotonic() < generating_until[0]:
+            # The page is generating: the stop button is there, and the text
+            # does not change at all.
+            return PageState(convo="chat-1", user_count=1, stop=True)
+        # The generation is over, and the reply is there.
+        return PageState(convo="chat-1", user_count=1, assistant_count=1, atext=page.reply)
+
+    page.after_submit = after_submit
+    runner = _runner(page, options=SendOptions(stable_needed=2, idle_limit=30))
+
+    started = time.monotonic()
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+    elapsed = time.monotonic() - started
+
+    assert reply == "the reply"
+    assert runner.submitted is True
+    # The turn waited for the generation rather than calling it a timeout.
+    assert elapsed >= 0.3, "the turn gave up while the page was still generating"
+
+
+# ---------------------------------------------------------------------------
+# The submit ladder, once Enter has been pressed
+# ---------------------------------------------------------------------------
+
+
+def test_a_failure_after_enter_is_an_ambiguous_submit() -> None:
+    """Whatever went wrong after Enter, the prompt may be on the server: the
+    turn is typed as an ambiguous submit and the prompt is never resent."""
+    page = FakePage()
+    page.user_turns_raises = RuntimeError("the page went away")
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.submit_unknown
+    assert caught.value.submitted is Submitted.unknown
+    assert page.presses == 1
+
+
+def test_a_failure_after_enter_is_never_retried() -> None:
+    """An ambiguous submit is not retried — the prompt may already be there."""
+    page = FakePage()
+    page.user_turns_raises = RuntimeError("the page went away")
+    runner = _runner(page)
+
+    with pytest.raises(AppError):
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert page.presses == 1
+    assert page.inserts == 1
+
+
+def test_a_page_that_stops_answering_stops_the_ladder() -> None:
+    """The page stopped answering after Enter: the prompt may be on the
+    server, so the ladder does not take another rung — a second submit would
+    post the same paid prompt twice."""
+    page = FakePage()
+    page.user_turns_raises = AppError(ErrorKind.timeout, "chrome-use eval timed out")
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.submitted is Submitted.unknown
+    assert page.prompts_sent == 1
+    assert SEND_BUTTON_SELECTOR not in page.clicks
+    assert page.dispatches == 0
+
+
+def test_a_page_that_cannot_be_read_never_types_anything() -> None:
+    """The baseline read failed: a page that cannot be read is not a page
+    with nothing on it, so nothing is typed and nothing is sent."""
+    page = FakePage()
+    page.user_turns_error = AppError(ErrorKind.timeout, "chrome-use eval timed out")
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert page.inserts == 0
+    assert page.presses == 0
+    assert page.prompts_sent == 0
+
+
+def test_case_3_2_a_swallowed_enter_falls_back_to_the_send_button() -> None:
+    """The page swallowed the Enter key: the send button is the next rung of
+    the ladder, and the prompt is sent exactly once (corpus case 3.2)."""
+    page = FakePage()
+    page.swallow_enter = True
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.prompts_sent == 1
+    assert page.user_count == 1
+    assert SEND_BUTTON_SELECTOR in page.clicks
+    # The send button was clicked once — and no second Enter was sent.
+    assert page.clicks.count(SEND_BUTTON_SELECTOR) == 1
+    assert page.dispatches == 0
+
+
+def test_case_3_3_the_send_button_is_inert_once_the_prompt_is_on_the_server() -> None:
+    """The prompt landed, but the page never rendered the user turn: every
+    rung of the ladder is taken, and none of them posts the prompt a second
+    time (corpus case 3.3)."""
+    page = FakePage()
+    page.visible_users = lambda reads: UserTurns(count=0)
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.submitted is Submitted.unknown
+    assert page.prompts_sent == 1
+    assert page.user_count == 1
+    # The ladder DID click the send button and dispatch a fallback Enter —
+    # and neither of them posted the prompt again.
+    assert SEND_BUTTON_SELECTOR in page.clicks
+    assert page.dispatches == 1
+
+
+# ---------------------------------------------------------------------------
+# The cancel
+# ---------------------------------------------------------------------------
+
+
+def test_a_cancel_stops_the_reply_of_our_own_conversation() -> None:
+    """The stop button is pressed when the tab provably shows our chat, and
+    the cancel is reported as `cancelled` only once the record confirms it."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    page.final_turn = ServerTurn(done=True, text="half a reply", finish="interrupted")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        cancelled=lambda: True,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert caught.value.submitted is Submitted.yes
+    assert page.stops == 1
+
+
+def test_a_cancel_never_stops_a_reply_that_is_not_ours() -> None:
+    """The conversation has no id yet, so the tab cannot be proven to be
+    showing ours: the stop button is left alone."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        cancelled=lambda: True,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancel_requested
+    assert caught.value.submitted is Submitted.yes
+    assert page.stops == 0
+    # The id on the tab is not latched: it is not ours to claim.
+    assert conversation.convo_id is None
+
+
+def test_a_cancel_on_a_drifted_tab_does_not_stop_the_other_reply() -> None:
+    """The tab moved to another chat while the turn was running: pressing
+    stop there would stop somebody else's reply."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+
+    def after_submit(reads: int) -> PageState:
+        page.convo = "chat-B"
+        return PageState(convo="chat-B", user_count=1)
+
+    page.after_submit = after_submit
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        cancelled=lambda: True,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancel_requested
+    assert page.stops == 0
+
+
+# ---------------------------------------------------------------------------
+# The reconnect
+# ---------------------------------------------------------------------------
+
+
+def test_a_drifted_tab_is_steered_back_through_the_sidebar() -> None:
+    """The app's own link is the cheap way back: no navigation, no reload."""
+    page = FakePage(convo="chat-B")
+    page.in_place_open = True
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-A")
+
+    asyncio.run(conversation.verify(Deadline.in_seconds(30.0)))
+
+    assert page.in_place_opens == ["chat-A"]
+    assert page.opened == []
+
+
+def test_a_drifted_tab_falls_back_to_a_navigation() -> None:
+    """When the sidebar does not work, the conversation is opened by URL."""
+    page = FakePage(convo="chat-B")
+    page.in_place_open = False
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-A")
+
+    asyncio.run(conversation.verify(Deadline.in_seconds(30.0)))
+
+    assert page.opened == ["https://chatgpt.com/c/chat-A"]
+    assert page.opened_profiles == [None]
+
+
+def test_a_lost_tab_is_reattached_and_the_turn_continues_without_resending() -> None:
+    """The tab was replaced while the reply was generating: the conversation
+    is reopened and the turn keeps observing — the prompt is never sent
+    twice."""
+    page = FakePage(convo="chat-1")
+    page.in_place_open = True
+    page.reply_on_submit = False
+
+    def after_submit(reads: int) -> PageState:
+        if reads <= 2:
+            return PageState(convo="chat-1", user_count=1)
+        if reads <= 5:
+            # The tab is showing another chat: our view of the turn is lost.
+            return PageState(convo="chat-other", user_count=1)
+        # The tab is back, and the reply is there.
+        return PageState(convo="chat-1", user_count=1, assistant_count=1, atext="the reply")
+
+    page.after_submit = after_submit
+    runner = _runner(page)
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.presses == 1
+    assert page.inserts == 1
+    assert page.in_place_opens == ["chat-1"]
+    assert page.opened == []
+
+
+# ---------------------------------------------------------------------------
+# The turn's deadline
+# ---------------------------------------------------------------------------
+
+
+def test_the_turns_operations_share_one_budget() -> None:
+    """Every operation of a turn gets what is left of the turn's budget, not
+    the budget itself: the Rust reference hands out the whole budget again
+    for every operation, and a turn can overrun it several times over."""
+    page = FakePage()
+    runner = _runner(page)
+
+    asyncio.run(runner.run("hello", budget=5.0))
+
+    assert page.timeouts
+    assert max(page.timeouts) <= 5.0
+    # The last operation was given less than the first one: the budget ran
+    # down while the turn was working.
+    assert page.timeouts[-1] < page.timeouts[0]
+
+
+def test_a_turn_with_no_budget_left_never_types_anything() -> None:
+    """The budget was gone before the turn started: nothing is typed, and the
+    run is a timeout."""
+    page = FakePage()
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.0))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert runner.submitted is False
+    assert page.inserts == 0
+    assert page.presses == 0
+
+
+def test_a_budget_that_runs_out_while_typing_sends_nothing() -> None:
+    """The budget ran out before Enter was pressed: nothing was sent, so this
+    is a timeout and not an ambiguous submit."""
+    page = FakePage()
+    page.insert_delay = 0.2
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.05))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert runner.submitted is False
+    assert page.presses == 0
+
+
+def test_a_budget_that_runs_out_after_enter_is_an_ambiguous_submit() -> None:
+    """The prompt may or may not be on the server: the submit stays unknown,
+    and the kind of the failure is kept."""
+    page = FakePage()
+    page.press_delay = 0.2
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.05))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert caught.value.submitted is Submitted.unknown
+    assert page.presses == 1
+
+
+def test_a_budget_that_runs_out_while_watching_the_reply_is_incomplete() -> None:
+    """The prompt was sent, so the turn cannot say "not sent": it is
+    incomplete."""
+    page = FakePage()
+    page.hang_after_submit = 5.0
+    runner = _runner(page)
+
+    started = time.monotonic()
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.2))
+    elapsed = time.monotonic() - started
+
+    assert caught.value.kind is ErrorKind.incomplete
+    assert runner.submitted is True
+    assert elapsed < 2.0, "the turn waited for a budget it no longer had"
+
+
+# ---------------------------------------------------------------------------
+# The cancel, while the prompt is still being prepared
+# ---------------------------------------------------------------------------
+
+
+def test_a_cancel_while_the_composer_is_being_filled_stops_the_turn() -> None:
+    """A cancellation is not a recoverable preparation failure.
+
+    The user asked to stop, so the turn stops — with time left in its budget
+    or not. It does not reconnect, and it does not type or send the prompt
+    again.
+    """
+    page = FakePage()
+    page.insert_error = AppError(ErrorKind.cancelled, "the run was cancelled")
+    runner = _runner(page, cancelled=lambda: True)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    # The composer was filled once, and never again.
+    assert page.inserts == 1
+    assert page.presses == 0
+    assert page.prompts_sent == 0
+    # And the turn did not reconnect to the conversation.
+    assert page.opened == []
+    assert page.in_place_opens == []
+    assert page.new_chats == 0
+
+
+def test_a_cancel_that_arrives_with_a_failing_composer_is_not_a_retry() -> None:
+    """A preparation failure while the user is cancelling is a cancellation.
+
+    The failure would be retryable on its own — the tab can vanish between
+    turns — but a retry would type and send the prompt the user wanted to
+    stop.
+    """
+    page = FakePage()
+    page.insert_error = AppError(ErrorKind.error, "the composer was gone")
+    runner = _runner(page, cancelled=lambda: True)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert page.inserts == 1
+    assert page.presses == 0
+    assert page.opened == []
+    assert page.in_place_opens == []
+    assert page.new_chats == 0
+
+
+# ---------------------------------------------------------------------------
+# The recovery grace of an expired turn
+# ---------------------------------------------------------------------------
+
+
+def test_the_recovery_grace_is_the_sum_of_its_two_windows() -> None:
+    """The grace is a named policy, not an overrun of the budget."""
+    assert EXPIRED_RECOVERY_GRACE == EXPIRED_VERDICT_WINDOW + EXPIRED_DIALOG_WINDOW
+    assert EXPIRED_VERDICT_WINDOW == 30.0
+    assert EXPIRED_DIALOG_WINDOW == 10.0
+    assert EXPIRED_RECOVERY_GRACE == 40.0
+
+
+def test_an_expired_turn_gets_at_most_the_recovery_grace() -> None:
+    """A turn whose budget ran out may ask the record and the dialog once
+    more — and the grace is all it gets.
+
+    The page burns the whole window of both probes, so this is the worst case:
+    the turn may not take longer than its budget plus the grace.
+    """
+    page = FakePage()
+    page.reply_on_submit = False
+    page.server_final_sleeps = True
+    page.blocking_dialog_sleeps = True
+    runner = _runner(
+        page,
+        expired_verdict_window=0.2,
+        expired_dialog_window=0.1,
+    )
+
+    started = time.monotonic()
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.2))
+    elapsed = time.monotonic() - started
+
+    assert caught.value.kind is ErrorKind.incomplete
+    assert elapsed <= 0.2 + 0.3 + 0.5, "the turn took longer than its grace"
+
+
+# ---------------------------------------------------------------------------
+# The stale Stop button: a reload only after the server says so
+# ---------------------------------------------------------------------------
+
+
+def test_a_busy_page_is_not_reloaded_while_the_reply_may_still_run() -> None:
+    """The composer is busy and the record does not show the turn as finished:
+    the conversation is NOT reloaded, and the turn says so."""
+    page = FakePage(convo="chat-1")
+    page.state_hook = lambda: PageState(convo="chat-1", stop=True)
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        idle_wait=0.05,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert "NOT reloaded" in caught.value.message, caught.value.message
+    assert page.in_place_opens == []
+    assert page.opened == []
+    assert page.inserts == 0
+    assert page.prompts_sent == 0
+
+
+def test_a_busy_page_is_reloaded_once_the_server_says_the_turn_is_over() -> None:
+    """The record shows the turn as finished: the composer may be reset."""
+    page = FakePage(convo="chat-1")
+    page.in_place_open = True
+    page.final_turn = ServerTurn(done=True, text="the earlier reply", finish="stop")
+
+    def state() -> PageState:
+        if page.in_place_opens:
+            # The conversation was reopened: the page is idle again.
+            return PageState(convo="chat-1")
+        return PageState(convo="chat-1", stop=True)
+
+    page.state_hook = state
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        idle_wait=0.05,
+    )
+
+    asyncio.run(runner.run("hello", budget=30.0))
+
+    assert page.in_place_opens == ["chat-1"]
+    assert page.prompts_sent == 1
+
+
+# ---------------------------------------------------------------------------
+# A composer that cannot be read
+# ---------------------------------------------------------------------------
+
+
+def test_a_composer_that_cannot_be_read_is_never_typed_into() -> None:
+    """An unreadable page is not an idle page: nothing is typed, and nothing
+    is sent."""
+    page = FakePage()
+    page.unreadable_state = True
+    runner = _runner(page, idle_wait=0.05)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert "could not be read" in caught.value.message, caught.value.message
+    assert page.inserts == 0
+    assert page.presses == 0
+    assert page.prompts_sent == 0
+
+
+# ---------------------------------------------------------------------------
+# The corpus, decided over the fake page
+# ---------------------------------------------------------------------------
+
+
+def test_case_1_2_a_drifted_tab_is_steered_back_before_the_send() -> None:
+    """1.2 — the tab shows another chat: the turn steers back to the pinned
+    one and sends there, not into the other chat."""
+    page = FakePage(convo="chat-B")
+    page.in_place_open = True
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-A")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.in_place_opens == ["chat-A"]
+    assert page.opened == []
+    # The prompt went into the pinned chat, not into the one the tab showed.
+    assert page.convo == "chat-A"
+    assert page.prompts_sent == 1
+
+
+def test_case_1_4_a_deleted_conversation_is_an_error_and_not_a_new_chat() -> None:
+    """1.4 — the conversation is gone server-side: the turn fails, and it does
+    not start a new chat in its place."""
+    page = FakePage(convo="")
+    page.in_place_open = False
+    page.navigation_lands_blank = True
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-A")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert "chat-A" in caught.value.message, caught.value.message
+    # Only the pinned conversation was opened; no fresh chat was started.
+    assert page.opened == ["https://chatgpt.com/c/chat-A"]
+    assert page.new_chats == 0
+    assert page.prompts_sent == 0
+
+
+def test_case_2_1_a_tab_closed_mid_generation_is_reattached() -> None:
+    """2.1 — the tab was closed while the assistant was generating: the pinned
+    conversation is reopened, the turn keeps observing, and the reply comes
+    back."""
+    page = FakePage(convo="chat-1")
+    page.in_place_open = True
+    page.reply_on_submit = False
+    page.detached_reads = 4
+
+    def after_submit(reads: int) -> PageState:
+        return PageState(convo="chat-1", user_count=1, assistant_count=1, atext="the reply")
+
+    page.after_submit = after_submit
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.in_place_opens == ["chat-1"]
+    # The prompt was sent once, and never sent again.
+    assert page.prompts_sent == 1
+    assert page.presses == 1
+
+
+def test_case_2_2_a_lost_tab_without_an_id_says_there_is_nothing_to_reattach() -> None:
+    """2.2 — there is no conversation id yet, so there is nothing to reattach
+    to: the turn says so instead of guessing a conversation."""
+    page = FakePage(convo="")
+    page.reply_on_submit = False
+    page.detached_reads = 5
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert "rerun" in caught.value.message, caught.value.message
+    # The prompt was sent once, and never sent again.
+    assert page.prompts_sent == 1
+    assert page.presses == 1
+
+
+def test_case_3_4_a_tab_that_dies_before_the_receipt_is_reattached() -> None:
+    """3.4 — the tab died between the submit and the receipt: the turn
+    reattaches to the pinned conversation and never sends the prompt again."""
+    page = FakePage(convo="chat-1")
+    page.in_place_open = True
+    page.detached_user_reads = 1
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.in_place_opens == ["chat-1"]
+    # The prompt was sent once, and never sent again.
+    assert page.prompts_sent == 1
+    assert page.presses == 1
+
+
+def test_case_4_2_a_slow_react_clear_is_not_a_failed_submit() -> None:
+    """4.2 — the page renders the new user turn slowly: the submit is not a
+    failure, and the prompt is not sent a second time."""
+    page = FakePage()
+    page.visible_users = lambda reads: UserTurns(count=0 if reads < 3 else 1)
+    runner = _runner(page)
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.prompts_sent == 1
+    assert page.presses == 1
+    # The ladder was not needed: no fallback, no second send.
+    assert SEND_BUTTON_SELECTOR not in page.clicks
+    assert page.dispatches == 0
+
+
+def test_case_5_2_a_browser_closed_before_the_first_turn_opens_a_fresh_chat() -> None:
+    """5.2 — another process closed the browser before turn one: a fresh chat
+    is opened and the turn continues."""
+    page = FakePage(convo="")
+    page.detached_baseline = True
+    runner = _runner(page)
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.new_chats == 1
+    assert page.prompts_sent == 1
+
+
+def test_case_5_3_a_browser_closed_after_the_submit_is_reattached() -> None:
+    """5.3 — another process closed the browser after the submit: the pinned
+    conversation is reopened and the prompt is not sent again."""
+    page = FakePage(convo="chat-1")
+    page.in_place_open = False
+    page.reply_on_submit = False
+    page.detached_reads = 4
+
+    def after_submit(reads: int) -> PageState:
+        return PageState(convo="chat-1", user_count=1, assistant_count=1, atext="the reply")
+
+    page.after_submit = after_submit
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    # The sidebar link was gone with the browser: the conversation was opened
+    # by URL.
+    assert page.opened == ["https://chatgpt.com/c/chat-1"]
+    # The prompt was sent once, and never sent again.
+    assert page.prompts_sent == 1
+    assert page.presses == 1
+
+
+# ---------------------------------------------------------------------------
+# The recovery does not swallow a cancel or a timeout
+# ---------------------------------------------------------------------------
+
+
+def test_a_cancel_during_the_recovery_is_a_cancel_and_not_a_lost_tab() -> None:
+    """The recovery is an operation of its own: a cancel that arrives while
+    the tab is being reopened is the reason the recovery stopped.
+
+    The detached-tab error it was recovering from must not be what the caller
+    hears — and the prompt may still be on the server, so the submission
+    stays unknown.
+    """
+    page = FakePage(convo="chat-1")
+    page.detached_user_reads = 1
+    page.open_error = AppError(ErrorKind.cancelled, "the run was cancelled")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert caught.value.submitted is Submitted.unknown
+    # And the prompt was never sent again.
+    assert page.prompts_sent == 1
+
+
+def test_a_timeout_during_the_recovery_is_a_timeout_and_not_a_lost_tab() -> None:
+    """The budget running out during the recovery is a timeout, not the
+    detached-tab error the recovery was answering."""
+    page = FakePage(convo="chat-1")
+    page.detached_user_reads = 1
+    page.open_error = AppError(ErrorKind.timeout, "chrome-use open timed out")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert caught.value.submitted is Submitted.unknown
+    assert "tab this command was driving is gone" not in caught.value.message
+
+
+def test_a_cancel_during_the_server_verdict_is_not_an_incomplete_turn() -> None:
+    """The recovery grace asks the conversation record once. A cancel during
+    that read must not be reported as a turn that did not complete."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    page.server_final_error = AppError(ErrorKind.cancelled, "the run was cancelled")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        expired_verdict_window=0.2,
+        expired_dialog_window=0.1,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.2))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    reported = classify(caught.value, True)
+    assert reported.submitted is Submitted.yes
+
+
+def test_a_cancel_during_the_dialog_probe_is_not_an_incomplete_turn() -> None:
+    """The same for the blocking-dialog probe: a cancel there is not a turn
+    that did not complete, and not a blocked page."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    page.blocking_dialog_error = AppError(ErrorKind.cancelled, "the run was cancelled")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        expired_verdict_window=0.2,
+        expired_dialog_window=0.1,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.2))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert caught.value.kind is not ErrorKind.page_blocked
+
+
+def test_a_broken_read_is_still_only_the_absence_of_a_verdict() -> None:
+    """A record that cannot be read is best effort: there is no verdict, and
+    the grace goes on to the dialog. Only a CANCEL is not that."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    page.server_final_error = AppError(ErrorKind.error, "the record could not be read")
+    page.blocking_dialog_error = AppError(ErrorKind.error, "the page could not be read")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        expired_verdict_window=0.2,
+        expired_dialog_window=0.1,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=0.2))
+
+    assert caught.value.kind is ErrorKind.incomplete

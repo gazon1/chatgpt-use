@@ -187,8 +187,10 @@ the map.
 
 ## The DOM harness
 
-The page probes are checked in (`scripts/probe-js`), so the harness runs on
-node alone:
+The harness runs both probe sets against the same fixtures: the reference
+ones, checked in (`scripts/probe-js`), and the port's own, dumped from the
+tree (`scripts/dump_probe_js.py`). The reference set is checked in, so the
+harness needs no cargo:
 
 ```bash
 mise run test-dom
@@ -211,9 +213,14 @@ directions: a probe the harness runs must be checked in, and a checked-in
 probe must be run by the harness — otherwise it is a probe nobody tests.
 
 `scripts/update-probes.sh` refreshes the checked-in copies from the Rust
-source of truth; it is the only step that needs cargo. When the probes move
-into the Python browser adapter (#15), that script goes away with the Rust
-tree.
+source of truth; it is the only step that needs cargo. It goes away with the
+Rust tree — the port's probes are already in the tree, in
+`src/chatgpt_use/adapters/browser/`.
+
+`tests/python/test_dom_fixtures.py` is the Python side of the same gate: the
+port's probes must be the reference's, byte for byte, and the probes the port
+does not have yet are a declared list — the model picker, the upload tiles and
+the `@`-mention menu — so the gap cannot grow or be forgotten by accident.
 
 ## Mutation testing
 

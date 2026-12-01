@@ -158,7 +158,66 @@ of them is a product decision with its own issue.
 
 Nothing in the corpus, the envelopes or the tool policy is frozen-as-a-bug: each
 of those was read against the corpus in `docs/failure-semantics-corpus.md` and
-matches the required outcome.
+matches the required outcome — with one exception: corpus case 3.4 is a
+**partial** pass. The reference never re-sends the prompt, but it also never
+reattaches to the conversation; the port does (see the deviations table).
+
+## The Python port's deviations from the Rust reference
+
+The port is not a byte-for-byte copy of the reference, and it is not supposed
+to be: the reference is the *behavioral* contract, and a few places where the
+reference is lenient or wrong are places where the port is deliberately
+stricter. Every such place is listed here. A place that is **not** in this
+table behaves like the reference.
+
+| Behavior | Rust reference | Python port | Why |
+|---|---|---|---|
+| The budget of a turn | `remaining_secs()` floors the remainder at two seconds (`max(2.0, …)`) and hands it to every operation again, so a turn can overrun its budget several times over | one monotonic `Deadline` for the whole turn; every operation gets what is left of it, and an expired deadline is a typed `timeout` that stops the turn — with one named exception, the recovery grace an expired turn gets: at most 40 seconds (the conversation record is asked once, 30s, and a blocking dialog is probed once, 10s) | The floor is what let a turn run for minutes past its budget. The port is the stricter one, and the contract's `timeout` kind (status `failed`) says so. The grace is bounded, named and stated in the CLI contract — a reply that exists must not be reported as a timeout |
+| Reconnecting to a conversation | The reconnect gets a budget of its own: `budget.clamp(20.0, 90.0)` | The reconnect gets what is left of the turn's deadline | A reconnect must not outlive the turn that asked for it |
+| Reading the conversation id | `current_convo_id` swallows **every** error and returns `None` | A timeout and a cancellation are raised; only a tab that really shows no conversation is `None` | A browser that did not answer, and a run that was stopped, are not evidence about the tab — and the reference treats the same two as fatal elsewhere (`fatal_eval_error`) |
+| `--profile auto` | `detect_logged_in_profiles` returns an empty `Vec` — the detection is not implemented in Rust | The port reads Chrome's Cookies SQLite DB (standard-library `sqlite3`) and returns the profiles that hold a chatgpt.com session cookie | The reference's own docstring says so: *"The Python reference reads the Cookies SQLite DB; we skip that here to avoid adding a sqlite3 dep"* |
+| The stop button on a cancel | Pressed whenever a cancel arrives | Pressed only when the tab provably shows the pinned conversation | The stop button stops whatever is generating in the tab, and that may well be somebody else's reply |
+| The submit evidence (the user turns) | `unwrap_or_default()` — a probe that failed is read as an empty snapshot | A failed read is raised; an unreadable page is not a page with nothing on it | The empty snapshot made a failed probe look like "the prompt never landed", and the fallback ladder then sent the same paid prompt a second time (corpus 3.3) |
+| The assistant-turn baseline | `unwrap_or(0)` — an unreadable page is read as zero assistant turns | `None` — *unknown*, not *none*; the DOM is not trusted for the reply when the baseline is unknown | A zero baseline lets the PREVIOUS turn's assistant message pass for this turn's answer (corpus 4.1) |
+| The submit ladder | Every rung is taken when the page shows no new user turn | A rung is taken only on positive evidence that the prompt did not land, and a page that cannot be read stops the ladder — the submit becomes `submit_unknown` and is never resent | A second submit posts the same paid prompt twice, and a page that could not be read is no evidence at all (corpus 3.2, 3.3) |
+| The observation of the page | One answer for all of them: "no state" — a detached tab, an unreadable page and a page-specific error all look alike | A typed reading — `ok`, `unreadable` or `detached` — and a typed probe for the chat-specific load limit. A `detached` tab is a lost poll: the pinned conversation is reopened and the turn keeps observing (corpus 2.1, 5.3). An `unreadable` page is skipped, and is never treated as an idle composer | A lost tab looked like a quiet page, and a quiet page looked like a page with nothing on it. Issue #32 builds its recovery policy on this boundary |
+| The stale Stop-button recovery | `fill_composer` reloads the conversation when the stop button is still there after ten seconds — without asking the server whether the turn is over | The same reload happens only after the conversation record shows the turn as finished; otherwise the turn fails and says the conversation was not reloaded | Issue #15's recovery addendum: *"the stale Stop-button recovery only reloads after the server record says the turn is complete"*. The reference assumes it; the port asks |
+| An unreadable composer | A read that fails is "not generating" (`unwrap_or(false)`), so the composer is used | An unreadable page is never idle: the turn waits for it, and if it cannot be read, nothing is typed | A page that cannot be read is no evidence that the previous turn has finished — typing into it is how a prompt gets swallowed |
+| A preparation failure that is not retried | Every `fill_composer` failure before the submit is wrapped as `SubmitFailure::BeforeSubmit`, and the caller reconnects (`reopen_pinned`/`reopen_fresh`) and types the prompt again | Two of those failures are raised as they are and end the turn: a composer that cannot be read, and a composer that is still busy when the conversation record does not show the turn as finished. No reconnect, no resend | Reconnecting and typing again is how one prompt is sent twice. The port fails closed where the reference retries |
+| A tab that dies between Enter and the receipt | The ambiguous submit becomes an error and the turn ends; the reference never reattaches to a conversation after a submit (`reopen_fresh` is pre-pin and pre-submit only), so corpus case 3.4 is not decided by it | The turn reattaches to the pinned conversation and keeps observing; the prompt is never sent again (corpus 3.4) | The conversation is on the server — losing the tab loses the view, not the turn |
+| A cancellation during the recovery | Every read of the record is best effort (`server_final` swallows every error, `.ok()?`), and the recovery ends the turn | A cancellation is never swallowed: it is raised from the record read, from the blocking-dialog probe and from the reattach itself — the turn says it was cancelled, and the submission stays `unknown` | A cancel that is read as "the record was unreadable" becomes a turn that did not complete, or a blocked page — a wrong answer about a run the user stopped |
+| A cancellation during the in-place navigation | Every error of the in-place switch is swallowed (`unwrap_or(false)`), so a cancelled or timed-out in-place switch is read as "the app did not switch" and the caller navigates to the URL instead | A cancellation and a timeout are raised: only an ordinary failure falls back to the navigation | The fallback navigates the browser — so a cancel that is read as "the in-place switch did not work" drives the browser anyway, behind the user's back |
+| The budget of the reused tab | The in-place switch gets a fixed 15 seconds and the composer wait a fresh 20-second deadline — both of them outside the caller's budget, so the reuse could take about 35 seconds longer than the timeout it was given | Both spend the caller's deadline: the switch gets what is left of it, and the composer wait gets the remainder | A budget of its own let the connection outlive the timeout the caller gave it, and hand back a browser the caller had already given up on |
+| The budget of the probe and the retry | The probe for the signed-out page gets a fresh 10 seconds (`page_probe` → `ab_eval(…, 10.0)`), and the close and the three-second pause before the retry are not bounded at all — the connect can run past the timeout it was given | The probe gets what is left of the caller's deadline, the close is given the remainder and honours it (the port's close used to run on a fixed 15 seconds of its own), and the pause is cut to the remainder; a budget that is spent when the page was never ready is a typed `timeout` instead of a probe on a fresh budget | A budget of its own let the connection outlive the timeout the caller gave it — and a probe of a page that was never ready is not evidence that the profile is signed out |
+| The DOM probe fixtures | 54 fixtures, all passing | 26 of the same 54 fixtures pass; **28 are skipped** | Tracked, not parity — see below |
+
+### The 28 skipped DOM fixtures
+
+`scripts/check-dom.sh` runs the same fixtures (`scripts/dom-fixtures.mjs`)
+over both probe sets: the Rust reference's and the port's. The reference
+passes 54 of 54; the port passes 26 of 54 and skips the other 28.
+
+The skipped cases are the ones whose probes the port does not have yet:
+`find_picker` (8), `picker_menu` (5), `tag_upload` (5), `upload_state` (4),
+`mention_menu` (3), `click_radio_latest` (1), `upload_state_short` (1) and
+`connector_pill` (1). They cover the file picker, the upload tiles, the
+`@`-mention menu and the connector pill — features the browser channel port
+has not brought over yet.
+
+This is a **coverage gap that is tracked, not a parity claim**: the port's
+probes are byte-for-byte the reference's probes for everything it does have
+(`tests/python/test_dom_fixtures.py`), and the 26 passing fixtures are the
+same 26 the reference passes. The 28 are owed, and they are owed as fixtures
+the port passes — not as fixtures it skips.
+
+The gap is **declared, not silent**: the eight probes behind the 28 skipped
+fixtures are named in `tests/python/test_dom_fixtures.py` (`NOT_PORTED_YET`),
+together with the port's own probe set (`PORT_PROBES`). A probe that goes
+missing without being declared there, or one that is ported without being
+taken off the list, fails that test — so the gap cannot grow by accident and
+cannot be forgotten. The probes belong to features that are still Rust-only
+(#16–#19): the file picker, the upload tiles, the model picker, the
+`@`-mention menu and the connector pill.
 
 ## Related
 

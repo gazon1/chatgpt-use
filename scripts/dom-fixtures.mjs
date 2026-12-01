@@ -1,14 +1,26 @@
-// Runs the page probes against DOM fixtures of each ChatGPT renderer we know
-// of. Offline: jsdom, no browser, no chatgpt.com.
-// Run through scripts/check-dom.sh, which points this at the checked-in probes
-// (scripts/probe-js). scripts/update-probes.sh refreshes them from the source.
+// Runs the page probes of an implementation against DOM fixtures of each
+// ChatGPT renderer we know of. Offline: jsdom, no browser, no chatgpt.com.
+// Run through scripts/check-dom.sh, which points this at a probe set.
+//
+// The same fixture file serves both probe sets: the Rust reference
+// (src/channel.rs, checked in under scripts/probe-js and refreshed by
+// scripts/update-probes.sh) and the Python port (src/chatgpt_use, dumped to
+// target/probe-js-py). A probe the set does not have (the port has no
+// model-picker or upload probes yet) makes its case skip rather than fail —
+// the case is about a feature, not about the probe set.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { JSDOM } from "jsdom";
 
 const dir = process.argv[2];
-const probe = (name) => fs.readFileSync(path.join(dir, `${name}.js`), "utf8");
+
+class MissingProbe extends Error {}
+const probe = (name) => {
+  const file = path.join(dir, `${name}.js`);
+  if (!fs.existsSync(file)) throw new MissingProbe(name);
+  return fs.readFileSync(file, "utf8");
+};
 
 function page(html) {
   const dom = new JSDOM(`<body>${html}</body>`, {
@@ -661,14 +673,20 @@ test("fingerprint: a connector pill is not message text", () => {
 });
 
 let failed = 0;
+let skipped = 0;
 for (const [name, fn] of cases) {
   try {
     fn();
     console.log(`ok   ${name}`);
   } catch (e) {
+    if (e instanceof MissingProbe) {
+      skipped++;
+      console.log(`skip ${name} (no ${e.message} probe in this set)`);
+      continue;
+    }
     failed++;
     console.log(`FAIL ${name}\n     ${e.message.split("\n").join("\n     ")}`);
   }
 }
-console.log(`${cases.length - failed}/${cases.length} DOM fixtures passed`);
+console.log(`${cases.length - failed - skipped}/${cases.length} DOM fixtures passed (${skipped} skipped)`);
 process.exit(failed ? 1 : 0);

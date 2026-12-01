@@ -10,6 +10,7 @@ callables.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -146,7 +147,15 @@ def plugin_installs(home: Path) -> list[SkillInstall]:
 
 
 def _git_toplevel(directory: Path) -> Path | None:
-    """The root of the git work tree containing `directory`, if any."""
+    """The root of the git work tree containing `directory`, if any.
+
+    The inherited `GIT_*` environment is dropped on purpose: a caller running
+    inside a git hook (or any script that exported them) has `GIT_DIR` pointing
+    at *its* repository, and `git -C` would then answer about that repository
+    instead of the directory asked about — turning an unversioned folder into a
+    clone of the caller's repo.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         done = subprocess.run(  # noqa: S603 - the git binary, no user input
             ("git", "-C", str(directory), "rev-parse", "--show-toplevel"),  # noqa: S607
@@ -154,6 +163,7 @@ def _git_toplevel(directory: Path) -> Path | None:
             text=True,
             timeout=10,
             check=False,
+            env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return None

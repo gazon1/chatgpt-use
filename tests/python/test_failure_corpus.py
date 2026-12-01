@@ -198,7 +198,7 @@ def test_every_named_python_test_exists() -> None:
             continue
         file_name, _, test_name = str(node_id).partition("::")
         assert test_name, f"case {case['id']} names {node_id}, which is not a node id"
-        path = TESTS / file_name
+        path = ROOT / file_name
         assert path.is_file(), f"case {case['id']} names {file_name}, which does not exist"
         assert test_name in _test_names(path), (
             f"case {case['id']} names {node_id}, which is not a test"

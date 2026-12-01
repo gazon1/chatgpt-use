@@ -1,0 +1,94 @@
+"""The browser session: a live ChatGPT window, as the application sees it.
+
+The application layer talks to a *session*: something with a turn to run and
+a refresh to do. This module is the browser's answer to that — it holds the
+connected window and hands out the two things the application may ask of it.
+
+Nothing here decides anything: the turn state machine (`turn.py`) decides
+what a turn does, and the conversation (`conversation.py`) decides which chat
+the turn is in. This is the wiring between them.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+
+from ...domain.turn import RefreshOutcome, SendOptions
+from .conversation import Connected, connect
+from .turn import POLL_INTERVAL, TurnRunner
+
+__all__ = ["BrowserOpener", "BrowserSession"]
+
+
+class BrowserSession:
+    """A connected ChatGPT window: a turn to run, and a refresh to do."""
+
+    def __init__(
+        self,
+        connected: Connected,
+        *,
+        options: SendOptions | None = None,
+        progress: Callable[[str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        poll_interval: float = POLL_INTERVAL,
+    ) -> None:
+        self.connected = connected
+        self.turn = TurnRunner(
+            connected.page,
+            connected.conversation,
+            options=options,
+            progress=progress,
+            cancelled=cancelled,
+            poll_interval=poll_interval,
+        )
+
+    async def refresh(self, connector: str, url: str, *, timeout: float) -> RefreshOutcome:
+        """Open the connector's settings page and click its Refresh button."""
+        return await self.connected.page.refresh(connector, url, timeout=timeout)
+
+
+class BrowserOpener:
+    """What opens the browser session."""
+
+    def __init__(
+        self,
+        *,
+        binary: Path | str,
+        session: str,
+        profile: str,
+        project: str = "",
+        timeout: float = 300.0,
+        options: SendOptions | None = None,
+        progress: Callable[[str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        poll_interval: float = POLL_INTERVAL,
+    ) -> None:
+        self.binary = binary
+        self.session = session
+        self.profile = profile
+        self.project = project
+        self.timeout = timeout
+        self.options = options
+        self.progress = progress
+        self.cancelled = cancelled
+        self.poll_interval = poll_interval
+
+    async def open(self) -> BrowserSession:
+        """Open ChatGPT and return the session."""
+        connected = await connect(
+            binary=self.binary,
+            session=self.session,
+            profile=self.profile,
+            timeout=self.timeout,
+            project=self.project,
+            progress=self.progress,
+            cancelled=self.cancelled,
+        )
+        return BrowserSession(
+            connected,
+            options=self.options,
+            progress=self.progress,
+            cancelled=self.cancelled,
+            poll_interval=self.poll_interval,
+        )

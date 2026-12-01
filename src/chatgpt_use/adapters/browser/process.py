@@ -154,6 +154,8 @@ class ProcessCancelled(ProcessError):
     child was killed, not whether the prompt it carried had already reached
     ChatGPT. The layer above knows that, and it says so — a cancelled child
     must not be reported as "nothing was sent" on the adapter's word alone.
+    The chrome-use adapter maps this into the channel's error and the turn's
+    own flag decides the submission state from there.
     """
 
     def __init__(

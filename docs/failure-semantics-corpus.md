@@ -5,8 +5,8 @@ ChatGPT Web conversation on behalf of a coding agent. Each case is specified by
 **observable browser state and a required outcome**, not by API shape, so it
 can be run against any implementation regardless of architecture.
 
-The last column says what chatgpt-use does today. "fail" entries are real and
-kept on purpose: a corpus that only lists passes is marketing.
+The last column says what chatgpt-use does today. "fail" and "partial" entries
+are real and kept on purpose: a corpus that only lists passes is marketing.
 
 Terms: *conversation id* = the `/c/<id>` segment once the first turn is
 persisted; *pinned* = the implementation has recorded that id for the session.
@@ -35,7 +35,7 @@ persisted; *pinned* = the implementation has recorded that id for the session.
 | 3.1 | Prompt filled; Enter pressed; page unresponsive after | Caller retries "the send" | Failure is typed *ambiguous*; caller must not resend | A generic error that reads as retryable | pass (`SubmitFailure::Ambiguous`) |
 | 3.2 | Enter swallowed; composer NOT cleared; no new user turn | Fallback | Click send button once; confirm by a new user turn | Second Enter | pass |
 | 3.3 | Enter landed; generation started (send button became stop) | Fallback fires anyway | Fallback must be inert | A duplicate prompt | pass (selector matches nothing once generating) |
-| 3.4 | Submit already happened; tab dies before any receipt | Recovery | Reattach to `/c/A`; never re-send | `reopen_fresh` + resend | pass (`reopen_fresh` is pre-pin & pre-submit only) |
+| 3.4 | Submit already happened; tab dies before any receipt | Recovery | Reattach to `/c/A`; never re-send | `reopen_fresh` + resend | partial — the prompt is never re-sent, but the reference ends the turn instead of reattaching (the port reattaches) |
 
 ## 4. Completion observation
 
@@ -103,7 +103,8 @@ run one against an implementation: put the browser into the precondition by
 hand (close the tab, click the sidebar, delete the conversation, press Enter
 twice), trigger the action, and check the outcome against the two columns.
 Cases 3.x and 4.x are the ones worth automating first — their failure modes
-are silent and return plausible wrong output.
+are silent and return plausible wrong output. The Python port has automated
+every case of sections 1–5.
 
 ## The executable copy
 
@@ -112,10 +113,13 @@ with its `required`/`forbidden` outcome, plus whether it is decided by a test
 and which test. It is GENERATED from this file by `src/contract/corpus.rs`, so
 the two cannot disagree; only the "is it automated" column is hand-written.
 
-The cases that can be decided without a browser are tests today: 1.1, 1.3, 2.3,
-3.1, 4.1 and 5.1. The rest say why they cannot be decided offline. A case
-marked `"automated": false` is NOT verified — it is listed so the corpus stays
-honest about what nobody has checked.
+The cases that can be decided without a browser are tests today: every case of
+sections 1–5 (1.1 through 5.3) is decided by a test in the Python tree, and
+`tests/python/test_corpus_coverage.py` fails if a named test is missing. The
+Rust reference decides a subset of them as well; both trees are listed in
+`failure-corpus.json`. Section 6 is out of scope, and those cases say why they
+cannot be decided offline. A case marked `"automated": false` is NOT verified —
+it is listed so the corpus stays honest about what nobody has checked.
 
 ## Who decides a case
 
@@ -124,21 +128,24 @@ Every case names who decides it, and the name is checked, not trusted:
 - `test` — the Rust test that decides the case today (the reference
   implementation).
 - `python_test` — the test in the Python tree that decides the case, the way
-  pytest addresses it (`file.py::test_name`).
-- `owner` — the issue that owns the case until a test decides it: `#15` for the
-  turn state machine, `#16` for the receipt store, `#32` and `#33` for the two
-  recovery policies below.
+  pytest addresses it (`tests/python/test_x.py::test_name`).
+- `owner` — the issue that owns the case until a test decides it: `#32` and
+  `#33` for the two recovery policies below.
 - `reason` — why the case cannot be decided offline, for a case that has no
-  test. |
+  test.
 
 `tests/python/test_failure_corpus.py` is the gate: it checks that every case
 has a decider or an owner, that a named Python test really exists, that the
 owner is an issue the migration plan knows, and that this file and the JSON say
-the same thing. Sections 7 and 8 are **not** decided yet — they are the
-specification #32 and #33 have to satisfy, and the gate fails as soon as their
-implementation lands without tests naming the cases. The two are gated
-separately: #32 landing requires the cases of section 7, #33 landing the cases
-of section 8, and neither obliges the other.
+the same thing. `tests/python/test_corpus_coverage.py` is the other half: it
+checks that every case the port owns — sections 1–5 — is decided by a test in
+the Python tree, so an in-scope case cannot quietly lose its test.
+
+Sections 7 and 8 are **not** decided yet — they are the specification #32 and
+#33 have to satisfy, and the gate fails as soon as their implementation lands
+without tests naming the cases. The two are gated separately: #32 landing
+requires the cases of section 7, #33 landing the cases of section 8, and
+neither obliges the other.
 
 Sections 7 and 8 are the recovery policies the migration needs: 7 is the
 browser/page recovery (#32), 8 is the oversized prompt recovery (#33). Their

@@ -1,0 +1,307 @@
+"""The channel: the lock, the classification, and the refresh side flow.
+
+Everything here is fake except the lock. The lock is a property of the
+operating system, so the busy test uses a second *process* to hold it — the
+same way `test_surface_lock.py` does. No test in this file reaches Chrome,
+chatgpt.com or a `chrome-use` session.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from chatgpt_use.application.channel import Channel
+from chatgpt_use.application.requests import RefreshRequest
+from chatgpt_use.application.use_cases import execute
+from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
+from chatgpt_use.domain.turn import RefreshOutcome
+from chatgpt_use.infrastructure.surface_lock import SurfaceLock
+
+#: A fake holder of the surface lock: it takes the lock, says so, and holds
+#: it until it is told to let go.
+HOLDER = r'''
+"""A fake holder of the surface lock."""
+import asyncio
+import os
+import sys
+import time
+from pathlib import Path
+
+from chatgpt_use.infrastructure.surface_lock import SurfaceLock
+
+
+async def main():
+    lock_path, held, release = (Path(arg) for arg in sys.argv[1:4])
+    lock = SurfaceLock(lock_path)
+    await lock.acquire()
+    held.write_text(str(os.getpid()))
+    while not release.exists():
+        time.sleep(0.02)
+    lock.release()
+
+
+asyncio.run(main())
+'''
+
+
+# ---------------------------------------------------------------------------
+# The fakes
+# ---------------------------------------------------------------------------
+
+
+class FakeSurface:
+    """A lock that only remembers whether it was held."""
+
+    def __init__(self) -> None:
+        self.entered = 0
+        self.exited = 0
+
+    async def __aenter__(self) -> FakeSurface:
+        self.entered += 1
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.exited += 1
+
+
+class FakeTurn:
+    """A turn that answers from a script."""
+
+    def __init__(
+        self,
+        reply: str = "the reply",
+        *,
+        error: BaseException | None = None,
+        submitted: bool = False,
+    ) -> None:
+        self.reply = reply
+        self.error = error
+        self.submitted = submitted
+        self.messages: list[str] = []
+
+    async def run(self, message: str, *, budget: float) -> str:
+        self.messages.append(message)
+        if self.error is not None:
+            raise self.error
+        return self.reply
+
+
+class FakeSession:
+    """A live window: a turn, and the refresh side flow."""
+
+    def __init__(self, turn: FakeTurn, outcome: RefreshOutcome | None = None) -> None:
+        self.turn = turn
+        self.outcome = outcome or RefreshOutcome()
+        self.refreshed: list[tuple[str, str]] = []
+
+    async def refresh(self, connector: str, url: str, *, timeout: float) -> RefreshOutcome:
+        self.refreshed.append((connector, url))
+        return self.outcome
+
+
+class FakeOpener:
+    """What opens the session — and what says whether it was asked to."""
+
+    def __init__(self, session: FakeSession) -> None:
+        self.session = session
+        self.opened = 0
+
+    async def open(self) -> FakeSession:
+        self.opened += 1
+        return self.session
+
+
+def _channel(
+    turn: FakeTurn, *, outcome: RefreshOutcome | None = None
+) -> tuple[Channel, FakeSurface, FakeOpener]:
+    surface = FakeSurface()
+    opener = FakeOpener(FakeSession(turn, outcome))
+    channel = Channel(surface=surface, opener=opener, timeout=30.0)
+    return channel, surface, opener
+
+
+# ---------------------------------------------------------------------------
+# The channel
+# ---------------------------------------------------------------------------
+
+
+def test_a_turn_returns_the_reply_and_holds_the_lock_while_it_runs() -> None:
+    turn = FakeTurn("the reply")
+    channel, surface, opener = _channel(turn)
+
+    reply = asyncio.run(channel.send("hello"))
+
+    assert reply == "the reply"
+    assert turn.messages == ["hello"]
+    assert surface.entered == 1
+    assert surface.exited == 1
+    assert opener.opened == 1
+
+
+def test_a_failure_before_the_submit_says_the_prompt_was_not_sent() -> None:
+    turn = FakeTurn(error=AppError(ErrorKind.error, "the composer was gone"), submitted=False)
+    channel, _, _ = _channel(turn)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send("hello"))
+
+    assert caught.value.kind is ErrorKind.not_submitted
+    assert caught.value.submitted is Submitted.no
+
+
+def test_a_failure_after_the_submit_says_the_reply_did_not_complete() -> None:
+    turn = FakeTurn(error=AppError(ErrorKind.error, "the tab vanished"), submitted=True)
+    channel, _, _ = _channel(turn)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send("hello"))
+
+    assert caught.value.kind is ErrorKind.incomplete
+    assert caught.value.submitted is Submitted.yes
+
+
+def test_an_ambiguous_submit_is_never_downgraded() -> None:
+    """The prompt may or may not be on the server: that answer stands."""
+    turn = FakeTurn(
+        error=AppError(
+            ErrorKind.submit_unknown,
+            "the prompt may or may not have been sent",
+            submitted=Submitted.unknown,
+        ),
+        submitted=True,
+    )
+    channel, _, _ = _channel(turn)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send("hello"))
+
+    assert caught.value.kind is ErrorKind.submit_unknown
+    assert caught.value.submitted is Submitted.unknown
+
+
+def test_a_timeout_keeps_its_kind() -> None:
+    turn = FakeTurn(error=AppError(ErrorKind.timeout, "chrome-use eval timed out after 30s"))
+    channel, _, _ = _channel(turn)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send("hello"))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert caught.value.submitted is Submitted.no
+
+
+def test_a_cancellation_is_not_turned_into_a_failure() -> None:
+    """A cancelled run is cancelled: it is not an error the tool reports."""
+    turn = FakeTurn(error=asyncio.CancelledError())
+    channel, _, _ = _channel(turn)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(channel.send("hello"))
+
+
+def test_the_refresh_flow_leaves_the_tab_open() -> None:
+    """Closing the tab costs about 45 backend requests and trips the
+    account's throttle."""
+    outcome = RefreshOutcome(ok=True, connector="chatgpt-useDEV", refresh="Refresh")
+    turn = FakeTurn()
+    channel, surface, opener = _channel(turn, outcome=outcome)
+
+    result = asyncio.run(channel.refresh("chatgpt-use", "https://chatgpt.com/#settings/Connectors"))
+
+    assert result is outcome
+    assert opener.session.refreshed == [("chatgpt-use", "https://chatgpt.com/#settings/Connectors")]
+    assert surface.entered == 1
+    assert surface.exited == 1
+
+
+# ---------------------------------------------------------------------------
+# The busy surface, across processes
+# ---------------------------------------------------------------------------
+
+
+def test_a_busy_surface_is_refused_and_the_browser_is_never_touched(tmp_path: Path) -> None:
+    """The surface is concurrency-1: a second run waits, or is told to go
+    away. It never drives the browser at the same time."""
+    lock_path = tmp_path / "surface.lock"
+    script = tmp_path / "holder.py"
+    script.write_text(HOLDER)
+    held = tmp_path / "held"
+    release = tmp_path / "release"
+    holder = subprocess.Popen(
+        [sys.executable, str(script), str(lock_path), str(held), str(release)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not held.exists() and time.monotonic() < deadline:
+            if holder.poll() is not None:
+                error = holder.stderr.read().decode(errors="replace") if holder.stderr else ""
+                raise AssertionError(f"the holder died before it held the lock: {error}")
+            time.sleep(0.02)
+        assert held.exists(), "the holder never took the lock"
+
+        turn = FakeTurn("the reply")
+        opener = FakeOpener(FakeSession(turn))
+        channel = Channel(
+            surface=SurfaceLock(lock_path, busy_fail=True, wait_limit=1.0),
+            opener=opener,
+            timeout=30.0,
+        )
+
+        with pytest.raises(AppError) as caught:
+            asyncio.run(channel.send("hello"))
+
+        assert caught.value.kind is ErrorKind.busy
+        # The browser was never opened: the lock comes first.
+        assert opener.opened == 0
+    finally:
+        release.write_text("go")
+        holder.wait(timeout=20)
+
+
+# ---------------------------------------------------------------------------
+# The refresh use case
+# ---------------------------------------------------------------------------
+
+
+def test_a_finished_refresh_reports_what_it_did() -> None:
+    outcome = RefreshOutcome(ok=True, connector="chatgpt-useDEV", refresh="Refresh")
+
+    class FakeChannel:
+        async def refresh(self, connector: str, url: str) -> RefreshOutcome:
+            return outcome
+
+    result = execute(
+        RefreshRequest(connector="chatgpt-use"),
+        channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+    )
+
+    assert result.status is RequestStatus.completed
+    assert result.text is not None
+    assert "refresh: done" in result.text
+
+
+def test_a_missed_refresh_says_how_to_finish_it_by_hand() -> None:
+    outcome = RefreshOutcome(ok=False, step="connector-not-found", controls=("chatgpt-useDEV",))
+
+    class FakeChannel:
+        async def refresh(self, connector: str, url: str) -> RefreshOutcome:
+            return outcome
+
+    result = execute(
+        RefreshRequest(connector="chatgpt-use"),
+        channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+    )
+
+    assert result.status is RequestStatus.failed
+    assert result.error is not None
+    assert "connector-not-found" in result.error.message
+    assert "Settings → Apps" in result.error.message
+    assert "chatgpt-useDEV" in result.error.message

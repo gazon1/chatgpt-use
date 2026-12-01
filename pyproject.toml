@@ -69,6 +69,11 @@ packages = ["src/chatgpt_use"]
 [tool.hatch.build.targets.wheel.force-include]
 "SKILL.md" = "chatgpt_use/skill/SKILL.md"
 
+[tool.deptry]
+# The package lives under `src/`, so deptry cannot see it as a local module
+# of the repository root; the scripts that import it are first-party code.
+known_first_party = ["chatgpt_use"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"
