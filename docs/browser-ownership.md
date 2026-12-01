@@ -176,6 +176,7 @@ it. A guarantee without a deterministic test is a claim, not a gate.
 | I19 | The cleanup stops the child this call started and nothing below it: a descendant of that child is still running after the deadline. | `proc.terminate()` on the direct child only, in `_reap` | `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone` (the descendant's heartbeat keeps advancing after the timeout) |
 | I20 | A child that cannot be confirmed reaped is reported as such: the message says it may still be running instead of claiming a cleanup that did not happen. A child that had already exited is reported as such too — it was never signalled. | `_reap`, `_stopped` | `test_a_child_that_cannot_be_confirmed_reaped_is_said_so`, `test_a_timeout_does_not_claim_it_killed_a_child_that_had_already_exited` |
 | I21 | Every exit after the spawn cleans the child up, including an unexpected one: a cancel callback that raises does not leave the child running behind our back. | the cleanup handler in `run_process` | `test_a_broken_cancel_callback_still_stops_the_child` |
+| I22 | The deadline covers the whole invocation, the creation of the process included: a child that is started late does not get a fresh budget, and a child that is up after the budget is gone is stopped at once. | the deadline in `run_process`, before `_spawn` | `test_the_deadline_covers_the_creation_of_the_process` |
 
 I13 is the one guarantee without a Python test yet: `status` and `cancel` are
 not ported (#16). It is listed here because the design depends on it, and
@@ -251,19 +252,20 @@ lock is moved, narrowed or dropped:
 The Rust sources stay until the Python port reaches parity; they are the
 reference this document describes.
 
-### The three places where the Python port differs from the Rust reference
+### The four places where the Python port differs from the Rust reference
 
 | Difference | Rust reference | Python port | Why |
 |---|---|---|---|
 | The lock file cannot be opened | warns and continues without the lock (`src/channel.rs:3667`) | **fails**: `error`, "refusing to touch the shared ChatGPT surface" | The migration plan's rule 4 ("concurrency stays exactly 1") outranks the convenience of starting anyway. The contract (`contract.json`) is silent here, so the rule decides. The Rust side owes the same fix before the two implementations are declared at parity — a follow-up, not a silent divergence. |
 | The child's output | captured into two temporary files, read back capped (`src/proc.rs`, `Capture`) | captured from the pipes, drained with the same 4 MiB cap per stream | The guarantee is the same — the memory a child can take is bounded, and the child never blocks on a full pipe — but the mechanism differs. The pipes avoid temporary files; the Rust files avoid a reader thread per stream. |
+| The deadline | set **after** `spawn()`, so a slow start does not eat the timeout (`src/proc.rs:174`) | set **before** the spawn, so the deadline covers the whole invocation and a child that is up after the budget is gone is stopped at once | Issue #2 asks for a wall-clock deadline on *every invocation*; a deadline that starts when the child happens to be up is not one. The Rust side owes the same fix before the two implementations are declared at parity — a follow-up, not a silent divergence. |
 | A cancelled child | the message claims "nothing was sent" (`src/channel.rs:4022`); the channel's `classify` later corrects the `submitted` field | the adapter reports `submitted: unknown` and claims nothing; the layer above, which knows, decides | The adapter knows that it killed the child, not whether the prompt had already reached ChatGPT. Migration-plan rule 6: an ambiguity is never resolved by assuming. The Rust channel does correct the field afterwards (`classify`, `src/channel.rs:222`), but the message it prints first does assume. The Python port keeps the honest value and leaves the decision to the layer that has the facts. |
 
 ### The decisions the implementation made where the requirements said nothing
 
 | Decision | Kind | Consequence | Risk | Confirmation |
 |---|---|---|---|---|
-| The deadline starts **after** the spawn | intended decision (Rust parity: `src/proc.rs` sets the deadline after `spawn()`) | a slow process creation does not eat the caller's timeout | the total wall-clock of a call can exceed the requested budget by the spawn time | not needed |
+| The deadline covers the **whole invocation**, the creation of the process included | intended decision (a slow start must not buy the child a fresh budget; it is what issue #2 asks for) | a child that is up after the budget is gone is stopped at once, and the run is a timeout | the creation of a process is not interrupted, so the call can still overrun by the time the spawn itself took; the Rust side sets the deadline after `spawn()` and owes the same fix | needed — the Rust parity is a divergence until `src/proc.rs` is changed too |
 | The shortest deadline is 100 ms (`MIN_TIMEOUT`) | implicit decision | a caller asking for less gets 100 ms | a caller that wants an immediate expiry does not get one | not needed — the CLI default is 300 s |
 | A deadline that is not finite is refused | implicit decision | `inf` and `nan` are a `ValueError`, not a deadline that never expires | a caller that passed one has to fix it | not needed |
 | The output cap is 4 MiB **per stream** | intended decision (Rust parity: `read_capped` is per file) | up to ~8 MiB of text is kept | a chatty child keeps more than a single combined cap would | not needed |

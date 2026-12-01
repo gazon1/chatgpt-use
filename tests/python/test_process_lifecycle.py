@@ -599,6 +599,40 @@ def test_a_runaway_child_cannot_eat_our_memory_on_stderr(tmp_path: Path) -> None
     assert result.stdout == ""
 
 
+def test_the_deadline_covers_the_creation_of_the_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child that is started late does not get a fresh budget.
+
+    The deadline belongs to the invocation, not to the moment the child
+    happens to be up: a slow start must not buy the child the whole timeout
+    again, and a child that is started after the budget is gone must be
+    stopped at once.
+    """
+    script = _script(tmp_path)
+    original_spawn = process_adapter._spawn
+    started: list[Any] = []
+
+    async def slow_spawn(*args: Any, **kwargs: Any) -> Any:
+        # The start is slow: the budget is spent before the child is up.
+        await asyncio.sleep(0.4)
+        proc = await original_spawn(*args, **kwargs)
+        started.append(proc)
+        return proc
+
+    monkeypatch.setattr(process_adapter, "_spawn", slow_spawn)
+
+    # The child finishes on its own, at once. It still is a timeout: the
+    # budget was gone before it was up, and a deadline is not renewed by a
+    # slow start.
+    with pytest.raises(ProcessTimeout):
+        _run(run_process([sys.executable, str(script), "speak"], timeout=0.2))
+
+    # The child was started and then stopped: it does not outlive the run.
+    assert started, "the child was never started"
+    assert started[0].returncode is not None
+
+
 def test_a_child_that_cannot_be_started_is_its_own_error(tmp_path: Path) -> None:
     """A missing program is a spawn failure, not a timeout."""
     with pytest.raises(ProcessSpawnError) as caught:

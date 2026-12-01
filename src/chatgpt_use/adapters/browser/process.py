@@ -7,8 +7,10 @@ and every `chrome-use` invocation goes through it.
 
 The rules, in one place:
 
-- **One deadline.** It covers the child's whole life, the output collection
-  included, not just the wait for the exit status.
+- **One deadline.** It covers the whole invocation — the creation of the
+  process included — and the child's whole life, the output collection
+  included, not just the wait for the exit status. A child that was started
+  late does not get a fresh budget.
 - **One cleanup path.** On every exit after the spawn — a timeout, a
   cancellation, or an unexpected error — the child *this call spawned* is
   terminated, given a bounded grace period, killed if it is still there, and
@@ -184,16 +186,30 @@ async def run_process(
 
     `argv` is a list of arguments, never a command string: there is no shell
     between the caller and the child, so nothing in it can be read as shell
-    syntax. `timeout` is in seconds and covers the whole run. `cancelled` is
-    polled while the child runs — it is how a cancel marker reaches a
-    subprocess that is already in flight.
+    syntax. `timeout` is in seconds and covers the whole run — the creation
+    of the process included. `cancelled` is polled while the child runs — it
+    is how a cancel marker reaches a subprocess that is already in flight.
     """
     args = _args(argv)
     seconds = _seconds(timeout)
+    loop = asyncio.get_running_loop()
+    # The deadline covers the whole invocation, process creation included: the
+    # child never gets a fresh budget after a slow start.
+    deadline = loop.time() + seconds
     proc = await _spawn(args, env=env, cwd=cwd)
     collect = asyncio.ensure_future(_collect_output(proc))
+    if loop.time() >= deadline:
+        # The budget was gone before the child was even up. The run is over;
+        # the child is stopped at once rather than given a deadline of its own.
+        returncode, signalled = await _stop(proc, collect)
+        raise ProcessTimeout(
+            f"{args[0]} timed out after {seconds:.1f}s"
+            f"{_stopped(returncode, signalled, was='and was killed')}",
+            pid=proc.pid,
+            returncode=returncode,
+        ) from None
     try:
-        stdout, stderr = await _collect(proc, collect, seconds, cancelled)
+        stdout, stderr = await _collect(proc, collect, deadline, cancelled)
     except _Deadline:
         returncode, signalled = await _stop(proc, collect)
         raise ProcessTimeout(
@@ -296,7 +312,7 @@ async def _spawn(
 async def _collect(
     proc: asyncio.subprocess.Process,
     collect: asyncio.Task[tuple[str, str]],
-    seconds: float,
+    deadline: float,
     cancelled: Callable[[], bool] | None,
 ) -> tuple[str, str]:
     """Wait for the child, watching the deadline and the cancel flag.
@@ -305,9 +321,11 @@ async def _collect(
     then goes quiet has not finished, it has only stopped talking. It is
     checked when the result is taken, so a late event loop cannot turn a
     deadline that has passed into a success.
+
+    The deadline is the caller's, counted from the start of the invocation,
+    not from here: what is left of the budget is what the child gets.
     """
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + seconds
     while True:
         remaining = deadline - loop.time()
         if remaining <= 0:
