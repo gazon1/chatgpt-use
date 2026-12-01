@@ -84,6 +84,12 @@ elif mode == "flood":
     for _ in range(128):
         sys.stdout.write(block)
     sys.stdout.flush()
+elif mode == "flood-stderr":
+    # The same flood, on the other pipe: each stream has its own cap.
+    block = "y" * 65536
+    for _ in range(128):
+        sys.stderr.write(block)
+    sys.stderr.flush()
 elif mode == "echo-arg":
     sys.stdout.write(sys.argv[2] + "\n")
 elif mode == "leave-pipe":
@@ -574,6 +580,23 @@ def test_a_runaway_child_cannot_eat_our_memory(tmp_path: Path) -> None:
 
     assert len(result.stdout) <= MAX_OUTPUT + 64
     assert "the output was cut at 4 MiB" in result.stdout
+
+
+def test_a_runaway_child_cannot_eat_our_memory_on_stderr(tmp_path: Path) -> None:
+    """The cap is per stream: a flood on stderr is capped just as stdout is.
+
+    The cap has to hold for each pipe on its own. If only stdout were capped,
+    a noisy stderr could still fill our memory.
+    """
+    script = _script(tmp_path)
+    result = _run(run_process([sys.executable, str(script), "flood-stderr"], timeout=60))
+
+    assert len(result.stderr) <= MAX_OUTPUT + 64
+    assert "the output was cut at 4 MiB" in result.stderr
+    # The child ran to its end: the flood was drained, not blocked on a full
+    # pipe, and the other stream was left alone.
+    assert result.exit_code == 0
+    assert result.stdout == ""
 
 
 def test_a_child_that_cannot_be_started_is_its_own_error(tmp_path: Path) -> None:
