@@ -643,6 +643,14 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port() -> None:
     import socket
     import subprocess
     import sys
+
+    from chatgpt_use.adapters.browser.chrome_use import find_binary
+
+    if find_binary() is None:
+        # `serve` builds the channel before it binds, and refuses to start with
+        # no browser to drive — the right behaviour, and not something a
+        # lifecycle test can work around.
+        pytest.skip("chrome-use is not installed; serve cannot start without it")
     import time
     import urllib.error
     import urllib.request
