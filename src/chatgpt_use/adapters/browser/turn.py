@@ -24,11 +24,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 
 from ...domain.errors import AppError, ErrorKind, Submitted
 from ...domain.turn import (
     Deadline,
+    PageReading,
+    PageState,
+    ReadingKind,
     SendOptions,
     ServerTurn,
     SubmitFailure,
@@ -44,7 +47,13 @@ from ...domain.turn import (
 from .conversation import RATE_LIMIT_MSG, Conversation
 from .page import SEND_BUTTON_SELECTOR, Page
 
-__all__ = ["INSERT_CHUNK_CHARS", "POLL_INTERVAL", "SERVER_CHECK_EVERY", "TurnRunner"]
+__all__ = [
+    "INSERT_CHUNK_CHARS",
+    "POLL_INTERVAL",
+    "SERVER_CHECK_EVERY",
+    "SUBMIT_WINDOWS",
+    "TurnRunner",
+]
 
 #: How long the text is inserted in one go. A very long prompt in one
 #: `insertText` is a big enough single command to be judged unresponsive.
@@ -56,6 +65,10 @@ POLL_INTERVAL = 2.0
 #: How often the conversation record is consulted instead of the page
 #: (every tenth poll, so roughly every twenty seconds).
 SERVER_CHECK_EVERY = 10
+
+#: The windows the submit ladder waits for the submit receipt in: after Enter,
+#: after the send button, after the fallback Enter. The Rust reference's.
+SUBMIT_WINDOWS = (3.0, 5.0, 5.0)
 
 #: The backoff ladder for a page that is rate-limiting mid-turn.
 _RATE_LIMIT_BACKOFF = (20.0, 45.0, 90.0)
@@ -85,6 +98,7 @@ class TurnRunner:
         progress: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
         poll_interval: float = POLL_INTERVAL,
+        submit_windows: Sequence[float] = SUBMIT_WINDOWS,
     ) -> None:
         self.page = page
         self.conversation = conversation
@@ -92,6 +106,8 @@ class TurnRunner:
         self.progress = progress or (lambda _message: None)
         self.cancelled = cancelled
         self.poll_interval = poll_interval
+        #: The windows the submit ladder waits for the submit receipt in.
+        self.submit_windows = tuple(submit_windows)
         #: Whether the prompt reached ChatGPT. Set the moment the submit is
         #: accepted; every later failure is "incomplete", never "not sent".
         self.submitted = False
@@ -110,6 +126,9 @@ class TurnRunner:
         await self.conversation.verify(deadline)
         await self._file_pending_project(deadline)
 
+        # The baselines are read before anything is typed: they say what the
+        # page showed before our prompt. A page that cannot be read is not a
+        # page with nothing on it — the read fails, and nothing is sent.
         baseline_users = await self._user_turns(deadline)
         baseline_count = await self._assistant_count(deadline)
 
@@ -140,8 +159,20 @@ class TurnRunner:
         # on means an incomplete turn, never "not sent, safe to resend".
         self.submitted = True
         # A reattach makes the pre-crash assistant count meaningless: the
-        # reloaded page reflects the server's view.
-        baseline_count = min(baseline_count, await self._assistant_count(deadline))
+        # reloaded page reflects the server's view. A read that fails here
+        # keeps the count we had — the Rust reference's `unwrap_or` — rather
+        # than pretending the page has no assistant turns at all.
+        try:
+            count = await self._assistant_count(deadline)
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                raise
+            if exc.kind is ErrorKind.timeout:
+                # The budget is spent; the reply may still be there.
+                return await self._expired_turn(deadline)
+            raise
+        if count is not None:
+            baseline_count = min(baseline_count, count) if baseline_count is not None else count
         return await self._observe(deadline, baseline_count, baseline_users.count)
 
     # -- the submit ---------------------------------------------------------
@@ -195,7 +226,10 @@ class TurnRunner:
         """Wait until the page is not generating anything."""
         until = min(time.monotonic() + _IDLE_WAIT, deadline.at)
         while True:
-            state = await self.page.state(deadline.remaining("waiting for the composer to be idle"))
+            reading = await self.page.state(
+                deadline.remaining("waiting for the composer to be idle")
+            )
+            state = _state_of(reading)
             if state is None or not (state.stop or state.tool_active):
                 return True
             if time.monotonic() >= until:
@@ -278,19 +312,15 @@ class TurnRunner:
         A deadline that ran out *before* Enter is a timeout, not an ambiguous
         submit: nothing was sent, and the caller may send it again.
         """
+        # The budget is asked for before the try on purpose: a deadline that
+        # ran out before Enter is a timeout (nothing was sent), not an
+        # ambiguous submit.
         budget = deadline.remaining("submitting the message")
         try:
             await self.page.press("Enter", budget)
-            if await self._await_user_turn(baseline_users, 3.0, deadline):
-                return
-            await self._ignore(
-                self.page.click(SEND_BUTTON_SELECTOR, deadline.remaining("clicking send"))
-            )
-            if await self._await_user_turn(baseline_users, 5.0, deadline):
-                return
-            await self._ignore(self.page.dispatch_enter(deadline.remaining("pressing enter")))
-            if await self._await_user_turn(baseline_users, 5.0, deadline):
-                return
+            await self._ladder(baseline_users, deadline)
+        except SubmitFailure:
+            raise
         except AppError as exc:
             raise SubmitFailure(SubmitFailureKind.ambiguous, exc.message, exc) from None
         except Exception as exc:
@@ -298,6 +328,27 @@ class TurnRunner:
                 SubmitFailureKind.ambiguous,
                 f"{type(exc).__name__}: {exc}",
             ) from None
+
+    async def _ladder(self, baseline_users: UserTurns, deadline: Deadline) -> None:
+        """The fallbacks, once Enter has been pressed.
+
+        Each rung is taken only on *positive* evidence that the prompt has
+        not landed: a page that could not be read is no evidence at all, and
+        it stops the ladder. The prompt may already be on the server, and a
+        second submit would post the same paid prompt twice (corpus case
+        3.3).
+        """
+        first, second, third = self.submit_windows
+        if await self._await_user_turn(baseline_users, first, deadline):
+            return
+        await self._ignore(
+            self.page.click(SEND_BUTTON_SELECTOR, deadline.remaining("clicking send"))
+        )
+        if await self._await_user_turn(baseline_users, second, deadline):
+            return
+        await self._ignore(self.page.dispatch_enter(deadline.remaining("pressing enter")))
+        if await self._await_user_turn(baseline_users, third, deadline):
+            return
         raise SubmitFailure(
             SubmitFailureKind.ambiguous,
             "the message was never submitted: no new user turn appeared after pressing "
@@ -309,10 +360,23 @@ class TurnRunner:
     async def _await_user_turn(
         self, baseline: UserTurns, within: float, deadline: Deadline
     ) -> bool:
-        """Did a new user turn appear within `within` seconds?"""
+        """Did a new user turn appear within `within` seconds?
+
+        True when it did. False when the page answered and no new user turn
+        appeared. A page that could not be read is not an answer: the ladder
+        stops there, because the prompt may already be on the server.
+        """
         until = min(time.monotonic() + within, deadline.at)
         while True:
-            now = await self._user_turns(deadline)
+            try:
+                now = await self._user_turns(deadline)
+            except AppError as exc:
+                raise SubmitFailure(
+                    SubmitFailureKind.ambiguous,
+                    "the page stopped answering after Enter was pressed, so the submit "
+                    "could not be confirmed — the prompt may already be on the server",
+                    exc,
+                ) from None
             if user_turn_rose(baseline, now):
                 return True
             if time.monotonic() >= until:
@@ -326,7 +390,9 @@ class TurnRunner:
 
     # -- the observation ----------------------------------------------------
 
-    async def _observe(self, deadline: Deadline, baseline_count: int, baseline_users: int) -> str:
+    async def _observe(
+        self, deadline: Deadline, baseline_count: int | None, baseline_users: int
+    ) -> str:
         """Watch the page until the reply has settled."""
         stable_needed = max(1, self.options.stable_needed)
         idle_limit = max(1, self.options.idle_limit)
@@ -363,8 +429,9 @@ class TurnRunner:
                     # broken page.
                     return await self._expired_turn(deadline)
                 raise
-            seen_convo = read.convo or None if read is not None else None
-            users_now = read.user_count if read is not None else None
+            state = _state_of(read)
+            seen_convo = state.convo or None if state is not None else None
+            users_now = state.user_count if state is not None else None
 
             if self.conversation.convo_id is None and seen_convo is not None:
                 self.progress(f"pinned to conversation {seen_convo}")
@@ -402,11 +469,11 @@ class TurnRunner:
             if unpinned_dips > 0:
                 continue
 
-            if read is None:
+            if state is None:
                 # An unreadable poll is skipped.
                 continue
 
-            if read.limited:
+            if state.limited:
                 limited_waits += 1
                 backoff = _RATE_LIMIT_BACKOFF[min(limited_waits, len(_RATE_LIMIT_BACKOFF)) - 1]
                 if time.monotonic() + backoff >= deadline.at:
@@ -432,7 +499,7 @@ class TurnRunner:
                     return await self._finish(text, deadline)
                 continue
 
-            atext = read.atext
+            atext = state.atext
             polls += 1
             if polls % SERVER_CHECK_EVERY == 0 and self.conversation.convo_id is not None:
                 text = await self._server_verdict(min(30.0, deadline.left()))
@@ -448,19 +515,19 @@ class TurnRunner:
                 last_beat = elapsed
                 phase = (
                     "running a tool"
-                    if read.tool_active
+                    if state.tool_active
                     else "generating"
-                    if read.stop
+                    if state.stop
                     else "waiting for reply"
                 )
                 self.progress(
-                    f"[{elapsed:5.0f}s] {phase} (msgs={read.assistant_count}, len={len(atext)})"
+                    f"[{elapsed:5.0f}s] {phase} (msgs={state.assistant_count}, len={len(atext)})"
                 )
 
             if atext:
                 last_atext = atext
 
-            if read.stop or read.tool_active:
+            if state.stop or state.tool_active:
                 # Streaming, or a connector tool call is mid-flight.
                 idle_count = 0
                 stable_polls = 0
@@ -468,8 +535,10 @@ class TurnRunner:
 
             # Require a NEW assistant turn, not merely "some assistant message
             # exists": otherwise the PREVIOUS turn's text is scraped as this
-            # turn's answer (corpus case 4.1).
-            if read.assistant_count > baseline_count:
+            # turn's answer (corpus case 4.1). A baseline that could not be
+            # read proves nothing, so the DOM is not trusted for the reply
+            # then — the conversation record is.
+            if baseline_count is not None and state.assistant_count > baseline_count:
                 if atext and atext == prev_stable:
                     stable_polls += 1
                     if stable_polls >= stable_needed:
@@ -660,21 +729,32 @@ class TurnRunner:
     # -- helpers ------------------------------------------------------------
 
     async def _user_turns(self, deadline: Deadline) -> UserTurns:
-        # The deadline is checked before the probe: an expired turn is a
-        # timeout, not an empty page.
-        budget = deadline.remaining("reading the user turns")
-        try:
-            return await self.page.user_turns(budget)
-        except AppError:
-            return UserTurns()
+        """The user turns the page is showing.
 
-    async def _assistant_count(self, deadline: Deadline) -> int:
+        A page that cannot be read raises. An unreadable page is not a page
+        with no user turns, and the difference is the whole submit evidence:
+        the Rust reference swallows the error and reads an empty snapshot
+        (`unwrap_or_default`), which is what let a failed probe look like a
+        prompt that never landed — and the fallback ladder then sent it a
+        second time.
+        """
+        budget = deadline.remaining("reading the user turns")
+        return await self.page.user_turns(budget)
+
+    async def _assistant_count(self, deadline: Deadline) -> int | None:
+        """The number of assistant turns on the page — `None` when the page
+        could not be read.
+
+        `None` means *unknown*, not *none*: the Rust reference reads an
+        unreadable page as zero (`unwrap_or(0)`), and a zero baseline lets
+        the previous turn's assistant message pass for this turn's answer
+        (corpus case 4.1). A timeout or a cancellation is raised: the browser
+        did not answer, and that is not evidence about the page.
+        """
         budget = deadline.remaining("reading the assistant turns")
-        try:
-            state = await self.page.state(budget)
-        except AppError:
-            return 0
-        return state.assistant_count if state is not None else 0
+        reading = await self.page.state(budget)
+        state = _state_of(reading)
+        return None if state is None else state.assistant_count
 
     def _cancel_requested(self) -> bool:
         return self.cancelled is not None and self.cancelled()
@@ -687,6 +767,20 @@ class TurnRunner:
             if remaining <= 0:
                 return
             await asyncio.sleep(min(0.2, remaining))
+
+
+def _state_of(reading: PageReading) -> PageState | None:
+    """The state of a reading — or an error, when the tab is gone.
+
+    A detached tab is not a quiet page: the channel lost the browser tab it
+    was driving, and the turn cannot go on there.
+    """
+    if reading.kind is ReadingKind.detached:
+        raise AppError(
+            ErrorKind.error,
+            f"the ChatGPT tab this run was driving is gone: {reading.detail}",
+        )
+    return reading.state
 
 
 def _scrubbed(turn: ServerTurn) -> ServerTurn:

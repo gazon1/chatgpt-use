@@ -139,7 +139,7 @@ class Conversation:
                 "(the id only exists once the first turn is persisted), so there is "
                 "nothing to reconnect to — rerun the command.",
             )
-        if await self._in_place(
+        if await _in_place(
             self.page.open_convo_in_place(
                 convo_id, deadline.bounded(20.0, "reopening the conversation")
             )
@@ -163,7 +163,7 @@ class Conversation:
 
     async def reopen_fresh(self, deadline: Deadline) -> None:
         """Open a fresh chat — only safe before anything was said."""
-        if await self._in_place(
+        if await _in_place(
             self.page.new_chat_in_place(deadline.bounded(15.0, "opening a fresh chat"))
         ) and await self.wait_composer(deadline, 20):
             return
@@ -205,17 +205,6 @@ class Conversation:
                 return False
             await asyncio.sleep(1.0)
         return False
-
-    async def _in_place(self, action: Coroutine[Any, Any, bool]) -> bool:
-        """Did an in-place action work?
-
-        A failed action is not an error: the caller falls back to a real
-        navigation, which is slower but correct.
-        """
-        try:
-            return bool(await action)
-        except AppError:
-            return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,7 +436,11 @@ async def _open_project_page(page: Page, gizmo: str, deadline: Deadline) -> bool
 
 
 async def _in_place(action: Coroutine[Any, Any, bool]) -> bool:
-    """Did an in-place action work? A failed action is not an error."""
+    """Did an in-place action work?
+
+    A failed action is not an error: the caller falls back to a real
+    navigation, which is slower but correct.
+    """
     try:
         return bool(await action)
     except AppError:

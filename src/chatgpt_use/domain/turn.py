@@ -29,11 +29,14 @@ from .errors import AppError, ErrorKind, Submitted
 __all__ = [
     "LOST_POLLS_BEFORE_REATTACH",
     "UNPINNED_DIPS_BEFORE_LOST",
+    "ChatLoading",
     "ComposerState",
     "Deadline",
     "Fingerprint",
     "LoginProbe",
+    "PageReading",
     "PageState",
+    "ReadingKind",
     "RefreshOutcome",
     "SendOptions",
     "ServerTurn",
@@ -419,6 +422,52 @@ class PageState:
     assistant_count: int = 0
     limited: bool = False
     atext: str = ""
+
+
+class ReadingKind(StrEnum):
+    """How one reading of the page ended.
+
+    The Rust reference has one answer for all of these: "no state". That is
+    what made a lost tab look like a quiet page — and a quiet page look like
+    a page with nothing on it. The port keeps them apart:
+
+    - `ok` — the page answered, and `state` says what it is showing.
+    - `unreadable` — the page answered with nothing usable.
+    - `detached` — the tab this channel was driving is gone.
+    """
+
+    ok = "ok"
+    unreadable = "unreadable"
+    detached = "detached"
+
+
+@dataclass(frozen=True, slots=True)
+class PageReading:
+    """One typed observation of the page.
+
+    `state` is what the page is showing when the reading is `ok`, and
+    `None` when the page answered with nothing usable. `detail` says what
+    happened when the page could not be read at all.
+    """
+
+    kind: ReadingKind = ReadingKind.ok
+    state: PageState | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ChatLoading:
+    """Is this chat refusing to load?
+
+    The chat-specific temporary limit ("A temporary limit is preventing this
+    chat from loading. Try again later.") is not the account-wide throttle:
+    the account may serve other chats perfectly well. Issue #32 recovers
+    from it, and it needs the message as it is shown — so the observation
+    carries it rather than a bare flag.
+    """
+
+    loading: bool = False
+    message: str = ""
 
 
 @dataclass(frozen=True, slots=True)

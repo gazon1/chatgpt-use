@@ -12,6 +12,12 @@ this module — one file per probe — and `js_assets` renders them.
 The `Page` protocol is what the turn state machine talks to. It is small
 enough to be faked — the failure corpus is decided by a fake page, with no
 browser anywhere near it.
+
+Every observation it hands over is typed, so a caller never has to guess what
+a missing answer meant: `state()` says whether the page answered, answered
+with nothing usable, or lost its tab; `composer()`, `login()`,
+`blocking_dialog()` and `chat_loading()` each say what they saw. Issue #32
+builds its recovery policy on this boundary, without reopening it.
 """
 
 from __future__ import annotations
@@ -20,10 +26,13 @@ from typing import Any, Protocol
 
 from ...domain.errors import AppError, ErrorKind
 from ...domain.turn import (
+    ChatLoading,
     ComposerState,
     Fingerprint,
     LoginProbe,
+    PageReading,
     PageState,
+    ReadingKind,
     RefreshOutcome,
     ServerTurn,
     UserTurns,
@@ -34,6 +43,7 @@ from .js_assets import json_value, render
 __all__ = [
     "JS_ASSISTANT_COUNT",
     "JS_BLOCKING_DIALOG",
+    "JS_CHAT_LOADING",
     "JS_CLEAR_COMPOSER",
     "JS_CLICK_STOP",
     "JS_COMPOSER",
@@ -106,6 +116,10 @@ JS_WANTS_LOGIN = render("wants_login.js")
 #: The text of a visible dialog, if any. Read only once a turn has stalled, to
 #: report WHAT is blocking it rather than guess (a usage-limit notice, say).
 JS_BLOCKING_DIALOG = render("blocking_dialog.js")
+
+#: Is this chat refusing to load? The chat-specific temporary limit — not the
+#: account-wide throttle.
+JS_CHAT_LOADING = render("chat_loading.js")
 
 #: Composer presence + rate-limit dialog.
 JS_COMPOSER = render("composer.js", __CGU_RATE_LIMIT__=RATE_LIMIT_RE)
@@ -230,8 +244,16 @@ class Page(Protocol):
         """Is there a composer to type into?"""
         ...
 
-    async def state(self, timeout: float) -> PageState | None:
-        """What is the page showing right now? `None` when it could not be read."""
+    async def state(self, timeout: float) -> PageReading:
+        """What is the page showing right now?
+
+        A typed reading: the page answered (`ok`), the page answered with
+        nothing usable (`unreadable`), or the tab is gone (`detached`).
+        """
+        ...
+
+    async def chat_loading(self, timeout: float) -> ChatLoading:
+        """Is this chat refusing to load with the temporary limit?"""
         ...
 
     async def user_turns(self, timeout: float) -> UserTurns:
@@ -337,24 +359,56 @@ class ChromeUsePage:
             limited=_bool(data.get("limited")),
         )
 
-    async def state(self, timeout: float) -> PageState | None:
-        value = await self.chrome.eval(JS_STATE, timeout=timeout)
+    async def state(self, timeout: float) -> PageReading:
+        """What the page is showing, as a typed reading.
+
+        A tab that chrome-use has lost is not an unreadable page: it is a
+        lost tab, and the two want different answers. The Rust reference has
+        one answer for both — "no state" — which is what made a dead tab
+        look like a quiet page.
+        """
+        try:
+            value = await self.chrome.eval(JS_STATE, timeout=timeout)
+        except AppError as exc:
+            if "driving is gone" in exc.message:
+                return PageReading(kind=ReadingKind.detached, detail=exc.message)
+            raise
         data = _mapping(value)
         if data is None:
-            return None
-        return PageState(
-            stop=_bool(data.get("stop")),
-            tool_active=_bool(data.get("tool_active")),
-            convo=_text(data.get("convo")),
-            user_count=_int(data.get("user_count")),
-            assistant_count=_int(data.get("assistant_count")),
-            limited=_bool(data.get("limited")),
-            atext=_text(data.get("atext")),
+            return PageReading(kind=ReadingKind.unreadable)
+        return PageReading(
+            kind=ReadingKind.ok,
+            state=PageState(
+                stop=_bool(data.get("stop")),
+                tool_active=_bool(data.get("tool_active")),
+                convo=_text(data.get("convo")),
+                user_count=_int(data.get("user_count")),
+                assistant_count=_int(data.get("assistant_count")),
+                limited=_bool(data.get("limited")),
+                atext=_text(data.get("atext")),
+            ),
+        )
+
+    async def chat_loading(self, timeout: float) -> ChatLoading:
+        """Is this chat refusing to load with the temporary limit?"""
+        value = await self.chrome.eval(JS_CHAT_LOADING, timeout=timeout)
+        data = _mapping(value) or {}
+        return ChatLoading(
+            loading=_bool(data.get("loading")),
+            message=_text(data.get("message")),
         )
 
     async def user_turns(self, timeout: float) -> UserTurns:
+        """The user turns the page is showing.
+
+        A page that answers with nothing usable is an error, not an empty
+        snapshot: the submit evidence is a *new* user turn, and an empty one
+        would say the prompt never landed.
+        """
         value = await self.chrome.eval(JS_USER_TURNS, timeout=timeout)
-        data = _mapping(value) or {}
+        data = _mapping(value)
+        if data is None:
+            raise AppError(ErrorKind.error, "the page did not answer with its user turns")
         return UserTurns(
             count=_int(data.get("count")),
             ids=tuple(_text(item) for item in _list(data.get("ids"))),

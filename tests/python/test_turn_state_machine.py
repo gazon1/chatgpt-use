@@ -19,15 +19,19 @@ from collections.abc import Callable
 import pytest
 
 from chatgpt_use.adapters.browser.conversation import Conversation
+from chatgpt_use.adapters.browser.page import SEND_BUTTON_SELECTOR
 from chatgpt_use.adapters.browser.turn import TurnRunner
 from chatgpt_use.domain.errors import AppError, ErrorKind, Submitted
 from chatgpt_use.domain.turn import (
     LOST_POLLS_BEFORE_REATTACH,
+    ChatLoading,
     ComposerState,
     Deadline,
     Fingerprint,
     LoginProbe,
+    PageReading,
     PageState,
+    ReadingKind,
     SendOptions,
     ServerTurn,
     SubmitFailure,
@@ -171,9 +175,27 @@ class FakePage:
         self.press_raises: BaseException | None = None
         #: Set to make the page raise something that is not an AppError.
         self.user_turns_raises: BaseException | None = None
+        #: Set to make every read of the user turns fail.
+        self.user_turns_error: AppError | None = None
+        #: Set to make the page's state unreadable — the page answers, but
+        #: with nothing usable.
+        self.unreadable_state = False
         #: The state the page shows from the moment the prompt was sent; the
         #: argument counts the reads since then.
         self.after_submit: Callable[[int], PageState] | None = None
+        #: The user turns the page SHOWS, as a function of the reads since
+        #: the prompt was sent: a submit whose receipt shows up late.
+        self.visible_users: Callable[[int], UserTurns] | None = None
+        #: Set to make the Enter press succeed without a new user turn: the
+        #: page swallowed the key (corpus case 3.2).
+        self.swallow_enter = False
+        #: The selectors the turn clicked.
+        self.clicks: list[str] = []
+        #: How many synthetic Enters were dispatched.
+        self.dispatches = 0
+        #: How many prompts actually reached the server. A second submit of
+        #: the same prompt is a duplicate, and a paid one.
+        self.prompts_sent = 0
         #: How long the typing of the message takes.
         self.insert_delay = 0.0
         #: How long the Enter press takes before the browser gives up.
@@ -183,6 +205,7 @@ class FakePage:
         #: Every timeout the page was asked for.
         self.timeouts: list[float] = []
         self._reads = 0
+        self._user_reads = 0
         self._sent = False
 
     # -- the probes the state machine asks for ------------------------------
@@ -191,7 +214,7 @@ class FakePage:
         self.timeouts.append(timeout)
         return ComposerState(composer=self.composer_present)
 
-    async def state(self, timeout: float) -> PageState:
+    async def state(self, timeout: float) -> PageReading:
         self.timeouts.append(timeout)
         if self.hang_after_submit and self._sent:
             # The browser does not answer within the time it was given.
@@ -199,18 +222,32 @@ class FakePage:
             raise AppError(ErrorKind.timeout, "chrome-use eval timed out")
         if self.after_submit is not None and self._sent:
             self._reads += 1
-            return self.after_submit(self._reads)
-        return PageState(
-            convo=self.convo,
-            user_count=self.user_count,
-            assistant_count=self.assistant_count,
-            atext=self.atext,
+            return PageReading(kind=ReadingKind.ok, state=self.after_submit(self._reads))
+        if self.unreadable_state:
+            return PageReading(kind=ReadingKind.unreadable)
+        return PageReading(
+            kind=ReadingKind.ok,
+            state=PageState(
+                convo=self.convo,
+                user_count=self.user_count,
+                assistant_count=self.assistant_count,
+                atext=self.atext,
+            ),
         )
+
+    async def chat_loading(self, timeout: float) -> ChatLoading:
+        return ChatLoading()
 
     async def user_turns(self, timeout: float) -> UserTurns:
         self.timeouts.append(timeout)
-        if self._sent and self.user_turns_raises is not None:
-            raise self.user_turns_raises
+        if self.user_turns_error is not None:
+            raise self.user_turns_error
+        if self._sent:
+            self._user_reads += 1
+            if self.user_turns_raises is not None:
+                raise self.user_turns_raises
+            if self.visible_users is not None:
+                return self.visible_users(self._user_reads)
         return UserTurns(count=self.user_count)
 
     async def fingerprint(self, timeout: float) -> Fingerprint:
@@ -246,10 +283,20 @@ class FakePage:
         return True
 
     async def dispatch_enter(self, timeout: float) -> bool:
-        self._submit()
+        self.dispatches += 1
+        if self.prompts_sent == 0:
+            # The synthetic Enter submits only while the prompt is not on the
+            # server yet; afterwards it is inert.
+            self._submit()
         return True
 
     async def click(self, selector: str, timeout: float) -> None:
+        self.clicks.append(selector)
+        if selector == SEND_BUTTON_SELECTOR and self.prompts_sent == 0:
+            # The send button submits the prompt — but only while the prompt
+            # is not on the server. Once it is, the button has become the
+            # stop button, and clicking it would stop the reply.
+            self._submit()
         return None
 
     async def click_stop(self, timeout: float) -> bool:
@@ -271,6 +318,10 @@ class FakePage:
             raise self.press_raises
         if self.press_error is not None:
             raise self.press_error
+        if self.swallow_enter:
+            # The page swallowed the key: the press worked, but no user turn
+            # appeared (corpus case 3.2).
+            return
         self._submit()
 
     async def new_chat_in_place(self, timeout: float) -> bool:
@@ -311,6 +362,7 @@ class FakePage:
 
     def _submit(self) -> None:
         self._sent = True
+        self.prompts_sent += 1
         self.user_count += 1
         if not self.reply_on_submit:
             return
@@ -393,13 +445,21 @@ def test_a_drifted_conversation_fails_closed_before_anything_is_typed() -> None:
 
 
 def test_an_unfinished_turn_yields_no_reply() -> None:
-    """The previous turn's text is never scraped as this turn's answer."""
+    """The previous turn's text is never scraped as this turn's answer — not
+    even while the page is visibly generating."""
     page = FakePage(
         reply="the previous turn's text",
         assistant_count=1,
         atext="the previous turn's text",
     )
     page.reply_on_submit = False
+
+    def after_submit(reads: int) -> PageState:
+        # The page is generating: the stop button is there, and the only text
+        # on it is the PREVIOUS turn's.
+        return PageState(convo="chat-1", user_count=1, assistant_count=1, stop=True)
+
+    page.after_submit = after_submit
     runner = _runner(page, options=SendOptions(stable_needed=2, idle_limit=30))
 
     with pytest.raises(AppError) as caught:
@@ -410,23 +470,33 @@ def test_an_unfinished_turn_yields_no_reply() -> None:
 
 
 def test_a_quiet_but_generating_reply_is_not_a_timeout() -> None:
-    """A page that is generating says so; the turn waits instead of failing."""
+    """A page that is generating says so: the turn waits for the generation
+    instead of failing on the quiet page (corpus case 4.3)."""
     page = FakePage()
     page.reply_on_submit = False
+    generating_until = [0.0]
+
+    def after_submit(reads: int) -> PageState:
+        if generating_until[0] == 0.0:
+            generating_until[0] = time.monotonic() + 0.3
+        if time.monotonic() < generating_until[0]:
+            # The page is generating: the stop button is there, and the text
+            # does not change at all.
+            return PageState(convo="chat-1", user_count=1, stop=True)
+        # The generation is over, and the reply is there.
+        return PageState(convo="chat-1", user_count=1, assistant_count=1, atext=page.reply)
+
+    page.after_submit = after_submit
     runner = _runner(page, options=SendOptions(stable_needed=2, idle_limit=30))
 
-    async def drive() -> str:
-        task = asyncio.create_task(runner.run("hello", budget=30.0))
-        await asyncio.sleep(0.05)
-        # The reply arrives while the turn is still watching the page.
-        page.assistant_count += 1
-        page.atext = page.reply
-        return await task
-
-    reply = asyncio.run(drive())
+    started = time.monotonic()
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+    elapsed = time.monotonic() - started
 
     assert reply == "the reply"
     assert runner.submitted is True
+    # The turn waited for the generation rather than calling it a timeout.
+    assert elapsed >= 0.3, "the turn gave up while the page was still generating"
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +530,77 @@ def test_a_failure_after_enter_is_never_retried() -> None:
 
     assert page.presses == 1
     assert page.inserts == 1
+
+
+def test_a_page_that_stops_answering_stops_the_ladder() -> None:
+    """The page stopped answering after Enter: the prompt may be on the
+    server, so the ladder does not take another rung — a second submit would
+    post the same paid prompt twice."""
+    page = FakePage()
+    page.user_turns_raises = AppError(ErrorKind.timeout, "chrome-use eval timed out")
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.submitted is Submitted.unknown
+    assert page.prompts_sent == 1
+    assert SEND_BUTTON_SELECTOR not in page.clicks
+    assert page.dispatches == 0
+
+
+def test_a_page_that_cannot_be_read_never_types_anything() -> None:
+    """The baseline read failed: a page that cannot be read is not a page
+    with nothing on it, so nothing is typed and nothing is sent."""
+    page = FakePage()
+    page.user_turns_error = AppError(ErrorKind.timeout, "chrome-use eval timed out")
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert page.inserts == 0
+    assert page.presses == 0
+    assert page.prompts_sent == 0
+
+
+def test_a_swallowed_enter_falls_back_to_the_send_button() -> None:
+    """The page swallowed the Enter key: the send button is the next rung of
+    the ladder, and the prompt is sent exactly once (corpus case 3.2)."""
+    page = FakePage()
+    page.swallow_enter = True
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.prompts_sent == 1
+    assert page.user_count == 1
+    assert SEND_BUTTON_SELECTOR in page.clicks
+    # The send button was clicked once — and no second Enter was sent.
+    assert page.clicks.count(SEND_BUTTON_SELECTOR) == 1
+    assert page.dispatches == 0
+
+
+def test_the_send_button_is_inert_once_the_prompt_is_on_the_server() -> None:
+    """The prompt landed, but the page never rendered the user turn: every
+    rung of the ladder is taken, and none of them posts the prompt a second
+    time (corpus case 3.3)."""
+    page = FakePage()
+    page.visible_users = lambda reads: UserTurns(count=0)
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.submitted is Submitted.unknown
+    assert page.prompts_sent == 1
+    assert page.user_count == 1
+    # The ladder DID click the send button and dispatch a fallback Enter —
+    # and neither of them posted the prompt again.
+    assert SEND_BUTTON_SELECTOR in page.clicks
+    assert page.dispatches == 1
 
 
 # ---------------------------------------------------------------------------

@@ -40,10 +40,12 @@ from chatgpt_use.adapters.browser.page import (
 )
 from chatgpt_use.domain.errors import AppError, ErrorKind
 from chatgpt_use.domain.turn import (
+    ChatLoading,
     ComposerState,
     Fingerprint,
     LoginProbe,
     PageState,
+    ReadingKind,
     UserTurns,
 )
 
@@ -72,12 +74,24 @@ FIXTURE_COMPOSER = {"composer": True, "limited": False}
 
 FIXTURE_FINGERPRINT = {"n": 3, "h": 7}
 
+#: The chat-specific temporary limit, as ChatGPT shows it.
+CHAT_LIMIT_MESSAGE = "A temporary limit is preventing this chat from loading. Try again later."
+
+#: What chrome-use says when the session lost the tab it was driving.
+LOST_TAB = AppError(ErrorKind.error, "the session is gone: driving is gone")
+
 
 class FakeChrome:
     """A `chrome-use` that answers with the fixtures' payloads."""
 
-    def __init__(self, payloads: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        payloads: dict[str, Any] | None = None,
+        *,
+        error: AppError | None = None,
+    ) -> None:
         self.payloads = payloads or {}
+        self.error = error
         self.seen: list[str] = []
 
     async def eval(self, js: str, *, timeout: float) -> Any:
@@ -85,6 +99,8 @@ class FakeChrome:
         for marker, value in self.payloads.items():
             if marker in js:
                 return value
+        if self.error is not None:
+            raise self.error
         raise AssertionError(f"no fixture answers this probe: {js[:80]!r}")
 
     async def click(self, selector: str, *, timeout: float) -> None:
@@ -121,9 +137,10 @@ def test_the_user_turns_are_read_as_a_count_and_identities() -> None:
 def test_the_page_state_is_read_as_it_is_observed() -> None:
     page = _page(**{"atext": FIXTURE_STATE})
 
-    state = asyncio.run(page.state(10.0))
+    reading = asyncio.run(page.state(10.0))
 
-    assert state == PageState(
+    assert reading.kind is ReadingKind.ok
+    assert reading.state == PageState(
         stop=False,
         tool_active=False,
         convo=FIXTURE_CONVO,
@@ -138,7 +155,40 @@ def test_an_unreadable_state_is_no_state() -> None:
     """A page that answers with nothing readable is not a state at all."""
     page = _page(**{"atext": None})
 
-    assert asyncio.run(page.state(10.0)) is None
+    reading = asyncio.run(page.state(10.0))
+
+    assert reading.kind is ReadingKind.unreadable
+    assert reading.state is None
+
+
+def test_a_lost_tab_is_not_an_unreadable_page() -> None:
+    """The channel lost the browser tab it was driving: that is not a quiet
+    page, and it wants a different answer than an unreadable one."""
+    page = ChromeUsePage(FakeChrome(error=LOST_TAB))  # type: ignore[arg-type]
+
+    reading = asyncio.run(page.state(10.0))
+
+    assert reading.kind is ReadingKind.detached
+    assert "driving is gone" in reading.detail
+    assert reading.state is None
+
+
+def test_the_chat_load_limit_is_read_as_it_is_shown() -> None:
+    """The chat-specific limit is not the account-wide throttle, and issue
+    #32 needs the message as it is shown."""
+    page = _page(**{"temporary limit": {"loading": True, "message": CHAT_LIMIT_MESSAGE}})
+
+    probe = asyncio.run(page.chat_loading(10.0))
+
+    assert probe == ChatLoading(loading=True, message=CHAT_LIMIT_MESSAGE)
+
+
+def test_a_chat_that_loads_says_nothing() -> None:
+    page = _page(**{"temporary limit": {"loading": False, "message": ""}})
+
+    probe = asyncio.run(page.chat_loading(10.0))
+
+    assert probe == ChatLoading(loading=False, message="")
 
 
 def test_the_composer_is_read_as_present_or_absent() -> None:
