@@ -143,7 +143,7 @@ from chatgpt_use.lifecycle import coordinator
 
 
 async def main():
-    with coordinator.running():
+    async with coordinator.running():
         await run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
 
 
@@ -165,7 +165,7 @@ from chatgpt_use.lifecycle import coordinator
 
 
 async def main():
-    with coordinator.running():
+    async with coordinator.running():
         short = asyncio.create_task(
             run_process([sys.executable, sys.argv[1], "speak"], timeout=60)
         )
@@ -226,7 +226,7 @@ adapter._settle = noted_settle
 
 
 async def main():
-    with coordinator.running():
+    async with coordinator.running():
         await run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
 
 
@@ -267,7 +267,7 @@ def host_shutdown(signum, frame):
 
 async def main():
     signal.signal(signal.SIGTERM, host_shutdown)
-    with coordinator.running():
+    async with coordinator.running():
         await run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
 
 
@@ -295,7 +295,7 @@ def host_shutdown(signum, frame):
 
 async def main():
     signal.signal(signal.SIGTERM, host_shutdown)
-    with coordinator.running():
+    async with coordinator.running():
         with open(sys.argv[1] + ".ready", "w") as handle:
             handle.write("idle")
         await asyncio.Event().wait()
@@ -965,7 +965,7 @@ def test_a_shutdown_waits_for_the_child_of_an_abandoned_creation(
         previous = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGTERM, host_shutdown)
         try:
-            with coordinator.running():
+            async with coordinator.running():
                 with pytest.raises(ProcessTimeout):
                     await run_process([sys.executable, str(script), "hang"], timeout=0.2)
                 # The caller returned on time; the creation is still pending.
@@ -1001,6 +1001,78 @@ def test_a_shutdown_waits_for_the_child_of_an_abandoned_creation(
     assert order[-2:] == ["host", "host-child-reaped"], order
     assert created[0].returncode is not None
     assert coordinator._deferred == set()
+
+
+def test_the_hold_does_not_end_before_the_abandoned_child_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`running()` gives nothing back while a late child is still ours.
+
+    The exit of the lifecycle hold is the last moment the event loop is alive.
+    If it restored the host's disposition and let the loop close while an
+    abandoned creation was still in flight, the parent would go away and the
+    child it produced would survive — the defect the deferred cleanup exists
+    to close, one level up. So the hold drains first.
+
+    This is the CLI's actual shape: an async hold around the host's work, and
+    a caller that gives up on a stalled creation inside it.
+    """
+    script = _script(tmp_path)
+    release = asyncio.Event()
+    cleanup_open = asyncio.Event()
+    created: list[asyncio.subprocess.Process] = []
+    order: list[str] = []
+    original_spawn = process_adapter._spawn
+    original_stop = process_adapter._stop
+
+    async def stalled_spawn(*args: Any, **kwargs: Any) -> Any:
+        await release.wait()
+        proc = await original_spawn(*args, **kwargs)
+        created.append(proc)
+        return proc
+
+    async def held_stop(proc: Any, collect: Any) -> Any:
+        await cleanup_open.wait()
+        order.append("child-reaped")
+        return await original_stop(proc, collect)
+
+    monkeypatch.setattr(process_adapter, "_spawn", stalled_spawn)
+    monkeypatch.setattr(process_adapter, "_stop", held_stop)
+    monkeypatch.setattr(process_adapter, "SPAWN_GRACE", 0.3)
+
+    async def scenario() -> None:
+        async with coordinator.running():
+            with pytest.raises(ProcessTimeout):
+                await run_process([sys.executable, str(script), "hang"], timeout=0.2)
+            assert created == []
+            # The late child appears while the hold is still up.
+            release.set()
+            await _await(created)
+            for _ in range(500):
+                if coordinator._deferred:
+                    break
+                await asyncio.sleep(0.02)
+            assert coordinator._deferred, "the abandoned child is not owned"
+
+            async def release_soon() -> None:
+                await asyncio.sleep(0.2)
+                order.append("releasing")
+                cleanup_open.set()
+
+            # Held: the loop may finish this before the hold's exit, and an
+            # unreferenced task can be collected while it still has work.
+            releasing = asyncio.ensure_future(release_soon())
+
+        # The hold is over. It must have waited: the child is stopped, and it
+        # waited for it rather than letting the loop close first.
+        await releasing
+        assert "child-reaped" in order, order
+        assert created[0].returncode is not None
+        assert coordinator._deferred == set()
+        # And only now is the disposition the host's again.
+        assert coordinator._installed is False
+
+    _run(scenario(), seconds=60)
 
 
 def test_a_cancelled_run_does_not_wait_out_a_stalled_creation(
@@ -1163,8 +1235,12 @@ def test_a_run_says_what_it_owns_before_the_child_is_created(
 
     monkeypatch.setattr(process_adapter, "_spawn", spy)
     script = _script(tmp_path)
-    with coordinator.running():
-        _run(run_process([sys.executable, str(script), "speak"], timeout=10))
+
+    async def scenario() -> None:
+        async with coordinator.running():
+            await run_process([sys.executable, str(script), "speak"], timeout=10)
+
+    _run(scenario())
 
     assert seen, "the child was never created"
     assert seen[0] is not signal.SIG_DFL, "the handler was not up while the child was created"

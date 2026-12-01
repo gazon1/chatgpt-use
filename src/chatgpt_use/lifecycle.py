@@ -39,8 +39,8 @@ import contextlib
 import os
 import signal
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
 __all__ = ["ShutdownCoordinator", "coordinator"]
@@ -94,8 +94,20 @@ class ShutdownCoordinator:
         return True
 
     def uninstall(self) -> None:
-        """Give the disposition back. The children are not touched."""
+        """Give the disposition back. The children are not touched.
+
+        Refused while an abandoned creation is still ours: giving the
+        disposition back would let the parent exit before that child is
+        stopped, which is the outcome this layer exists to prevent. The
+        caller that gives up on a frame gets a `close()` for the case where
+        it cannot wait (see `_close_now`).
+        """
         if not self._installed:
+            return
+        if self._deferred:
+            # The host's work is over but a late child is not stopped yet:
+            # the disposition has to stay ours until it is, or a second
+            # SIGTERM would take the default route out from under it.
             return
         self._restore()
         self._signalled = None
@@ -129,13 +141,21 @@ class ShutdownCoordinator:
         if not self._tasks:
             self._finish()
 
-    @contextmanager
-    def running(self) -> Iterator[None]:
-        """Hold the SIGTERM disposition for the length of the host's work."""
+    @asynccontextmanager
+    async def running(self) -> AsyncIterator[None]:
+        """Hold the SIGTERM disposition for the length of the host's work.
+
+        Async on purpose: the hold ends only after the abandoned cleanups are
+        done. Giving the disposition back earlier would let the parent exit —
+        and the event loop close — over a child that is still being created,
+        which is the outcome this layer exists to prevent. `_drain` is bounded
+        by the cleanup itself, so this cannot hang.
+        """
         self.install()
         try:
             yield
         finally:
+            await self._drain()
             self.uninstall()
 
     @contextmanager
@@ -193,6 +213,16 @@ class ShutdownCoordinator:
             previous(signum, frame)
             return
         self._die_of_the_signal()
+
+    async def _drain(self) -> None:
+        """Wait for every abandoned cleanup. Bounded by the cleanups.
+
+        The last moment at which the loop is still alive: after this, the
+        parent may exit. A cleanup that failed counts as done — its child was
+        signalled, and a stuck cleanup must not hold the shutdown forever.
+        """
+        while self._deferred:
+            await asyncio.wait(set(self._deferred))
 
     def _finish_after_deferred(self) -> None:
         """Let the shutdown run once the abandoned creations are stopped.
