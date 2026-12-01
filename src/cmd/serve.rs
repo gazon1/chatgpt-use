@@ -280,10 +280,12 @@ pub(crate) fn contract() -> serde_json::Value {
         "request": {
             "model": "string, required",
             "system": "string or an array of {type, text} blocks, optional",
-            "messages": "array of {role, content}, required; content is a string or an array of blocks",
-            "tools": "array of {name, description, input_schema}, optional",
+            "messages": "array of {role, content}, required and non-empty; role is `user` or `assistant`; content is a string or an array of text/tool_use/tool_result blocks",
+            "tools": "array of {name, description, input_schema}, optional; a call's input is validated against input_schema",
             "stream": "bool, optional — false by default",
             "unknown_fields": "ignored",
+            "unsupported_blocks": "a content block of any other type (image, document, thinking) is a 400: it cannot reach the model, and dropping it would answer a different question",
+            "protocol_reply": "a tool call is only decoded when the WHOLE reply is the tool_calls envelope (optionally under the page's rendered `JSON` label): a reply that merely discusses or quotes the protocol stays text",
         },
         "response": {
             "text": make_response_json("msg_0000000000000001", "claude-sonnet-4-5", &text_reply),
@@ -312,6 +314,13 @@ pub(crate) fn contract() -> serde_json::Value {
              sees it in the conversation instead of crashing",
             "the request is turned into one prompt for the ChatGPT channel; the tools are \
              advertised through the text tool protocol",
+            "the message id is `msg_` + a per-response counter (`msg_<16 hex>`): the examples \
+             show the first one, but every response carries its own — two requests are never \
+             one message id",
+            "`model` is echoed back from the request, so a client can match a reply to the model \
+             it asked for; `/v1/models` advertises `chatgpt-use-web`, which is the endpoint itself",
+            "a non-loopback bind without --token is refused before the server starts, and a \
+             token puts an `Authorization: Bearer` check in front of every route",
         ],
     })
 }
@@ -550,15 +559,81 @@ pub(crate) fn models_response() -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// Authentication
+// ---------------------------------------------------------------------------
+
+/// The hosts that are only reachable from this machine.
+const LOOPBACK_HOSTS: [&str; 4] = ["127.0.0.1", "::1", "localhost", "0:0:0:0:0:0:0:1"];
+
+fn is_loopback(host: &str) -> bool {
+    LOOPBACK_HOSTS.contains(&host.trim().to_lowercase().as_str())
+}
+
+/// Is the caller allowed in?
+///
+/// The same convention `mcp` uses: a shared secret as `Authorization: Bearer
+/// <token>`. An empty token means no check, which is only ever right on
+/// loopback — `run` refuses to bind beyond this machine without one.
+fn authorised(headers: &[tiny_http::Header], token: &str) -> bool {
+    if token.is_empty() {
+        return true;
+    }
+    headers
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .and_then(|h| h.value.as_str().strip_prefix("Bearer "))
+        .is_some_and(|value| constant_time_eq(value.trim().as_bytes(), token.as_bytes()))
+}
+
+/// Compare without leaking the position of the first difference.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn unauthorised() -> Value {
+    json!({
+        "type": "error",
+        "error": {
+            "type": "authentication_error",
+            "message": "missing or invalid bearer token"
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Request handler
 // ---------------------------------------------------------------------------
 
-fn handle_request(request: tiny_http::Request, channel: &mut Channel) -> Result<()> {
+fn handle_request(request: tiny_http::Request, channel: &mut Channel, token: &str) -> Result<()> {
     let method = request.method().to_string();
     let url = request.url().to_string();
 
     // Strip query string for routing.
     let path = url.split('?').next().unwrap_or(&url);
+
+    // One gate over the whole surface: a protected endpoint that answers part
+    // of itself without credentials hides a misconfigured client.
+    if !authorised(request.headers(), token) {
+        let body = serde_json::to_string(&unauthorised())?;
+        request.respond(
+            tiny_http::Response::from_string(body)
+                .with_header(
+                    "Content-Type: application/json"
+                        .parse::<tiny_http::Header>()
+                        .unwrap(),
+                )
+                .with_header(
+                    "WWW-Authenticate: Bearer"
+                        .parse::<tiny_http::Header>()
+                        .unwrap(),
+                )
+                .with_status_code(401),
+        )?;
+        return Ok(());
+    }
 
     match (method.as_str(), path) {
         // ----------------------------------------------------------------
@@ -698,6 +773,16 @@ fn handle_request(request: tiny_http::Request, channel: &mut Channel) -> Result<
 // ---------------------------------------------------------------------------
 
 pub fn run(args: &ServeArgs) -> Result<()> {
+    let token = args.token.clone().unwrap_or_default();
+    if !is_loopback(&args.host) && token.is_empty() {
+        anyhow::bail!(
+            "refusing to serve on {}:{} without a token — anything that reaches the port \
+             could spend your ChatGPT account. Pass --token <secret>, or bind 127.0.0.1 for \
+             local use.",
+            args.host,
+            args.port
+        );
+    }
     let addr = format!("{}:{}", args.host, args.port);
     let server = tiny_http::Server::http(&addr)
         .map_err(|e| anyhow::anyhow!("Failed to bind {}: {}", addr, e))?;
@@ -708,6 +793,9 @@ pub fn run(args: &ServeArgs) -> Result<()> {
         addr
     );
     eprintln!("[chatgpt-use serve] EXPERIMENTAL — concurrency 1, text tool-call protocol");
+    if !token.is_empty() {
+        eprintln!("[chatgpt-use serve] bearer token required (Authorization: Bearer <token>)");
+    }
 
     // Connect one Channel up front and reuse it for all requests.
     // The web surface is concurrency-1, so requests are handled serially.
@@ -728,10 +816,70 @@ pub fn run(args: &ServeArgs) -> Result<()> {
     // Serve requests serially. The channel is not thread-safe (concurrency 1
     // by design — the ChatGPT web surface rate-limits hard on the shared tab).
     for request in server.incoming_requests() {
-        if let Err(e) = handle_request(request, &mut channel) {
+        if let Err(e) = handle_request(request, &mut channel, &token) {
             eprintln!("[serve] request handler error: {:#}", e);
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(name: &str, value: &str) -> tiny_http::Header {
+        tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn loopback_is_recognised_and_a_network_address_is_not() {
+        for host in ["127.0.0.1", "::1", "localhost", " 127.0.0.1 "] {
+            assert!(is_loopback(host), "{host} is loopback");
+        }
+        for host in ["0.0.0.0", "192.168.0.10", "example.com", "::"] {
+            assert!(!is_loopback(host), "{host} is not loopback");
+        }
+    }
+
+    #[test]
+    fn no_token_means_no_check() {
+        // Only ever right on loopback; `run` refuses anything else.
+        assert!(authorised(&[], ""));
+    }
+
+    #[test]
+    fn the_right_bearer_token_is_accepted() {
+        let headers = [header("Authorization", "Bearer s3cret")];
+        assert!(authorised(&headers, "s3cret"));
+        // RFC 7235 says the scheme is case-insensitive.
+        let lower = [header("authorization", "Bearer s3cret")];
+        assert!(authorised(&lower, "s3cret"));
+    }
+
+    #[test]
+    fn a_missing_or_wrong_token_is_refused() {
+        for headers in [
+            vec![],
+            vec![header("Authorization", "Bearer wrong")],
+            vec![header("Authorization", "Bearer ")],
+            vec![header("Authorization", "s3cret")],
+            vec![header("Authorization", "Basic s3cret")],
+        ] {
+            assert!(!authorised(&headers, "s3cret"), "{headers:?}");
+        }
+    }
+
+    #[test]
+    fn the_comparison_does_not_leak_the_length() {
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(constant_time_eq(b"abc", b"abc"));
+    }
+
+    #[test]
+    fn a_refusal_is_an_anthropic_authentication_error() {
+        let body = unauthorised();
+        assert_eq!(body["error"]["type"], "authentication_error");
+        assert_eq!(body["type"], "error");
+    }
 }

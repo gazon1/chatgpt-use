@@ -110,6 +110,7 @@ Usage: serve [OPTIONS]
 Options:
       --port <PORT>        Port for the local Anthropic-compatible endpoint [default: 8787]
       --host <HOST>        Bind host [default: 127.0.0.1]
+      --token <TOKEN>      Shared secret callers must present as a Bearer token. Required when --host is not loopback; without it the endpoint refuses to bind beyond this machine
       --profile <PROFILE>  Which Chrome profile to drive: auto (default) | relay | "Profile 3" [default: auto]
       --session <SESSION>  chrome-use session name. Defaults to the shared "chatgpt-web" session so every run reuses ONE ChatGPT window; override only to get a separate tab
       --project <PROJECT>  File the conversation under a ChatGPT Project (empty = plain chat) [default: chatgpt-use]

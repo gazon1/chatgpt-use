@@ -290,6 +290,11 @@ pub struct ServeArgs {
     /// Bind host.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
+    /// Shared secret callers must present as a Bearer token. Required when
+    /// --host is not loopback; without it the endpoint refuses to bind beyond
+    /// this machine.
+    #[arg(long)]
+    pub token: Option<String>,
     #[command(flatten)]
     pub channel: ChannelArgs,
 }
