@@ -55,10 +55,24 @@ decides it.
 
 `docs/contract/contract.json` is the inventory of the whole public contract.
 `tests/python/test_contract_coverage.py` holds the map of it: every part is
-either **decided** (a test in this tree decides it, and the map names the
-file) or **owned** (a command that has not been ported yet decides it, and the
+either **decided** (a test in this tree decides it, and the map names that
+test) or **owned** (a command that has not been ported yet decides it, and the
 map names the issue). The map is a test itself, so a new part of the contract
 fails the suite until someone says who decides it.
+
+The map is not a list of file names: a decided part names the tests that
+decide it the way pytest addresses them — `test_paths.py::test_the_state_dir_...`.
+The suite checks that every one of those tests exists, so deleting or renaming
+a test fails the coverage map instead of leaving it to claim a coverage that
+is gone. An owned part has to name an issue the migration plan knows.
+
+## The import edges
+
+`tests/python/test_import_contracts.py` checks the other direction: that the
+boundaries of [the map](architecture.md) are really enforced. It breaks each
+edge of the boundary table on purpose — in a copy of the package, never in the
+tree — and expects the contract that names it to break. A boundary that
+nothing breaks is a boundary that is not enforced.
 
 ## The DOM harness
 

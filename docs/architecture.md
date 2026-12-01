@@ -48,18 +48,30 @@ browser contents land with #17, #18, #19 and #15.
 
 `pyproject.toml` → `[tool.importlinter.contracts]` states the table above as
 `import-linter` contracts, and `hk` runs `lint-imports` in the gate
-(`mise run check`, and CI). The contracts are:
+(`mise run check`, and CI). The contracts are an allowlist: for every layer
+they name everything the layer may **not** import, so a dependency the map
+does not allow has to be written into `pyproject.toml` to exist at all. The
+contracts are:
 
 | Contract | Says |
 |---|---|
 | domain is self-contained | `domain` imports no adapter, no application layer, no CLI, no composition root, no infrastructure. |
 | application depends on the domain only | `application` imports no adapter, no CLI, no composition root, no infrastructure. |
 | infrastructure depends on the domain only | `infrastructure` imports no adapter, no application layer, no CLI, no composition root. |
-| adapters do not import the cli | No adapter imports the CLI or the composition root. |
-| the browser and tool adapters do not import the application | The MCP and HTTP adapters serve the use cases and may import them; the browser and the tools are driven by the use cases and may not. |
-| the browser adapter does not import the tool adapter | The browser and the tools are separate outside things; neither one is implemented by the other. |
-| the tool adapter does not import the browser adapter or the infrastructure | The tools talk to the domain; the durable state belongs to the infrastructure, and the browser is its own thing. |
-| the protocol adapters do not import the browser or the tool adapters | The MCP and HTTP servers serve the use cases: they may import the application and the domain, never the browser, the tools or the durable state. |
+| the browser adapter depends on the domain and the infrastructure only | The browser talks to the domain and to the durable state. It imports no other adapter — neither the tools nor the two servers — no application layer, no CLI, no composition root. |
+| the tool adapter depends on the domain only | The tools talk to the domain: no browser, no servers, no application layer, no durable state, no CLI, no composition root. |
+| the protocol adapters depend on the application and the domain only | The MCP and the HTTP servers serve the use cases: they may import the application and the domain, never the browser, the tools or the durable state — and never each other. The two servers are separate outside things. |
+
+The composition root is private to the CLI: every layer above forbids it, and
+the CLI is the layer that is allowed to wire everything.
+
+The contracts are the authority: they are what `lint-imports` enforces. The
+table above is their readable copy, and the two are reviewed together.
+
+`tests/python/test_import_contracts.py` breaks each edge of the table on
+purpose — in a copy of the package, never in the tree — and expects the
+contract that names it to break. A boundary that nothing breaks is a boundary
+that is not enforced.
 
 `tests/python/test_architecture.py` keeps this document and the package in
 step: a layer that appears in the tree without a row here fails the suite.

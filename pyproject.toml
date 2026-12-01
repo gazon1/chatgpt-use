@@ -98,6 +98,11 @@ typeCheckingMode = "standard"
 # Import direction from docs/adr/0001-python-migration.md and the boundary map
 # in docs/architecture.md: the layers may only import downwards, and the
 # composition root is the only place that wires a concrete adapter.
+#
+# The contracts below are an allowlist: for every layer they name everything
+# the layer may NOT import, so a dependency that the map does not allow has to
+# be written down here to exist at all. `tests/python/test_import_contracts.py`
+# breaks each edge on purpose and expects `lint-imports` to notice.
 [tool.importlinter]
 root_package = "chatgpt_use"
 
@@ -140,49 +145,51 @@ forbidden_modules = [
     "chatgpt_use.composition",
 ]
 
-# The adapters own the outside world; they never reach back into the cli or
-# into the composition root.
+# The browser adapter talks to the domain and to the durable state; the other
+# adapters are separate outside things, and the CLI is wired, not imported.
 [[tool.importlinter.contracts]]
-name = "adapters do not import the cli"
-type = "forbidden"
-source_modules = ["chatgpt_use.adapters"]
-forbidden_modules = ["chatgpt_use.cli", "chatgpt_use.composition"]
-
-# The MCP and HTTP adapters serve the use cases, so they may import the
-# application layer. The browser and the tools do not: they are driven by the
-# use cases, not the other way round.
-[[tool.importlinter.contracts]]
-name = "the browser and tool adapters do not import the application"
-type = "forbidden"
-source_modules = ["chatgpt_use.adapters.browser", "chatgpt_use.adapters.tools"]
-forbidden_modules = ["chatgpt_use.application"]
-
-# The browser and the tools are separate outside things: neither one is
-# implemented by the other.
-[[tool.importlinter.contracts]]
-name = "the browser adapter does not import the tool adapter"
+name = "the browser adapter depends on the domain and the infrastructure only"
 type = "forbidden"
 source_modules = ["chatgpt_use.adapters.browser"]
-forbidden_modules = ["chatgpt_use.adapters.tools"]
+forbidden_modules = [
+    "chatgpt_use.adapters.http",
+    "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.tools",
+    "chatgpt_use.application",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+]
 
 # The tools are driven by the use cases and talk to the domain; the durable
-# state belongs to the infrastructure, not to them.
+# state belongs to the infrastructure, and the browser is its own thing.
 [[tool.importlinter.contracts]]
-name = "the tool adapter does not import the browser adapter or the infrastructure"
+name = "the tool adapter depends on the domain only"
 type = "forbidden"
 source_modules = ["chatgpt_use.adapters.tools"]
-forbidden_modules = ["chatgpt_use.adapters.browser", "chatgpt_use.infrastructure"]
-
-# The MCP and the HTTP servers serve the use cases: they may import the
-# application and the domain, never the browser or the tools, and never the
-# durable state of the infrastructure.
-[[tool.importlinter.contracts]]
-name = "the protocol adapters do not import the browser or the tool adapters"
-type = "forbidden"
-source_modules = ["chatgpt_use.adapters.mcp", "chatgpt_use.adapters.http"]
 forbidden_modules = [
     "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.http",
+    "chatgpt_use.adapters.mcp",
+    "chatgpt_use.application",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.infrastructure",
+]
+
+# The MCP and the HTTP servers serve the use cases: they may import the
+# application and the domain, never the browser, the tools or the durable
+# state — and never each other: the two servers are separate outside things.
+[[tool.importlinter.contracts]]
+name = "the protocol adapters depend on the application and the domain only"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters.http", "chatgpt_use.adapters.mcp"]
+forbidden_modules = [
+    "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.http",
+    "chatgpt_use.adapters.mcp",
     "chatgpt_use.adapters.tools",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
     "chatgpt_use.infrastructure",
 ]
 

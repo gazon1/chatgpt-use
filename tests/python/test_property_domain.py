@@ -5,6 +5,16 @@ The unit tests pin single values; these state the rules that must hold for
 exit code, a receipt keeps its own fields, an envelope has the contract's
 shape.
 
+Three guarantees live here, and they are not the same one:
+
+* **A domain invariant** — a rule of the domain itself: an accepted id is
+  never a path, a status carries the exit code the contract gives it.
+* **Serialization correctness** — what goes into a payload comes out of it.
+  It says nothing about whether the combination is a valid one.
+* **Compatibility with the frozen Rust contract** — the shapes of
+  `contract.json` itself: `tests/python/test_contract_envelopes.py` decides
+  those, against the same inventory the Rust code reads.
+
 Everything here is pure: no browser, no filesystem, no network.
 """
 
@@ -64,11 +74,13 @@ JSON_VALUE = st.recursive(
 
 @given(ID_ALPHABET)
 def test_an_id_of_the_contract_alphabet_is_accepted(request_id: str) -> None:
+    """Domain invariant: the contract's alphabet is accepted."""
     assert valid_request_id(request_id)
 
 
 @given(ID_ALPHABET)
 def test_an_accepted_id_is_never_a_path(request_id: str) -> None:
+    """Domain invariant: an accepted id can never name a file outside the tree."""
     """The id becomes a file name, so it must stay inside the requests dir."""
     assert valid_request_id(request_id)
     assert "/" not in request_id
@@ -79,12 +91,14 @@ def test_an_accepted_id_is_never_a_path(request_id: str) -> None:
 
 @given(st.text(min_size=1, max_size=200))
 def test_only_the_contract_alphabet_is_accepted(text: str) -> None:
+    """Domain invariant: nothing outside the contract's alphabet is accepted."""
     if valid_request_id(text):
         assert all(char.isascii() and (char.isalnum() or char in "._-") for char in text)
 
 
 @given(st.integers(min_value=1, max_value=200))
 def test_the_length_rule_is_the_contract_length_rule(length: int) -> None:
+    """Compatibility: the length is the one the contract fixes."""
     """The id may be exactly 128 characters long, and not one more."""
     request_id = "a" * length
     assert valid_request_id(request_id) is (length <= 128)
@@ -92,6 +106,7 @@ def test_the_length_rule_is_the_contract_length_rule(length: int) -> None:
 
 @given(st.text(alphabet="aä中0.-_", min_size=1, max_size=20))
 def test_a_non_ascii_id_is_refused(text: str) -> None:
+    """Domain invariant: an id is ascii, so it is the same file everywhere."""
     """The alphabet is ASCII: a letter with an accent is not a letter here."""
     if any(not char.isascii() for char in text):
         assert not valid_request_id(text)
@@ -110,6 +125,7 @@ def test_every_error_kind_is_a_status_and_an_exit_code(kinds: list[ErrorKind]) -
 
 @given(st.sampled_from(list(ErrorKind)), st.text())
 def test_the_message_is_kept_verbatim(kind: ErrorKind, message: str) -> None:
+    """Serialization: the message is carried, not rewritten."""
     error = AppError(kind, message)
     assert error.message == message
     assert str(error) == message
@@ -117,6 +133,7 @@ def test_the_message_is_kept_verbatim(kind: ErrorKind, message: str) -> None:
 
 @given(st.sampled_from(list(ErrorKind)), st.sampled_from(list(Submitted)))
 def test_the_submission_is_kept_verbatim(kind: ErrorKind, submitted: Submitted) -> None:
+    """Serialization: the submission is carried, not guessed."""
     error = AppError(kind, "boom", submitted=submitted)
     assert error.submitted is submitted
 
@@ -128,6 +145,11 @@ def test_the_submission_is_kept_verbatim(kind: ErrorKind, submitted: Submitted) 
 def test_an_envelope_carries_the_status_and_its_result(
     status: RequestStatus, result: dict[str, object]
 ) -> None:
+    """Serialization: the envelope carries the status and the result it was
+    built with. It does not claim that the pair is a valid one — the
+    contract's own envelope shapes are decided in
+    `tests/python/test_contract_envelopes.py`.
+    """
     outcome = CommandOutcome(status=status, result=result)
     payload = outcome.to_json()
     assert payload["status"] == str(status)
@@ -138,6 +160,7 @@ def test_an_envelope_carries_the_status_and_its_result(
 
 @given(st.sampled_from(list(ErrorKind)), st.text())
 def test_an_error_object_is_never_empty(kind: ErrorKind, message: str) -> None:
+    """Serialization: an error keeps its kind and its message."""
     info = ErrorInfo(kind=kind, message=message)
     payload = info.to_json()
     assert payload["kind"] == kind.value
@@ -202,6 +225,7 @@ def test_a_receipt_keeps_its_own_fields(
 def test_an_envelope_carries_the_ids_and_the_text(
     status: RequestStatus, request_id: str, conversation_id: str, text: str
 ) -> None:
+    """Serialization: the envelope names the request, the conversation and the reply."""
     """The envelope names the request, the conversation and the reply."""
     outcome = CommandOutcome(
         status=status,
@@ -221,6 +245,7 @@ def test_an_envelope_carries_the_ids_and_the_text(
     st.text(min_size=1, max_size=40),
 )
 def test_a_receipt_carries_its_error(state: ReceiptState, kind: ErrorKind, message: str) -> None:
+    """Serialization: a receipt that failed carries the error it failed with."""
     receipt = Receipt(
         request_id="pr-42",
         state=state,
@@ -234,6 +259,7 @@ def test_a_receipt_carries_its_error(state: ReceiptState, kind: ErrorKind, messa
 
 @given(st.integers(min_value=1, max_value=3600), st.text(max_size=20))
 def test_work_never_runs_below_its_floor(timeout: int, model: str) -> None:
+    """Domain invariant: a turn never runs below the floor the domain fixes."""
     request = WorkRequest(task="ship it", channel=ChannelOptions(timeout=timeout, model=model))
     assert request.channel.timeout >= WORK_TIMEOUT_FLOOR
     # An explicit model wins; the default only applies when the flag is omitted.
@@ -242,6 +268,7 @@ def test_work_never_runs_below_its_floor(timeout: int, model: str) -> None:
 
 @given(st.integers(min_value=1, max_value=3600))
 def test_work_picks_its_model_when_none_is_given(timeout: int) -> None:
+    """Domain invariant: without a model, the domain's own model is used."""
     request = WorkRequest(task="ship it", channel=ChannelOptions(timeout=timeout))
     assert request.channel.model == WORK_MODEL
 

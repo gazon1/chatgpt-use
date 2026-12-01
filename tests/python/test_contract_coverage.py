@@ -4,7 +4,8 @@
 #13). Every part of it is either decided by a test in this tree, or owned by an
 issue that has not landed yet. This file is that map, and the tests at the
 bottom keep it honest: a new part of the contract fails the suite until
-someone says who decides it.
+someone says who decides it, a decided part has to name a test that exists,
+and an owned part has to name an issue the repository knows.
 
 The map is the answer to the acceptance criterion "the pytest suite covers all
 public contracts listed in the migration contract inventory": the suite covers
@@ -13,6 +14,7 @@ what it says it covers, and the rest is named, with its owner.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from pathlib import Path
@@ -23,40 +25,85 @@ from chatgpt_use.domain.models import ReceiptState, valid_request_id
 from chatgpt_use.domain.packets import DelegationPacket, DelegationVerdict
 
 ROOT = Path(__file__).resolve().parents[2]
+TESTS = ROOT / "tests" / "python"
 CONTRACT_PATH = ROOT / "docs" / "contract" / "contract.json"
 RUST_CONTRACT_PATH = ROOT / "src" / "contract.rs"
+PLAN_PATH = ROOT / "docs" / "migration-plan.md"
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
-#: The parts of the contract the Python suite decides today, and the file that
-#: decides them. A key may be a node of the contract tree: it covers every leaf
-#: below it.
-COVERED = {
-    "cli.about": "test_cli_contract.py",
-    "cli.commands": "test_cli_contract.py",
-    "cli.name": "test_contract_coverage.py",
-    "cli.version": "test_cli_contract.py",
-    "contract_version": "test_contract_coverage.py",
-    "delegation.modes": "test_contract_coverage.py",
-    "delegation.packet_fields": "test_contract_coverage.py, test_property_domain.py",
-    "delegation.verdicts": "test_contract_coverage.py",
-    "envelopes.ask_json": "test_contract_envelopes.py",
-    "errors.kinds": "test_contract_envelopes.py",
-    "errors.submitted": "test_contract_coverage.py",
-    "exit_codes.by_status": "test_domain.py",
-    "exit_codes.reserved": "test_domain.py",
-    "package.name": "test_contract_coverage.py",
-    "package.version": "test_cli_contract.py",
-    "paths.auth": "test_paths.py",
-    "paths.home": "test_paths.py",
-    "paths.ledger": "test_paths.py",
-    "paths.projects": "test_paths.py",
-    "paths.receipts": "test_paths.py",
-    "paths.state_dir": "test_paths.py",
-    "paths.surface_lock": "test_paths.py",
-    "paths.throttle": "test_paths.py",
-    "paths.update_check_cache": "test_paths.py",
-    "receipts.fields": "test_contract_envelopes.py",
-    "receipts.id_rules": "test_contract_coverage.py, test_property_domain.py",
+#: The parts of the contract the Python suite decides today, and the tests
+#: that decide them. Every entry names a test that has to exist: a `file.py`
+#: and a `test_name`, the way pytest addresses a test. A key may be a node of
+#: the contract tree: it covers every leaf below it.
+COVERED: dict[str, tuple[str, ...]] = {
+    "cli.about": ("test_cli_contract.py::test_root_about_is_the_contract_about",),
+    "cli.commands": (
+        "test_cli_contract.py::test_every_contract_command_exists",
+        "test_cli_contract.py::test_the_cli_has_no_command_the_contract_lacks",
+    ),
+    "cli.name": ("test_contract_coverage.py::test_the_cli_and_the_package_are_the_contract_names",),
+    "cli.version": ("test_cli_contract.py::test_version_matches_the_contract",),
+    "contract_version": (
+        "test_contract_coverage.py::test_the_contract_version_is_the_one_the_rust_code_declares",
+    ),
+    "delegation.modes": (
+        "test_contract_coverage.py::test_the_delegation_modes_are_the_contract_modes",
+    ),
+    "delegation.packet_fields": (
+        "test_contract_coverage.py::test_the_packet_carries_exactly_the_contract_fields",
+        "test_contract_envelopes.py::test_the_delegation_packet_fields_are_the_contract_fields",
+        "test_property_domain.py::test_a_delegation_packet_survives_the_json_round_trip",
+    ),
+    "delegation.verdicts": (
+        "test_contract_coverage.py::test_the_delegation_verdicts_are_the_contract_verdicts",
+    ),
+    "envelopes.ask_json": (
+        "test_contract_envelopes.py::test_the_ask_envelopes_are_the_contract_envelopes",
+    ),
+    "errors.kinds": (
+        "test_contract_envelopes.py::test_every_contract_error_kind_carries_its_status",
+    ),
+    "errors.submitted": (
+        "test_contract_coverage.py::test_the_submitted_values_are_the_contract_values",
+    ),
+    "exit_codes.by_status": (
+        "test_domain.py::test_exit_codes_are_the_contract_exit_codes",
+        "test_property_domain.py::test_every_error_kind_is_a_status_and_an_exit_code",
+    ),
+    "exit_codes.reserved": (
+        "test_cli_contract.py::test_a_usage_error_exits_with_the_reserved_code",
+    ),
+    "package.name": (
+        "test_contract_coverage.py::test_the_cli_and_the_package_are_the_contract_names",
+    ),
+    "package.version": ("test_cli_contract.py::test_version_matches_the_contract",),
+    "paths.auth": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
+    "paths.home": (
+        "test_paths.py::test_the_home_directory_comes_from_the_environment",
+        "test_paths.py::test_unix_uses_home_and_ignores_userprofile",
+        "test_paths.py::test_windows_prefers_userprofile_over_home",
+    ),
+    "paths.ledger": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
+    "paths.projects": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
+    "paths.receipts": (
+        "test_paths.py::test_a_receipt_stays_inside_the_requests_directory",
+        "test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",
+    ),
+    "paths.state_dir": ("test_paths.py::test_the_state_dir_follows_the_home_directory",),
+    "paths.surface_lock": ("test_paths.py::test_the_surface_lock_follows_home_on_every_platform",),
+    "paths.throttle": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
+    "paths.update_check_cache": (
+        "test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",
+    ),
+    "receipts.fields": (
+        "test_contract_envelopes.py::test_the_receipt_is_the_contract_receipt",
+        "test_property_domain.py::test_a_receipt_keeps_its_own_fields",
+    ),
+    "receipts.id_rules": (
+        "test_domain.py::test_the_request_id_rules_are_the_contract_rules",
+        "test_property_domain.py::test_only_the_contract_alphabet_is_accepted",
+        "test_contract_coverage.py::test_the_request_id_length_is_the_contract_length",
+    ),
 }
 
 #: The parts that need a command that has not been ported yet, and the issue
@@ -110,6 +157,17 @@ def _covers(key: str, leaf: str) -> bool:
     return leaf == key or leaf.startswith(f"{key}.")
 
 
+def _test_names(path: Path) -> set[str]:
+    """The names of the test functions a file defines."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return {
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("test_")
+    }
+
+
 def test_every_part_of_the_contract_is_decided_or_owned() -> None:
     for leaf in _leaves(CONTRACT):
         if leaf.rsplit(".", 1)[-1] in PROSE:
@@ -133,9 +191,25 @@ def test_the_map_names_nothing_the_contract_does_not_have() -> None:
         assert key in nodes, key
 
 
+def test_every_decided_part_points_to_a_test_that_exists() -> None:
+    """A decided part is only decided if the test it names is really there."""
+    for key, node_ids in COVERED.items():
+        assert node_ids, f"{key} names no test"
+        for node_id in node_ids:
+            file_name, _, test_name = node_id.partition("::")
+            assert test_name, f"{key}: {node_id} names no test"
+            path = TESTS / file_name
+            assert path.is_file(), f"{key}: {file_name} does not exist"
+            assert test_name in _test_names(path), f"{key}: {node_id} does not exist"
+
+
 def test_every_pending_part_names_the_issue_that_owns_it() -> None:
+    """An owned part names an issue the repository knows."""
+    known = {int(number) for number in re.findall(r"#(\d+)", PLAN_PATH.read_text(encoding="utf-8"))}
     for key, owner in PENDING.items():
-        assert owner.startswith("#"), key
+        match = re.match(r"#(\d+)\b", owner)
+        assert match is not None, f"{key} names no issue: {owner}"
+        assert int(match.group(1)) in known, f"{key} names an issue the plan does not know: {owner}"
 
 
 def test_the_cli_and_the_package_are_the_contract_names() -> None:
