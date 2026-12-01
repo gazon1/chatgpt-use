@@ -225,6 +225,77 @@ def test_the_tools_are_advertised_in_the_prompt() -> None:
     assert "Read a file." in seen[0]
 
 
+def test_the_prompt_carries_the_whole_tool_protocol() -> None:
+    """The prompt names the schemas and the rules, not only the tool names.
+
+    A catalog without the input schema cannot produce a valid call: the model
+    does not know what the arguments are. And without the rules the answer is
+    prose, not the fenced JSON block the controller parses.
+    """
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": "read the file"}],
+                "tools": [
+                    {
+                        "name": "read_file",
+                        "description": "Read a file.",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "required": ["path"],
+                        },
+                    }
+                ],
+            },
+            turn=turn,
+        )
+
+    _run(body)
+    prompt = seen[0]
+    # The catalog: the name, the description and the schema of the input.
+    assert '"name": "read_file"' in prompt
+    assert '"description": "Read a file."' in prompt
+    assert '"input_schema"' in prompt
+    assert '"path"' in prompt
+    # The rules: the envelope and how it is written.
+    assert '"tool_calls"' in prompt
+    assert "```json" in prompt
+
+
+def test_the_protocol_prompt_names_the_task_of_the_request() -> None:
+    """The protocol is built around the last message of the user."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> httpx.Response:
+        return await _call(
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {"role": "user", "content": "the first question"},
+                    {"role": "assistant", "content": "the answer"},
+                    {"role": "user", "content": "the task to accomplish"},
+                ],
+                "tools": [{"name": "read_file", "description": "Read a file."}],
+            },
+            turn=turn,
+        )
+
+    _run(body)
+    assert "Task to accomplish:\n\nthe task to accomplish" in seen[0]
+
+
 def test_a_body_that_is_not_json_is_a_bad_request() -> None:
     """A body the endpoint cannot parse is the bad request of the contract."""
     app = create_app(_turn("the answer"))

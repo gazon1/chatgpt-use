@@ -28,6 +28,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ...domain.errors import AppError
+from . import tool_protocol
 
 __all__ = ["MAX_BODY_BYTES", "MESSAGE_ID", "MODEL_ID", "Turn", "create_app", "sse_body"]
 
@@ -165,22 +166,6 @@ def sse_body(blocks: str | Sequence[Mapping[str, Any]]) -> str:
     )
 
 
-def _tools_text(tools: Any) -> str:
-    """The tools of a request, advertised as text.
-
-    `contract.json` → `serve.endpoint.request.tools`: the tools reach the
-    channel through the text tool protocol, not through a native one.
-    """
-    lines = [
-        f"- {tool.get('name', '')}: {tool.get('description', '')}"
-        for tool in tools or []
-        if isinstance(tool, Mapping)
-    ]
-    if not lines:
-        return ""
-    return "You can use these tools:\n" + "\n".join(lines)
-
-
 class _Message(BaseModel):
     """One message of a request."""
 
@@ -218,15 +203,35 @@ def _invalid(error: ValidationError) -> str:
     return f"{where}: {first['msg']}" if where else str(first["msg"])
 
 
+def _task(request: _Request) -> str:
+    """The task of a request: the last message of the user.
+
+    The Rust reference takes the last user message as the task the tool
+    protocol is built around (`src/cmd/serve.rs`).
+    """
+    for message in reversed(request.messages):
+        if message.role == "user":
+            text = _message_text(message)
+            if text:
+                return text
+    return "Respond to the conversation."
+
+
 def _prompt(request: _Request) -> str:
-    """The prompt of a request: the system text, the messages, the tools.
+    """The prompt of a request: the tool protocol, the system text, the messages.
 
     The transcript keeps the roles: a request that alternates a user and an
     assistant message reaches the channel as distinct parts, so a reply of
     the assistant is never read as an instruction of the user. The Rust
     reference prefixes a message with its role (`src/cmd/serve.rs`).
+
+    A request with tools carries the **tool protocol** — the catalog with the
+    input schema of every tool and the rules of the call — not the names of
+    the tools: the model cannot call a tool whose arguments it cannot see.
     """
     parts: list[str] = []
+    if request.tools:
+        parts.append(tool_protocol.system_prompt(request.tools, _task(request)))
     system = request.system
     if isinstance(system, str):
         parts.append(system)
@@ -236,9 +241,6 @@ def _prompt(request: _Request) -> str:
         body = _message_text(message)
         if body:
             parts.append(f"[{message.role.upper()}]\n{body}")
-    tools = _tools_text(request.tools)
-    if tools:
-        parts.append(tools)
     return "\n\n".join(part for part in parts if part)
 
 

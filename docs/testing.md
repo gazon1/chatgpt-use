@@ -126,6 +126,11 @@ driven by a real client.
   of the user are not the same kind of text. A body above
   `MAX_BODY_BYTES` is a 400 instead of a buffer that grows: the endpoint
   reads what it accepts and refuses the rest.
+  A request with tools carries the **text tool protocol** — the catalog with
+  the input schema of every tool and the rules of the call
+  (`src/chatgpt_use/adapters/http/tool_protocol.py`, the port of
+  `src/protocol.rs`) — not only the names of the tools: the model cannot call
+  a tool whose arguments it cannot see.
 
 What is behind the wire is not here: the tool runner answers with the
 envelope of a port that has no browser channel yet, and the endpoint's turn
