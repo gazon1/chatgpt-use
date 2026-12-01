@@ -915,6 +915,61 @@ def test_a_stalled_creation_cannot_hold_the_caller(
     assert created[0].returncode is not None
 
 
+def test_a_cancelled_run_does_not_wait_out_a_stalled_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancellation during a stalled creation is bounded too.
+
+    The run is cancelled by a SIGTERM, and the creation is the one wait that
+    cannot be interrupted without losing the child. Waiting it out would hold
+    the shutdown — and the global lock behind it — for as long as the creation
+    takes, which is the hole #38 was opened to close. So the cancellation is
+    given the same bound: a creation that finishes inside it is stopped and
+    reaped before the cancellation continues, and one that does not is handed
+    to the background cleanup.
+    """
+    script = _script(tmp_path)
+    release = asyncio.Event()
+    created: list[asyncio.subprocess.Process] = []
+    original_spawn = process_adapter._spawn
+
+    async def stalled_spawn(*args: Any, **kwargs: Any) -> Any:
+        await release.wait()
+        proc = await original_spawn(*args, **kwargs)
+        created.append(proc)
+        return proc
+
+    monkeypatch.setattr(process_adapter, "_spawn", stalled_spawn)
+    monkeypatch.setattr(process_adapter, "SPAWN_GRACE", 0.3)
+
+    async def scenario() -> None:
+        task = asyncio.ensure_future(run_process([sys.executable, str(script), "hang"], timeout=60))
+        # The creation is under way and held open.
+        while not created and not task.done():
+            await asyncio.sleep(0.02)
+            break
+        await asyncio.sleep(0.1)
+        started = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        elapsed = time.monotonic() - started
+        # The bound: the grace, plus scheduling tolerance. Without it this
+        # wait is as long as the creation, which is the defect.
+        assert elapsed < 0.3 + 1.0, f"the cancellation waited {elapsed:.1f}s for the creation"
+
+        # The late child is still ours: it is stopped and reaped.
+        release.set()
+        await _await(created)
+        await _await_reaped(created[0])
+        assert created[0].returncode is not None
+
+    _run(scenario(), seconds=60)
+
+    # The coordinator is clean: the cancelled run gave its registration back.
+    assert coordinator._tasks == []
+
+
 def test_a_child_that_cannot_be_started_is_its_own_error(tmp_path: Path) -> None:
     """A missing program is a spawn failure, not a timeout."""
     with pytest.raises(ProcessSpawnError) as caught:
