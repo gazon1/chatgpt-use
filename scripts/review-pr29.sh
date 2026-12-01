@@ -21,7 +21,10 @@ for attempt in $(seq 1 40); do
   status=0
   10x-chat review --pr 29 --issue 15 --chatgpt-session session-issue-15 \
     --timeout 1800000 --out "$OUT" >"$LOG" 2>&1 || status=$?
-  if [ "$status" -ne 0 ] && grep -q "busy" "$LOG"; then
+  # Only the lock message means "busy". The log also carries the reviewed
+  # diff, where the word "busy" appears on its own (BusyPolicy) — matching
+  # that would throw away a review that already succeeded.
+  if [ "$status" -ne 0 ] && grep -q "is using ChatGPT" "$LOG"; then
     echo "attempt $attempt: busy, waiting"
     sleep 60
     continue
