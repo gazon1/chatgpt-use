@@ -28,7 +28,7 @@ and Windows.
 |---|---|---|
 | Golden contract | The CLI tree, the flags, the defaults, the accepted values, the exit codes, the envelope shape, the receipt on disk. | `tests/python/test_cli_contract.py`, `test_cli_requests.py`, `test_contract_envelopes.py` |
 | Unit | The parsers, the schema validation, the request defaults, the error taxonomy, the path rules. | `test_domain.py`, `test_request_defaults.py`, `test_paths.py` |
-| Property | The invariants that must hold for every value: a request id is a file name, a kind is a status and an exit code, a receipt keeps its own fields. | `test_property_domain.py` |
+| Property | The invariants that must hold for every value: a request id is a file name, a kind is a status and an exit code, a receipt keeps its own fields, a protocol payload survives the JSON round trip and a malformed one is refused. | `test_property_domain.py` |
 | Adapter | The `chrome-use` subprocess against a fake executable, the temporary profiles and receipt directories, the page probes against DOM fixtures. | `test_process_lifecycle.py`, `test_dom_probes.py` |
 | Process integration | Real child processes, a real cross-process lock, the timeout, the cancellation and the reaping. | `test_process_lifecycle.py`, `test_surface_lock.py` |
 | Protocol | The MCP servers and the Anthropic-compatible endpoint, in-memory. | *arrives with #18 and #19* |

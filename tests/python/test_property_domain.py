@@ -13,8 +13,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from pydantic import ValidationError
 
 from chatgpt_use.application.requests import ChannelOptions, WorkRequest
 from chatgpt_use.domain.defaults import WORK_MODEL, WORK_TIMEOUT_FLOOR
@@ -31,6 +33,13 @@ from chatgpt_use.domain.models import (
     Receipt,
     ReceiptState,
     valid_request_id,
+)
+from chatgpt_use.domain.packets import (
+    DelegationPacket,
+    DelegationVerdict,
+    PlanStep,
+    ToolResult,
+    ToolSpec,
 )
 
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "docs" / "contract" / "contract.json"
@@ -235,3 +244,77 @@ def test_work_never_runs_below_its_floor(timeout: int, model: str) -> None:
 def test_work_picks_its_model_when_none_is_given(timeout: int) -> None:
     request = WorkRequest(task="ship it", channel=ChannelOptions(timeout=timeout))
     assert request.channel.model == WORK_MODEL
+
+
+#: A plan step of a delegation packet.
+PLAN_STEP = st.tuples(st.integers(), st.text(), st.text(), st.text())
+
+
+@given(
+    st.text(),
+    st.lists(st.text(), max_size=5),
+    st.lists(PLAN_STEP, max_size=5),
+    st.lists(st.text(), max_size=5),
+    st.sampled_from(list(DelegationVerdict)),
+)
+def test_a_delegation_packet_survives_the_json_round_trip(
+    goal: str,
+    summary: list[str],
+    plan: list[tuple[int, str, str, str]],
+    risks: list[str],
+    verdict: DelegationVerdict,
+) -> None:
+    """The packet is parsed from a model's reply: what comes in comes back."""
+    packet = DelegationPacket(
+        goal=goal,
+        summary=summary,
+        plan=[
+            PlanStep(step=step, action=action, target=target, success_criteria=criteria)
+            for step, action, target, criteria in plan
+        ],
+        risks=risks,
+        verdict=verdict,
+    )
+    again = DelegationPacket.model_validate_json(packet.model_dump_json())
+    assert again == packet
+    assert again.verdict == verdict
+
+
+@given(
+    st.text(min_size=1),
+    st.text(),
+    st.text(),
+    st.text(),
+    st.sampled_from(list(DelegationVerdict)),
+)
+def test_a_packet_without_a_goal_is_refused(
+    goal: str, summary: str, risks: str, tests: str, verdict: DelegationVerdict
+) -> None:
+    """A packet without its goal is not a packet."""
+    with pytest.raises(ValidationError):
+        DelegationPacket.model_validate(
+            {"summary": [summary], "risks": [risks], "tests": [tests], "verdict": verdict.value}
+        )
+
+
+@given(st.text(), st.sampled_from(list(DelegationVerdict)))
+def test_a_packet_with_an_unknown_verdict_is_refused(goal: str, verdict: DelegationVerdict) -> None:
+    """The verdict is one of the three the contract names."""
+    with pytest.raises(ValidationError):
+        DelegationPacket.model_validate({"goal": goal, "verdict": f"{verdict.value}-maybe"})
+
+
+@given(st.text(min_size=1), st.booleans(), st.text())
+def test_a_tool_result_survives_the_json_round_trip(tool_id: str, ok: bool, content: str) -> None:
+    """The tool result is parsed from another process: what comes in comes back."""
+    result = ToolResult(id=tool_id, ok=ok, content=content)
+    assert ToolResult.model_validate_json(result.model_dump_json()) == result
+
+
+@given(st.text(min_size=1), st.text(), st.dictionaries(st.text(), JSON_VALUE, max_size=5))
+def test_a_tool_spec_survives_the_json_round_trip(
+    name: str, description: str, input_schema: dict[str, object]
+) -> None:
+    """The tool catalog is read by another process: the schema survives."""
+    spec = ToolSpec(name=name, description=description, input_schema=input_schema)
+    assert ToolSpec.model_validate_json(spec.model_dump_json()) == spec
