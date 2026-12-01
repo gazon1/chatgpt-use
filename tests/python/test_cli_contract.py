@@ -48,6 +48,21 @@ def _param_for(command: TyperCommand, spec: dict[str, Any]) -> TyperArgument | T
     return None
 
 
+def _shorts(param: TyperArgument | TyperOption) -> set[str]:
+    """The short aliases a parameter declares (`-v`), without the dash-less
+    names Typer keeps for arguments."""
+    return {
+        opt
+        for opt in (*param.opts, *param.secondary_opts)
+        if opt.startswith("-") and not opt.startswith("--")
+    }
+
+
+def _cli_params(command: TyperCommand) -> list[TyperArgument | TyperOption]:
+    """The command's parameters, as Typer's own types."""
+    return [cast(TyperArgument | TyperOption, param) for param in command.params]
+
+
 def _default_of(param: TyperArgument | TyperOption) -> str | None:
     if param.multiple:
         return None
@@ -92,6 +107,10 @@ def test_command_arguments_match_the_contract(name: str) -> None:
         assert bool(param.multiple) is (spec.get("action") == "Append"), (
             f"{name}: {spec['id']} repeatability"
         )
+        # The contract records the short alias (Rust's `get_short()`); the CLI
+        # must declare exactly that one, and none when the contract has none.
+        expected_shorts = {f"-{spec['short']}"} if spec.get("short") else set()
+        assert _shorts(param) == expected_shorts, f"{name}: {spec['id']} short alias"
 
 
 @pytest.mark.parametrize("name", sorted(CONTRACT_COMMANDS))
@@ -99,11 +118,15 @@ def test_the_command_has_no_argument_the_contract_lacks(name: str) -> None:
     command = _cli_commands()[name]
     specs = CONTRACT_COMMANDS[name]["args"]
     contract_flags = {f"--{spec['long']}" for spec in specs if spec.get("long")}
+    contract_shorts = {f"-{spec['short']}" for spec in specs if spec.get("short")}
     contract_ids = {spec["id"] for spec in specs}
-    for param in command.params:
+    for param in _cli_params(command):
         flags = {opt for opt in (*param.opts, *param.secondary_opts) if opt.startswith("--")}
         if flags:
             assert flags <= contract_flags, f"{name}: {sorted(flags)} is not in the contract"
+            assert _shorts(param) <= contract_shorts, (
+                f"{name}: {sorted(_shorts(param))} is not in the contract"
+            )
         else:
             assert param.name in contract_ids, f"{name}: {param.name} is not in the contract"
 
