@@ -42,6 +42,10 @@ from chatgpt_use.domain.models import (
     ErrorInfo,
     Receipt,
     ReceiptState,
+    can_transition,
+    may_send,
+    merge_submitted,
+    reported_state,
     valid_request_id,
 )
 from chatgpt_use.domain.packets import (
@@ -345,3 +349,96 @@ def test_a_tool_spec_survives_the_json_round_trip(
     """The tool catalog is read by another process: the schema survives."""
     spec = ToolSpec(name=name, description=description, input_schema=input_schema)
     assert ToolSpec.model_validate_json(spec.model_dump_json()) == spec
+
+
+# ---------------------------------------------------------------------------
+# The receipt lifecycle
+#
+# The receipt is the durable record of one request: an id whose request may
+# have reached ChatGPT is never sent again. These properties state that rule
+# for EVERY path through the lifecycle, not for the three a test author
+# thought of — the transitions and the may-send invariant together.
+# ---------------------------------------------------------------------------
+
+#: The outcomes that record a reply: the turn completed, whatever the state
+#: of the receipt says now.
+REPLY_OUTCOMES = ("completed", "schema_violation", "unparseable")
+
+#: The reported states the contract names (`contract.json` → `receipts.states`).
+CONTRACT_REPORTED_STATES = {
+    str(entry["reported_state"]) for entry in CONTRACT["receipts"]["states"]
+}
+
+#: A step of the lifecycle: the state the receipt moves to, and what the
+#: channel observed about the submission.
+LIFECYCLE_STEP = st.tuples(st.sampled_from(list(ReceiptState)), st.sampled_from(list(Submitted)))
+
+
+@given(st.sampled_from(list(ReceiptState)), st.sampled_from(list(Submitted)))
+def test_only_a_proven_unsent_request_frees_its_id(
+    state: ReceiptState, submitted: Submitted
+) -> None:
+    """Domain invariant: only `failed` + `no` frees the id."""
+    receipt = Receipt(request_id="pr-42", state=state, submitted=submitted)
+    assert may_send(receipt) == (state is ReceiptState.failed and submitted is Submitted.no)
+    # No receipt at all means the id was never used.
+    assert may_send(None)
+
+
+@given(st.sampled_from(list(Submitted)), st.sampled_from(list(Submitted)))
+def test_a_submission_is_never_downgraded(current: Submitted, observed: Submitted) -> None:
+    """Domain invariant: once the prompt reached ChatGPT, it stays sent."""
+    merged = merge_submitted(current, observed)
+    if current is Submitted.yes:
+        assert merged is Submitted.yes
+    else:
+        assert merged is observed
+
+
+@given(st.lists(LIFECYCLE_STEP, max_size=6))
+def test_a_submitted_request_is_never_resendable_again(
+    steps: list[tuple[ReceiptState, Submitted]],
+) -> None:
+    """Domain invariant: a prompt that may have reached ChatGPT is never sent again.
+
+    The walk follows the frozen lifecycle: only a real transition moves the
+    receipt, and the submission is never downgraded. Once the submission is
+    anything but `no`, no state of the lifecycle frees the id.
+    """
+    state = ReceiptState.accepted
+    submitted = Submitted.no
+    for target, observed in steps:
+        if not can_transition(state, target):
+            continue
+        state = target
+        submitted = merge_submitted(submitted, observed)
+        receipt = Receipt(request_id="pr-42", state=state, submitted=submitted)
+        if submitted is not Submitted.no:
+            assert not may_send(receipt), f"{state}/{submitted} must not free the id"
+
+
+@given(st.sampled_from(list(ReceiptState)))
+def test_the_lifecycle_ends(state: ReceiptState) -> None:
+    """Domain invariant: a receipt that is over is never rewritten."""
+    if state in (ReceiptState.completed, ReceiptState.failed):
+        for target in ReceiptState:
+            assert not can_transition(state, target), f"{state} must be terminal"
+    else:
+        assert can_transition(state, ReceiptState.failed)
+
+
+@given(
+    st.sampled_from(list(ReceiptState)),
+    st.booleans(),
+    st.sampled_from((*REPLY_OUTCOMES, "failed", "")),
+)
+def test_the_reported_state_is_always_a_contract_state(
+    state: ReceiptState, owner_alive: bool, outcome: str
+) -> None:
+    """Compatibility: the reported state is one the contract names."""
+    receipt = Receipt(
+        request_id="pr-42",
+        state=state,
+        outcome=outcome or None,
+    )
+    assert reported_state(receipt, owner_alive) in CONTRACT_REPORTED_STATES

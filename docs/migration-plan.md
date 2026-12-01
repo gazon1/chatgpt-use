@@ -82,6 +82,20 @@ receipts as the Rust binary.
 **Gate to leave Phase 4:** every machine-readable interface matches the
 contract, checked against fixtures rather than against a live service.
 
+### Phase 4b — Recovery policies
+
+The turn did not always fail — the page did, or the prompt was too long. These
+two policies are what the port does about it, and they are decided by the
+failure corpus, not by a live browser.
+
+| Issue | What it delivers | Parity gate |
+|---|---|---|
+| **#32** | The browser/page recovery: the chat-loading retry, the bounded in-place reattach, the pinned navigation fallback, the cooldown classification, the stale-page reattach. | The recovery decisions match the failure corpus cases 7.1–7.7, decided offline against fixtures. |
+| **#33** | The oversized prompt recovery: the rejection classification, the deterministic reduction of the explicitly reducible context, the terminal error. | The reduction decisions match the failure corpus cases 8.1–8.6, decided offline, and the required content survives the reduction. |
+
+**Gate to leave Phase 4b:** every case of the corpus that names a recovery
+policy is decided by a test, and no recovery sends a prompt twice.
+
 ### Phase 5 — CI, supply chain and distribution
 
 | Issue | What it delivers | Parity gate |
@@ -108,6 +122,8 @@ Rust release did, with the same user-visible contract.
 #8  ─────────────┴─► #9, #10
 #2, #3, #4, #5 ──► #15 ──► #16 ──┬─► #17
                                    └─► #18
+#15 ──► #32 ──┐
+#16 ──────────┴──► #33
 #16 ───────────────────────────────► #19
 #7, #9, #10 ──────────────────────► #20
 ```
@@ -118,6 +134,9 @@ Rust release did, with the same user-visible contract.
 - **#2–#6 define the safety behavior #15 depends on.** The turn state machine
   cannot be written before it is known what a deadline and a cancellation may
   kill.
+- **#32 needs the channel, #33 needs the request layer.** The recovery
+  policies are written down first (#12): the corpus cases 7.1–7.7 and
+  8.1–8.6 are the specification both policies have to satisfy.
 - **#15 precedes #16 and #19.** The request layer and the HTTP adapter both
   sit on the channel.
 - **#16 precedes #17 and #18.** The tool executor and the MCP servers consume
@@ -138,7 +157,7 @@ A gate is a check, not a feeling. Each one is executable and offline.
 | P3 | The envelopes | The same outcome produces the same envelope shape, the same `status` and the same `error.kind` strings. |
 | P4 | The exit codes | The same status produces the same code, per `contract.json` → `exit_codes.by_status`; `cancel` forces 0 for `cancelled` and `already_finished` in both. |
 | P5 | The receipts | The same request id produces the same receipt fields, the same state names and the same "may this id be sent again" rule. |
-| P6 | The failure corpus | Every case marked `automated: true` in `failure-corpus.json` is decided by a passing test in the Python tree. |
+| P6 | The failure corpus | Every case marked `automated: true` in `failure-corpus.json` is decided by a passing test, and the corpus names that test — the Rust reference until the port owns the case, the Python tree after. A case nobody decides names the issue that owns it. |
 | P7 | The delegation packets | The packet schema, the prompts and the verdicts match `contract.json` → `delegation`. |
 | P8 | The tools | The catalog, the input schemas, the permission policy and the result shape match `contract.json` → `tools`. |
 | P9 | The MCP servers | The routes, the JSON-RPC codes, the notifications, the progress and the cancellation match `contract.json` → `mcp`. |
@@ -186,6 +205,8 @@ it has to pass:
 | #17 | P8 |
 | #18 | P9, P11 |
 | #19 | P10 |
+| #32 | P6 (the corpus cases 7.1–7.7) |
+| #33 | P6 (the corpus cases 8.1–8.6) |
 | #7 | P14 |
 | #20 | P1–P14, all of them |
 

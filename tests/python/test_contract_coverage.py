@@ -104,10 +104,27 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_property_domain.py::test_only_the_contract_alphabet_is_accepted",
         "test_contract_coverage.py::test_the_request_id_length_is_the_contract_length",
     ),
+    "receipts.may_send_rule": (
+        "test_property_domain.py::test_only_a_proven_unsent_request_frees_its_id",
+        "test_property_domain.py::test_a_submitted_request_is_never_resendable_again",
+        "test_failure_corpus.py::test_an_ambiguous_submit_is_typed_and_never_resent",
+    ),
+    "receipts.states": (
+        "test_domain.py::test_the_reported_states_are_the_contract_states",
+        "test_property_domain.py::test_the_reported_state_is_always_a_contract_state",
+    ),
+    "receipts.submission_semantics": (
+        "test_property_domain.py::test_a_submission_is_never_downgraded",
+    ),
 }
 
 #: The parts that need a command that has not been ported yet, and the issue
 #: that owns them.
+#:
+#: The protocol layers are the split the acceptance criteria allow: the
+#: wire shapes are pinned by `test_protocol_contract.py`, but the servers
+#: themselves arrive with #18 and #19, and `test_protocol_gate.py` fails the
+#: suite if one of them lands without its protocol tests.
 PENDING = {
     "delegation.packet": "#15 — the packet parser",
     "delegation.prompts": "#15 — the prompt builder",
@@ -121,9 +138,6 @@ PENDING = {
     "oauth": "#16 — the auth store",
     "output": "#16 — the per-command output shapes",
     "paths.cancel_marker": "#16 — the cancellation routes",
-    "receipts.may_send_rule": "#16 — the receipt store",
-    "receipts.states": "#16 — the reported-state table",
-    "receipts.submission_semantics": "#16 — the receipt store",
     "serve": "#19 — the Anthropic-compatible endpoint",
     "tools": "#17 — the tool families",
 }

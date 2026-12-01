@@ -27,11 +27,12 @@ and Windows.
 | Layer | What it proves | Where |
 |---|---|---|
 | Golden contract | The CLI tree, the flags, the defaults, the accepted values, the exit codes, the envelope shape, the receipt on disk. | `tests/python/test_cli_contract.py`, `test_cli_requests.py`, `test_contract_envelopes.py` |
-| Unit | The parsers, the schema validation, the request defaults, the error taxonomy, the path rules. | `test_domain.py`, `test_request_defaults.py`, `test_paths.py` |
-| Property | The invariants that must hold for every value: a request id is a file name, a kind is a status and an exit code, a receipt keeps its own fields, a protocol payload survives the JSON round trip and a malformed one is refused. | `test_property_domain.py` |
+| Unit | The parsers, the schema validation, the request defaults, the error taxonomy, the path rules, the receipt lifecycle rules. | `test_domain.py`, `test_request_defaults.py`, `test_paths.py` |
+| Property | The invariants that must hold for every value: a request id is a file name, a kind is a status and an exit code, a receipt keeps its own fields, a protocol payload survives the JSON round trip and a malformed one is refused, and no submitted request is ever sent again. | `test_property_domain.py` |
 | Adapter | The `chrome-use` subprocess against a fake executable, the temporary profiles and receipt directories, the page probes against DOM fixtures. | `test_process_lifecycle.py`, `test_dom_probes.py` |
 | Process integration | Real child processes, a real cross-process lock, the timeout, the cancellation and the reaping. | `test_process_lifecycle.py`, `test_surface_lock.py` |
-| Protocol | The MCP servers and the Anthropic-compatible endpoint, in-memory. | *arrives with #18 and #19* |
+| Protocol | The wire shapes the contract fixes: the JSON-RPC envelopes and codes, the MCP tool results, the Anthropic message and the SSE event order. The servers themselves arrive with #18 and #19 — see [The protocol layer](#the-protocol-layer). | `test_protocol_contract.py`, `test_protocol_gate.py` |
+| Failure corpus | Every case of the corpus says who decides it, and the name is real. | `test_failure_corpus.py` |
 | Architecture | The layer map and the import direction. | `test_architecture.py`, `lint-imports` |
 | Contract coverage | Every part of `docs/contract/contract.json` is either decided by a test or owned by an issue. | `test_contract_coverage.py` |
 
@@ -45,11 +46,54 @@ is genuinely async — the browser channel (#15).
 
 ## The failure corpus
 
-`docs/contract/failure-corpus.json` lists the cases the behavior is decided
-by, and marks the ones that are automated. Six of the twenty are decided by a
-passing test today; the rest need the ported commands (#15, #16) and are
-listed there. A corpus case is not "covered" until a test in the Python tree
-decides it.
+`docs/failure-semantics-corpus.md` states what must happen and what must
+never happen. `docs/contract/failure-corpus.json` is that file as data, and
+`src/contract/corpus.rs` generates it — so the two cannot disagree.
+
+Every case says who decides it, and `tests/python/test_failure_corpus.py`
+checks that the name is real:
+
+- a case a test decides names that test — the Rust reference (`test`) or the
+  Python tree (`python_test`, the way pytest addresses it: `file.py::test_name`);
+- a case nobody decides yet names the issue that owns it (`owner`), and that
+  issue is one the migration plan knows;
+- a case may never claim to be automated without a test that exists.
+
+The corpus has 33 cases: the twenty original ones, and the thirteen recovery
+cases issue #12 asks for — the browser/page recovery (7.1–7.7, owned by #32)
+and the oversized prompt recovery (8.1–8.6, owned by #33). Those thirteen are
+**not decided yet**: the policies that decide them land with #32 and #33, and
+until then they are honestly listed as unverified.
+
+The gate for that is executable: when the recovery policies land — as modules
+of the package — the corpus cases they cover have to name a test that decides
+them, or `test_failure_corpus.py` fails. A case cannot fall through the
+cracks between the corpus and the suite.
+
+Two cases are decided by the Python tree today: 3.1 (an ambiguous submit is
+typed and never resent) and 5.1 (two sessions serialize globally). The rest of
+the decidable ones are still decided by the Rust reference; the turn state
+machine takes them over with #15, which is the parity gate P6.
+
+## The protocol layer
+
+Issue #12 asks for protocol-level tests of the MCP and the HTTP adapters: the
+official MCP SDK's in-memory client/server, and the HTTP contract tests. The
+adapters do not exist yet, so that criterion **cannot be closed here** — it is
+split into a tracked dependency, and the suite says so:
+
+- `test_protocol_contract.py` pins the wire shapes the contract fixes: the
+  JSON-RPC envelopes and error codes, the MCP tool results and the structured
+  content, the Anthropic message and the SSE event order. These are
+  assertions about the contract, not about an implementation.
+- `test_protocol_gate.py` is the mandatory gate. An adapter with an
+  implementation and no protocol-level test is the one state it forbids: the
+  MCP adapter needs `test_mcp_protocol.py`, the HTTP adapter needs
+  `test_http_protocol.py`. The gate fails the moment an adapter lands without
+  them, and the contract map keeps `mcp` and `serve` owned by #18 and #19
+  until then.
+
+So the protocol criterion is open, tracked and enforced — not claimed.
 
 ## The contract map
 
@@ -105,9 +149,10 @@ uv run mutmut results   # what survived
 
 The campaign is configured in `pyproject.toml` → `[tool.mutmut]`: it mutates
 `src/chatgpt_use/domain` only — the pure, high-risk logic: the error
-taxonomy, the exit codes, the receipt's own fields — and it runs the domain,
-property and contract tests against the mutants. It moves to the turn state
-machine when that state machine exists (#15).
+taxonomy, the exit codes, the receipt's own fields and the receipt lifecycle
+rules — and it runs the domain, property and contract tests against the
+mutants. It moves to the turn state machine when that state machine exists
+(#15).
 
 The current campaign kills every mutant but one, and that one changes the
 accepted request-id alphabet to a set that accepts exactly the same ids — an
@@ -116,10 +161,14 @@ equivalent mutant, not a hole in the tests.
 ## What the suite does not prove yet
 
 - The MCP servers and the HTTP/SSE endpoint have no Python implementation, so
-  they have no protocol tests (#18, #19).
+  they have no protocol-level tests of their own (#18, #19). The wire shapes
+  are pinned, and the gate above makes the tests mandatory the moment the
+  adapters land.
 - The browser-facing behavior is proven against fixtures and the pure
   decision functions only. If something can only be confirmed live, it stays
   marked unverified — nobody runs it against the user's account.
+- The recovery policies of #32 and #33 are specified, not implemented: their
+  corpus cases are owned, not decided, until the policies land.
 - `respx` is not a dependency: no HTTPX client exists yet. It arrives with
   the HTTP adapter.
 

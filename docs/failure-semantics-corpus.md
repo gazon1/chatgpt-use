@@ -66,6 +66,36 @@ bookkeeping across transports.
 | 6.2 | Byte integrity of uploaded/downloaded files | n/a — image bytes are the browser's to move; nothing is downloaded |
 | 6.3 | Persistent message identity across transports | n/a — text in, text out; no envelope |
 
+## 7. Browser/page recovery (owned by #32)
+
+The turn did not fail — the *page* did. A chat that is still loading, a stale
+tab, a limit that is not yours: the recovery has to get back to the pinned
+conversation, and it has to get there without inventing a new one.
+
+| # | Precondition | Action | Required outcome | Forbidden outcome | chatgpt-use |
+|---|---|---|---|---|---|
+| 7.1 | Pinned `/c/A`; the page shows a temporary chat-loading limit with a visible Retry | The recovery runs | Retry is clicked once; the same pinned conversation becomes ready | A fresh chat; an unbounded retry loop | pending (#32) |
+| 7.2 | Pinned `/c/A`; the page shows the limit and no Retry control | The recovery runs | A bounded in-place reattach; the conversation id is still `/c/A` | A reload loop without a bound; a different conversation id | pending (#32) |
+| 7.3 | Pinned `/c/A`; the limit is still there after the retry | The recovery runs | One bounded navigation back to the pinned `/c/A` | Opening a fresh chat and continuing there | pending (#32) |
+| 7.4 | The page shows an account-wide "Too many requests" | The recovery runs | A cooldown outcome, reported as a cooldown | Treating it as a chat-loading limit and retrying it | pending (#32) |
+| 7.5 | The turn completed server-side; the tab still shows the old page | The recovery runs | Reattach, then recover the composer and the result | Reporting the turn as failed | pending (#32) |
+| 7.6 | The turn is still open server-side; the DOM does not change | The recovery runs | Keep observing, with a heartbeat | A blind reload loop; a false timeout | pending (#32) |
+| 7.7 | The turn was submitted, or its fate is unknown; the tab or the process is gone | The recovery runs | Reconnect and observe | Resubmitting the prompt | pending (#32) |
+
+## 8. Oversized prompt recovery (owned by #33)
+
+The prompt was too long for the composer. Only *this* attempt's rejection is
+evidence; everything else that looks similar is not.
+
+| # | Precondition | Action | Required outcome | Forbidden outcome | chatgpt-use |
+|---|---|---|---|---|---|
+| 8.1 | The current attempt was rejected with the exact "The message you submitted was too long…" message | The recovery runs | Reduce the explicitly reducible context and retry | Reducing on a different error | pending (#33) |
+| 8.2 | A similar-looking rejection belongs to a previous turn | The recovery runs | No reduction; the current attempt is untouched | Reducing because of a stale error | pending (#33) |
+| 8.3 | The assistant answered with a `max_tokens` response | The recovery runs | An incomplete assistant output | Reading it as an incoming prompt rejection | pending (#33) |
+| 8.4 | The turn timed out, was cancelled, or the transport failed after the submit | The recovery runs | No reduction and no resend | Reducing and sending the prompt again | pending (#33) |
+| 8.5 | The required prompt is still larger than the accepted size after every reducible part is gone | The recovery runs | An actionable terminal error | Sending it anyway; looping the reduction | pending (#33) |
+| 8.6 | The prompt holds multibyte text and structured required content | The recovery runs | Both survive the reduction intact | Cutting a multibyte character; dropping required content | pending (#33) |
+
 ## Running it
 
 Every case above is a browser-state precondition plus a required outcome. To
@@ -86,3 +116,31 @@ The cases that can be decided without a browser are tests today: 1.1, 1.3, 2.3,
 3.1, 4.1 and 5.1. The rest say why they cannot be decided offline. A case
 marked `"automated": false` is NOT verified — it is listed so the corpus stays
 honest about what nobody has checked.
+
+## Who decides a case
+
+Every case names who decides it, and the name is checked, not trusted:
+
+- `test` — the Rust test that decides the case today (the reference
+  implementation).
+- `python_test` — the test in the Python tree that decides the case, the way
+  pytest addresses it (`file.py::test_name`).
+- `owner` — the issue that owns the case until a test decides it: `#15` for the
+  turn state machine, `#16` for the receipt store, `#32` and `#33` for the two
+  recovery policies below.
+- `reason` — why the case cannot be decided offline, for a case that has no
+  test. |
+
+`tests/python/test_failure_corpus.py` is the gate: it checks that every case
+has a decider or an owner, that a named Python test really exists, that the
+owner is an issue the migration plan knows, and that this file and the JSON say
+the same thing. Sections 7 and 8 are **not** decided yet — they are the
+specification #32 and #33 have to satisfy, and the gate fails as soon as their
+implementation lands without tests naming the cases.
+
+Sections 7 and 8 are the recovery policies the migration needs: 7 is the
+browser/page recovery (#32), 8 is the oversized prompt recovery (#33). Their
+rows are deliberately narrow: 7.4 keeps an account-wide rate limit out of the
+chat-loading retry loop, 8.2 keeps a stale rejection from reducing the current
+prompt, and 8.4 keeps a failed turn from being sent a second time. The
+recovery code lands in #32 and #33; this file states what it has to do.
