@@ -179,6 +179,53 @@ def test_the_install_route_comes_from_where_the_command_lives(path: str, route: 
     assert route_for(Path(path)) == route
 
 
+@pytest.mark.parametrize(
+    ("executable", "interpreter", "route"),
+    [
+        # uv copies the executable into the tool bin dir on Windows: only the
+        # venv still shows the tool env.
+        (
+            "C:/Users/u/AppData/Roaming/uv/bin/chatgpt-use.exe",
+            "C:/Users/u/AppData/Roaming/uv/tools/chatgpt-use/Scripts/python.exe",
+            "uv-tool",
+        ),
+        (
+            "C:/Users/u/pipx/Scripts/chatgpt-use.exe",
+            "C:/Users/u/pipx/venvs/chatgpt-use/Scripts/python.exe",
+            "pipx",
+        ),
+        (
+            "C:/Users/u/AppData/Local/uv/cache/archive-v0/chatgpt-use/Scripts/chatgpt-use.exe",
+            "C:/Users/u/AppData/Local/uv/cache/archive-v0/chatgpt-use/Scripts/python.exe",
+            "uvx",
+        ),
+    ],
+)
+def test_the_route_survives_the_windows_layout(
+    executable: str, interpreter: str, route: str
+) -> None:
+    assert route_for(Path(executable), Path(interpreter)) == route
+
+
+def test_a_windows_uv_tool_install_upgrades_through_uv() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+        calls.append(command)
+        return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    upgrade = SystemUpgrade(
+        home=Path("/nonexistent"),
+        executable=Path("C:/Users/u/AppData/Roaming/uv/bin/chatgpt-use.exe"),
+        interpreter=Path("C:/Users/u/AppData/Roaming/uv/tools/chatgpt-use/Scripts/python.exe"),
+        runner=runner,
+    )
+    ok, message = upgrade.install("0.2.0")
+    assert ok
+    assert calls == [("uv", "tool", "upgrade", "chatgpt-use")]
+    assert "uv tool upgrade" in message
+
+
 def test_a_uv_tool_install_upgrades_through_uv() -> None:
     calls: list[tuple[str, ...]] = []
 

@@ -42,20 +42,26 @@ FETCH_TIMEOUT_SECS = 10
 SKILL_RESOURCE = ("skill", "SKILL.md")
 
 
-def route_for(executable: Path) -> str:
+def route_for(executable: Path, interpreter: Path | None = None) -> str:
     """How the running command was installed, judged from where it lives.
 
     `uv-tool`, `pipx`, `uvx` (ephemeral), `source` (a checkout) or `unknown`.
+
+    The interpreter counts as well: uv copies the executable into the tool bin
+    directory on Windows, so only the venv still shows which tool env it is.
     """
-    parts = [part.lower() for part in executable.parts]
-    text = str(executable).replace("\\", "/").lower()
+    paths = [executable] if interpreter is None else [executable, interpreter]
+    texts = [str(path).replace("\\", "/").lower() for path in paths]
+    parts = [part.lower() for path in paths for part in path.parts]
     if any(part == "pipx" for part in parts) and any(part == "venvs" for part in parts):
         return "pipx"
-    if "uv/tools/" in text and f"/{PACKAGE_NAME}/" in text:
+    if any("uv/tools/" in text and f"/{PACKAGE_NAME}/" in text for text in texts):
         return "uv-tool"
-    if "uv/archive-" in text or "uv/environments" in text or "uvx" in parts:
+    if any(part.startswith("archive-") or part.startswith("environments") for part in parts) or (
+        "uvx" in parts
+    ):
         return "uvx"
-    if any(part == ".venv" for part in parts) or "site-packages" in text:
+    if any(part == ".venv" for part in parts) or any("site-packages" in text for text in texts):
         return "source"
     return "unknown"
 
@@ -170,11 +176,13 @@ class SystemUpgrade:
         self,
         home: Path | None = None,
         executable: Path | None = None,
+        interpreter: Path | None = None,
         runner=subprocess.run,
         index_url: str = INDEX_URL,
     ) -> None:
         self.home = home if home is not None else Path.home()
         self.executable = executable if executable is not None else self._executable()
+        self.interpreter = interpreter if interpreter is not None else Path(sys.executable)
         self.runner = runner
         self.index_url = index_url
 
@@ -229,7 +237,7 @@ class SystemUpgrade:
 
     def install(self, latest: str) -> tuple[bool, str]:
         """Install `latest` through the route this command was installed with."""
-        route = route_for(self.executable)
+        route = route_for(self.executable, self.interpreter)
         if route == "uv-tool":
             return self._run(
                 ("uv", "tool", "upgrade", PACKAGE_NAME),

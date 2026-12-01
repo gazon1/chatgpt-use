@@ -38,7 +38,9 @@ fi
 
 git commit -qam "chore(release): v$V"
 git tag "v$V"
-git push -q origin "v$V"
+# The commit and the tag go out together: a tag without its commit leaves
+# main behind the release.
+git push -q --atomic origin HEAD:refs/heads/main "refs/tags/v$V"
 echo "waiting for release-python on v$V..."
 SHA=$(git rev-parse HEAD)
 RUN=

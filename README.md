@@ -593,6 +593,11 @@ uv tool uninstall chatgpt-use                                  # remove it
 
 `pipx install chatgpt-use` works too, if pipx is what you already use.
 
+**Migrating from the old binary install?** The GitHub Release binaries and their `install.sh` /
+`install.ps1` installers are gone — PyPI is the release channel now. Install the package with
+`uv tool install chatgpt-use` and delete the old binary from `PATH`, or it will shadow the new
+command.
+
 `chatgpt-use` **requires `chrome-use`** on `PATH`. If it's missing:
 
 ```bash

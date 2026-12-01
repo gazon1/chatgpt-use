@@ -136,6 +136,11 @@ GitHub releases API, and refreshes a *copied* skill from the `SKILL.md` inside
 the installed package instead of printing `npx skills update chatgpt-use` —
 the packaged file is the same content the copy came from.
 
+The Rust binary's own self-upgrade path is retired with the binary: #7 removed
+`install.sh` and `install.ps1`, so PyPI is the only release channel. The Rust
+sources stay as the reference implementation until #20 removes them; they are
+not shipped.
+
 ## What is deliberately frozen as observed
 
 These are real, externally observable, and **not** endorsed. They are here so
