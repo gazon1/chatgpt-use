@@ -28,8 +28,8 @@ from jsonschema.exceptions import SchemaError
 __all__ = [
     "Schema",
     "ValidationError",
-    "build_message",
     "extract_value",
+    "instruction",
     "load_schema",
 ]
 
@@ -85,21 +85,60 @@ def load_schema(source: Any) -> Schema:
     """
     if not isinstance(source, Mapping):
         raise ValueError("a JSON Schema must be a JSON object")
+    remote = _remote_ref(source)
+    if remote is not None:
+        # Nothing is fetched, so this would only fail later — during the
+        # answer, after a browser turn has been spent. Say so now.
+        raise ValueError(
+            f"the schema references {remote}, which is not fetched (schemas must be self-contained)"
+        )
+    # The constructor does not raise for every malformed schema; `check_schema`
+    # is the explicit validation. Without it a bad schema compiles and fails
+    # later, during the answer — after a browser turn has been spent.
     try:
+        Draft202012Validator.check_schema(source)
         validator = Draft202012Validator(source)
     except SchemaError as exc:
-        message = str(exc)
-        if "$ref" in message or "etriev" in message or "esolv" in message:
-            message = f"{message} (schemas must be self-contained: external $ref is not fetched)"
-        raise ValueError(message) from None
+        raise ValueError(_schema_problem(exc)) from None
     return Schema(source=dict(source), _validator=validator)
 
 
-def build_message(request: str, schema: Schema) -> str:
-    """The request, plus the instruction to answer in the schema's shape."""
+def _remote_ref(node: Any) -> str | None:
+    """The first `$ref` that is not a fragment of this document, if any."""
+    if isinstance(node, Mapping):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref and not ref.startswith("#"):
+            return ref
+        for value in node.values():
+            found = _remote_ref(value)
+            if found is not None:
+                return found
+        return None
+    if isinstance(node, list):
+        for item in node:
+            found = _remote_ref(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _schema_problem(exc: SchemaError) -> str:
+    """What is wrong with a schema, in terms a caller can act on."""
+    message = str(exc)
+    if "$ref" in message or "etriev" in message or "esolv" in message:
+        return f"{message} (schemas must be self-contained: external $ref is not fetched)"
+    return message
+
+
+def instruction(schema: Schema) -> str:
+    """What the model is told to answer in, exactly as the Rust reference says it.
+
+    It is a `required` segment of the message, not a post-processing step: a
+    model that never saw the schema cannot be expected to answer in its shape.
+    """
     pretty = json.dumps(dict(schema.source), indent=2, ensure_ascii=False)
     return (
-        f"{request}\n\n---\nAnswer with exactly one JSON value that validates against the JSON "
+        "\n\n---\nAnswer with exactly one JSON value that validates against the JSON "
         "Schema below. Output only that JSON, with no explanation before or after it.\n\n"
         f"```json\n{pretty}\n```"
     )

@@ -13,7 +13,7 @@ none of them says the message was refused for its size.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -29,7 +29,7 @@ from ..domain.reduction import (
     SegmentKind,
     reduce_message,
 )
-from ..domain.structured import Schema, extract_value
+from ..domain.structured import Schema, extract_value, instruction
 from ..domain.turn import Deadline
 
 __all__ = [
@@ -199,9 +199,10 @@ def message_for(input: AskInput) -> Message:
 
     The rendering is the Rust `compose`'s, character for character, so the
     first attempt is the message it always was. What is new is that the parts
-    say what they are: the prompt is `required` and is never touched, and the
-    context carries its source and a priority — a later `--file` is more
-    specific, so the reducer keeps it longest.
+    say what they are: the prompt (and the `--output-schema` instruction that
+    belongs with it) is `required` and is never touched, and the context
+    carries its source and a priority — a later `--file` is more specific, so
+    the reducer keeps it longest.
     """
     segments: list[Segment] = []
     for index, file in enumerate(input.files):
@@ -224,7 +225,13 @@ def message_for(input: AskInput) -> Message:
                 header="Additional context:\n",
             )
         )
-    segments.append(Segment(label="prompt", text=input.prompt, kind=SegmentKind.required))
+    # The schema's instruction is REQUIRED, like the prompt: the model has to
+    # see the shape it must answer in, and the reducer may never trim it away
+    # (finding 1 of the PR #48 review).
+    prompt = input.prompt
+    if input.schema is not None:
+        prompt += instruction(input.schema)
+    segments.append(Segment(label="prompt", text=prompt, kind=SegmentKind.required))
     return Message(tuple(segments))
 
 
@@ -252,6 +259,44 @@ async def send_with_reduction(
     caller's own budget, shared by every attempt. A rejection that survives
     the schedule is terminal and says what to do (case 8.5).
     """
+    attempts = _attempts(message, ports, request_id=request_id)
+    try:
+        send_attempts = getattr(ports.prompt, "send_attempts", None)
+        if send_attempts is not None:
+            # The channel keeps the surface for the whole logical request, so
+            # another run cannot move the shared tab between the rejection and
+            # the retry (PR #48 review, finding 4).
+            return await send_attempts(attempts, images=images)
+        # A prompt port without the whole-request hold (a fake, or an older
+        # adapter): drive the policy here, one attempt at a time.
+        payload = await attempts.__anext__()
+        while True:
+            try:
+                return await ports.prompt.send(
+                    payload, budget=deadline.remaining("sending the message"), images=images
+                )
+            except PromptRejectedTooLong:
+                payload = await attempts.__anext__()
+    except StopAsyncIteration:
+        raise AssertionError("the reduction schedule is empty") from None
+
+
+async def _attempts(
+    message: Message, ports: Ports, *, request_id: str | None
+) -> AsyncIterator[str]:
+    """The payloads of one logical request, in the order they may be sent.
+
+    The whole retry policy is here, and it needs no feedback to decide: each
+    attempt is only offered when it is strictly smaller than the one before it,
+    so a step whose omission marker outweighs the text it hides is never sent
+    twice (PR #48 review, finding 5). The channel stops asking as soon as an
+    attempt is accepted — only a `PromptRejectedTooLong` makes it ask again,
+    which is what keeps every other failure from ever causing a resend.
+
+    Running out of attempts is the terminal error of case 8.5, raised here so
+    the caller gets a typed, actionable answer instead of a bare StopAsyncIteration.
+    """
+    previous: Message = message
     last = len(REDUCTION_SCHEDULE)
     for attempt in range(1, last + 1):
         plan = reduce_message(message, attempt)
@@ -261,22 +306,25 @@ async def send_with_reduction(
             if ports.receipts is not None and request_id is not None:
                 omitted = sum(one.omitted for one in plan.omissions)
                 ports.receipts.note_attempt(request_id, attempt, omitted)
-        try:
-            return await ports.prompt.send(
-                plan.message.render(),
-                budget=deadline.remaining("sending the message"),
-                images=images,
-            )
-        except PromptRejectedTooLong as rejected:
-            # The next attempt is only worth making if it would send LESS. With
-            # no reducible context left — or a schedule step that would cut
-            # nothing further — the caller's prompt itself is too large, and
-            # resending it is the loop this policy exists to avoid (case 8.5).
-            smaller = attempt < last and reduce_message(message, attempt + 1).changed
-            if not smaller:
-                raise _exhausted(rejected, no_context_left=not plan.changed) from None
-            ports.say("ChatGPT rejected the message as too long; retrying with less context")
-    raise AssertionError("the reduction schedule is empty")
+        payload = plan.message.render()
+        if attempt > 1 and len(payload) >= len(previous.render()):
+            raise _exhausted_from_schedule()
+        previous = plan.message
+        if attempt > 1:
+            ports.say(f"attempt {attempt}: sending {len(payload)} characters")
+        yield payload
+    raise _exhausted_from_schedule()
+
+
+def _exhausted_from_schedule() -> AppError:
+    """The schedule ran out: the prompt itself is larger than ChatGPT accepts."""
+    return AppError(
+        ErrorKind.not_submitted,
+        "ChatGPT rejected this message as too long, and it cannot be made smaller by "
+        "trimming context. Shorten the prompt, or pass less with --file / stdin. "
+        "Nothing was sent.",
+        submitted=Submitted.no,
+    )
 
 
 def _exhausted(rejected: PromptRejectedTooLong, *, no_context_left: bool) -> AppError:

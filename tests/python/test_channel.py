@@ -324,3 +324,98 @@ def test_a_missed_refresh_says_how_to_finish_it_by_hand() -> None:
     assert "connector-not-found" in result.error.message
     assert "Settings → Apps" in result.error.message
     assert "chatgpt-useDEV" in result.error.message
+
+
+# ---------------------------------------------------------------------------
+# PR #48 review, finding 4: one hold per logical request
+# ---------------------------------------------------------------------------
+
+
+class _CountingSurface:
+    """A surface that records how many times it was held, and by whom."""
+
+    def __init__(self) -> None:
+        self.holds = 0
+        self.entered = 0
+
+    async def __aenter__(self) -> _CountingSurface:
+        self.holds += 1
+        self.entered += 1
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.entered -= 1
+
+
+class _RefusingOnceThenAccepting:
+    """A turn that refuses the first attempt for size, then answers."""
+
+    def __init__(self) -> None:
+        self.submitted = False
+        self.conversation_id = "c-1"
+        self.messages: list[str] = []
+
+    async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
+        self.messages.append(message)
+        if len(self.messages) == 1:
+            from chatgpt_use.domain.reduction import PromptRejectedTooLong
+
+            raise PromptRejectedTooLong("too long")
+        self.submitted = True
+        return "the answer"
+
+
+def _holding_channel(turn: object) -> tuple[Channel, _CountingSurface]:
+    surface = _CountingSurface()
+    channel = Channel(
+        surface=surface,  # type: ignore[arg-type]
+        opener=FakeOpener(FakeSession(turn)),  # type: ignore[arg-type]
+        timeout=30.0,
+    )
+    return channel, surface
+
+
+def test_a_reduced_retry_keeps_the_surface_for_the_whole_request() -> None:
+    """#48/4: another run must not get the tab between the refusal and the retry.
+
+    The rejected prompt is typed into the tab's conversation; if the lock were
+    released between attempts, another run could move that tab first.
+    """
+    turn = _RefusingOnceThenAccepting()
+    channel, surface = _holding_channel(turn)
+
+    async def attempts() -> object:
+        yield "the first attempt"
+        yield "the smaller attempt"
+
+    reply = asyncio.run(channel.send_attempts(attempts()))  # type: ignore[arg-type]
+
+    assert reply == "the answer"
+    assert turn.messages == ["the first attempt", "the smaller attempt"]
+    assert surface.holds == 1, "the surface is taken once for the logical request"
+    assert surface.entered == 0, "and given back once, at the end"
+
+
+def test_a_normal_send_still_takes_and_releases_the_surface() -> None:
+    """The single-attempt path is unchanged: one hold, released."""
+    turn = FakeTurn("the reply")
+    channel, surface = _holding_channel(turn)
+
+    assert asyncio.run(channel.send("hello")) == "the reply"
+    assert surface.holds == 1
+    assert surface.entered == 0
+
+
+def test_the_session_is_opened_once_for_a_reduced_retry() -> None:
+    """Reopening per attempt would also cost a page load per attempt."""
+    turn = _RefusingOnceThenAccepting()
+    surface = _CountingSurface()
+    opener = FakeOpener(FakeSession(turn))  # type: ignore[arg-type]
+    channel = Channel(surface=surface, opener=opener, timeout=30.0)  # type: ignore[arg-type]
+
+    async def attempts() -> object:
+        yield "first"
+        yield "second"
+
+    asyncio.run(channel.send_attempts(attempts()))  # type: ignore[arg-type]
+    assert opener.opened == 1

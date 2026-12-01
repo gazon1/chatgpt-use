@@ -672,6 +672,51 @@ test("fingerprint: a connector pill is not message text", () => {
   assert.equal(run("composer_fingerprint").h, bare("composer_fingerprint").h, "same hash as the text alone");
 });
 
+// -- the incoming-message rejection (issue #33) ------------------------------
+//
+// The reducer's whole permission to retry comes from this probe finding the
+// refusal and NOT finding something else. These cases pin where it looks: the
+// composer's own neighbourhood, not the whole page, so a notice elsewhere is
+// never read as a refusal of the message just typed.
+
+const TOO_LONG = "The message you submitted was too long, please edit it and resubmit";
+
+test("rejection: the inline refusal beside the composer is found", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert">${TOO_LONG}</div>`);
+  assert.equal(run("rejection").text, TOO_LONG);
+});
+
+test("rejection: an alertdialog carrying the refusal is found", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alertdialog">${TOO_LONG}</div>`);
+  assert.equal(run("rejection").text, TOO_LONG);
+});
+
+test("rejection: a page with no refusal reads as nothing", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert">Some other notice entirely</div>`);
+  assert.equal(run("rejection").text, "Some other notice entirely");
+});
+
+test("rejection: hidden alerts are not read", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert" style="display:none">${TOO_LONG}</div>`);
+  assert.equal(run("rejection").text, "");
+});
+
+test("rejection: every distinct visible refusal is reported once", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert">${TOO_LONG}</div>
+    <div role="alert">${TOO_LONG}</div>`);
+  assert.equal(run("rejection").text, TOO_LONG, "the same phrase is not repeated");
+});
+
 let failed = 0;
 let skipped = 0;
 for (const [name, fn] of cases) {

@@ -21,8 +21,8 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
@@ -34,9 +34,8 @@ from ..domain.models import (
     merge_submitted,
     valid_request_id,
 )
+from .filelock import file_lock, lock_path
 from .paths import Paths
-from .surface_lock import _try_lock as try_lock
-from .surface_lock import _unlock as unlock
 
 __all__ = [
     "OWNER_MCP",
@@ -51,20 +50,10 @@ __all__ = [
 #: it is cancelled through its marker file instead.
 OWNER_MCP = "mcp"
 
-#: How often a writer retries the receipt lock. The critical section is one
-#: small file's read-modify-write, so a short pause is a short wait.
-_LOCK_PAUSE = 0.01
-
 
 def receipt_lock_path(receipt: Path) -> Path:
-    """The lock file beside a receipt (`<id>.json.lock`).
-
-    A lock file is never unlinked: the OS releases the lock when the
-    descriptor closes, so a killed holder cannot leave it stale — and
-    unlinking it would let a third process lock a new inode while the old
-    holder still holds the old one.
-    """
-    return receipt.with_suffix(".json.lock")
+    """The lock file beside a receipt (`<id>.json.lock`)."""
+    return lock_path(receipt)
 
 
 def now_secs() -> int:
@@ -85,16 +74,26 @@ class ReceiptStore:
         return self.paths.receipt(request_id)
 
     def load(self, request_id: str) -> Receipt | None:
-        """The receipt, or `None` when there is none (or it is unreadable).
+        """The receipt, or `None` when there is none (or it is unreadable)."""
+        return self.load_unreadable(request_id)[0]
 
-        An unreadable receipt proves nothing, and the caller treats it as
-        taken rather than free — so this does not distinguish the two.
+    def load_unreadable(self, request_id: str) -> tuple[Receipt | None, bool]:
+        """The receipt, and whether a file exists that is not a readable one.
+
+        The two are different answers and claim() needs both: no file means
+        the id is free, while a file that will not parse is a receipt whose
+        promise is unknown — a crash can leave exactly that — so it can never
+        be treated as permission to send.
         """
         try:
             body = self.path(request_id).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None, False
         except OSError:
-            return None
-        return _parse(body, request_id)
+            # It exists (or we cannot tell) and cannot be read: unknown.
+            return None, True
+        receipt = _parse(body, request_id)
+        return receipt, receipt is None
 
     # -- claiming --------------------------------------------------------
 
@@ -118,10 +117,16 @@ class ReceiptStore:
         path = self.path(request_id)
         if _create_new(path, fresh):
             return True
-        if not may_send(self.load(request_id)):
-            return False
-        self.save(fresh)
-        return True
+        # The id is taken. Deciding whether it may be reused is a
+        # read-check-write that two processes can interleave, so it runs under
+        # the receipt's lock and re-reads the receipt inside it: otherwise both
+        # would see the same old `failed/no` and both would send.
+        with self._locked(request_id):
+            existing, unreadable = self.load_unreadable(request_id)
+            if unreadable or not may_send(existing):
+                return False
+            self.save(fresh)
+            return True
 
     def save(self, receipt: Receipt) -> None:
         """Replace the receipt atomically (temp file, fsync, rename)."""
@@ -164,28 +169,9 @@ class ReceiptStore:
             print(f"warning: could not update receipt: {exc}", file=sys.stderr)
             return None
 
-    @contextmanager
-    def _locked(self, request_id: str) -> Iterator[None]:
-        """A cross-process lock on one receipt, from the OS.
-
-        The read-modify-write of a receipt is the one place two runs can lose
-        each other's update, so it is serialized with the same primitive the
-        surface lock uses (`fcntl.flock` / `msvcrt.locking`). A lock that
-        cannot be taken is raised: an update that silently ran unlocked would
-        be exactly the lost update this exists to prevent.
-        """
-        path = receipt_lock_path(self.path(request_id))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(path, "a+b")  # noqa: SIM115 - the context manager closes it
-        try:
-            while not try_lock(handle.fileno()):
-                time.sleep(_LOCK_PAUSE)
-            yield
-        finally:
-            try:
-                unlock(handle.fileno())
-            finally:
-                handle.close()
+    def _locked(self, request_id: str) -> AbstractContextManager[None]:
+        """Hold this receipt's cross-process lock."""
+        return file_lock(self.path(request_id))
 
     # -- the lifecycle ---------------------------------------------------
 

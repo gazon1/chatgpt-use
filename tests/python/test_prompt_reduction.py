@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from itertools import pairwise
 
 import pytest
 
@@ -311,3 +312,82 @@ def test_a_huge_omission_leaves_a_visible_marker() -> None:
     render = plan.message.render()
     assert "omitted" in render
     assert "file:a.py" in render
+
+
+# ---------------------------------------------------------------------------
+# PR #48 review regressions
+# ---------------------------------------------------------------------------
+
+
+def test_a_step_that_would_grow_the_message_is_not_taken() -> None:
+    """#48/5: an omission marker can be longer than the text it replaces.
+
+    A one-character file becomes a marker of tens of characters, so the next
+    schedule step would send a LARGER payload — and every step after it the
+    same one. The retry must stop at the first attempt.
+    """
+    message = Message(
+        (
+            Segment(
+                label="file:tiny.txt",
+                text="x",
+                kind=SegmentKind.context,
+                priority=0,
+                header="Context file: tiny.txt\n",
+            ),
+            Segment(label="prompt", text="do it", kind=SegmentKind.required),
+        )
+    )
+    first, second = reduce_message(message, 1), reduce_message(message, 2)
+    assert len(second.message.render()) > len(first.message.render()), "the fixture must grow"
+    assert second.shrinks is False, "a growing step does not count as progress"
+
+    prompt = FakePrompt(*([too_long()] * 5))
+    with pytest.raises(AppError):
+        asyncio.run(
+            send_with_reduction(message, run(message, prompt), deadline=Deadline.in_seconds(60))
+        )
+    assert len(prompt.sent) == 1, "the same too-large payload must not be sent twice"
+
+
+def test_several_tiny_files_never_resend_the_same_payload() -> None:
+    """#48/5: many small files reach the "all markers" state quickly."""
+    message = Message(
+        (
+            *(
+                Segment(
+                    label=f"file:{index}.txt",
+                    text="ab",
+                    kind=SegmentKind.context,
+                    priority=index,
+                    header=f"Context file: {index}.txt\n",
+                )
+                for index in range(4)
+            ),
+            Segment(label="prompt", text="do it", kind=SegmentKind.required),
+        )
+    )
+    prompt = FakePrompt(*([too_long()] * 9))
+    with pytest.raises(AppError):
+        asyncio.run(
+            send_with_reduction(message, run(message, prompt), deadline=Deadline.in_seconds(60))
+        )
+    sizes = [len(sent) for sent in prompt.sent]
+    assert all(later < earlier for earlier, later in pairwise(sizes)), sizes
+
+
+def test_an_unrelated_notice_next_to_an_old_rejection_is_not_a_new_rejection() -> None:
+    """#48/6: only the refusal phrases are compared, not the whole page text."""
+    stale = "The message you submitted was too long, please edit it and resubmit"
+    # The old refusal is still there, and a different notice appeared beside it.
+    assert classify_rejection(f"{stale}\n\nYou have 3 credits left", before=stale) is None
+    # A genuinely new refusal is still seen.
+    fresh = classify_rejection(stale, before="You have 3 credits left")
+    assert fresh is not None
+
+
+def test_a_rejection_carrying_only_whitespace_is_not_a_second_refusal() -> None:
+    """#48/6: the same phrase, reflowed, is the same refusal."""
+    one = "The message you submitted was too long, please edit it and resubmit"
+    two = "The message you submitted was   too long,\nplease edit it and resubmit"
+    assert classify_rejection(two, before=one) is None

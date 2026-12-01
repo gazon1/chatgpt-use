@@ -22,7 +22,7 @@ wired in the composition root, so this module stays free of Chrome, of
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Protocol
 
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
@@ -139,8 +139,9 @@ class Channel:
     ) -> str:
         """Send one message and return ChatGPT's completed reply.
 
-        The lock is held for the whole turn — the connection included, since
-        opening the shared tab is itself destructive to whatever else is in it.
+        The lock is held for the whole logical request, the connection
+        included, since opening the shared tab is itself destructive to
+        whatever else is in it.
 
         `budget` is what the caller has left; without one the whole
         `--timeout` is spent, which is the Rust reference's behaviour for a
@@ -150,27 +151,70 @@ class Channel:
         if refusal is not None:
             raise AppError(ErrorKind.rate_limited, refusal, submitted=Submitted.no)
         async with self.surface:
-            if self.pacing is not None:
-                self.pacing.page_load()
-            session = await self.opener.open()
-            self.last_turn = session.turn
-            try:
-                reply = await session.turn.run(
-                    message, budget=self.timeout if budget is None else budget, images=images
-                )
-            except PromptRejectedTooLong:
-                # ChatGPT refused the message: it reached no conversation, and
-                # "not submitted" would be a lie the retry policy cannot tell
-                # apart from a prompt that was sent (issue #33).
-                raise
-            except AppError as exc:
-                self._note_if_throttled(exc)
-                raise classify(exc, session.turn.submitted) from None
-            except Exception as exc:
-                raise classify(exc, session.turn.submitted) from None
-            if self.pacing is not None:
-                self.pacing.sent()
-            return reply
+            await self._open()
+            return await self._attempt(message, images=images, budget=budget)
+
+    async def send_attempts(
+        self,
+        messages: AsyncIterator[str],
+        *,
+        images: Sequence[str] = (),
+    ) -> str:
+        """Send a sequence of attempts as ONE logical request.
+
+        The oversized-prompt recovery (#33) resends the same request with less
+        context, and it must do so without letting another run into the shared
+        tab between the rejection and the retry: the tab is showing the
+        conversation the rejected prompt was typed into, and another turn would
+        move it. So the lock is taken once, the session is opened once, and
+        every attempt is a turn in it (PR #48 review, finding 4).
+
+        `messages` is an async iterator of attempt payloads: the caller decides
+        what each attempt is by what it yields, this decides only that they
+        share one hold.
+        """
+        refusal = self._in_cooldown()
+        if refusal is not None:
+            raise AppError(ErrorKind.rate_limited, refusal, submitted=Submitted.no)
+        async with self.surface:
+            await self._open()
+            attempt = await anext(messages)
+            while True:
+                try:
+                    return await self._attempt(attempt, images=images, budget=None)
+                except PromptRejectedTooLong:
+                    # The retry policy owns what happens next; this only keeps
+                    # the tab and the lock for it.
+                    attempt = await anext(messages)
+
+    async def _open(self) -> None:
+        """Open the session for this logical request, once."""
+        if self.pacing is not None:
+            self.pacing.page_load()
+        self.last_turn = (await self.opener.open()).turn
+
+    async def _attempt(self, message: str, *, images: Sequence[str], budget: float | None) -> str:
+        """One turn in the session this logical request already holds."""
+        turn = self.last_turn
+        if turn is None:
+            raise AppError(ErrorKind.error, "the channel has no open session")
+        try:
+            reply = await turn.run(
+                message, budget=self.timeout if budget is None else budget, images=images
+            )
+        except PromptRejectedTooLong:
+            # ChatGPT refused the message: it reached no conversation, and
+            # "not submitted" would be a lie the retry policy cannot tell apart
+            # from a prompt that was sent (issue #33).
+            raise
+        except AppError as exc:
+            self._note_if_throttled(exc)
+            raise classify(exc, turn.submitted) from None
+        except Exception as exc:
+            raise classify(exc, turn.submitted) from None
+        if self.pacing is not None:
+            self.pacing.sent()
+        return reply
 
     def _in_cooldown(self) -> str | None:
         return None if self.pacing is None else self.pacing.refuse_message()

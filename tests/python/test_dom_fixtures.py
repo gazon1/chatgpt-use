@@ -41,6 +41,7 @@ PORT_PROBES = frozenset(
         "dismiss_dialog.js",
         "insert_hello.js",
         "last_assistant.js",
+        "rejection.js",  # the port's probe; the reference has no such path
         "state.js",
         "tag_upload.js",
         "upload_state.js",

@@ -26,6 +26,7 @@ import pytest
 from chatgpt_use.application import lifecycle
 from chatgpt_use.application.ask import (
     AskInput,
+    ContextFile,
     Ports,
     check_images,
     read_context,
@@ -776,3 +777,224 @@ def test_two_processes_cannot_both_claim_one_id(tmp_path: Path) -> None:
     claimed = [json.loads(result.read_text())["claimed"] for result in results if result.exists()]
     assert len(claimed) == 2, "both claimers must report"
     assert sum(claimed) == 1, "exactly one process may take the id"
+
+
+# ---------------------------------------------------------------------------
+# PR #48 review regressions
+# ---------------------------------------------------------------------------
+
+
+def test_the_output_schema_instruction_is_part_of_the_message_sent() -> None:
+    """#48/1: a model that never sees the schema cannot answer in its shape.
+
+    The instruction is a `required` segment, so it is in the sent text and the
+    reducer may never trim it away.
+    """
+    from chatgpt_use.application.ask import message_for, send_with_reduction
+    from chatgpt_use.domain.reduction import reduce_message
+    from chatgpt_use.domain.structured import load_schema
+    from chatgpt_use.domain.turn import Deadline
+
+    schema = load_schema({"type": "object", "properties": {"status": {"type": "string"}}})
+    message = message_for(
+        AskInput(
+            prompt="tell me",
+            schema=schema,
+            files=(ContextFile(path="a.txt", text="ctx" * 900),),
+        )
+    )
+    rendered = message.render()
+    assert "Answer with exactly one JSON value" in rendered
+    assert '"status"' in rendered
+
+    # Trimming context never touches the instruction.
+    for attempt in range(1, 5):
+        assert (
+            "Answer with exactly one JSON value"
+            in reduce_message(message, attempt).message.render()
+        )
+
+    prompt = FakePrompt("the answer")
+    asyncio.run(
+        send_with_reduction(
+            message, Ports(prompt=prompt, say=lambda _line: None), deadline=Deadline.in_seconds(30)
+        )
+    )
+    assert "Answer with exactly one JSON value" in prompt.sent[0]
+    assert '"status"' in prompt.sent[0]
+
+
+def test_a_corrupt_receipt_never_permits_a_send(store: ReceiptStore) -> None:
+    """#48/2: a receipt that will not parse proves nothing, so it is taken."""
+    store.claim("pr-1")
+    store.path("pr-1").write_text('{"request_id": "pr-1", "state": ', encoding="utf-8")
+    assert store.load("pr-1") is None
+    assert not store.claim("pr-1"), "an unreadable receipt must fail closed"
+
+
+def test_a_resume_failure_does_not_make_a_running_request_terminal(store: ReceiptStore) -> None:
+    """#48/3: a timeout during the re-read proves nothing about the generation.
+
+    The receipt keeps its state, so `cancel` can still reach the conversation.
+    """
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
+
+    class TimingOut(FakeChannel):
+        async def await_reply(self, conversation_id: str, *, budget: float) -> str:
+            raise AppError(ErrorKind.timeout, "the re-read timed out")
+
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=TimingOut()))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.failed
+
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.state is ReceiptState.submitted, "a failed re-read is not a failed request"
+
+    # And cancel still tries to stop the original conversation.
+    channel = FakeChannel()
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert channel.stopped == ["c-1"]
+
+
+def test_a_confirmed_cancel_of_a_dead_owner_is_recorded(store: ReceiptStore) -> None:
+    """#48/7: the CLI and the receipt must not disagree about the outcome."""
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
+    channel = FakeChannel(stop_error=AppError(ErrorKind.cancelled, "the record confirms it"))
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.cancelled
+
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.outcome == "cancelled"
+    # `status` now agrees with the command that just ran.
+    fields = json.loads(lifecycle.status("pr-1", receipts=store).text or "{}")
+    assert fields["outcome"] == "cancelled"
+
+
+def test_an_unconfirmed_cancel_is_recorded_as_cancel_requested(store: ReceiptStore) -> None:
+    """#48/7: a stop nobody confirmed is not a claim that the request ended."""
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
+    channel = FakeChannel(
+        stop_error=AppError(ErrorKind.cancel_requested, "stop pressed, not confirmed")
+    )
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.outcome == "cancel_requested"
+
+
+def test_an_invalid_schema_is_refused_before_any_browser_turn() -> None:
+    """#48/8: a bad schema is a caller error, not a spent page load."""
+    from chatgpt_use.domain.structured import load_schema
+
+    for bad in (
+        {"type": "not-a-type"},
+        {"type": "object", "required": "must-be-a-list"},
+        {"properties": {"x": {"type": "nonsense"}}},
+    ):
+        with pytest.raises(ValueError):
+            load_schema(bad)
+
+    with pytest.raises(ValueError) as caught:
+        load_schema({"$ref": "https://example.com/schema.json"})
+    assert "self-contained" in str(caught.value)
+
+
+def test_a_good_schema_still_loads() -> None:
+    """The validation must not reject what it is meant to accept."""
+    from chatgpt_use.domain.structured import load_schema
+
+    schema = load_schema(
+        {"type": "object", "properties": {"status": {"enum": ["ok"]}}, "required": ["status"]}
+    )
+    assert schema.accepts({"status": "ok"})
+    assert not schema.accepts({"status": "no"})
+
+
+def test_ask_holds_the_surface_once_across_a_reduced_retry(tmp_path: Path) -> None:
+    """#48/4: the whole `ask`, recovery included, is one hold on the tab.
+
+    The fix has to reach the use case, not just the channel: `ask.execute` must
+    drive the attempt sequence through the channel's whole-request path.
+    """
+    from chatgpt_use.application.ask import ContextFile as _Ctx
+    from chatgpt_use.application.channel import Channel
+    from chatgpt_use.domain.reduction import PromptRejectedTooLong
+
+    class Surface:
+        def __init__(self) -> None:
+            self.holds = 0
+
+        async def __aenter__(self) -> Surface:
+            self.holds += 1
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    class Turn:
+        def __init__(self) -> None:
+            self.submitted = False
+            self.conversation_id = "c-1"
+            self.sent: list[str] = []
+            self.timeout = 60.0
+
+        async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
+            self.sent.append(message)
+            if len(self.sent) == 1:
+                raise PromptRejectedTooLong("too long")
+            return "the answer"
+
+    class Opener:
+        def __init__(self, turn: Turn) -> None:
+            self.turn = turn
+
+        async def open(self) -> object:
+            class Session:
+                def __init__(self, turn: Turn) -> None:
+                    self.turn = turn
+
+                async def refresh(self, *_a: object, **_k: object) -> object:
+                    raise AssertionError
+
+            return Session(self.turn)
+
+    turn = Turn()
+    surface = Surface()
+    channel = Channel(surface=surface, opener=Opener(turn), timeout=60.0)  # type: ignore[arg-type]
+
+    outcome = asyncio.run(
+        run_ask(
+            AskInput(
+                prompt="do it",
+                files=(_Ctx(path="big.txt", text="x" * 6000),),
+                request_id="pr-hold",
+            ),
+            Ports(prompt=channel, receipts=ReceiptStore(Paths(home=tmp_path)), say=lambda _l: None),  # type: ignore[arg-type]
+        )
+    )
+
+    assert outcome.status is RequestStatus.completed
+    assert len(turn.sent) == 2, "the retry happened"
+    assert surface.holds == 1, "but under one hold on the shared tab"

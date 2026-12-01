@@ -134,18 +134,32 @@ class Omission:
 
 @dataclass(frozen=True, slots=True)
 class Reduction:
-    """The message of one attempt, and what was cut to get there."""
+    """The message of one attempt, and what was cut to get there.
+
+    `changed` is about the SENT TEXT, not about which segments were touched:
+    replacing a short file with an omission marker can make the message
+    longer, and a retry that sends the same or more is a paid page load for
+    nothing (PR #48 review, finding 5).
+    """
 
     message: Message
     attempt: int
     omissions: tuple[Omission, ...] = field(default=())
+    previous_chars: int | None = None
 
     @property
     def changed(self) -> bool:
         return bool(self.omissions)
 
+    @property
+    def shrinks(self) -> bool:
+        """Is this attempt's message strictly shorter than the previous one?"""
+        if self.previous_chars is None:
+            return self.changed
+        return len(self.message.render()) < self.previous_chars
 
-def _keep(segment: Segment, keep: int, attempt: int) -> Segment:
+
+def _keep(segment: Segment, keep: int) -> Segment:
     """`segment` cut to `keep` characters, with a visible marker at the cut.
 
     Unicode-safe by construction: Python strings are sequences of code points,
@@ -173,18 +187,28 @@ def reduce_message(message: Message, attempt: int) -> Reduction:
 
     Only `context` segments are touched, lowest priority first; the required
     text is copied as it is. The result is deterministic: the same message and
-    the same attempt always produce the same bytes, so the same rejection
-    corpus decides the same output.
+    the same attempt always produce the same bytes.
+
+    Each attempt also knows how long the message it would replace is, so a step
+    whose omission marker outweighs the text it hides is visible as one that
+    does not shrink — and a retry that sends no less is never worth a page load
+    (PR #48 review, finding 5).
     """
+    plan = _reduce_once(message, attempt)
+    previous = len(_reduce_once(message, attempt - 1).message.render()) if attempt > 1 else None
+    return replace(plan, previous_chars=previous)
+
+
+def _reduce_once(message: Message, attempt: int) -> Reduction:
+    """One attempt's reduction, without the comparison against the last one."""
     if not 1 <= attempt <= len(REDUCTION_SCHEDULE):
         raise ValueError(f"attempt {attempt} is outside the schedule")
     fraction = REDUCTION_SCHEDULE[attempt - 1]
-    total = message.context_chars
-    budget = int(total * fraction)
+    budget = int(message.context_chars * fraction)
     reducible = [segment for segment in message.segments if segment.kind is SegmentKind.context]
     # The higher priority keeps its share first; whatever is left is split by
-    # priority among the rest. `sorted` is stable, so equal priorities keep
-    # the order the caller gave the files in.
+    # priority among the rest. `sorted` is stable, so equal priorities keep the
+    # order the caller gave the files in.
     allowance: dict[int, int] = {}
     remaining = budget
     for index in sorted(range(len(reducible)), key=lambda i: reducible[i].priority, reverse=True):
@@ -209,7 +233,7 @@ def reduce_message(message: Message, attempt: int) -> Reduction:
                     attempt=attempt,
                 )
             )
-        segments.append(_keep(segment, keep, attempt))
+        segments.append(_keep(segment, keep))
     return Reduction(message=Message(tuple(segments)), attempt=attempt, omissions=tuple(omissions))
 
 
@@ -240,14 +264,20 @@ class Rejection:
 def classify_rejection(visible: str, *, before: str = "") -> Rejection | None:
     """The rejection this page is showing, if it belongs to the current attempt.
 
-    `before` is what the page showed before this attempt was typed. A message
-    that was already there is a previous turn's error, and reducing because of
-    it would cut the current, unrejected prompt (case 8.2). Only a phrase that
-    is new since `before` counts.
+    `before` is what the page showed before this attempt was typed. A refusal
+    that was already there belongs to a previous turn, and reducing because of
+    it would cut the current, unrejected prompt (corpus case 8.2).
+
+    The comparison is over the refusal phrases themselves, not the whole page
+    text: an unrelated notice that appears next to an old rejection changes the
+    page but is not evidence that *this* message was refused.
     """
-    text = visible.strip()
-    if not text or text == before.strip():
+    fresh = _rejections(visible) - _rejections(before)
+    if not fresh:
         return None
-    if not _REJECTION.search(text):
-        return None
-    return Rejection(evidence=text[:400])
+    return Rejection(evidence=sorted(fresh)[0][:400])
+
+
+def _rejections(text: str) -> set[str]:
+    """Every too-long refusal in `text`, normalised so whitespace is not a difference."""
+    return {" ".join(match.group(0).split()).lower() for match in _REJECTION.finditer(text)}

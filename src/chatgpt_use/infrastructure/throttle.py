@@ -19,6 +19,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from .filelock import file_lock
 from .ledger import count_recent
 from .receipts import now_secs
 
@@ -143,16 +144,23 @@ class Throttle:
         return remaining(self.load(), now)
 
     def note_hit(self, now: int) -> Cooldown:
-        """Record a rate-limit hit. Best effort: a write error only warns."""
-        state = after_hit(self.load(), now)
+        """Record a rate-limit hit. Best effort: a write error only warns.
+
+        The read, the escalation and the write are one critical section: two
+        runs throttled at the same moment would otherwise both read the same
+        previous state, both compute `hits=1`, and the escalation the cooldown
+        depends on would be lost.
+        """
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(f".json.{os.getpid()}")
-            tmp.write_text(json.dumps(state.to_json()), encoding="utf-8")
-            os.replace(tmp, self.path)
+            with file_lock(self.path):
+                state = after_hit(self.load(), now)
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(f".json.{os.getpid()}")
+                tmp.write_text(json.dumps(state.to_json()), encoding="utf-8")
+                os.replace(tmp, self.path)
         except OSError as exc:
             print(f"warning: could not record the rate-limit cooldown: {exc}", file=sys.stderr)
-            return state
+            return after_hit(self.load(), now)
         print(
             f"rate-limited: pausing new ChatGPT runs for {human(state.until - state.last_hit)} "
             f"(hit {state.hits} within the hour)",

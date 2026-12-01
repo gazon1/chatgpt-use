@@ -133,9 +133,13 @@ async def resume(
         # Resume never sends, so a failure here says nothing about submission;
         # what the caller needs is whether the ORIGINAL request reached ChatGPT.
         outcome = _with_prior_submission(outcome, prior)
-    if _replied(outcome) or prior.state is not ReceiptState.completed:
+    if _replied(outcome):
         receipts.save(_closed(prior, outcome, planned))
     else:
+        # A timeout, a throttle or a lost transport during the re-read says
+        # nothing about the generation: it may still be running server-side.
+        # Writing `failed` here would make `cancel` treat the request as
+        # settled and never stop it (PR #48 review, finding 3).
         receipts.save(prior)
     text = None if outcome.result is None else outcome.result.get("text")
     return _tagged(
@@ -229,7 +233,45 @@ async def cancel(request_id: str, *, receipts: Receipts, channel: Channel) -> Co
         return _tagged(_mark_owner(receipts, request_id, receipt), request_id)
     if route is CancelRoute.signal:
         return _tagged(_signal_owner(receipts, request_id, receipt.pid), request_id)
-    return _tagged(await _stop_conversation(channel, receipt), request_id)
+    outcome = await _stop_conversation(channel, receipt)
+    _record_stop(receipts, receipt, outcome)
+    return _tagged(outcome, request_id)
+
+
+def _record_stop(receipts: Receipts, receipt: Receipt, outcome: CommandOutcome) -> None:
+    """Persist what a stop achieved, so CLI and receipt cannot disagree.
+
+    A confirmed stop is the request's outcome; a stop nobody confirmed is
+    `cancel_requested`, which is also what a later `cancel` and `status` must
+    report. A conversation with nothing left to stop is the completed request
+    it already was — and a request that was already over is never rewritten
+    (PR #48 review, finding 7).
+    """
+    settled = outcome.status in (
+        RequestStatus.cancelled,
+        RequestStatus.cancel_requested,
+        RequestStatus.already_finished,
+    )
+    if not settled:
+        return
+    receipts.save(
+        Receipt(
+            **{
+                **_fields(receipt),
+                "state": (
+                    ReceiptState.completed
+                    if outcome.status is RequestStatus.already_finished
+                    else ReceiptState.failed
+                ),
+                "outcome": (
+                    "completed"
+                    if outcome.status is RequestStatus.already_finished
+                    else str(outcome.status)
+                ),
+                "conversation_id": receipt.conversation_id,
+            }
+        )
+    )
 
 
 def _mark_owner(receipts: Receipts, request_id: str, receipt: Receipt) -> CommandOutcome:
