@@ -16,6 +16,10 @@ The rules, in one place:
   terminated, given a bounded grace period, killed if it is still there, and
   reaped. Nothing else is signalled: not the shared Chrome, not the browser
   daemon, not the profile, not another session's tab.
+- **The parent cannot be shut down over the child's head.** A SIGTERM to the
+  parent becomes a cancellation of the run, so the child is stopped and
+  reaped before the parent dies; the child sits in its own session, so a
+  signal aimed at the parent's process group never reaches it.
 - **The cleanup is shielded.** A cancellation that arrives while the cleanup
   runs must not skip the reaping; a child that is not reaped is a child that
   keeps running behind our back.
@@ -29,8 +33,12 @@ The rules, in one place:
   ChatGPT. A cancelled child is therefore reported as `submitted: unknown`,
   and the layer above, which knows, says what it knows.
 
-The process tree below the child (a `chrome-use` that spawned helpers of its
-own) is #3's business; this module stops the child it started.
+The process tree below the child is not ours: a `chrome-use` invocation
+leaves a *daemon* behind that belongs to its session — every later call with
+the same `--session` reuses it — and the browser it drives is the user's own
+Chrome. Killing the tree would kill a session somebody else is using, so
+this module stops the child it started and nothing else. The ownership
+argument is in `docs/browser-ownership.md` (#3).
 """
 
 from __future__ import annotations
@@ -39,6 +47,8 @@ import asyncio
 import contextlib
 import math
 import os
+import signal
+import threading
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -174,6 +184,77 @@ class _CancelFlag(Exception):
     """The caller asked for the run to stop."""
 
 
+class _ParentShutdown:
+    """A SIGTERM to the parent stops the child instead of orphaning it.
+
+    The child sits in its own session, so a signal aimed at the parent's
+    process group never reaches it: without this, `kill` of the parent would
+    leave the chrome-use child running, driving the shared browser after we
+    are gone. The handler cancels the run — the cleanup that follows is the
+    one a timeout gets — and the parent then dies of the signal it was sent,
+    so its exit status still says why.
+
+    Only SIGTERM is handled. A Ctrl-C reaches us as a cancellation of the
+    task (`asyncio.run` does that) or as a `KeyboardInterrupt`, and both
+    clean the child up on their own. Windows has no SIGTERM delivery to
+    Python: `TerminateProcess` kills the process without running a handler,
+    so a hard-killed Windows parent leaves the child behind (see the
+    `shortcut` note in `_install`).
+    """
+
+    def __init__(self, task: asyncio.Task[Any] | None) -> None:
+        self._task = task
+        self._previous: Any = None
+        self._installed = False
+        self.signalled = False
+
+    def __enter__(self) -> _ParentShutdown:
+        self._install()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._installed:
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(signal.SIGTERM, self._previous)
+            self._installed = False
+        # The parent was told to stop: it dies of the signal, on every exit
+        # path, so the exit status says why it stopped.
+        self.die_of_the_signal()
+
+    def die_of_the_signal(self) -> None:
+        """Exit the way the signal asked: the default disposition, then the signal.
+
+        Only when the signal is what stopped us. A cancellation from anywhere
+        else is the caller's business, not ours.
+        """
+        if not self.signalled:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    def _install(self) -> None:
+        if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+            # shortcut: on Windows a hard-killed parent leaves the child
+            # behind — TerminateProcess runs no handler, and the only Windows
+            # mechanism that would stop it (a job object with kill-on-close)
+            # would take the session daemon with it; upgrade when the channel
+            # (#15) owns the signal wiring and the daemon's ownership is settled
+            return
+        try:
+            self._previous = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, self._on_term)
+        except (OSError, ValueError):
+            self._previous = None
+            return
+        self._installed = True
+
+    def _on_term(self, _signum: int, _frame: object) -> None:
+        self.signalled = True
+        if self._task is not None:
+            self._task.cancel()
+
+
 async def run_process(
     argv: Sequence[str],
     *,
@@ -198,61 +279,67 @@ async def run_process(
     deadline = loop.time() + seconds
     proc = await _spawn(args, env=env, cwd=cwd)
     collect = asyncio.ensure_future(_collect_output(proc))
-    if loop.time() >= deadline:
-        # The budget was gone before the child was even up. The run is over;
-        # the child is stopped at once rather than given a deadline of its own.
-        returncode, signalled = await _stop(proc, collect)
-        raise ProcessTimeout(
-            f"{args[0]} timed out after {seconds:.1f}s"
-            f"{_stopped(returncode, signalled, was='and was killed')}",
-            pid=proc.pid,
-            returncode=returncode,
-        ) from None
-    try:
-        stdout, stderr = await _collect(proc, collect, deadline, cancelled)
-    except _Deadline:
-        returncode, signalled = await _stop(proc, collect)
-        raise ProcessTimeout(
-            f"{args[0]} timed out after {seconds:.1f}s"
-            f"{_stopped(returncode, signalled, was='and was killed')}",
-            pid=proc.pid,
-            returncode=returncode,
-        ) from None
-    except _CancelFlag:
-        returncode, signalled = await _stop(proc, collect)
-        raise ProcessCancelled(
-            f"{args[0]} was cancelled{_stopped(returncode, signalled, was=' and killed')}; "
-            "whether it had already submitted is unknown",
-            pid=proc.pid,
-            returncode=returncode,
-        ) from None
-    except asyncio.CancelledError:
-        # The caller cancelled the task. The child still has to be reaped,
-        # and the cancellation is re-raised afterwards.
-        await _stop(proc, collect)
-        raise
-    except ProcessWaitError:
-        await _stop(proc, collect)
-        raise
-    except Exception:
-        # Anything else — a cancel callback that raises, a bug of ours — must
-        # not leave the child running behind our back: it would keep working
-        # on the shared browser after this invocation is gone. The original
-        # error is what the caller gets; the cleanup happens first.
-        await _stop(proc, collect)
-        raise
-    code = proc.returncode
-    if code is None:
-        await _stop(proc, collect)
-        raise ProcessWaitError("the child ended without an exit status")
-    if code != 0:
-        raise ProcessFailed(
-            f"{args[0]} failed (exit {code}): {_detail(stdout, stderr)}",
-            returncode=code,
-            stdout=stdout,
-            stderr=stderr,
-        )
-    return ProcessResult(argv=args, exit_code=code, stdout=stdout, stderr=stderr)
+    # A SIGTERM to the parent becomes a cancellation of this run, so a
+    # shutdown stops the child instead of leaving it driving the shared
+    # browser behind our back.
+    with _ParentShutdown(asyncio.current_task()):
+        if loop.time() >= deadline:
+            # The budget was gone before the child was even up. The run is
+            # over; the child is stopped at once rather than given a deadline
+            # of its own.
+            returncode, signalled = await _stop(proc, collect)
+            raise ProcessTimeout(
+                f"{args[0]} timed out after {seconds:.1f}s"
+                f"{_stopped(returncode, signalled, was='and was killed')}",
+                pid=proc.pid,
+                returncode=returncode,
+            ) from None
+        try:
+            stdout, stderr = await _collect(proc, collect, deadline, cancelled)
+        except _Deadline:
+            returncode, signalled = await _stop(proc, collect)
+            raise ProcessTimeout(
+                f"{args[0]} timed out after {seconds:.1f}s"
+                f"{_stopped(returncode, signalled, was='and was killed')}",
+                pid=proc.pid,
+                returncode=returncode,
+            ) from None
+        except _CancelFlag:
+            returncode, signalled = await _stop(proc, collect)
+            raise ProcessCancelled(
+                f"{args[0]} was cancelled{_stopped(returncode, signalled, was=' and killed')}; "
+                "whether it had already submitted is unknown",
+                pid=proc.pid,
+                returncode=returncode,
+            ) from None
+        except asyncio.CancelledError:
+            # The caller cancelled the task. The child still has to be reaped,
+            # and the cancellation is re-raised afterwards.
+            await _stop(proc, collect)
+            raise
+        except ProcessWaitError:
+            await _stop(proc, collect)
+            raise
+        except BaseException:
+            # Anything else — a cancel callback that raises, a `KeyboardInterrupt`
+            # from a Ctrl-C, a bug of ours — must not leave the child running
+            # behind our back: it would keep working on the shared browser
+            # after this invocation is gone. The original error is what the
+            # caller gets; the cleanup happens first.
+            await _stop(proc, collect)
+            raise
+        code = proc.returncode
+        if code is None:
+            await _stop(proc, collect)
+            raise ProcessWaitError("the child ended without an exit status")
+        if code != 0:
+            raise ProcessFailed(
+                f"{args[0]} failed (exit {code}): {_detail(stdout, stderr)}",
+                returncode=code,
+                stdout=stdout,
+                stderr=stderr,
+            )
+        return ProcessResult(argv=args, exit_code=code, stdout=stdout, stderr=stderr)
 
 
 def _args(argv: Sequence[str]) -> tuple[str, ...]:
