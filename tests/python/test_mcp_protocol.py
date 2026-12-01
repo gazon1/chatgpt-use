@@ -96,6 +96,28 @@ def RUNNER(name, arguments, cancelled):
 """
 
 
+#: A runner whose first call runs until it is cancelled; the next one answers.
+CANCELLABLE_RUNNER = """
+import sys
+import time
+
+_state = {"first": True}
+
+
+def RUNNER(name, arguments, cancelled):
+    if _state["first"]:
+        _state["first"] = False
+        sys.stderr.write("RUNNER-START\\n")
+        sys.stderr.flush()
+        while not cancelled():
+            time.sleep(0.01)
+        sys.stderr.write("RUNNER-CANCELLED\\n")
+        sys.stderr.flush()
+        return {"status": "cancelled"}
+    return {"status": "completed"}
+"""
+
+
 def _server_environment() -> dict[str, str]:
     """The environment of the server subprocess."""
     env = dict(os.environ)
@@ -666,8 +688,14 @@ def test_a_cancelled_call_gets_no_response() -> None:
 
 
 def test_a_cancelled_call_does_not_stop_the_next_one() -> None:
-    """A cancelled call frees the transport: the next call is answered."""
-    transport = _Transport(_command(COMPLETED_RUNNER))
+    """A cancelled call frees the transport: the next call is answered.
+
+    The first call is really in flight when it is cancelled — the runner says
+    it started — and it gets no answer. The next call is answered on its own.
+    A cancellation that arrives before the call started would prove nothing,
+    so the test waits for the runner.
+    """
+    transport = _Transport(_command(CANCELLABLE_RUNNER))
     try:
         transport.handshake()
         transport.send(
@@ -678,6 +706,7 @@ def test_a_cancelled_call_does_not_stop_the_next_one() -> None:
                 "params": {"name": "ask", "arguments": {"prompt": "hello"}},
             }
         )
+        assert transport.wait_for_stderr("RUNNER-START"), "the call did not start"
         transport.send(
             {
                 "jsonrpc": "2.0",
@@ -685,6 +714,7 @@ def test_a_cancelled_call_does_not_stop_the_next_one() -> None:
                 "params": {"requestId": 7},
             }
         )
+        assert transport.wait_for_stderr("RUNNER-CANCELLED"), "the call was not stopped"
         transport.send(
             {
                 "jsonrpc": "2.0",
@@ -693,11 +723,19 @@ def test_a_cancelled_call_does_not_stop_the_next_one() -> None:
                 "params": {"name": "ask", "arguments": {"prompt": "hello"}},
             }
         )
-        answers = transport.wait_for(2)
+        deadline = time.monotonic() + 20.0
+        while not any(answer.get("id") == 8 for answer in transport.answers):
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.01)
+        time.sleep(0.5)
+        answers = list(transport.answers)
     finally:
         transport.close()
-    assert answers[-1]["id"] == 8
-    assert answers[-1]["result"]["structuredContent"] == {"status": "completed"}
+    assert [answer for answer in answers if answer.get("id") == 7] == []
+    assert next(answer for answer in answers if answer.get("id") == 8)["result"][
+        "structuredContent"
+    ] == {"status": "completed"}
 
 
 # -- the progress -----------------------------------------------------------

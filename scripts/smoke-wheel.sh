@@ -2,9 +2,9 @@
 # Install the built wheel into an isolated environment and run the command it
 # generates — the way a user gets it, not the way the source tree runs it.
 #
-# The runtime dependencies come from the uv cache (`--offline`), so the check
-# needs no network. Run `uv sync --locked` once before it, so the cache holds
-# the runtime graph.
+# The runtime dependencies come from the uv cache (`--offline`); when the cache
+# does not hold them, they are installed from the index. Either way the check
+# installs the declared runtime graph, and never reaches chatgpt.com.
 #
 # The environment lives outside the checkout and the command is invoked from
 # there, so a missing package resource or a stray relative path fails here
@@ -30,8 +30,12 @@ uv export --locked --no-dev --no-emit-project --no-hashes \
 uv venv "$work/venv" >/dev/null
 export VIRTUAL_ENV="$work/venv"
 if ! uv pip install --offline -r "$work/requirements.txt" >/dev/null; then
-  echo "the runtime graph is not in the uv cache; run 'uv sync --locked' first" >&2
-  exit 1
+  # The cache holds the environment of `uv sync`, not necessarily the wheels
+  # the pip interface installs from. When the wheels are missing, the index
+  # has them: the check still installs the declared runtime graph, only the
+  # source of the files differs.
+  echo "the runtime graph is not in the uv cache; installing it from the index" >&2
+  uv pip install -r "$work/requirements.txt" >/dev/null
 fi
 uv pip install --offline --no-deps "$wheel" >/dev/null
 
