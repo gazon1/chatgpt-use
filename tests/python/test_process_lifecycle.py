@@ -38,6 +38,7 @@ from chatgpt_use.adapters.browser.process import (
     run_process,
 )
 from chatgpt_use.domain.errors import ErrorKind, Submitted
+from chatgpt_use.lifecycle import coordinator
 
 #: A fake `chrome-use`. It does what the test tells it to, and nothing else.
 FAKE_CHROME_USE = r'''
@@ -57,10 +58,15 @@ BEAT = "import sys,time\nwhile True:\n    open(sys.argv[1],'a').write('x')\n    
 
 
 def stamp():
-    """Write our pid, so the test can look for us."""
+    """Publish our pid, so the test can look for us.
+
+    The name appears only once the number is inside it (a write to a temporary
+    file and a rename): a test that sees the file must never read it empty.
+    """
     if len(sys.argv) > 2:
-        with open(sys.argv[2], "w") as handle:
+        with open(sys.argv[2] + ".tmp", "w") as handle:
             handle.write(str(os.getpid()))
+        os.replace(sys.argv[2] + ".tmp", sys.argv[2])
 
 
 if mode == "hang":
@@ -98,8 +104,9 @@ elif mode == "leave-pipe":
     # end of the output is waiting for something that is not us.
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
     if len(sys.argv) > 2:
-        with open(sys.argv[2], "w") as handle:
+        with open(sys.argv[2] + ".tmp", "w") as handle:
             handle.write(str(child.pid))
+        os.replace(sys.argv[2] + ".tmp", sys.argv[2])
     sys.exit(0)
 elif mode == "hang-with-descendant":
     # We hang, and we leave a descendant behind. The descendant keeps a
@@ -109,8 +116,9 @@ elif mode == "hang-with-descendant":
         [sys.executable, "-c", BEAT, sys.argv[3]],
     )
     if len(sys.argv) > 2:
-        with open(sys.argv[2], "w") as handle:
+        with open(sys.argv[2] + ".tmp", "w") as handle:
             handle.write(str(child.pid))
+        os.replace(sys.argv[2] + ".tmp", sys.argv[2])
     while True:
         time.sleep(0.05)
 '''
@@ -131,10 +139,12 @@ import asyncio
 import sys
 
 from chatgpt_use.adapters.browser.process import run_process
+from chatgpt_use.lifecycle import coordinator
 
 
 async def main():
-    await run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
+    with coordinator.running():
+        await run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
 
 
 asyncio.run(main())
@@ -151,21 +161,23 @@ import asyncio
 import sys
 
 from chatgpt_use.adapters.browser.process import run_process
+from chatgpt_use.lifecycle import coordinator
 
 
 async def main():
-    short = asyncio.create_task(
-        run_process([sys.executable, sys.argv[1], "speak"], timeout=60)
-    )
-    hanging = asyncio.create_task(
-        run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
-    )
-    await short
-    # The short run is over. The hanging run still owns a child, and the
-    # signal handler is still ours: it belongs to the process.
-    with open(sys.argv[3], "w") as handle:
-        handle.write("done")
-    await hanging
+    with coordinator.running():
+        short = asyncio.create_task(
+            run_process([sys.executable, sys.argv[1], "speak"], timeout=60)
+        )
+        hanging = asyncio.create_task(
+            run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
+        )
+        await short
+        # The short run is over. The hanging run still owns a child, and the
+        # signal handler is still ours: it belongs to the process.
+        with open(sys.argv[3], "w") as handle:
+            handle.write("done")
+        await hanging
 
 
 asyncio.run(main())
@@ -183,20 +195,22 @@ import sys
 
 from chatgpt_use.adapters.browser import process as adapter
 from chatgpt_use.adapters.browser.process import run_process
+from chatgpt_use.lifecycle import coordinator
 
 spawn = adapter._spawn
 settle = adapter._settle
 
 
-async def slow_spawn(args, *, env, cwd):
+async def slow_spawn(args, *, env, cwd, give_up_at=None):
     """Hold the creation open until the test lets it through."""
     with open(sys.argv[4], "w") as handle:
         handle.write("pending")
     while not os.path.exists(sys.argv[5]):
         await asyncio.sleep(0.02)
     proc = await spawn(args, env=env, cwd=cwd)
-    with open(sys.argv[3], "w") as handle:
+    with open(sys.argv[3] + ".tmp", "w") as handle:
         handle.write(str(proc.pid))
+    os.replace(sys.argv[3] + ".tmp", sys.argv[3])
     return proc
 
 
@@ -209,6 +223,96 @@ async def noted_settle(task):
 
 adapter._spawn = slow_spawn
 adapter._settle = noted_settle
+
+
+async def main():
+    with coordinator.running():
+        await run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
+
+
+asyncio.run(main())
+'''
+
+
+#: A parent that owns its own shutdown, the way a server or an MCP host does.
+#: Its handler has to run — and only after the child it owns is gone.
+PARENT_HOST = r'''
+"""A parent with a shutdown policy of its own."""
+import asyncio
+import os
+import signal
+import sys
+
+from chatgpt_use.adapters.browser.process import run_process
+from chatgpt_use.lifecycle import coordinator
+
+
+def host_shutdown(signum, frame):
+    """The host's own shutdown: it runs once the children are stopped.
+
+    What it leaves behind is the proof: the pid of the child the run owned,
+    and whether that process was still alive when the handler ran.
+    """
+    children = [task for task in coordinator._tasks if task is not None]
+    pid = int(open(sys.argv[2]).read())
+    alive = True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        alive = False
+    with open(sys.argv[3], "w") as handle:
+        handle.write(f"{signum} {len(children)} {alive}")
+    raise SystemExit(0)
+
+
+async def main():
+    signal.signal(signal.SIGTERM, host_shutdown)
+    with coordinator.running():
+        await run_process([sys.executable, sys.argv[1], "hang", sys.argv[2]], timeout=60)
+
+
+asyncio.run(main())
+'''
+
+
+#: A parent holding the disposition with no child of its own: the moment
+#: between two runs.
+PARENT_IDLE = r'''
+"""A parent that owns SIGTERM while it owns no child."""
+import asyncio
+import signal
+import sys
+
+from chatgpt_use.lifecycle import coordinator
+
+
+def host_shutdown(signum, frame):
+    """The host's own shutdown: no child to wait for."""
+    with open(sys.argv[1], "w") as handle:
+        handle.write(str(signum))
+    raise SystemExit(0)
+
+
+async def main():
+    signal.signal(signal.SIGTERM, host_shutdown)
+    with coordinator.running():
+        with open(sys.argv[1] + ".ready", "w") as handle:
+            handle.write("idle")
+        await asyncio.Event().wait()
+
+
+asyncio.run(main())
+'''
+
+
+#: A parent that never runs the lifecycle owner: a library user. No bridge,
+#: and the child is left behind — the documented boundary (§1.2).
+PARENT_NO_OWNER = r'''
+"""A parent that never takes the signal: a library user."""
+import asyncio
+import sys
+
+from chatgpt_use.adapters.browser.process import run_process
 
 
 async def main():
@@ -478,6 +582,30 @@ def test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone(tmp_path: P
             _wait_for_stop(beat)
 
 
+async def _await(created: list[asyncio.subprocess.Process], seconds: float = 20) -> None:
+    """Wait for the late child to exist. The wait is bounded."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if created:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the late child never appeared")
+
+
+async def _await_reaped(proc: asyncio.subprocess.Process, seconds: float = 20) -> None:
+    """Wait for the abandoned child to be reaped. The wait is bounded.
+
+    The cleanup runs on a task of its own: the caller is already gone, so
+    the test waits on the child's status rather than on the caller.
+    """
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if proc.returncode is not None:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the late child was never reaped")
+
+
 def _wait_for_growth(path: Path, seconds: float = 20) -> None:
     """Wait until the file grows. The wait is bounded."""
     size = path.stat().st_size if path.exists() else 0
@@ -727,9 +855,64 @@ def test_the_deadline_covers_the_creation_of_the_process(
     # The child was started and then stopped: it does not outlive the run.
     assert started, "the child was never started"
     assert started[0].returncode is not None
-    # The overrun is said out loud: the deadline cannot interrupt the
-    # creation, so a slow start holds the caller past its budget.
+    # The overrun is said out loud, and it does not claim the budget held.
     assert "the creation of the child took" in str(caught.value)
+    assert "under budget" not in str(caught.value)
+
+
+def test_a_stalled_creation_cannot_hold_the_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A creation that never finishes does not hold the caller past its grace.
+
+    The global ChatGPT lock is released only when the call returns, so a
+    shielded creation that never comes back would hold the lock forever. The
+    caller returns within the budget plus `SPAWN_GRACE` instead (#38), and
+    the child that appears afterwards is still stopped — ownership does not
+    end with the caller's patience.
+
+    Everything happens in one event loop on purpose: the abandoned creation
+    lives in it, and closing the loop would cancel the creation rather than
+    the child.
+    """
+    script = _script(tmp_path)
+    release = asyncio.Event()
+    created: list[asyncio.subprocess.Process] = []
+    original_spawn = process_adapter._spawn
+
+    async def stalled_spawn(*args: Any, **kwargs: Any) -> Any:
+        await release.wait()
+        proc = await original_spawn(*args, **kwargs)
+        created.append(proc)
+        return proc
+
+    monkeypatch.setattr(process_adapter, "_spawn", stalled_spawn)
+    monkeypatch.setattr(process_adapter, "SPAWN_GRACE", 0.3)
+
+    async def scenario() -> ProcessTimeout:
+        started = time.monotonic()
+        with pytest.raises(ProcessTimeout) as caught:
+            await run_process([sys.executable, str(script), "hang"], timeout=0.2)
+        elapsed = time.monotonic() - started
+        # The bound: the budget plus the grace, plus scheduling tolerance.
+        assert elapsed < 0.2 + 0.3 + 1.0
+        assert created == [], "the caller waited for a creation it had given up on"
+
+        # The creation is still running; the child it produces is stopped as
+        # soon as it exists, by a cleanup of its own.
+        release.set()
+        await _await(created)
+        await _await_reaped(created[0])
+        return caught.value
+
+    error = _run(scenario(), seconds=60)
+
+    # A stalled creation is told apart from an ordinary deadline.
+    assert "was never created" in error.message
+    # And it does not guess: a child may yet appear and act before it is
+    # stopped, so the adapter says it does not know.
+    assert error.submitted is Submitted.unknown
+    assert created[0].returncode is not None
 
 
 def test_a_child_that_cannot_be_started_is_its_own_error(tmp_path: Path) -> None:
@@ -814,32 +997,167 @@ def test_a_keyboard_interrupt_stops_the_child(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
-def test_the_shutdown_bridge_is_up_before_the_child_is_created(
+def test_a_run_says_what_it_owns_before_the_child_is_created(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The bridge goes up before the child exists, not after it.
+    """The run is registered before the child exists, not after it.
 
     There is one moment when the parent holds a running process it cannot
     yet stop: between the creation of the child and the reference to it. A
-    SIGTERM that lands there must find the bridge, not the default
-    disposition — otherwise the parent dies and the child is left driving the
-    shared browser with nobody watching.
+    SIGTERM that lands there must find a registered run — otherwise the
+    handler has nothing to cancel and the child drives the shared browser
+    with nobody watching.
 
-    The check is made where it matters: inside the spawn itself.
+    The check is made where it matters: inside the creation itself.
     """
     seen: list[object] = []
     original = process_adapter._spawn
 
     async def spy(args: tuple[str, ...], *, env: Any, cwd: Any) -> Any:
         seen.append(signal.getsignal(signal.SIGTERM))
+        assert coordinator._tasks, "the run was not registered while the child was created"
         return await original(args, env=env, cwd=cwd)
 
     monkeypatch.setattr(process_adapter, "_spawn", spy)
     script = _script(tmp_path)
-    _run(run_process([sys.executable, str(script), "speak"], timeout=10))
+    with coordinator.running():
+        _run(run_process([sys.executable, str(script), "speak"], timeout=10))
 
     assert seen, "the child was never created"
-    assert seen[0] is not signal.SIG_DFL, "the bridge was not up while the child was created"
+    assert seen[0] is not signal.SIG_DFL, "the handler was not up while the child was created"
+    # And the disposition is the host's again once the work is over.
+    assert coordinator._tasks == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+def test_the_adapter_installs_no_signal_handler_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The subprocess adapter does not decide how the process ends (#36).
+
+    A run outside the lifecycle owner keeps whatever disposition the host
+    has: the adapter neither installs, replaces nor restores one. That is
+    what lets a host own its own shutdown — and it is why a run that does not
+    use the owner has no bridge (`test_a_parent_without_the_owner_leaves_its_child_behind`).
+    """
+    script = _script(tmp_path)
+    before = signal.getsignal(signal.SIGTERM)
+    # The adapter does not even reach for the signals of the process.
+    assert not hasattr(process_adapter, "signal"), "the adapter imports the signals"
+
+    _run(run_process([sys.executable, str(script), "speak"], timeout=10))
+
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+def test_the_hosts_own_handler_runs_after_the_children_are_stopped(tmp_path: Path) -> None:
+    """A host that owns its shutdown keeps it, and the child is stopped first.
+
+    The reason the signal belongs to the lifecycle layer and not to the
+    adapter: a server, an MCP host, anything embedded has a handler of its
+    own, and it has to run. It runs *after* the child is gone — the order is
+    the whole point.
+    """
+    script = _script(tmp_path)
+    parent_script = tmp_path / "parent_host.py"
+    parent_script.write_text(PARENT_HOST)
+    pid_file = tmp_path / "child.pid"
+    host_ran = tmp_path / "host.ran"
+    parent = subprocess.Popen(
+        [sys.executable, str(parent_script), str(script), str(pid_file), str(host_ran)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_for_file(pid_file)
+        child_pid = int(pid_file.read_text())
+
+        parent.send_signal(signal.SIGTERM)
+
+        # The host's own handler ran, so the process ended its own way.
+        assert parent.wait(timeout=30) == 0
+        assert host_ran.exists(), "the host's shutdown handler never ran"
+        # The order the contract promises: no run still owns a child, and the
+        # child is already gone, when the host's handler runs.
+        signum, owned, alive = host_ran.read_text().split()
+        assert signum == str(signal.SIGTERM)
+        assert owned == "0", "the host shut down while a run still owned a child"
+        assert alive == "False", "the host shut down over its child's head"
+        assert not _still_running(child_pid)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait(timeout=20)
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
+def test_a_signal_with_no_owned_child_is_not_swallowed(tmp_path: Path) -> None:
+    """A SIGTERM between two runs reaches the host instead of vanishing.
+
+    The owner holds the disposition for the length of the host's work, so
+    there are moments when no run owns a child. A signal in such a moment has
+    nothing to stop and must not be swallowed while the process goes on: it
+    shuts the host down — its own handler if it has one.
+    """
+    parent_script = tmp_path / "parent_idle.py"
+    parent_script.write_text(PARENT_IDLE)
+    host_ran = tmp_path / "host.ran"
+    parent = subprocess.Popen(
+        [sys.executable, str(parent_script), str(host_ran)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_for_file(Path(f"{host_ran}.ready"))
+
+        parent.send_signal(signal.SIGTERM)
+
+        assert parent.wait(timeout=30) == 0
+        assert host_ran.exists(), "the signal was swallowed: the host never shut down"
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait(timeout=20)
+
+
+def test_a_parent_without_the_owner_leaves_its_child_behind(tmp_path: Path) -> None:
+    """Without the lifecycle owner there is no bridge, and the docs say so.
+
+    The adapter is not the process's owner any more, so a library user that
+    never runs the owner gets the default disposition: the signal kills the
+    parent and the child survives. That is the documented boundary (§1.2) —
+    a story, not a silent gap — and this test is what keeps the document
+    honest.
+    """
+    script = _script(tmp_path)
+    parent_script = tmp_path / "parent_no_owner.py"
+    parent_script.write_text(PARENT_NO_OWNER)
+    pid_file = tmp_path / "child.pid"
+    parent = subprocess.Popen(
+        [sys.executable, str(parent_script), str(script), str(pid_file)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_for_file(pid_file)
+        child_pid = int(pid_file.read_text())
+
+        parent.send_signal(signal.SIGTERM)
+
+        assert parent.wait(timeout=30) == -signal.SIGTERM
+        # The boundary, stated: no owner, no bridge, and the child outlives
+        # the parent. It is the caller's child to stop.
+        assert _still_running(child_pid)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait(timeout=20)
+        if pid_file.exists():
+            _kill(int(pid_file.read_text()))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
