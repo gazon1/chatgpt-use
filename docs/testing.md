@@ -33,6 +33,7 @@ and Windows.
 | Process integration | Real child processes, a real cross-process lock, the timeout, the cancellation and the reaping. | `test_process_lifecycle.py`, `test_surface_lock.py` |
 | Protocol | The MCP servers and the Anthropic-compatible endpoint, in-memory. | *arrives with #18 and #19* |
 | Architecture | The layer map and the import direction. | `test_architecture.py`, `lint-imports` |
+| Contract coverage | Every part of `docs/contract/contract.json` is either decided by a test or owned by an issue. | `test_contract_coverage.py` |
 
 The property tests use [Hypothesis](https://hypothesis.readthedocs.io): they
 generate the inputs and shrink the counterexample, so a rule is checked for
@@ -49,6 +50,15 @@ by, and marks the ones that are automated. Six of the twenty are decided by a
 passing test today; the rest need the ported commands (#15, #16) and are
 listed there. A corpus case is not "covered" until a test in the Python tree
 decides it.
+
+## The contract map
+
+`docs/contract/contract.json` is the inventory of the whole public contract.
+`tests/python/test_contract_coverage.py` holds the map of it: every part is
+either **decided** (a test in this tree decides it, and the map names the
+file) or **owned** (a command that has not been ported yet decides it, and the
+map names the issue). The map is a test itself, so a new part of the contract
+fails the suite until someone says who decides it.
 
 ## The DOM harness
 
