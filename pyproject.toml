@@ -130,7 +130,6 @@ forbidden_modules = [
     "chatgpt_use.cli",
     "chatgpt_use.composition",
     "chatgpt_use.infrastructure",
-    "chatgpt_use.lifecycle",
 ]
 
 # The application layer holds the use cases; they depend on the domain and on
@@ -144,7 +143,6 @@ forbidden_modules = [
     "chatgpt_use.cli",
     "chatgpt_use.composition",
     "chatgpt_use.infrastructure",
-    "chatgpt_use.lifecycle",
 ]
 
 # The infrastructure layer owns the durable state: the receipts, the lock, the
@@ -158,7 +156,6 @@ forbidden_modules = [
     "chatgpt_use.application",
     "chatgpt_use.cli",
     "chatgpt_use.composition",
-    "chatgpt_use.lifecycle",
 ]
 
 # The browser adapter talks to the domain and to the durable state; the other
@@ -190,23 +187,6 @@ forbidden_modules = [
     "chatgpt_use.cli",
     "chatgpt_use.composition",
     "chatgpt_use.infrastructure",
-    "chatgpt_use.lifecycle",
-]
-
-# The lifecycle layer owns the process-wide SIGTERM disposition (#36). It is a
-# policy about how the process ends, so it depends on nothing of the project:
-# the browser adapter and the CLI register the children they own with it.
-[[tool.importlinter.contracts]]
-name = "the lifecycle layer depends on nothing of the project"
-type = "forbidden"
-source_modules = ["chatgpt_use.lifecycle"]
-forbidden_modules = [
-    "chatgpt_use.adapters",
-    "chatgpt_use.application",
-    "chatgpt_use.cli",
-    "chatgpt_use.composition",
-    "chatgpt_use.domain",
-    "chatgpt_use.infrastructure",
 ]
 
 # The MCP and the HTTP servers serve the use cases: they may import the
@@ -224,7 +204,6 @@ forbidden_modules = [
     "chatgpt_use.cli",
     "chatgpt_use.composition",
     "chatgpt_use.infrastructure",
-    "chatgpt_use.lifecycle",
 ]
 
 # Targeted mutation testing of the pure, high-risk logic. Opt-in: it is run

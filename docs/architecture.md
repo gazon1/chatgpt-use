@@ -19,8 +19,7 @@ cli
  ├─► application ─────────────► domain
  ├─► adapters/browser ─────────► infrastructure ─► domain
  ├─► adapters/tools ───────────► domain
- ├─► adapters/mcp, adapters/http ► application, domain
- └─► lifecycle ─────────────────► nothing of the project
+ └─► adapters/mcp, adapters/http ► application, domain
 ```
 
 An arrow points from a layer to what it may import. The composition root
@@ -34,18 +33,12 @@ nothing else.
 | `adapters/browser` | The `chrome-use` subprocess adapter, the DOM probes, the conversation transport, the turn state machine. | `domain`, `infrastructure` |
 | `adapters/tools` | The tool catalog and schemas, the filesystem/shell/git implementations, the permission and approval policy. | `domain` |
 | `adapters/mcp`, `adapters/http` | The MCP servers and the Anthropic-compatible endpoint. | `application`, `domain` |
-| `infrastructure` | The receipt persistence, the surface lock, the paths, the update check. | `domain` |
-| `lifecycle` | The process-wide SIGTERM owner: the shutdown coordinator every run registers the children it owns with (#36). | nothing of the project |
+| `infrastructure` | The receipt persistence, the surface lock, the paths, the update check, the process-wide SIGTERM owner (`infrastructure/lifecycle.py`, #36). | `domain` |
 | `cli` | The Typer commands and the composition root. | everything — but only to wire |
 
 The package root (`chatgpt_use/__init__.py`) holds the version, and every
 layer may read it; a module beside it is a layer of its own, and the map has
-to name it before anything may depend on it. There is one such module today:
-`chatgpt_use/lifecycle.py`, the owner of the process-wide SIGTERM
-disposition (#36). It is a policy about how the *process* ends, so it sits
-beside the layers rather than inside one: the browser adapter and the CLI
-register the children they own with it, and it depends on nothing of the
-project.
+to name it before anything may depend on it.
 
 `chatgpt_use/composition.py` is the composition root: the one module that
 builds the concrete adapters and hands them to the use cases. There is no DI
@@ -131,7 +124,6 @@ is the only layer that may kill it.
 | The auth store (`~/.chatgpt-use/auth.json`) | `infrastructure` | longer than the request | The MCP server's token store. |
 | The update-check cache | `infrastructure` | one cache lifetime | Never on the request path. |
 | The cancellation marker | the request that owns it | one request | The name carries the owner's token, so a stale marker cannot act on a later run. |
-| The SIGTERM disposition | `lifecycle` | the process | One handler for the whole process: it stops the children first and only then lets the host's own shutdown run. A host that owns its own shutdown keeps it — the handler is installed only while the coordinator holds it. |
 | The composition root's wiring | `cli` | the process | Plain constructor arguments; nothing else holds a reference. |
 
 The reasoning behind the lock, the cancellation routes and the race scenarios

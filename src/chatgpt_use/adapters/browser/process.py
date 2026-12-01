@@ -24,7 +24,7 @@ The rules, in one place:
   the run, so the child is stopped and reaped before the parent dies; the
   child sits in its own session, so a signal aimed at the parent's process
   group never reaches it. The process-wide disposition belongs to
-  `chatgpt_use.lifecycle`, not to a subprocess adapter (#36): this module
+  `chatgpt_use.infrastructure.lifecycle`, not to a subprocess adapter (#36): this module
   says which child it owns, and stops it when its run is cancelled. The
   registration goes up *before* the child is created, so a signal in that one
   moment still finds a cleanup; the creation itself is never lost to a
@@ -68,7 +68,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from ...domain.errors import AppError, ErrorKind, Submitted
-from ...lifecycle import coordinator
+from ...infrastructure.lifecycle import coordinator
 
 __all__ = [
     "MAX_OUTPUT",
@@ -437,6 +437,10 @@ def _abandon(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
     The creation is still running: a caller that returned on time does not
     give up ownership of what it produces. The child is stopped and reaped as
     soon as it exists, on a task of its own — the caller is already gone.
+
+    The cleanup is registered with the lifecycle owner, so a shutdown that
+    arrives in the meantime waits for it: returning the caller on time must
+    not turn into exiting the parent before the child is stopped.
     """
     later: set[asyncio.Task[Any]] = set()
 
@@ -450,6 +454,9 @@ def _abandon(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
         )
         later.add(cleanup)
         cleanup.add_done_callback(later.discard)
+        # The header of the shutdown waits for it: the child is still ours,
+        # and the host must not shut down over its head.
+        coordinator.defer(cleanup)
 
     spawn.add_done_callback(stop_it)
 

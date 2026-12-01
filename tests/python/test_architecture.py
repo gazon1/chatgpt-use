@@ -26,7 +26,6 @@ LAYERS: dict[str, bool] = {
     "adapters": True,
     "infrastructure": True,
     "cli": False,
-    "lifecycle": False,
 }
 
 #: The modules of the package root that are not layers: the composition root

@@ -37,11 +37,6 @@ ALL = "*"
 #: package marker of the four adapters. The CLI and the composition root are
 #: the wiring layers: they may import everything, because wiring is what they
 #: are for.
-#:
-#: `chatgpt_use.lifecycle` owns the process-wide SIGTERM disposition (#36).
-#: It is a layer of its own — a module beside the root — and it depends on
-#: nothing of the project: the browser adapter and the CLI register the
-#: children they own with it, and nothing else may know about it.
 ALLOWED: dict[str, frozenset[str] | str] = {
     "root": frozenset(),
     "__main__": frozenset({"cli"}),
@@ -49,13 +44,12 @@ ALLOWED: dict[str, frozenset[str] | str] = {
     "application": frozenset({"domain", "root"}),
     "infrastructure": frozenset({"domain", "root"}),
     "adapters": frozenset({"root"}),
-    "adapters.browser": frozenset({"domain", "infrastructure", "lifecycle", "root"}),
+    "adapters.browser": frozenset({"domain", "infrastructure", "root"}),
     "adapters.tools": frozenset({"domain", "root"}),
     "adapters.mcp": frozenset({"application", "domain", "root"}),
     "adapters.http": frozenset({"application", "domain", "root"}),
     "cli": ALL,
     "composition": ALL,
-    "lifecycle": frozenset({"root"}),
 }
 
 #: The module path every layer owns.
@@ -72,7 +66,6 @@ PATHS: dict[str, str] = {
     "adapters.http": "chatgpt_use.adapters.http",
     "cli": "chatgpt_use.cli",
     "composition": "chatgpt_use.composition",
-    "lifecycle": "chatgpt_use.lifecycle",
 }
 
 #: The layers that hold code and have a row in the map: the ones a layer may
@@ -88,7 +81,6 @@ TARGETS: frozenset[str] = frozenset(
         "adapters.http",
         "cli",
         "composition",
-        "lifecycle",
     }
 )
 
