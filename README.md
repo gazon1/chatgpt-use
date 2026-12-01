@@ -830,7 +830,8 @@ before a commit. CI runs that identical command on every pull request and on pus
 `main`, plus pytest on Linux, macOS and Windows against Python 3.12–3.15.
 
 The Rust sources are still shipped and still built by CI; the Python port replaces
-them step by step (see `docs/migration-plan.md`).
+them step by step (see `docs/migration-plan.md`). The package's layers and their
+import direction are in `docs/architecture.md`, the test suite in `docs/testing.md`.
 
 ---
 

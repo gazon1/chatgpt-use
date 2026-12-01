@@ -37,6 +37,17 @@ run = "uv run --locked pytest"
 description = "Run the offline OS process and lock integration tests"
 run = "uv run --locked pytest tests/python/test_process_lifecycle.py tests/python/test_surface_lock.py"
 
+# Opt-in, not part of `mise run check`: mutation testing is slow and it is
+# run on demand (or on a schedule), never on every commit.
+[tasks.mutation]
+description = "Run the targeted mutation tests (opt-in, slow)"
+run = "uv run --locked mutmut run"
+
+# The DOM harness needs node and npm (jsdom) — not part of the gate.
+[tasks.test-dom]
+description = "Run the page probes against the DOM fixtures"
+run = "sh scripts/check-dom.sh"
+
 [tasks.setup]
 description = "Install the pinned tools and the locked Python environment"
 run = ["mise install", "uv sync --locked"]

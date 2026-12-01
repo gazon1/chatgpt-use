@@ -1,14 +1,16 @@
 #!/bin/sh
-# Run the page probes in src/channel.rs against DOM fixtures of each known
-# ChatGPT renderer (scripts/dom-fixtures.mjs). Offline: jsdom, never chatgpt.com.
-# Needs node + npm; jsdom is installed once under target/dom-check.
+# Run the page probes against DOM fixtures of each known ChatGPT renderer
+# (scripts/dom-fixtures.mjs). Offline: jsdom, never chatgpt.com.
+#
+# The probes are checked in (scripts/probe-js), so this harness needs node and
+# npm only — no cargo, no Rust build. `scripts/update-probes.sh` refreshes the
+# checked-in copies from the Rust source of truth.
 set -eu
 cd "$(dirname "$0")/.."
-cargo test --quiet dump_probe_js -- --ignored >/dev/null
 DEPS=target/dom-check
 if [ ! -d "$DEPS/node_modules/jsdom" ]; then
   mkdir -p "$DEPS"
   npm install --silent --no-audit --no-fund --prefix "$DEPS" jsdom@26 >/dev/null
 fi
 cp scripts/dom-fixtures.mjs "$DEPS/dom-fixtures.mjs"
-node "$DEPS/dom-fixtures.mjs" target/probe-js
+node "$DEPS/dom-fixtures.mjs" scripts/probe-js

@@ -195,6 +195,8 @@ it has to pass:
 - Baseline and dispositions: [`contract/BASELINE.md`](contract/BASELINE.md)
 - Feature register: [`MIGRATION.md`](MIGRATION.md)
 - ADR: [`adr/0001-python-migration.md`](adr/0001-python-migration.md)
+- Boundary map and resource ownership: [`architecture.md`](architecture.md)
+- The test suite: [`testing.md`](testing.md)
 - Browser ownership, the surface lock and cancellation: [`browser-ownership.md`](browser-ownership.md)
 - Failure corpus: [`failure-semantics-corpus.md`](failure-semantics-corpus.md)
 - Parent epic: #21
