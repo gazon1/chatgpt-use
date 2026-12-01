@@ -66,6 +66,10 @@ class Receipts(Protocol):
 
     def cancel_marker(self, request_id: str, token: str) -> os.PathLike[str]: ...
 
+    def claim_resume(self, request_id: str) -> Receipt | None:
+        """Take ownership of a request, atomically, or report it as taken."""
+        ...
+
 
 # ---------------------------------------------------------------------------
 # status
@@ -123,7 +127,25 @@ async def resume(
     if isinstance(planned, CommandOutcome):
         return _tagged(planned, request_id)
     prior = receipt
-    receipts.save(_claiming(prior))
+    claimed = receipts.claim_resume(request_id)
+    if claimed is None:
+        # Another live process holds it (or the receipt cannot be taken):
+        # two `resume` runs waiting on one conversation would both look like
+        # its owner, and a cancel could only reach one of them.
+        return _tagged(
+            CommandOutcome(
+                status=RequestStatus.busy,
+                error=ErrorInfo(
+                    kind=ErrorKind.busy,
+                    message=(
+                        f'request "{request_id}" is being resumed by another process; '
+                        "not attaching to it"
+                    ),
+                    submitted=prior.submitted,
+                ),
+            ),
+            request_id,
+        )
     try:
         reply = await channel.await_reply(planned, budget=channel.timeout)
         outcome = envelope_for(reply, schema)
@@ -153,17 +175,6 @@ def _replied(outcome: CommandOutcome) -> bool:
         RequestStatus.completed,
         RequestStatus.schema_violation,
         RequestStatus.unparseable,
-    )
-
-
-def _claiming(receipt: Receipt) -> Receipt:
-    """The receipt while this process waits for the reply."""
-    return Receipt(
-        **{
-            **_fields(receipt),
-            "state": ReceiptState.submitted,
-            "pid": os.getpid(),
-        }
     )
 
 

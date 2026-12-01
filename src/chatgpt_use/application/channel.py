@@ -28,7 +28,7 @@ from typing import Protocol
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.reduction import PromptRejectedTooLong
-from ..domain.turn import RefreshOutcome, classify
+from ..domain.turn import Deadline, RefreshOutcome, classify
 
 __all__ = ["Channel", "PacingPort", "Session", "SessionOpener", "SurfacePort", "TurnPort"]
 
@@ -116,6 +116,11 @@ class SessionOpener(Protocol):
         ...
 
 
+def _left(deadline: Deadline | None, what: str) -> float | None:
+    """What is left of the request's budget, or `None` for "the whole timeout"."""
+    return None if deadline is None else deadline.remaining(what)
+
+
 class Channel:
     """The ChatGPT surface, as the commands see it."""
 
@@ -158,6 +163,7 @@ class Channel:
         self,
         messages: AsyncIterator[str],
         *,
+        deadline: Deadline | None = None,
         images: Sequence[str] = (),
     ) -> str:
         """Send a sequence of attempts as ONE logical request.
@@ -172,6 +178,11 @@ class Channel:
         `messages` is an async iterator of attempt payloads: the caller decides
         what each attempt is by what it yields, this decides only that they
         share one hold.
+
+        `deadline` is the one budget of the whole request, uploads, submits,
+        observations and retries alike. Each attempt gets what is left of it,
+        and no attempt starts once it is spent — otherwise five retries would
+        mean five timeouts (PR #48 review, finding 2).
         """
         refusal = self._in_cooldown()
         if refusal is not None:
@@ -181,10 +192,20 @@ class Channel:
             attempt = await anext(messages)
             while True:
                 try:
-                    return await self._attempt(attempt, images=images, budget=None)
+                    return await self._attempt(
+                        attempt, images=images, budget=_left(deadline, "sending the message")
+                    )
                 except PromptRejectedTooLong:
                     # The retry policy owns what happens next; this only keeps
-                    # the tab and the lock for it.
+                    # the tab and the lock for it. A spent budget is not a
+                    # reason to spend another: it is the turn's own timeout.
+                    if deadline is not None and deadline.expired():
+                        raise AppError(
+                            ErrorKind.timeout,
+                            "the turn's budget is spent; the message was rejected as too long "
+                            "and there is no time left to retry with less context",
+                            submitted=Submitted.no,
+                        ) from None
                     attempt = await anext(messages)
 
     async def _open(self) -> None:

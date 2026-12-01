@@ -122,26 +122,52 @@ class Throttle:
     # -- the cooldown ----------------------------------------------------
 
     def load(self) -> Cooldown | None:
+        """The recorded cooldown, or `None` when there is none to honour.
+
+        An unreadable file is `None` here, and `read()` is what tells the two
+        apart: `load` is for recording a new hit, which may overwrite a
+        damaged file; refusing runs is `refuse_message`'s job.
+        """
+        state, _unreadable = self.read()
+        return state
+
+    def read(self) -> tuple[Cooldown | None, bool]:
+        """The cooldown, and whether a file exists that is not a readable one.
+
+        A damaged `throttle.json` is not "no cooldown": the account may well
+        still be cooling down, and opening the browser (about 45 requests) is
+        exactly what deepens a throttle. So the caller is told, and refuses
+        (PR #48 review, finding 4).
+        """
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
+        except FileNotFoundError:
+            return None, False
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None, True
         if not isinstance(payload, dict):
-            return None
+            return None, True
         try:
-            return Cooldown(
-                until=int(payload.get("until") or 0),
-                last_hit=int(payload.get("last_hit") or 0),
-                hits=int(payload.get("hits") or 0),
+            return (
+                Cooldown(
+                    until=_count("until", payload),
+                    last_hit=_count("last_hit", payload),
+                    hits=_count("hits", payload),
+                ),
+                False,
             )
         except (TypeError, ValueError):
-            return None
+            return None, True
 
     def left(self, now: int) -> int | None:
         """Seconds of cooldown left, or `None` when clear or overridden."""
         if _env_flag(IGNORE_FLAG):
             return None
-        return remaining(self.load(), now)
+        state, unreadable = self.read()
+        if unreadable:
+            # Not "clear": unknown. The caller refuses on `unreadable`.
+            return None
+        return remaining(state, now)
 
     def note_hit(self, now: int) -> Cooldown:
         """Record a rate-limit hit. Best effort: a write error only warns.
@@ -172,7 +198,17 @@ class Throttle:
 
     def refuse_message(self) -> str | None:
         """The refusal a run in cooldown gets, or `None` to go ahead."""
-        left = self.left(now_secs())
+        if _env_flag(IGNORE_FLAG):
+            return None
+        state, unreadable = self.read()
+        if unreadable:
+            return (
+                f"{self.path} is unreadable, so this machine cannot tell whether the "
+                "account is still cooling down from a throttle. Not opening the browser "
+                "(a page load is ~45 requests, which is what deepens a throttle). "
+                f"Delete the file to clear the cooldown, or set {IGNORE_FLAG}=1 to go anyway."
+            )
+        left = remaining(state, now_secs())
         if left is None:
             return None
         return (
@@ -219,6 +255,24 @@ class Throttle:
         from .ledger import Ledger
 
         Ledger(self.ledger_path).record(kind, data)
+
+
+def _count(key: str, payload: dict[str, object]) -> int:
+    """A non-negative integer field of the cooldown file.
+
+    An absent key is 0 — a file written before this field existed is still a
+    cooldown. A key that is present with the wrong value is damage, and raises,
+    so `read` can report the file as unreadable rather than as "no cooldown".
+    """
+    if key not in payload:
+        return 0
+    value = payload[key]
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        raise TypeError(f"{key} is not a number: {value!r}")
+    number = int(value)
+    if number < 0:
+        raise ValueError(f"{key} is negative: {number}")
+    return number
 
 
 def _env_flag(name: str) -> bool:

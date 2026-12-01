@@ -117,10 +117,11 @@ def test_no_cooldown_means_no_refusal(throttle: Throttle) -> None:
     assert throttle.refuse_message() is None
 
 
-def test_an_unreadable_cooldown_file_is_no_cooldown(throttle: Throttle) -> None:
+def test_an_unreadable_cooldown_file_is_not_a_clear_one(throttle: Throttle) -> None:
+    """A damaged file is damage, not permission (#48/4)."""
     throttle.path.write_text("not json", encoding="utf-8")
-    assert throttle.load() is None
-    assert throttle.refuse_message() is None
+    assert throttle.load() is None, "there is no state to record a new hit from"
+    assert throttle.refuse_message() is not None, "and new runs are refused"
 
 
 # ---------------------------------------------------------------------------
@@ -243,3 +244,59 @@ def test_concurrent_hits_are_all_counted(tmp_path: Path) -> None:
 
     state = json.loads((tmp_path / "throttle.json").read_text(encoding="utf-8"))
     assert state["hits"] == 6, f"every hit must be counted, got {state}"
+
+
+def test_a_damaged_cooldown_refuses_instead_of_allowing(tmp_path: Path) -> None:
+    """#48/4: a damaged file is not "no cooldown".
+
+    Opening the browser is ~45 requests, which is what deepens a throttle, so
+    an unreadable cooldown has to block rather than quietly permit.
+    """
+    throttle = Throttle(tmp_path / "throttle.json", tmp_path / "ledger.jsonl")
+    for body in (
+        b"{not json",
+        b"[]",
+        b'{"until": "abc"}',
+        b'{"until": 1, "hits": null}',
+        b"\xff\xfe",
+    ):
+        throttle.path.write_bytes(body)
+        state, unreadable = throttle.read()
+        assert state is None and unreadable, body
+        refusal = throttle.refuse_message()
+        assert refusal is not None, body
+        assert "unreadable" in refusal, body
+
+
+def test_a_missing_cooldown_is_not_a_damaged_one(tmp_path: Path) -> None:
+    """The distinction the fix rests on: no file means no cooldown."""
+    throttle = Throttle(tmp_path / "throttle.json", tmp_path / "ledger.jsonl")
+    assert throttle.read() == (None, False)
+    assert throttle.refuse_message() is None
+
+
+def test_the_override_still_wins_over_a_damaged_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A documented escape hatch is a decision, so it is honoured."""
+    throttle = Throttle(tmp_path / "throttle.json", tmp_path / "ledger.jsonl")
+    throttle.path.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("CHATGPT_USE_IGNORE_COOLDOWN", "1")
+    assert throttle.refuse_message() is None
+
+
+def test_a_negative_cooldown_field_is_damage(tmp_path: Path) -> None:
+    """#48/4: an impossible value means the file cannot be trusted."""
+    throttle = Throttle(tmp_path / "throttle.json", tmp_path / "ledger.jsonl")
+    throttle.path.write_text('{"until": -5, "last_hit": -1, "hits": 2}', encoding="utf-8")
+    state, unreadable = throttle.read()
+    assert state is None and unreadable
+
+
+def test_an_absent_field_is_an_old_file_not_damage(tmp_path: Path) -> None:
+    """A cooldown written before a field existed is still a cooldown."""
+    throttle = Throttle(tmp_path / "throttle.json", tmp_path / "ledger.jsonl")
+    throttle.path.write_text('{"until": 9999999999}', encoding="utf-8")
+    state, unreadable = throttle.read()
+    assert not unreadable
+    assert state == Cooldown(until=9999999999, last_hit=0, hits=0)

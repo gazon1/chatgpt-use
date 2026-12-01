@@ -89,8 +89,9 @@ class ReceiptStore:
             body = self.path(request_id).read_text(encoding="utf-8")
         except FileNotFoundError:
             return None, False
-        except OSError:
-            # It exists (or we cannot tell) and cannot be read: unknown.
+        except (OSError, UnicodeDecodeError):
+            # It exists (or we cannot tell) and cannot be read as a receipt:
+            # unknown, which is never permission to send.
             return None, True
         receipt = _parse(body, request_id)
         return receipt, receipt is None
@@ -178,6 +179,42 @@ class ReceiptStore:
     def alive(self, pid: int) -> bool:
         """Is `pid` still a chatgpt-use process? The store's owner check."""
         return owner_alive(pid)
+
+    def claim_resume(self, request_id: str) -> Receipt | None:
+        """Take ownership of a request to wait for its reply, atomically.
+
+        `None` means another live process holds it, or it cannot be taken:
+        the caller reports `busy` instead of attaching. The eligibility check
+        and the write are one critical section — two `resume` runs racing on
+        the same receipt would otherwise both read a dead owner, both decide
+        they may attach, and both open a session on one conversation, with the
+        last writer's pid lying about who is really working (PR #48 review,
+        finding 1).
+        """
+        try:
+            with self._locked(request_id):
+                current, unreadable = self.load_unreadable(request_id)
+                if unreadable or current is None:
+                    return None
+                # A live owner is somebody else's request, whatever its state.
+                # Our own pid counts too: the same process can hold a receipt
+                # for a request that a different command of ours is serving, and
+                # two awaits on one conversation is exactly what this prevents.
+                if current.pid and owner_alive(current.pid):
+                    return None
+                taken = Receipt(
+                    **{
+                        **_fields(current),
+                        "state": ReceiptState.submitted,
+                        "pid": os.getpid(),
+                        "updated_at": now_secs(),
+                    }
+                )
+                self.save(taken)
+                return taken
+        except OSError as exc:
+            print(f"warning: could not claim the request: {exc}", file=sys.stderr)
+            return None
 
     def mark_submitted(self, request_id: str, conversation_id: str | None) -> Receipt | None:
         """Record that the prompt reached ChatGPT, and which chat it is in.
@@ -298,10 +335,17 @@ def _create_new(path: Path, receipt: Receipt) -> bool:
 
 
 def _parse(body: str, request_id: str) -> Receipt | None:
-    """A receipt read from disk, or `None` when it is not one."""
+    """A receipt read from disk, or `None` when it is not one.
+
+    Total by design: a receipt that a crash left half-written, that holds a
+    string where a number goes, or that carries a negative timestamp is not a
+    receipt. Raising here would turn "this receipt is unreadable" — which the
+    claim path handles by refusing to send — into a traceback that takes
+    `status`, `resume` and `cancel` down with it (PR #48 review, finding 3).
+    """
     try:
         payload = json.loads(body)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -310,22 +354,33 @@ def _parse(body: str, request_id: str) -> Receipt | None:
         submitted = Submitted(str(payload.get("submitted", Submitted.no)))
     except ValueError:
         return None
-    error = payload.get("error")
     typed = list(Receipt.__dataclass_fields__)
-    return Receipt(
-        request_id=str(payload.get("request_id", request_id)),
-        state=state,
-        submitted=submitted,
-        outcome=_optional_str(payload.get("outcome")),
-        conversation_id=_optional_str(payload.get("conversation_id")),
-        pid=int(payload.get("pid") or 0),
-        error=_error_from(error),
-        created_at=int(payload.get("created_at") or 0),
-        updated_at=int(payload.get("updated_at") or 0),
-        # Everything the typed fields do not cover: `owner`, `owner_token`,
-        # `attempts`. A receipt written by the Rust binary round-trips.
-        extra={key: value for key, value in payload.items() if key not in typed},
-    )
+    extra = {key: value for key, value in payload.items() if key not in typed}
+    try:
+        return Receipt(
+            request_id=str(payload.get("request_id") or request_id),
+            state=state,
+            submitted=submitted,
+            outcome=_optional_str(payload.get("outcome")),
+            conversation_id=_optional_str(payload.get("conversation_id")),
+            pid=_count(payload.get("pid")),
+            error=_error_from(payload.get("error")),
+            created_at=_count(payload.get("created_at")),
+            updated_at=_count(payload.get("updated_at")),
+            # Everything the typed fields do not cover: `owner`, `owner_token`,
+            # `attempts`. A receipt written by the Rust binary round-trips.
+            extra=extra,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _count(value: Any) -> int:
+    """A non-negative integer field: a pid or a timestamp."""
+    if value is None or isinstance(value, bool):
+        return 0
+    number = int(value)
+    return number if number >= 0 else 0
 
 
 def _error_from(value: Any) -> Any:

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -419,3 +420,65 @@ def test_the_session_is_opened_once_for_a_reduced_retry() -> None:
 
     asyncio.run(channel.send_attempts(attempts()))  # type: ignore[arg-type]
     assert opener.opened == 1
+
+
+class _SlowRefusingTurn:
+    """A turn that refuses at size, after burning part of its budget."""
+
+    def __init__(self, delay: float = 0.2) -> None:
+        self.submitted = False
+        self.conversation_id = "c-1"
+        self.delay = delay
+        self.budgets: list[float] = []
+
+    async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
+        from chatgpt_use.domain.reduction import PromptRejectedTooLong
+
+        self.budgets.append(budget)
+        await asyncio.sleep(self.delay)
+        raise PromptRejectedTooLong("too long")
+
+
+def test_every_attempt_gets_what_is_left_of_one_budget() -> None:
+    """#48/2: five retries must not mean five timeouts.
+
+    The caller sets `--timeout`; that is the budget of the whole request, the
+    retries included, so each attempt gets what is left and no attempt starts
+    once it is gone.
+    """
+    from chatgpt_use.domain.turn import Deadline
+
+    turn = _SlowRefusingTurn(delay=0.2)
+    channel, _surface = _holding_channel(turn)  # type: ignore[arg-type]
+    channel.timeout = 999.0  # the whole timeout must NOT be handed out per attempt
+
+    async def attempts() -> object:
+        for index in range(10):
+            yield f"attempt {index}"
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send_attempts(attempts(), deadline=Deadline.in_seconds(0.9)))  # type: ignore[arg-type]
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert len(turn.budgets) < 10, "a spent budget stops the retries"
+    assert all(later < earlier for earlier, later in pairwise(turn.budgets)), (
+        f"each attempt gets the remainder, not a fresh timeout: {turn.budgets}"
+    )
+    assert max(turn.budgets) <= 0.9
+
+
+def test_no_attempt_starts_after_the_budget_is_spent() -> None:
+    """The last failure turns into the turn's own `timeout`, not a new try."""
+    from chatgpt_use.domain.turn import Deadline
+
+    turn = _SlowRefusingTurn(delay=0.15)
+    channel, _surface = _holding_channel(turn)  # type: ignore[arg-type]
+
+    async def attempts() -> object:
+        for index in range(20):
+            yield f"attempt {index}"
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send_attempts(attempts(), deadline=Deadline.in_seconds(0.4)))  # type: ignore[arg-type]
+    assert caught.value.kind is ErrorKind.timeout
+    assert "no time left" in caught.value.message

@@ -998,3 +998,124 @@ def test_ask_holds_the_surface_once_across_a_reduced_retry(tmp_path: Path) -> No
     assert outcome.status is RequestStatus.completed
     assert len(turn.sent) == 2, "the retry happened"
     assert surface.holds == 1, "but under one hold on the shared tab"
+
+
+# ---------------------------------------------------------------------------
+# PR #48 review, second round
+# ---------------------------------------------------------------------------
+
+#: A resumer: it claims the receipt and reports whether it won ownership.
+RESUMER = r"""
+import json, sys
+from pathlib import Path
+from chatgpt_use.infrastructure.paths import Paths
+from chatgpt_use.infrastructure.receipts import ReceiptStore
+
+store = ReceiptStore(Paths(home=Path(sys.argv[1])))
+taken = store.claim_resume(sys.argv[2])
+Path(sys.argv[3]).write_text(json.dumps({"won": taken is not None}))
+"""
+
+
+def test_two_resumes_cannot_both_take_one_request(tmp_path: Path) -> None:
+    """#48/1: exactly one process owns the wait, the other is told `busy`.
+
+    A plain `save()` let both read the same dead-owner receipt, both decide
+    they may attach, and both open a session on one conversation — with the
+    last writer's pid lying about who is really working.
+    """
+    import subprocess
+    import sys
+
+    store = ReceiptStore(Paths(home=tmp_path))
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            pid=999_999,  # a dead owner
+        )
+    )
+    script = tmp_path / "resumer.py"
+    script.write_text(RESUMER)
+    results = [tmp_path / f"r-{index}" for index in range(2)]
+    children = [
+        subprocess.Popen(
+            [sys.executable, str(script), str(tmp_path), "pr-1", str(result)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        for result in results
+    ]
+    for child in children:
+        child.wait(timeout=60)
+
+    won = [json.loads(result.read_text())["won"] for result in results if result.exists()]
+    assert len(won) == 2, "both resumers must report"
+    assert sum(won) == 1, "only one process may own the wait"
+
+
+def test_a_live_owner_cannot_be_taken_by_a_resume(store: ReceiptStore) -> None:
+    """The owner check is under the lock, not read and then trusted."""
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            pid=os.getpid(),  # a live process, not us
+        )
+    )
+    assert store.claim_resume("pr-1") is None
+
+
+def test_a_resume_of_a_taken_request_reports_busy(store: ReceiptStore) -> None:
+    """The use case turns a lost claim into `busy`, not into an attachment."""
+    store.save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            pid=os.getpid(),
+        )
+    )
+    channel = FakeChannel()
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.busy
+    assert channel.waited == [], "the loser must not open a session on the conversation"
+
+
+def test_every_corrupt_receipt_shape_is_unreadable_and_never_frees_the_id(
+    store: ReceiptStore,
+) -> None:
+    """#48/3: `_parse` is total; damage fails closed instead of raising."""
+    assert store.claim("pr-1")
+    path = store.path("pr-1")
+    for body in (
+        b'{"request_id":"pr-1","state":',  # truncated
+        b'{"request_id":"pr-1","state":"accepted","submitted":"no","pid":"abc"}',
+        b'{"request_id":"pr-1","state":"accepted","submitted":"no","pid":1,"outcome":"\xff"}',
+        b"not json at all",
+        b"[]",
+    ):
+        path.write_bytes(body)
+        receipt, unreadable = store.load_unreadable("pr-1")
+        assert receipt is None and unreadable, body
+        assert not store.claim("pr-1"), f"a corrupt receipt must not free the id: {body!r}"
+
+
+def test_a_negative_or_impossible_field_is_normalised_not_raised(store: ReceiptStore) -> None:
+    """#48/3: an out-of-range value is 0, not an exception."""
+    store.path("pr-1").parent.mkdir(parents=True, exist_ok=True)
+    store.path("pr-1").write_text(
+        '{"request_id":"pr-1","state":"accepted","submitted":"no","pid":-3,'
+        '"created_at":-5,"updated_at":true}',
+        encoding="utf-8",
+    )
+    receipt, unreadable = store.load_unreadable("pr-1")
+    assert receipt is not None and not unreadable
+    assert receipt.pid == 0
+    assert receipt.created_at == 0
+    assert receipt.updated_at == 0

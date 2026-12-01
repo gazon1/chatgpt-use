@@ -266,7 +266,7 @@ async def send_with_reduction(
             # The channel keeps the surface for the whole logical request, so
             # another run cannot move the shared tab between the rejection and
             # the retry (PR #48 review, finding 4).
-            return await send_attempts(attempts, images=images)
+            return await send_attempts(attempts, deadline=deadline, images=images)
         # A prompt port without the whole-request hold (a fake, or an older
         # adapter): drive the policy here, one attempt at a time.
         payload = await attempts.__anext__()
