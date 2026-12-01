@@ -403,6 +403,16 @@ def serve(
     timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
     busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        help=(
+            "Shared secret callers must present as a Bearer token. Required when "
+            "--host is not loopback; without it the endpoint refuses to bind beyond "
+            "this machine"
+        ),
+        metavar="TOKEN",
+    ),
 ) -> None:
     """Mode 3 · drop-in — Anthropic-compatible /v1/messages shim for Claude Code"""
     _dispatch(
@@ -410,6 +420,7 @@ def serve(
         ServeRequest(
             port=port,
             host=host,
+            token=token,
             channel=_channel(profile, session, project, timeout, model, busy),
         ),
     )

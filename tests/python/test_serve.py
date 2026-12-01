@@ -23,8 +23,9 @@ import httpx
 import pytest
 
 from chatgpt_use.adapters.http.app import MODEL_ID, create_app
+from chatgpt_use.application.channel import Channel
 from chatgpt_use.application.requests import ChannelOptions, ServeRequest
-from chatgpt_use.application.serve import BANNER, run
+from chatgpt_use.application.serve import BANNER, is_loopback, run
 from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus
 
 
@@ -50,6 +51,7 @@ class FakeServer:
         self.fails = fails
         self.host = ""
         self.port = 0
+        self.token = "<not-started>"
         self.endpoint: Callable[[str], Awaitable[str]] | None = None
 
     async def serve(
@@ -59,9 +61,11 @@ class FakeServer:
         port: int,
         endpoint: Callable[[str], Awaitable[str]],
         say: Callable[[str], None],
+        token: str = "",
     ) -> None:
         self.host = host
         self.port = port
+        self.token = token
         self.endpoint = endpoint
         say("serving")
         if self.fails is not None:
@@ -95,8 +99,9 @@ class FakePorts:
         port: int,
         endpoint: Callable[[str], Awaitable[str]],
         say: Callable[[str], None],
+        token: str = "",
     ) -> None:
-        await self.server.serve(host=host, port=port, endpoint=endpoint, say=say)
+        await self.server.serve(host=host, port=port, endpoint=endpoint, say=say, token=token)
 
 
 def test_serve_hands_the_server_the_endpoint_over_the_channel(
@@ -190,3 +195,358 @@ def test_a_channel_failure_is_answered_as_a_text_block_not_a_crash() -> None:
     assert response.json()["content"] == [
         {"type": "text", "text": "[chatgpt-use serve error] the ChatGPT window is busy"}
     ]
+
+
+# ---------------------------------------------------------------------------
+# The full tool-call round trip through the production wiring (finding #3)
+# ---------------------------------------------------------------------------
+#
+# The endpoint's turn is `Channel.send`, and the channel returns TEXT — what
+# ChatGPT wrote. These tests go through that real path with a fake browser, so
+# a break in the wiring shows up here and not only in a hand-built fixture.
+
+
+def _channel_over(browser_reply: str) -> tuple[Any, Any]:
+    """A real `Channel` over a fake surface and a fake browser turn."""
+
+    class _Turn:
+        submitted = False
+
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        async def run(self, message: str, *, budget: float) -> str:
+            self.prompts.append(message)
+            return browser_reply
+
+    class _Session:
+        def __init__(self, turn: _Turn) -> None:
+            self.turn = turn
+
+    class _Surface:
+        def __init__(self) -> None:
+            self.held = 0
+
+        async def __aenter__(self) -> _Surface:
+            self.held += 1
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            self.held -= 1
+
+    class _Opener:
+        def __init__(self, session: _Session) -> None:
+            self.session = session
+            self.opened = 0
+
+        async def open(self) -> _Session:
+            self.opened += 1
+            return self.session
+
+    turn = _Turn()
+    surface = _Surface()
+    channel = Channel(surface=surface, opener=_Opener(_Session(turn)), timeout=30.0)  # type: ignore[arg-type]
+    return channel, turn
+
+
+def _post(app: Any, body: dict[str, Any]) -> httpx.Response:
+    """Send one `/v1/messages` request to the application in process."""
+
+    async def call() -> httpx.Response:
+        transport = httpx.ASGITransport(app=cast(Any, app))
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            return await client.post("/v1/messages", json=body)
+
+    return anyio.run(call)
+
+
+#: A ChatGPT reply that asks for a tool, as the page actually renders it: the
+#: fence is gone and the JSON sits in a code block under its language label.
+TOOL_REPLY = 'JSON\n{"tool_calls":[{"id":"call_1","name":"Read","input":{"file_path":"/w/a.txt"}}]}'
+
+TOOLS_REQUEST = {
+    "model": MODEL_ID,
+    "messages": [{"role": "user", "content": "read the file"}],
+    "tools": [{"name": "Read", "description": "Read a file.", "input_schema": {"type": "object"}}],
+}
+
+
+def test_a_tool_call_reply_reaches_the_caller_as_a_tool_use_block() -> None:
+    """The round trip the endpoint advertises: the browser answers with the
+    protocol's envelope, and the caller gets an Anthropic `tool_use`."""
+    channel, turn = _channel_over(TOOL_REPLY)
+    app = create_app(channel.send)
+
+    response = _post(app, TOOLS_REQUEST)
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["stop_reason"] == "tool_use"
+    assert payload["content"] == [
+        {"type": "tool_use", "id": "call_1", "name": "Read", "input": {"file_path": "/w/a.txt"}}
+    ]
+    # And the browser really was asked, with the catalog in the prompt.
+    assert turn.prompts and '"name": "Read"' in turn.prompts[0]
+
+
+def test_a_plain_reply_with_tools_advertised_stays_a_text_block() -> None:
+    """No envelope in the reply is a final answer, not an empty tool call."""
+    channel, _turn = _channel_over("The file says hello.")
+    app = create_app(channel.send)
+
+    response = _post(app, TOOLS_REQUEST)
+
+    assert response.status_code == 200
+    assert response.json()["content"] == [{"type": "text", "text": "The file says hello."}]
+    assert response.json()["stop_reason"] == "end_turn"
+
+
+def test_an_envelope_is_not_parsed_when_the_request_had_no_tools() -> None:
+    """Without tools the text is the answer, even if it looks like an envelope:
+    the protocol was never advertised, so it cannot have been meant."""
+    channel, _turn = _channel_over(TOOL_REPLY)
+    app = create_app(channel.send)
+
+    response = _post(
+        app,
+        {"model": MODEL_ID, "messages": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert response.json()["content"] == [{"type": "text", "text": TOOL_REPLY}]
+    assert response.json()["stop_reason"] == "end_turn"
+
+
+def test_the_tool_result_of_one_turn_reaches_the_next_prompt() -> None:
+    """The cycle Claude Code runs: a tool call, then its result back in."""
+    channel, turn = _channel_over("all done")
+    app = create_app(channel.send)
+
+    _post(app, TOOLS_REQUEST)
+    _post(
+        app,
+        {
+            "model": MODEL_ID,
+            "messages": [
+                {"role": "user", "content": "read the file"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "call_1",
+                            "name": "Read",
+                            "input": {"file_path": "/w/a.txt"},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call_1", "content": "hello"}
+                    ],
+                },
+            ],
+            "tools": TOOLS_REQUEST["tools"],
+        },
+    )
+
+    assert len(turn.prompts) == 2
+    # The result is in the second prompt, correlated to the call it answers.
+    assert "[tool result for id=call_1]" in turn.prompts[1]
+    assert "hello" in turn.prompts[1]
+
+
+# ---------------------------------------------------------------------------
+# Authentication and non-loopback binding (finding #1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "host", ["127.0.0.1", "::1", "localhost", "0:0:0:0:0:0:0:1", " 127.0.0.1 "]
+)
+def test_loopback_is_recognised(host: str) -> None:
+    assert is_loopback(host), host
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.0.10", "example.com", "::"])
+def test_a_network_address_is_not_loopback(host: str) -> None:
+    assert not is_loopback(host), host
+
+
+def test_a_network_bind_without_a_token_is_refused_before_the_server_starts() -> None:
+    """Exposing the endpoint unauthenticated would let anything that reaches
+    the port spend the account, so it is refused outright."""
+    ports = FakePorts()
+
+    outcome = asyncio.run(run(ServeRequest(host="0.0.0.0", port=8787), ports))
+
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert "--token" in outcome.error.message
+    assert "127.0.0.1" in outcome.error.message
+    assert ports.server.host == "", "the server was never started"
+
+
+def test_a_network_bind_with_a_token_is_allowed_and_passes_it_on() -> None:
+    ports = FakePorts()
+
+    outcome = asyncio.run(run(ServeRequest(host="0.0.0.0", port=8787, token="s3cret"), ports))
+
+    assert outcome.status is RequestStatus.completed
+    assert ports.server.token == "s3cret"
+
+
+def test_loopback_needs_no_token() -> None:
+    ports = FakePorts()
+
+    outcome = asyncio.run(run(ServeRequest(host="127.0.0.1", token=""), ports))
+
+    assert outcome.status is RequestStatus.completed
+    assert ports.server.token == ""
+
+
+def _turn_from(seen: list[str]) -> Any:
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    return turn
+
+
+def _endpoint_calls() -> list[str]:
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    return seen
+
+
+def _call_with(app: Any, headers: dict[str, str] | None = None) -> httpx.Response:
+    async def call() -> httpx.Response:
+        transport = httpx.ASGITransport(app=cast(Any, app))
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            return await client.post(
+                "/v1/messages",
+                json={"model": MODEL_ID, "messages": [{"role": "user", "content": "hello"}]},
+                headers=headers or {},
+            )
+
+    return anyio.run(call)
+
+
+def test_a_token_protected_endpoint_rejects_an_unauthenticated_request() -> None:
+    seen = _endpoint_calls()
+    app = create_app(_turn_from(seen), token="s3cret")
+
+    response = _call_with(app)
+
+    assert response.status_code == 401
+    assert response.json()["error"]["type"] == "authentication_error"
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert seen == [], "an unauthenticated request never reaches the channel"
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["Bearer wrong", "Basic s3cret", "s3cret", "Bearer ", "bearer s3cret-x"],
+)
+def test_a_wrong_or_malformed_authorization_is_rejected(header: str) -> None:
+    seen = _endpoint_calls()
+    app = create_app(_turn_from(seen), token="s3cret")
+
+    response = _call_with(app, {"authorization": header})
+
+    assert response.status_code == 401, header
+    assert seen == []
+
+
+def test_the_right_bearer_token_is_accepted() -> None:
+    """Both spellings of the scheme: RFC 7235 says the scheme is
+    case-insensitive, and clients differ."""
+    seen = _endpoint_calls()
+    app = create_app(_turn_from(seen), token="s3cret")
+
+    response = _call_with(app, {"authorization": "bearer s3cret"})
+
+    assert response.status_code == 200
+    assert response.json()["content"] == [{"type": "text", "text": "the answer"}]
+
+
+def test_an_endpoint_without_a_token_serves_loopback_callers() -> None:
+    """The local Claude Code case: no token, no header, and it still works."""
+    seen = _endpoint_calls()
+    app = create_app(_turn_from(seen), token="")
+
+    response = _call_with(app)
+
+    assert response.status_code == 200
+    assert seen, "the channel ran"
+
+
+def test_two_requests_share_the_one_lock_instead_of_interleaving() -> None:
+    """Two callers at once is the normal case for a model endpoint. The channel
+    holds the surface lock for each turn, so the two never interleave — that is
+    the global limit `serve` promises, and it is the same lock `ask` uses."""
+    order: list[str] = []
+    active = [0]
+    peak = [0]
+
+    class _Turn:
+        submitted = False
+
+        async def run(self, message: str, *, budget: float) -> str:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+            label = message[-1]  # the prompt ends with the caller's one word
+            order.append(f"start:{label}")
+            await asyncio.sleep(0.05)
+            order.append(f"end:{label}")
+            active[0] -= 1
+            return message
+
+    class _Session:
+        def __init__(self) -> None:
+            self.turn = _Turn()
+
+    class _Surface:
+        def __init__(self) -> None:
+            self._lock = asyncio.Lock()
+
+        async def __aenter__(self) -> _Surface:
+            await self._lock.acquire()
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            self._lock.release()
+
+    class _Opener:
+        def __init__(self) -> None:
+            self.session = _Session()
+
+        async def open(self) -> _Session:
+            return self.session
+
+    channel = Channel(surface=_Surface(), opener=_Opener(), timeout=30.0)  # type: ignore[arg-type]
+    app = create_app(channel.send)
+
+    async def two() -> None:
+        transport = httpx.ASGITransport(app=cast(Any, app))
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            await asyncio.gather(
+                client.post(
+                    "/v1/messages",
+                    json={"model": MODEL_ID, "messages": [{"role": "user", "content": "aaaaaaaa"}]},
+                ),
+                client.post(
+                    "/v1/messages",
+                    json={"model": MODEL_ID, "messages": [{"role": "user", "content": "bbbbbbbb"}]},
+                ),
+            )
+
+    asyncio.run(two())
+
+    assert peak[0] == 1, f"a second turn ran while one was in flight: {order}"
+    # Each turn started and finished before the next began.
+    assert order == ["start:a", "end:a", "start:b", "end:b"], order

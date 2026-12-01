@@ -86,8 +86,9 @@ class _ServePorts:
         port: int,
         endpoint: Callable[[str], Awaitable[str]],
         say: Callable[[str], None],
+        token: str = "",
     ) -> None:
-        await self._http.serve(host=host, port=port, endpoint=endpoint, say=say)
+        await self._http.serve(host=host, port=port, endpoint=endpoint, say=say, token=token)
 
 
 class _HttpServer:
@@ -105,15 +106,18 @@ class _HttpServer:
         port: int,
         endpoint: Callable[[str], Awaitable[str]],
         say: Callable[[str], None],
+        token: str = "",
     ) -> None:
         import uvicorn
 
         say(f"anthropic-compatible endpoint ready on http://{host}:{port}")
+        if token:
+            say("bearer token required; send it as `Authorization: Bearer <token>`")
         # `log_level="warning"`: the endpoint's own stderr is the turn's
         # progress; uvicorn's per-request access log would drown it, and one
         # request per model call is a lot of lines.
         config = uvicorn.Config(
-            create_app(endpoint),
+            create_app(endpoint, token=token),
             host=host,
             port=port,
             log_level="warning",

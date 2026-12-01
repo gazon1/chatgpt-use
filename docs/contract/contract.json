@@ -624,6 +624,18 @@
             "required": false,
             "short": null,
             "value_name": "BUSY"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "Shared secret callers must present as a Bearer token. Required when --host is not loopback; without it the endpoint refuses to bind beyond this machine",
+            "id": "token",
+            "long": "token",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TOKEN"
           }
         ],
         "name": "serve",

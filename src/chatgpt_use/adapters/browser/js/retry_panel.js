@@ -11,6 +11,8 @@
   // fixtures answer `getBoundingClientRect`, so a control that is there but not
   // rendered — a collapsed or display:none Retry — is not counted.
   const __cguShown = (n) => {
+    const style = getComputedStyle(n);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
     const box = n.getBoundingClientRect();
     return box.width > 0 || box.height > 0;
   };
@@ -30,14 +32,20 @@
       [...panel.querySelectorAll('button, [role="button"]')].find(
         (b) => __cguRetryText.test((b.textContent || '').trim()) && __cguUsableButton(b),
       );
-    // The error container is the nearest thing that declares itself one. The
-    // fallback is the tightest ancestor that holds nothing but the message and
-    // its own controls, which stops the search before it reaches the page.
+    // The error container is the nearest ancestor that DECLARES itself an
+    // error surface. `section` and `article` are deliberately not in this list:
+    // they are ordinary layout, often the whole page or the conversation, so
+    // treating one as the boundary would let an unrelated Retry inside it be
+    // pressed — the exact thing this probe exists to prevent.
     const declared = holder.closest(
-      '[role="alert"],[role="alertdialog"],[role="dialog"],[role="status"],section,article',
+      '[role="alert"],[role="alertdialog"],[role="dialog"],[role="status"]',
     );
     if (declared) return { panel: declared, button: usable(declared) || null };
+    // No declared container: walk out only while nothing but the message and
+    // its own controls is in the box, and never past the layout elements that
+    // could hold a different function's buttons.
     for (let panel = holder, depth = 0; panel && depth < 4; panel = panel.parentElement, depth++) {
+      if (panel.matches('body, main, section, article, form')) break;
       const rest = (panel.textContent || '').replace(__cguLimitMessage, '');
       const labels = [...panel.querySelectorAll('button, [role="button"]')]
         .map((b) => b.textContent || '')

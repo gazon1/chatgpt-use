@@ -198,6 +198,7 @@ class TurnRunner:
             page,
             conversation,
             progress=self.progress,
+            cancelled=self.cancelled,
             max_attempts=recovery_attempts,
             backoff=recovery_backoff,
             retry_settle=recovery_retry_settle,

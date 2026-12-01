@@ -25,7 +25,7 @@ from ..domain.errors import AppError, ErrorKind, RequestStatus
 from ..domain.models import CommandOutcome, ErrorInfo
 from .requests import ChannelOptions, ServeRequest
 
-__all__ = ["Answers", "ServePorts", "run"]
+__all__ = ["LOOPBACK_HOSTS", "Answers", "ServePorts", "is_loopback", "run"]
 
 #: What the endpoint is, in one line — printed when it starts, because a user
 #: pointing a client at it needs to know what they are getting.
@@ -33,6 +33,15 @@ BANNER = (
     "chatgpt-use serve: an Anthropic-compatible endpoint over your ChatGPT "
     "subscription — the supported subset only (see README, Mode 3)"
 )
+
+#: The hosts that are only reachable from this machine. Anything else is on a
+#: network, and everything that can reach the port can spend the account.
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "0:0:0:0:0:0:0:1"})
+
+
+def is_loopback(host: str) -> bool:
+    """Is `host` only reachable from this machine?"""
+    return host.strip().lower() in LOOPBACK_HOSTS
 
 
 class Answers(Protocol):
@@ -57,6 +66,7 @@ class ServePorts(Protocol):
         port: int,
         endpoint: Callable[[str], Awaitable[str]],
         say: Callable[[str], None],
+        token: str = "",
     ) -> None:
         """Serve the endpoint on `host:port` until the process is stopped.
 
@@ -78,13 +88,37 @@ async def run(request: ServeRequest, ports: ServePorts) -> CommandOutcome:
     while a turn runs, which is the rule.
     """
     say: Callable[[str], None] = print
+    token = request.token or ""
+    if not is_loopback(request.host) and not token:
+        # The endpoint has no other gate: exposing it unauthenticated means
+        # anyone who can reach the port can spend this account and read the
+        # replies. Refusing is the only safe answer to "give me that on a
+        # network without a secret".
+        return CommandOutcome(
+            status=RequestStatus.failed,
+            error=ErrorInfo(
+                kind=ErrorKind.error,
+                message=(
+                    f"refusing to serve on {request.host}:{request.port} without a token — "
+                    "anything that reaches the port could spend your ChatGPT account. "
+                    "Pass --token <secret>, or bind 127.0.0.1 for local use."
+                ),
+                submitted=None,
+            ),
+        )
     try:
         # Building the channel is the first thing that can fail — no
         # `chrome-use`, a lock it cannot take, a profile it cannot find — and
         # its message is the one the caller needs.
         channel = ports.channel(request.channel)
         say(f"{BANNER}\nserving on http://{request.host}:{request.port}")
-        await ports.run_server(host=request.host, port=request.port, endpoint=channel.send, say=say)
+        await ports.run_server(
+            host=request.host,
+            port=request.port,
+            endpoint=channel.send,
+            say=say,
+            token=token,
+        )
     except AppError as exc:
         return CommandOutcome(
             status=exc.status,

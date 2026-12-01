@@ -97,6 +97,7 @@ class ChatLoadRecovery:
         conversation: Conversation,
         *,
         progress: Callable[[str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
         max_attempts: int = MAX_ATTEMPTS,
         backoff: tuple[float, ...] = RETRY_BACKOFF,
         retry_settle: float = RETRY_SETTLE,
@@ -106,6 +107,9 @@ class ChatLoadRecovery:
         self.page = page
         self.conversation = conversation
         self.progress = progress or (lambda _message: None)
+        #: The turn's cancel flag. A recovery is a wait, and a wait the user
+        #: cannot interrupt is a wait that holds the surface lock for nothing.
+        self.cancelled = cancelled
         self.max_attempts = max(1, max_attempts)
         self.backoff = tuple(backoff)
         self.retry_settle = retry_settle
@@ -141,7 +145,7 @@ class ChatLoadRecovery:
         )
         episodes = 0
         while is_transient(observation) and episodes < self.max_attempts:
-            if capped.expired():
+            if capped.expired() or self._cancel_requested():
                 break
             episodes += 1
             if not await self._episode(capped, observation):
@@ -215,7 +219,11 @@ class ChatLoadRecovery:
         for pause in self.backoff:
             if deadline.left() <= pause:
                 break
-            await asyncio.sleep(pause)
+            await self._nap(pause)
+            if self._cancel_requested():
+                # The user asked to stop: the recovery stops here, and the
+                # caller reports the cancel rather than the page.
+                return False
             try:
                 await self.conversation.reopen_pinned(deadline)
             except AppError as exc:
@@ -233,11 +241,23 @@ class ChatLoadRecovery:
     async def _settled(self, deadline: Deadline, seconds: float) -> bool:
         """Wait up to `seconds` for the page to stop showing the limit."""
         until = min(deadline.at, time.monotonic() + seconds)
-        while time.monotonic() < until:
+        while time.monotonic() < until and not self._cancel_requested():
             if await self.observe(deadline) is Observation.ready:
                 return True
-            await asyncio.sleep(self.settle_poll)
+            await self._nap(self.settle_poll)
         return False
+
+    async def _nap(self, seconds: float) -> None:
+        """Sleep, in slices, so a cancel during a recovery is noticed."""
+        until = time.monotonic() + seconds
+        while not self._cancel_requested():
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            await asyncio.sleep(min(0.2, left))
+
+    def _cancel_requested(self) -> bool:
+        return self.cancelled is not None and self.cancelled()
 
 
 def _worth_limit_probe(reading: PageReading) -> bool:

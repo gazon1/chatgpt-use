@@ -283,6 +283,23 @@ fields (always zero — the browser channel does not meter tokens), and `GET /v1
 turn runs at a time, globally: a second request queues for the same cross-process lock `ask` uses,
 so two prompts never interleave into one chat.
 
+**`stream: true` is buffered SSE, not incremental streaming.** The browser channel returns a
+*finished* reply, so the endpoint emits the correct event sequence in the correct order, all at once,
+once the reply exists. A client that waits for `message_start` before showing anything will see no
+progress until the whole turn is done.
+
+**The endpoint binds to loopback by default, and refuses to leave it without a token.** Anything that
+can reach the port can spend your ChatGPT account, so binding beyond this machine needs `--token`, and
+the endpoint will not start otherwise:
+
+```bash
+chatgpt-use serve --host 0.0.0.0 --token "$(head -c 32 /dev/urandom | base64)"
+# callers then send:  Authorization: Bearer <that token>
+```
+
+Anthropic clients already send `ANTHROPIC_AUTH_TOKEN` as a Bearer token, so Claude Code needs no
+extra flag. On loopback no token is required.
+
 All three modes share one engine: **Mode 1** is Mode 2 with tools off; **Mode 3** is Mode 2's tool
 protocol re-dressed as an Anthropic API so an *existing* harness can wear ChatGPT as its model.
 

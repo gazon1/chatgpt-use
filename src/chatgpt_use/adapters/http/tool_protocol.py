@@ -11,18 +11,20 @@ and the JSON Schema of the input. A prompt that names the tools without
 their schemas cannot produce a valid call: the model does not know what the
 arguments are.
 
-The parse side — reading a tool call back out of the reply — belongs to the
-browser channel and lands with #15; the endpoint's turn is injected and
-answers with the content blocks themselves.
+The parse side is here too (`parse_reply`, `find_envelope`): a port of the Rust
+reference's round trip. It has to be, because the channel returns TEXT — the
+reply as ChatGPT wrote it — and an Anthropic client only acts on a `tool_use`
+block. Without the parse, the endpoint advertises a workflow it cannot perform.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["system_prompt"]
+__all__ = ["Reply", "ToolCall", "parse_reply", "system_prompt"]
 
 #: The head of the protocol: what the model is and what it must not do.
 _HEAD = """You are the reasoning core of an automated coding system. The text below is a
@@ -106,3 +108,135 @@ def system_prompt(tools: Sequence[Mapping[str, Any]], task: str) -> str:
     """
     catalog = json.dumps([_spec(tool) for tool in tools], indent=2, ensure_ascii=False)
     return f"{_HEAD}{task}{_BODY}{catalog}{_TAIL}"
+
+
+# -- the reply side ----------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """One tool call the model asked for."""
+
+    id: str
+    name: str
+    input: Any
+
+
+@dataclass(frozen=True, slots=True)
+class Reply:
+    """What the model's reply decoded to.
+
+    `text` is the final answer, or the whole reply when there was no envelope;
+    `calls` is what it wants run. Exactly one side is set — the protocol says a
+    turn is either one tool_calls block or a plain answer, never both.
+    """
+
+    text: str = ""
+    calls: tuple[ToolCall, ...] = ()
+
+    @property
+    def is_tool_use(self) -> bool:
+        return bool(self.calls)
+
+
+#: The argument keys models use for the argument bag. Observed live as both
+#: `input` and `arguments`; `parameters`/`args` are the other two common words.
+_INPUT_KEYS = ("input", "arguments", "parameters", "args")
+
+
+def parse_reply(assistant_text: str) -> Reply:
+    """Parse one assistant message into a `Reply`.
+
+    This runs on RENDERED text — the `innerText` scraped from the page — not on
+    markdown source. By the time a reply reaches us the ```json fence has been
+    rendered away into a code block whose text is the JSON itself, so a
+    fence-matching regex never matched a real reply and every tool call was
+    misread as a plain final answer. So: scan for a balanced JSON object that
+    actually carries `tool_calls`, wherever it sits.
+
+    A malformed would-be envelope is a plain text answer, the way the reference
+    decides it: the caller can re-ask, and nothing crashes.
+    """
+    envelope = find_envelope(assistant_text)
+    if envelope is None:
+        return Reply(text=assistant_text)
+    calls = tuple(
+        ToolCall(
+            id=_text(raw.get("id")) or f"call_{index}",
+            name=_text(raw.get("name")),
+            input=_input_of(raw),
+        )
+        for index, raw in enumerate(envelope)
+    )
+    return Reply(calls=calls)
+
+
+def find_envelope(text: str) -> list[dict[str, Any]] | None:
+    """The first balanced `{...}` in `text` that is a non-empty tool-call envelope."""
+    for start, char in enumerate(text):
+        if char != "{":
+            continue
+        end = balanced_object_end(text, start)
+        if end is None:
+            continue
+        candidate = text[start:end]
+        # Cheap prefilter: skip objects that cannot be an envelope.
+        if "tool_calls" not in candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if not isinstance(parsed, Mapping):
+            continue
+        calls = parsed.get("tool_calls")
+        if not isinstance(calls, list) or not calls:
+            continue
+        if not all(isinstance(call, Mapping) for call in calls):
+            continue
+        return [dict(call) for call in calls]
+    return None
+
+
+def balanced_object_end(text: str, start: int) -> int | None:
+    """The index just past the `}` closing the object that opens at `start`.
+
+    Brace-counting alone is not enough: a brace inside a string literal (a tool
+    argument holding `{`, a regex, a code snippet) would unbalance the count, so
+    string literals and their escapes are skipped.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return None
+
+
+def _input_of(raw: Mapping[str, Any]) -> Any:
+    """The argument bag of one call, under whichever key the model used."""
+    for key in _INPUT_KEYS:
+        if key in raw:
+            return raw[key]
+    # A no-argument tool: the reference tolerates the bag being omitted.
+    return {}
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""

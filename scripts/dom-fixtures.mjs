@@ -746,6 +746,58 @@ test("chat loading: the panel is reported after the retry was pressed, clicked f
   assert.equal(run("click_retry").clicked, false);
 });
 
+test("chat loading: a broad ancestor never lends its unrelated Retry", () => {
+  // The message sits in a plain `section` next to another function's Retry.
+  // A layout element is not an error boundary, so that button is not ours.
+  const section = withLayout(page(`<section><div><p>${LIMIT}</p></div>
+    <div class="other"><button type="button">Retry</button></div></section>`));
+  assert.equal(section("chat_loading").loading, true);
+  assert.equal(section("chat_loading").retry, false, "a section is layout, not an error panel");
+  assert.equal(section("click_retry").clicked, false);
+
+  // The same for an article, and for the whole main.
+  for (const wrap of ["article", "main"]) {
+    const run = withLayout(page(`<${wrap}><p>${LIMIT}</p><button>Retry</button></${wrap}>`));
+    assert.equal(run("chat_loading").loading, true, wrap);
+    assert.equal(run("chat_loading").retry, false, wrap);
+  }
+});
+
+test("chat loading: only the panel that shows the message, when there are several", () => {
+  // Two error surfaces; only the one with the chat-loading message can lend a
+  // Retry, and the other's button is never pressed.
+  const run = withLayout(page(`
+    <div role="alert"><p>A temporary limit is preventing this chat from loading. Try again later.</p></div>
+    <div role="alert"><p>Something else went wrong.</p><button>Retry</button></div>`));
+  assert.equal(run("chat_loading").loading, true);
+  assert.equal(run("chat_loading").retry, false, "the other panel's Retry is not ours");
+  let other = 0;
+  run.doc.querySelectorAll('[role="alert"]')[1].querySelector("button")
+    .addEventListener("click", () => other++);
+  assert.equal(run("click_retry").clicked, false);
+  assert.equal(other, 0);
+});
+
+test("chat loading: a nested dialog resolves to the innermost declared panel", () => {
+  const run = withLayout(page(`<div role="dialog"><div><p>${LIMIT}</p></div>
+    <button type="button">Retry</button></div>`));
+  assert.equal(run("chat_loading").retry, true);
+  const clicked = run("click_retry");
+  assert.equal(clicked.clicked, true);
+  assert.equal(clicked.message, LIMIT);
+});
+
+test("chat loading: a control with no rendered box is not clickable", () => {
+  for (const [label, style, button] of [
+    ["display none", "display:none", '<button type="button" style="display:none">Retry</button>'],
+    ["visibility hidden", "visibility:hidden", '<button type="button" style="visibility:hidden">Retry</button>'],
+  ]) {
+    const run = withLayout(page(`<div role="alert"><p>${LIMIT}</p>${button}</div>`));
+    assert.equal(run("chat_loading").retry, false, label);
+    assert.equal(run("click_retry").clicked, false, label);
+  }
+});
+
 let failed = 0;
 let skipped = 0;
 for (const [name, fn] of cases) {

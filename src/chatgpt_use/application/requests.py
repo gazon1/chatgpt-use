@@ -143,6 +143,11 @@ class ServeRequest(CommandRequest):
 
     port: int = SERVE_PORT
     host: str = DEFAULT_HOST
+    #: The shared secret a caller must present. Absent means no check, which is
+    #: only acceptable on loopback — the use case refuses anything else. The
+    #: CLI passes `""` when the flag is omitted, and the use case reads both
+    #: the same way.
+    token: str | None = None
     channel: ChannelOptions = field(default_factory=ChannelOptions)
 
 
