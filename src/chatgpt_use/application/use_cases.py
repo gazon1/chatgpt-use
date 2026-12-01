@@ -9,16 +9,18 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from ..domain.defaults import CONNECTORS_SETTINGS_URL
 from ..domain.errors import AppError, ErrorKind, RequestStatus
 from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.turn import RefreshOutcome
 from .channel import Channel
-from .requests import ChannelOptions, CommandRequest, RefreshRequest
+from .requests import ChannelOptions, CommandRequest, RefreshRequest, UpgradeRequest
+from .upgrade import UpgradePorts
+from .upgrade import run as run_upgrade
 
-__all__ = ["ChannelFactory", "PendingPortError", "execute"]
+__all__ = ["ChannelFactory", "PendingPortError", "Ports", "execute"]
 
 
 class PendingPortError(RuntimeError):
@@ -28,6 +30,17 @@ class PendingPortError(RuntimeError):
 #: What builds the channel a command drives. The application layer asks for
 #: one; the composition root is what knows how to build it.
 ChannelFactory = Callable[[ChannelOptions], Channel]
+
+
+@dataclass(frozen=True, slots=True)
+class Ports:
+    """The outside world the use cases may reach.
+
+    The composition root fills it with the real adapters; a use case never
+    imports the infrastructure itself.
+    """
+
+    upgrade: UpgradePorts
 
 
 #: The issue that owns each command's behaviour (docs/migration-plan.md).
@@ -49,8 +62,14 @@ _OWNER_ISSUES = {
 }
 
 
-def execute(request: CommandRequest, *, channel: ChannelFactory) -> CommandOutcome:
+def execute(
+    request: CommandRequest, *, channel: ChannelFactory, ports: Ports | None = None
+) -> CommandOutcome:
     """Run one command request."""
+    if isinstance(request, UpgradeRequest):
+        if ports is None:
+            raise PendingPortError("upgrade is not wired to its ports yet")
+        return run_upgrade(request, ports.upgrade)
     if isinstance(request, RefreshRequest):
         return asyncio.run(_refresh(request, channel))
     issue = _OWNER_ISSUES.get(request.command)

@@ -12,7 +12,7 @@ implementations and nobody can tell which one a Python port is failing.
 | Commit | `964798b46c827e82edb3adbcbcf6a2fc68b13d6c` |
 | Branch | `gazon1/p0-freeze-the-rust-behavior-contract-and-define` |
 | Commit date | 2026-11-30 |
-| Package version | `0.1.0` (`Cargo.toml`) |
+| Package version | `0.1.0` (`src/chatgpt_use/__init__.py` — the Python file is the version authority since #7; `Cargo.toml` carries `0.0.0` and is no longer a release prerequisite) |
 | Rust | `1.99.1` (2026-10-13), edition 2021 |
 | Host it was generated on | `x86_64-unknown-linux-gnu` |
 
@@ -121,6 +121,27 @@ child this invocation owns — must not be conflated.
 
 The contract files always describe the **pinned** column. A Python port that
 reproduces the released column is wrong.
+
+### Deviation from the pinned tree
+
+One `intentional_change`, made by #7 (the move from GitHub Release binaries to a
+Python package on PyPI):
+
+| Behavior | Pinned tree | Python port | Why it changed |
+|---|---|---|---|
+| `upgrade` when the latest version cannot be read (the index is unreachable) | Exits **2** | Exits **1** | The contract reserves `2` for usage errors (`clap`); a failed lookup is an ordinary failure, and `1` is what `exit_codes.by_status` gives `failed` |
+| `upgrade` version order | Dotted integers only, two to four parts: `1.0.0rc1` and `7` are not versions, so they never count as newer | PEP 440 order (PyPA `packaging`): a pre-release, a development release, an epoch and a one-part version are versions and compare the way the index orders them | The index publishes PEP 440 versions; the stdlib has no version parser, so the comparison uses `packaging` instead of a hand-rolled split |
+| `upgrade` install route | Judged from the path of the running executable (`cargo`, `cargo-binstall`, a checkout, unknown) | Judged from the path the package is installed at (`importlib.metadata`): `uv tool`, `pipx`, `uvx`, a checkout, unknown — the executable path is the fallback | The distribution moved from a GitHub Release binary to a Python package; the installers are now uv and pipx, and `importlib.metadata` says which one wrote the install |
+
+The Python port also reads the latest version from **PyPI** instead of the
+GitHub releases API, and refreshes a *copied* skill from the `SKILL.md` inside
+the installed package instead of printing `npx skills update chatgpt-use` —
+the packaged file is the same content the copy came from.
+
+The Rust binary's own self-upgrade path is retired with the binary: #7 removed
+`install.sh` and `install.ps1`, so PyPI is the only release channel. The Rust
+sources stay as the reference implementation until #20 removes them; they are
+not shipped.
 
 ## What is deliberately frozen as observed
 

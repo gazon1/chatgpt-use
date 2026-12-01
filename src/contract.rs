@@ -30,7 +30,7 @@ pub fn snapshot() -> Value {
         "contract_version": CONTRACT_VERSION,
         "package": {
             "name": env!("CARGO_PKG_NAME"),
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": env!("CHATGPT_USE_VERSION"),
         },
         "cli": cli_tree(),
         "errors": error_kinds(),

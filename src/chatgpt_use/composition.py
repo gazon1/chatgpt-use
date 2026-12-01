@@ -18,12 +18,13 @@ from .adapters.browser.chrome_use import find_binary
 from .adapters.browser.session import BrowserOpener
 from .application.channel import Channel
 from .application.requests import ChannelOptions, CommandRequest
-from .application.use_cases import execute
+from .application.use_cases import Ports, execute
 from .domain.enums import BusyPolicy
 from .domain.errors import AppError, ErrorKind
 from .domain.models import CommandOutcome
 from .infrastructure.paths import Paths
 from .infrastructure.surface_lock import SurfaceLock
+from .infrastructure.upgrade import SystemUpgrade
 
 __all__ = ["Runtime", "build_channel", "build_runtime"]
 
@@ -71,4 +72,5 @@ def build_runtime() -> Runtime:
     # The channel factory is handed in rather than imported: the application
     # layer never builds a browser itself, and the composition root is the
     # only place that knows how.
-    return Runtime(execute=lambda request: execute(request, channel=build_channel))
+    ports = Ports(upgrade=SystemUpgrade())
+    return Runtime(execute=lambda request: execute(request, channel=build_channel, ports=ports))

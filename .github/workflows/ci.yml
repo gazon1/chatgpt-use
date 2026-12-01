@@ -91,16 +91,10 @@ jobs:
       - run: uv run --locked pytest
       - name: packaging smoke test
         shell: bash
-        run: |
-          set -euo pipefail
-          uv build --out-dir dist
-          wheel="$(ls dist/*.whl)"
-          uv run --no-project --with "$wheel" chatgpt-use --version
-          uv run --no-project --with "$wheel" chatgpt-use --help
-          # the CLI and the distribution metadata must report the same version
-          cli_version="$(uv run --no-project --with "$wheel" chatgpt-use --version)"
-          dist_version="$(uv run --no-project --with "$wheel" python -c 'import importlib.metadata as m; print(m.version("chatgpt-use"))')"
-          test "$cli_version" = "chatgpt-use $dist_version"
+        # Builds the wheel, installs it into an isolated environment and runs
+        # the generated command from outside the checkout. Offline: the runtime
+        # dependencies come from the uv cache.
+        run: bash scripts/smoke-wheel.sh
 
   test:
     runs-on: ubuntu-latest
@@ -128,33 +122,15 @@ jobs:
       - run: uv sync --locked
       - run: cargo test --locked   # offline; never calls chrome-use
 
-  # The Linux release binaries must start on older distros (#6). Build them the
-  # way release-binaries.yml does and check the glibc they ask for; the x86_64
-  # one is also run on CentOS 7 (glibc 2.17).
-  linux-glibc-floor:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: ${{ matrix.target }}
-      - run: pip3 install --user --break-system-packages ziglang cargo-zigbuild
-      - run: cargo-zigbuild build --release --locked --target ${{ matrix.target }}.2.17
-      - run: scripts/check-glibc-floor.sh target/${{ matrix.target }}/release/chatgpt-use 2.17
-      - name: Run on CentOS 7 (glibc 2.17)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: |
-          docker run --rm -v "$PWD/target/${{ matrix.target }}/release:/b:ro" centos:7 /b/chatgpt-use --version
-          docker run --rm -v "$PWD/target/${{ matrix.target }}/release:/b:ro" centos:7 /b/chatgpt-use --help
+  # The Linux release binaries must start on older distros (#6). The binaries
+  # are gone since issue #7 replaced them with the Python distribution, so the
+  # glibc floor is a property of the Python version the package requires, not
+  # of a build.
 
   prepare-release:
-    needs: [test, linux-glibc-floor, python-check, python-test]
+    # The Rust tree is the reference implementation until issue #20 removes
+    # it, so its contract tests still gate the release.
+    needs: [test, python-check, python-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -193,11 +169,5 @@ jobs:
           git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-  release:
-    needs: prepare-release
-    if: needs.prepare-release.outputs.tag != ''
-    permissions:
-      contents: write
-    uses: ./.github/workflows/release-binaries.yml # zizmor: ignore[self-repository] actionlint does not know GitHub's `$/` syntax yet
-    with:
-      tag: ${{ needs.prepare-release.outputs.tag }}
+  # The tag push above starts release-python.yml: it publishes the wheel and
+  # the sdist to PyPI and proves that the published tool installs and runs.

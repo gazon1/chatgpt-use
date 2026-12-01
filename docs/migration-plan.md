@@ -88,7 +88,7 @@ contract, checked against fixtures rather than against a live service.
 |---|---|---|
 | **#9** | CI runs the same `hk` gates as the developer. | A local `hk run` and the CI job run the same tasks. |
 | **#10** | The dependency, security, license and workflow checks. | The checks are green and are not bypassable. |
-| **#7** | The Rust release packaging is replaced by the Python distribution. | A clean install and an upgrade work on every declared platform. |
+| **#7** | The Rust release packaging is replaced by the Python distribution: the package is published to PyPI and installed with `uv tool install` (persistent) or `uvx` (ephemeral). | A clean install and an upgrade work on every declared platform. |
 
 **Gate to leave Phase 5:** the Python build installs and upgrades the way the
 Rust release did, with the same user-visible contract.

@@ -1,10 +1,13 @@
 [package]
 name = "chatgpt-use"
-version = "0.1.0"
+# The released version lives in src/chatgpt_use/__init__.py; build.rs reads it
+# from there. The Rust tree is the reference implementation until issue #20
+# removes it, so it must not carry a version of its own.
+version = "0.0.0"
 edition = "2021"
 description = "Turn your ChatGPT web subscription into a coding-agent backend — no API key, no Codex billing. Built on chrome-use."
 license = "MIT"
-repository = "https://github.com/leeguooooo/chatgpt-use"
+repository = "https://github.com/gazon1/chatgpt-use"
 
 [[bin]]
 name = "chatgpt-use"
