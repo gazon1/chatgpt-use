@@ -42,6 +42,7 @@ __all__ = [
     "build_argv",
     "decode_eval_output",
     "find_binary",
+    "is_explicit_profile",
     "pick_binary",
     "profile_candidates",
 ]
@@ -131,6 +132,16 @@ def profile_candidates(profile: str, detected: Sequence[str] = ()) -> tuple[str 
     return (profile.strip(),)
 
 
+def is_explicit_profile(profile: str) -> bool:
+    """Is this a named Chrome profile, rather than one of the mode keywords?
+
+    An explicit name is an instruction about WHICH Chrome to drive, so it
+    must not be papered over by reusing whatever tab the session happens to
+    have open — that tab may belong to another profile entirely.
+    """
+    return profile.strip().lower() not in ("relay", "off", "current", "auto")
+
+
 def build_argv(
     binary: Path | str,
     args: Sequence[str],
@@ -213,10 +224,16 @@ class ChromeUse:
                 submitted=Submitted.no,
             ) from exc
         except ProcessCancelled as exc:
+            # The adapter knows the child was killed, not whether the prompt it
+            # carried reached ChatGPT — so it says nothing about that. The
+            # layer above does know: the turn's own flag says whether the
+            # submit had landed, and `classify` writes it into the envelope.
+            # Only the submit step may say "unknown"; that is what the Rust
+            # reference does, and the corpus is decided by it.
             raise AppError(
                 ErrorKind.cancelled,
-                f"chrome-use {list(args)} was cancelled and killed; nothing was sent",
-                submitted=Submitted.unknown,
+                f"chrome-use {list(args)} was cancelled and killed",
+                submitted=Submitted.no,
             ) from exc
         except ProcessSpawnError as exc:
             raise AppError(ErrorKind.error, f"could not run {self.binary}: {exc}") from exc

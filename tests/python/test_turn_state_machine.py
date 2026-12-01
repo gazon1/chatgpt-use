@@ -13,6 +13,7 @@ Two kinds of test live here:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 import pytest
 
@@ -146,13 +147,33 @@ class FakePage:
         self.user_count = 0
         self.presses = 0
         self.inserts = 0
+        self.stops = 0
         self.opened: list[str] = []
+        #: The profiles the navigations asked for.
+        self.opened_profiles: list[str | None] = []
+        #: The conversations the app's own sidebar was asked to switch to.
+        self.in_place_opens: list[str] = []
+        #: Whether switching through the sidebar works.
+        self.in_place_open = False
+        #: Whether a navigation brings the tab back to the conversation.
+        self.navigation_switches = True
+        #: What the conversation record holds about the last turn.
+        self.final_turn: ServerTurn | None = None
         #: Set to make the next insert fail.
         self.insert_error: AppError | None = None
         #: Set to make the next Enter press fail.
         self.press_error: AppError | None = None
         #: Set to make the submit land without a reply coming back.
         self.reply_on_submit = True
+        #: Set to make the page answer with something else than an exception.
+        self.press_raises: BaseException | None = None
+        #: Set to make the page raise something that is not an AppError.
+        self.user_turns_raises: BaseException | None = None
+        #: The state the page shows from the moment the prompt was sent; the
+        #: argument counts the reads since then.
+        self.after_submit: Callable[[int], PageState] | None = None
+        self._reads = 0
+        self._sent = False
 
     # -- the probes the state machine asks for ------------------------------
 
@@ -160,6 +181,9 @@ class FakePage:
         return ComposerState(composer=self.composer_present)
 
     async def state(self, timeout: float) -> PageState:
+        if self.after_submit is not None and self._sent:
+            self._reads += 1
+            return self.after_submit(self._reads)
         return PageState(
             convo=self.convo,
             user_count=self.user_count,
@@ -168,6 +192,8 @@ class FakePage:
         )
 
     async def user_turns(self, timeout: float) -> UserTurns:
+        if self._sent and self.user_turns_raises is not None:
+            raise self.user_turns_raises
         return UserTurns(count=self.user_count)
 
     async def fingerprint(self, timeout: float) -> Fingerprint:
@@ -206,6 +232,7 @@ class FakePage:
         return None
 
     async def click_stop(self, timeout: float) -> bool:
+        self.stops += 1
         return True
 
     async def project_ready(self, gizmo_id: str, timeout: float) -> bool:
@@ -213,6 +240,8 @@ class FakePage:
 
     async def press(self, key: str, timeout: float) -> None:
         self.presses += 1
+        if self.press_raises is not None:
+            raise self.press_raises
         if self.press_error is not None:
             raise self.press_error
         self._submit()
@@ -221,7 +250,10 @@ class FakePage:
         return True
 
     async def open_convo_in_place(self, convo_id: str, timeout: float) -> bool:
-        return False
+        self.in_place_opens.append(convo_id)
+        if self.in_place_open:
+            self.convo = convo_id
+        return self.in_place_open
 
     async def open_project_in_place(self, gizmo_id: str, timeout: float) -> bool:
         return True
@@ -233,13 +265,17 @@ class FakePage:
         return True
 
     async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
-        return None
+        return self.final_turn
 
     async def dismiss_dialog(self, timeout: float) -> bool:
         return True
 
     async def open(self, url: str, timeout: float, *, profile: str | None = None) -> None:
         self.opened.append(url)
+        self.opened_profiles.append(profile)
+        if "/c/" in url and self.navigation_switches:
+            # A navigation to a conversation shows that conversation.
+            self.convo = url.rsplit("/c/", 1)[1]
 
     async def close(self, timeout: float) -> None:
         return None
@@ -247,6 +283,7 @@ class FakePage:
     # -- the script ---------------------------------------------------------
 
     def _submit(self) -> None:
+        self._sent = True
         self.user_count += 1
         if not self.reply_on_submit:
             return
@@ -312,6 +349,9 @@ def test_a_failure_before_the_submit_is_retried_once() -> None:
 
 def test_a_drifted_conversation_fails_closed_before_anything_is_typed() -> None:
     page = FakePage(convo="chat-B")
+    # Neither the sidebar nor a navigation brings the tab back to our chat.
+    page.in_place_open = False
+    page.navigation_switches = False
     conversation = Conversation(page)  # type: ignore[arg-type]
     conversation.latch("chat-A")
     runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
@@ -360,3 +400,174 @@ def test_a_quiet_but_generating_reply_is_not_a_timeout() -> None:
 
     assert reply == "the reply"
     assert runner.submitted is True
+
+
+# ---------------------------------------------------------------------------
+# The submit ladder, once Enter has been pressed
+# ---------------------------------------------------------------------------
+
+
+def test_a_failure_after_enter_is_an_ambiguous_submit() -> None:
+    """Whatever went wrong after Enter, the prompt may be on the server: the
+    turn is typed as an ambiguous submit and the prompt is never resent."""
+    page = FakePage()
+    page.user_turns_raises = RuntimeError("the page went away")
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.submit_unknown
+    assert caught.value.submitted is Submitted.unknown
+    assert page.presses == 1
+
+
+def test_a_failure_after_enter_is_never_retried() -> None:
+    """An ambiguous submit is not retried — the prompt may already be there."""
+    page = FakePage()
+    page.user_turns_raises = RuntimeError("the page went away")
+    runner = _runner(page)
+
+    with pytest.raises(AppError):
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert page.presses == 1
+    assert page.inserts == 1
+
+
+# ---------------------------------------------------------------------------
+# The cancel
+# ---------------------------------------------------------------------------
+
+
+def test_a_cancel_stops_the_reply_of_our_own_conversation() -> None:
+    """The stop button is pressed when the tab provably shows our chat, and
+    the cancel is reported as `cancelled` only once the record confirms it."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    page.final_turn = ServerTurn(done=True, text="half a reply", finish="interrupted")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        cancelled=lambda: True,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert caught.value.submitted is Submitted.yes
+    assert page.stops == 1
+
+
+def test_a_cancel_never_stops_a_reply_that_is_not_ours() -> None:
+    """The conversation has no id yet, so the tab cannot be proven to be
+    showing ours: the stop button is left alone."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        cancelled=lambda: True,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancel_requested
+    assert caught.value.submitted is Submitted.yes
+    assert page.stops == 0
+    # The id on the tab is not latched: it is not ours to claim.
+    assert conversation.convo_id is None
+
+
+def test_a_cancel_on_a_drifted_tab_does_not_stop_the_other_reply() -> None:
+    """The tab moved to another chat while the turn was running: pressing
+    stop there would stop somebody else's reply."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+
+    def after_submit(reads: int) -> PageState:
+        page.convo = "chat-B"
+        return PageState(convo="chat-B", user_count=1)
+
+    page.after_submit = after_submit
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(  # type: ignore[arg-type]
+        page,
+        conversation,
+        poll_interval=0.01,
+        cancelled=lambda: True,
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancel_requested
+    assert page.stops == 0
+
+
+# ---------------------------------------------------------------------------
+# The reconnect
+# ---------------------------------------------------------------------------
+
+
+def test_a_drifted_tab_is_steered_back_through_the_sidebar() -> None:
+    """The app's own link is the cheap way back: no navigation, no reload."""
+    page = FakePage(convo="chat-B")
+    page.in_place_open = True
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-A")
+
+    asyncio.run(conversation.verify(30.0))
+
+    assert page.in_place_opens == ["chat-A"]
+    assert page.opened == []
+
+
+def test_a_drifted_tab_falls_back_to_a_navigation() -> None:
+    """When the sidebar does not work, the conversation is opened by URL."""
+    page = FakePage(convo="chat-B")
+    page.in_place_open = False
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-A")
+
+    asyncio.run(conversation.verify(30.0))
+
+    assert page.opened == ["https://chatgpt.com/c/chat-A"]
+    assert page.opened_profiles == [None]
+
+
+def test_a_lost_tab_is_reattached_and_the_turn_continues_without_resending() -> None:
+    """The tab was replaced while the reply was generating: the conversation
+    is reopened and the turn keeps observing — the prompt is never sent
+    twice."""
+    page = FakePage(convo="chat-1")
+    page.in_place_open = True
+    page.reply_on_submit = False
+
+    def after_submit(reads: int) -> PageState:
+        if reads <= 2:
+            return PageState(convo="chat-1", user_count=1)
+        if reads <= 5:
+            # The tab is showing another chat: our view of the turn is lost.
+            return PageState(convo="chat-other", user_count=1)
+        # The tab is back, and the reply is there.
+        return PageState(convo="chat-1", user_count=1, assistant_count=1, atext="the reply")
+
+    page.after_submit = after_submit
+    runner = _runner(page)
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.presses == 1
+    assert page.inserts == 1
+    assert page.in_place_opens == ["chat-1"]
+    assert page.opened == []

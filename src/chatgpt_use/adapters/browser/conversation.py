@@ -33,7 +33,7 @@ from typing import Any
 
 from ...domain.errors import AppError, ErrorKind
 from ...domain.turn import convo_drift
-from .chrome_use import ChromeUse, profile_candidates
+from .chrome_use import ChromeUse, is_explicit_profile, profile_candidates
 from .page import ChromeUsePage, Page
 
 __all__ = [
@@ -244,8 +244,14 @@ async def connect(
     # Navigating instead costs about 45 backend-api requests to re-boot the
     # SPA; the app's own "New chat" costs one. The throttle that has been
     # biting this account counts REQUESTS, not messages.
-    if await _in_place(page.new_chat_in_place(15.0)) and await conversation.wait_composer(
-        time.monotonic() + 20.0, 20
+    #
+    # An explicit `--profile` is an instruction about WHICH Chrome to drive,
+    # so it wins: the tab this session has open may well belong to another
+    # profile, and reusing it would silently ignore the override.
+    if (
+        not is_explicit_profile(profile)
+        and await _in_place(page.new_chat_in_place(15.0))
+        and await conversation.wait_composer(time.monotonic() + 20.0, 20)
     ):
         say("reusing the open ChatGPT tab (new chat, no page reload)")
         await enter_project(conversation, page, project, deadline, say)

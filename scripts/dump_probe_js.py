@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Dump the page probes of the Python port into a directory of `.js` files.
+
+The Rust reference has `dump_probe_js` (src/channel.rs) for the same purpose:
+`scripts/check-dom.sh` runs both probe sets against the same DOM fixtures of
+each known ChatGPT renderer, so a divergence between the two implementations
+shows up as a failing fixture rather than as a surprise in production.
+
+Usage: python scripts/dump_probe_js.py [target/probe-js-py]
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from chatgpt_use.adapters.browser.page import (
+    JS_ASSISTANT_COUNT,
+    JS_CLEAR_COMPOSER,
+    JS_CLICK_STOP,
+    JS_COMPOSER,
+    JS_COMPOSER_FINGERPRINT,
+    JS_DISMISS_DIALOG,
+    JS_LAST_ASSISTANT,
+    JS_STATE,
+    JS_USER_TURNS,
+    js_insert_text,
+)
+
+#: The probe name the DOM fixtures use -> the Python probe behind it.
+#: The names are the Rust ones, so one fixture file serves both sets.
+PROBES: dict[str, str] = {
+    "state": JS_STATE,
+    "user_turns": JS_USER_TURNS,
+    "assistant_count": JS_ASSISTANT_COUNT,
+    "last_assistant": JS_LAST_ASSISTANT,
+    "composer": JS_COMPOSER,
+    "dismiss_dialog": JS_DISMISS_DIALOG,
+    "click_stop": JS_CLICK_STOP,
+    "clear_composer": JS_CLEAR_COMPOSER,
+    "composer_fingerprint": JS_COMPOSER_FINGERPRINT,
+    "insert_hello": js_insert_text("hello"),
+}
+
+
+def main() -> int:
+    """Write every probe into the target directory."""
+    target = Path(sys.argv[1] if len(sys.argv) > 1 else "target/probe-js-py")
+    target.mkdir(parents=True, exist_ok=True)
+    for name, js in PROBES.items():
+        (target / f"{name}.js").write_text(js, encoding="utf-8")
+    print(f"wrote {len(PROBES)} probes to {target}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

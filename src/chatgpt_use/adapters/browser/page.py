@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 from typing import Any, Protocol
 
+from ...domain.errors import AppError, ErrorKind
 from ...domain.turn import (
     ComposerState,
     Fingerprint,
@@ -153,7 +154,7 @@ JS_COMPOSER_HELPER = r"""
       '#prompt-textarea, [data-testid="prompt-textarea"], ' +
       '[contenteditable="true"][data-lexical-editor="true"], ' +
       'form[data-chatgpt-composer] [contenteditable="true"][role="textbox"], ' +
-      'form [data-composer-markdown][contenteditable="true"][role="textbox"]')
+      'form [data-composer-markdown][contenteditable="true"][role="textbox"]')]
       .filter(n => !hidden(n) && !n.closest('[data-turn-key], [data-message-author-role], .markdown'));
     const live = all.filter(n => !all.some(o => o !== n && n.contains(o)));
     for (const n of document.querySelectorAll('[data-cgu-composer]')) {
@@ -845,9 +846,17 @@ class ChromeUsePage:
     async def login(self, timeout: float) -> LoginProbe:
         try:
             value = await self.chrome.eval(JS_WANTS_LOGIN, timeout=timeout)
-        except Exception:
+        except AppError as exc:
+            if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+                # A timeout or a cancellation says the browser did not answer,
+                # not that the page is readable — it is not evidence about the
+                # page at all, so it is not swallowed. The Rust reference
+                # treats the same two as fatal (`fatal_eval_error`).
+                raise
             # A login claim needs positive evidence: an unreadable page is not
             # a login page.
+            return LoginProbe(readable=False)
+        except Exception:
             return LoginProbe(readable=False)
         data = _mapping(value)
         if data is None:

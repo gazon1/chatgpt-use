@@ -34,7 +34,6 @@ from ...domain.turn import (
     SubmitFailureKind,
     UserTurns,
     composer_fingerprint,
-    convo_drift,
     judge_record,
     reattach_after,
     strip_private_markers,
@@ -249,19 +248,29 @@ class TurnRunner:
 
         The send button is never skipped: it is *naturally inert* once the
         submit landed, because the button then becomes the stop button.
+
+        Once Enter has been pressed the prompt may be on the server, so every
+        failure from here on is an *ambiguous* submit — whatever went wrong,
+        and whatever kind of exception it was. Only the submit step may say
+        "unknown"; nothing later may downgrade that.
         """
         try:
             await self.page.press("Enter", budget)
+            if await self._await_user_turn(baseline_users, 3.0, budget):
+                return
+            await self._ignore(self.page.click(SEND_BUTTON_SELECTOR, budget))
+            if await self._await_user_turn(baseline_users, 5.0, budget):
+                return
+            await self._ignore(self.page.dispatch_enter(budget))
+            if await self._await_user_turn(baseline_users, 5.0, budget):
+                return
         except AppError as exc:
             raise SubmitFailure(SubmitFailureKind.ambiguous, exc.message, exc) from None
-        if await self._await_user_turn(baseline_users, 3.0, budget):
-            return
-        await self._ignore(self.page.click(SEND_BUTTON_SELECTOR, budget))
-        if await self._await_user_turn(baseline_users, 5.0, budget):
-            return
-        await self._ignore(self.page.dispatch_enter(budget))
-        if await self._await_user_turn(baseline_users, 5.0, budget):
-            return
+        except Exception as exc:
+            raise SubmitFailure(
+                SubmitFailureKind.ambiguous,
+                f"{type(exc).__name__}: {exc}",
+            ) from None
         raise SubmitFailure(
             SubmitFailureKind.ambiguous,
             "the message was never submitted: no new user turn appeared after pressing "
@@ -465,18 +474,41 @@ class TurnRunner:
         """Honour a cancel mid-turn: press stop, and report `cancelled` only
         once the conversation record confirms the reply stopped.
 
-        Stop is pressed only while the tab shows OUR pinned conversation: the
-        stop button acts on whatever page is open, and a cancel must never
-        stop somebody else's reply.
+        The stop button acts on whatever is generating in the tab, so it is
+        pressed only while the tab provably shows OUR pinned conversation: the
+        pinned id and the tab's id must be the same one. A conversation that
+        has no id yet cannot be proven to be ours — ChatGPT only puts
+        `/c/<id>` in the URL once the first turn is persisted — and neither
+        can a tab that drifted off the pinned chat. In those cases the stop
+        button is left alone (pressing it could stop somebody else's reply)
+        and the cancel is reported as `cancel_requested`: the reply may still
+        be generating.
+
+        The Rust reference pressed stop in that case as well; this port does
+        not, because the stop button is not ours to press.
         """
         self.progress("cancel requested; stopping this conversation's reply")
         give_up = time.monotonic() + _STOP_GIVE_UP
         while True:
+            pinned = self.conversation.convo_id
             current = await self.conversation.current_id(10.0)
-            if convo_drift(self.conversation.convo_id, current) is None:
-                await self._ignore(self.page.click_stop(10.0))
-            if self.conversation.convo_id is None and current is not None:
-                self.conversation.latch(current)
+            if pinned is None:
+                raise AppError(
+                    ErrorKind.cancel_requested,
+                    "cancel requested before this conversation had an id, so the tab "
+                    "could not be proven to be showing this conversation and the stop "
+                    "button was not pressed; the reply may still be generating",
+                    submitted=Submitted.yes,
+                )
+            if current != pinned:
+                raise AppError(
+                    ErrorKind.cancel_requested,
+                    f"cancel requested, but the tab is no longer showing conversation "
+                    f"{pinned}, so the stop button was not pressed — pressing it could "
+                    "stop somebody else's reply. The reply may still be generating.",
+                    submitted=Submitted.yes,
+                )
+            await self._ignore(self.page.click_stop(10.0))
             turn = await self._server_final(10.0)
             if turn is not None:
                 if turn.finish == "interrupted":

@@ -9,6 +9,30 @@ permissions:
   contents: read
 
 jobs:
+  # The page probes against DOM fixtures of each known ChatGPT renderer.
+  # jsdom, never a browser and never chatgpt.com. The fixtures are the
+  # Rust reference's, so both probe sets are checked against them.
+  dom-fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@c771a70c6277c0a99b617c3a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.10"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - run: uv sync --locked
+      - name: install jsdom
+        # The pinned version, the same one scripts/check-dom.sh installs.
+        run: npm install --no-audit --no-fund --prefix target/dom-check jsdom@26 # zizmor: ignore[adhoc-packages] the DOM fixtures need jsdom, and the version is pinned
+      - name: run the DOM fixtures
+        run: uv run --locked pytest tests/python/test_dom_fixtures.py
+
   # The canonical Python gate: exactly `mise run check`, the command a
   # developer runs locally, with the toolchain pinned by mise.toml.
   # Offline with respect to ChatGPT and the browser: the tests never reach

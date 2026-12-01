@@ -19,10 +19,12 @@ from chatgpt_use.adapters.browser.chrome_use import (
     ChromeUse,
     build_argv,
     decode_eval_output,
+    is_explicit_profile,
     pick_binary,
     profile_candidates,
 )
-from chatgpt_use.domain.errors import AppError, ErrorKind
+from chatgpt_use.domain.errors import AppError, ErrorKind, Submitted
+from chatgpt_use.domain.turn import classify
 
 #: Where the source tree lives, for the "one adapter" guard.
 SRC = Path(__file__).resolve().parents[2] / "src" / "chatgpt_use"
@@ -119,6 +121,37 @@ def test_every_browser_process_call_goes_through_one_adapter() -> None:
         if "run_process" in path.read_text():
             callers.append(path.relative_to(SRC).as_posix())
     assert callers == []
+
+
+def test_a_cancelled_child_leaves_the_submission_state_to_the_turn() -> None:
+    """The adapter killed the child; it does not know whether the prompt it
+    carried reached ChatGPT. Only the submit step may say "unknown" — so the
+    turn's own flag decides, and the classification is what writes it."""
+    error = AppError(ErrorKind.cancelled, "chrome-use was cancelled and killed")
+
+    assert classify(error, False).submitted is Submitted.no
+    assert classify(error, True).submitted is Submitted.yes
+
+
+def test_the_adapter_does_not_claim_the_prompt_was_not_sent() -> None:
+    """A cancelled chrome-use is not evidence about the prompt: the error it
+    raises must not pin the submission state to `no` on its own."""
+    from chatgpt_use.adapters.browser import chrome_use as adapter
+
+    source = adapter.__file__
+    text = Path(source).read_text()
+    assert "Submitted.unknown" not in text
+
+
+def test_an_explicit_profile_is_not_one_of_the_mode_keywords() -> None:
+    """`relay`, `off`, `current` and `auto` are modes; anything else names a
+    Chrome profile."""
+    assert is_explicit_profile("relay") is False
+    assert is_explicit_profile("off") is False
+    assert is_explicit_profile("current") is False
+    assert is_explicit_profile("auto") is False
+    assert is_explicit_profile("Work") is True
+    assert is_explicit_profile("  work  ") is True
 
 
 def test_the_adapter_reports_a_failed_child_with_its_own_words(tmp_path: Path) -> None:
