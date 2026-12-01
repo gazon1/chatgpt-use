@@ -181,7 +181,7 @@ code and the row says what it replaces.
 | Packaging | `uv` + `pyproject.toml` + `uv.lock` | `uv` as pinned by #8 | `poetry`, `pip-tools` | one resolver, one lockfile, `uv sync --locked` in CI | no | #8 |
 | Distribution | `uv tool install` / `pipx` | — | PyInstaller as primary | a frozen bundle is a second packaging story | no | #7 |
 | CLI | Typer | `>=0.12` | `argparse`, bare `click` | flag names, `--help` shape and exit 2 follow from one convention | no | #14 |
-| Models | Pydantic v2 at the boundary, dataclasses inside | `pydantic>=2.7` | Pydantic everywhere; dataclasses everywhere | validation belongs where untrusted input enters | no | #14 |
+| Models | Pydantic v2 at the boundary, dataclasses inside | `pydantic>=2.7,<3` | Pydantic everywhere; dataclasses everywhere | validation belongs where untrusted input enters | no | #14 |
 | Async | `asyncio` | stdlib | `trio`, threads | the MCP SDK is asyncio-native; threads make "kill only our process" harder to prove | no | #15 |
 | MCP | Official MCP Python SDK | `mcp>=2,<3` | hand-written servers, `fastmcp` | the SDK is the maintained implementation of the protocol we currently hand-roll | no | #18 |
 | HTTP/SSE | Litestar | `litestar>=2` | `starlette`, `fastapi`, `aiohttp` | typed handlers and SSE for the `/v1/messages` adapter | no | #19 |
