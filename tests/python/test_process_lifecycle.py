@@ -915,6 +915,94 @@ def test_a_stalled_creation_cannot_hold_the_caller(
     assert created[0].returncode is not None
 
 
+def test_a_shutdown_waits_for_the_child_of_an_abandoned_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host's shutdown does not run over a late child.
+
+    The caller returns on time when a creation stalls, but the child that
+    creation produces is still ours (#38). If the abandoned cleanup were only
+    scheduled, the parent could run its shutdown — or die of the signal — and
+    exit the event loop before the child was stopped, leaving it driving the
+    shared browser with nobody watching. That is the one outcome the whole
+    lifecycle layer exists to prevent.
+
+    The cleanup is held open on purpose, so the window is deterministic: while
+    it is in flight the shutdown must not run, and the moment it is done the
+    shutdown runs — on a child that is already gone.
+    """
+    script = _script(tmp_path)
+    release = asyncio.Event()
+    cleanup_open = asyncio.Event()
+    created: list[asyncio.subprocess.Process] = []
+    order: list[str] = []
+    original_spawn = process_adapter._spawn
+    original_stop = process_adapter._stop
+
+    async def stalled_spawn(*args: Any, **kwargs: Any) -> Any:
+        await release.wait()
+        proc = await original_spawn(*args, **kwargs)
+        created.append(proc)
+        return proc
+
+    async def held_stop(proc: Any, collect: Any) -> Any:
+        # The cleanup is in flight, and it stays there until the test says so.
+        await cleanup_open.wait()
+        order.append("child-reaped")
+        return await original_stop(proc, collect)
+
+    monkeypatch.setattr(process_adapter, "_spawn", stalled_spawn)
+    monkeypatch.setattr(process_adapter, "_stop", held_stop)
+    monkeypatch.setattr(process_adapter, "SPAWN_GRACE", 0.3)
+
+    def host_shutdown(signum: int, frame: Any) -> None:
+        order.append("host")
+        # What the host sees when its own shutdown finally runs.
+        reaped = bool(created) and created[0].returncode is not None
+        order.append("host-child-reaped" if reaped else "host-over-live-child")
+
+    async def scenario() -> None:
+        previous = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, host_shutdown)
+        try:
+            with coordinator.running():
+                with pytest.raises(ProcessTimeout):
+                    await run_process([sys.executable, str(script), "hang"], timeout=0.2)
+                # The caller returned on time; the creation is still pending.
+                assert created == []
+
+                # The child appears, and its cleanup is registered and held.
+                release.set()
+                await _await(created)
+                for _ in range(500):
+                    if coordinator._deferred:
+                        break
+                    await asyncio.sleep(0.02)
+                assert coordinator._deferred, "the abandoned child is not owned"
+
+                # A shutdown asked for now must wait for that cleanup.
+                coordinator._on_term(signal.SIGTERM, None)
+                for _ in range(25):
+                    await asyncio.sleep(0.02)
+                assert order == [], f"the host shut down over its child: {order}"
+
+                # Let the cleanup finish: only then may the host shut down.
+                cleanup_open.set()
+                for _ in range(500):
+                    if "host-child-reaped" in order:
+                        break
+                    await asyncio.sleep(0.02)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    _run(scenario(), seconds=60)
+
+    assert "child-reaped" in order, order
+    assert order[-2:] == ["host", "host-child-reaped"], order
+    assert created[0].returncode is not None
+    assert coordinator._deferred == set()
+
+
 def test_a_cancelled_run_does_not_wait_out_a_stalled_creation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

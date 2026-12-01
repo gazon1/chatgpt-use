@@ -435,6 +435,10 @@ def _abandon(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
     The creation is still running: a caller that returned on time does not
     give up ownership of what it produces. The child is stopped and reaped as
     soon as it exists, on a task of its own — the caller is already gone.
+
+    The cleanup is registered with the lifecycle owner, so a shutdown that
+    arrives in the meantime waits for it: returning the caller on time must
+    not turn into exiting the parent before the child is stopped.
     """
     later: set[asyncio.Task[Any]] = set()
 
@@ -448,6 +452,9 @@ def _abandon(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
         )
         later.add(cleanup)
         cleanup.add_done_callback(later.discard)
+        # The header of the shutdown waits for it: the child is still ours,
+        # and the host must not shut down over its head.
+        coordinator.defer(cleanup)
 
     spawn.add_done_callback(stop_it)
 

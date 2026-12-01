@@ -61,9 +61,14 @@ class ShutdownCoordinator:
 
     def __init__(self) -> None:
         self._tasks: list[asyncio.Task[Any] | None] = []
+        #: Children whose creation outlasted the caller. They are still ours:
+        #: the shutdown waits for them before it lets the host run.
+        self._deferred: set[asyncio.Task[Any]] = set()
         self._previous: _Handler = None
         self._signalled: tuple[int, Any] | None = None
         self._installed = False
+        self._finishing = False
+        self._waiting: asyncio.Task[Any] | None = None
 
     def install(self) -> bool:
         """Take the SIGTERM disposition. Returns whether it is ours.
@@ -94,6 +99,24 @@ class ShutdownCoordinator:
             return
         self._restore()
         self._signalled = None
+
+    def defer(self, cleanup: asyncio.Task[Any]) -> None:
+        """An abandoned creation is still ours: the shutdown waits for it.
+
+        A run that gave up on a stalled creation returns on time, but the
+        child that creation produces is still ours to stop (#38). The cleanup
+        is registered here, so the host's shutdown does not run until it is
+        done — otherwise the parent could exit and leave the child behind,
+        which is the one outcome this whole layer exists to prevent.
+        """
+        self._deferred.add(cleanup)
+
+        def done(task: asyncio.Task[Any]) -> None:
+            self._deferred.discard(task)
+            if not self._deferred:
+                self._finish()
+
+        cleanup.add_done_callback(done)
 
     def register(self, task: asyncio.Task[Any] | None) -> None:
         """A run owns a child: a SIGTERM has to reach it."""
@@ -146,8 +169,17 @@ class ShutdownCoordinator:
             self._finish()
 
     def _finish(self) -> None:
-        """Every child is stopped: let the host's own shutdown run, once."""
+        """Every child is stopped: let the host's own shutdown run, once.
+
+        "Every child" includes the ones a run gave up waiting for: a stalled
+        creation that has not produced its child yet is still going to, and
+        the host's shutdown has to wait for it. That wait is bounded by the
+        cleanup itself (`_stop` is), so this cannot hang the shutdown.
+        """
         if not self._installed or self._signalled is None:
+            return
+        if self._deferred:
+            self._finish_after_deferred()
             return
         signum, frame = self._signalled
         self._signalled = None
@@ -161,6 +193,29 @@ class ShutdownCoordinator:
             previous(signum, frame)
             return
         self._die_of_the_signal()
+
+    def _finish_after_deferred(self) -> None:
+        """Let the shutdown run once the abandoned creations are stopped.
+
+        Scheduled, not awaited: the caller that cancelled the run has to be
+        able to return, and the signal handler has to return to the loop. The
+        wait is shielded, so a cancellation landing here does not skip it.
+        """
+        if self._finishing:
+            return
+        self._finishing = True
+        # The reference is kept: an unreferenced task can be collected while
+        # it still has work to do, and this one stops a child.
+        self._waiting = asyncio.get_running_loop().create_task(self._await_deferred())
+
+    async def _await_deferred(self) -> None:
+        """Wait for every abandoned creation to be stopped, then shut down."""
+        try:
+            while self._deferred:
+                await asyncio.wait(set(self._deferred))
+        finally:
+            self._finishing = False
+        self._finish()
 
     def _restore(self) -> None:
         """Put back what was there before this layer took over."""
