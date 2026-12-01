@@ -32,6 +32,10 @@ class World:
     open_errors: dict[str | None, AppError] = field(default_factory=dict)
     #: The profiles that hold a live chatgpt.com session.
     signed_in: list[str] = field(default_factory=list)
+    #: Whether the app's own "New chat" control is there to be clicked.
+    new_chat_ok: bool = False
+    #: How long the in-place switch takes to answer.
+    new_chat_delay: float = 0.0
 
 
 class FakeChrome:
@@ -41,6 +45,8 @@ class FakeChrome:
         self.binary = binary
         self.session = session
         self.calls: list[tuple[Any, ...]] = []
+        #: The timeout every script was given, in order.
+        self.timeouts: list[tuple[str, float]] = []
         #: The world this browser plays in.
         self.world = World()
         #: The profile of the last open.
@@ -48,8 +54,13 @@ class FakeChrome:
 
     async def eval(self, js: str, *, timeout: float) -> Any:
         self.calls.append(("eval", js))
+        self.timeouts.append((js, timeout))
         if "__cguComposer" in js:
             return {"composer": True, "limited": False}
+        if "new chat" in js:
+            if self.world.new_chat_delay:
+                await asyncio.sleep(self.world.new_chat_delay)
+            return {"ok": self.world.new_chat_ok}
         return {"ok": False}
 
     async def open(self, url: str, *, timeout: float, profile: str | None = None) -> None:
@@ -91,6 +102,10 @@ class Rig:
         """Every script the browser was asked to run."""
         return [call[1] for call in self.chromes[0].calls if call[0] == "eval"]
 
+    def timeout_of(self, needle: str) -> float:
+        """The timeout the last script mentioning `needle` was given."""
+        return next(timeout for js, timeout in reversed(self.chromes[0].timeouts) if needle in js)
+
 
 @pytest.fixture
 def rig(monkeypatch: pytest.MonkeyPatch) -> Rig:
@@ -112,13 +127,13 @@ def rig(monkeypatch: pytest.MonkeyPatch) -> Rig:
     return made
 
 
-def _connect(profile: str) -> None:
+def _connect(profile: str, timeout: float = 30.0) -> None:
     asyncio.run(
         connect(
             binary="/nonexistent/chrome-use",
             session="session-issue-15",
             profile=profile,
-            timeout=30.0,
+            timeout=timeout,
         )
     )
 
@@ -137,6 +152,43 @@ def test_the_relay_mode_still_reuses_the_open_tab(rig: Rig) -> None:
 
     assert any("new chat" in js for js in rig.evals()), "the open tab was not reused"
     assert rig.opens() == [("open", WEB_NEW_CHAT_URL, None)]
+
+
+def test_a_spent_budget_buys_no_in_place_switch(rig: Rig) -> None:
+    """The reuse is an optimization, not a second budget: a deadline that is
+    already gone stops it before the browser is touched."""
+    with pytest.raises(AppError) as caught:
+        _connect("relay", timeout=0.0)
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert not any("new chat" in js for js in rig.evals()), "the browser was asked anyway"
+
+
+def test_the_reuse_spends_the_callers_budget(rig: Rig) -> None:
+    """The in-place switch gets the caller's budget, and the composer wait
+    gets only what is left of it — not a budget of its own."""
+    rig.world.new_chat_ok = True
+    rig.world.new_chat_delay = 1.0
+
+    _connect("relay", timeout=10.0)
+
+    switch = rig.timeout_of("new chat")
+    composer = rig.timeout_of("__cguComposer")
+    assert switch <= 10.0, "the switch was given more than the caller asked for"
+    assert composer < switch, "the composer wait was given a fresh budget"
+    assert composer > 8.0, "the composer wait did not get the remainder"
+
+
+def test_the_reuse_cannot_outlive_the_deadline(rig: Rig) -> None:
+    """A reuse that takes longer than the budget does not hand back a
+    connected browser: the run ends with the timeout."""
+    rig.world.new_chat_ok = True
+    rig.world.new_chat_delay = 1.5
+
+    with pytest.raises(AppError) as caught:
+        _connect("relay", timeout=1.0)
+
+    assert caught.value.kind is ErrorKind.timeout
 
 
 def test_auto_tries_the_relay_first(rig: Rig) -> None:

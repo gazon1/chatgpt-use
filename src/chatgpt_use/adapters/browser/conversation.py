@@ -240,6 +240,10 @@ async def connect(
     The profile candidates are the Rust reference's: `relay` (no `--profile`
     flag at all) first, then the profiles that were detected as signed in;
     an explicit `--profile` name means exactly that profile and nothing else.
+
+    The timeout is the budget of the whole call: the reuse of the open tab
+    spends it like every other step does, so the connection cannot outlive
+    the timeout it was given.
     """
     say = progress or (lambda _message: None)
     chrome = ChromeUse(binary, session, cancelled=cancelled)
@@ -255,10 +259,18 @@ async def connect(
     # An explicit `--profile` is an instruction about WHICH Chrome to drive,
     # so it wins: the tab this session has open may well belong to another
     # profile, and reusing it would silently ignore the override.
+    #
+    # Both steps of the reuse spend the caller's budget and not a budget of
+    # their own: the in-place switch gets what is left of the deadline, and
+    # the composer wait gets what is left after that. A fresh budget here
+    # would let the connection outlive the timeout the caller gave it — and
+    # return a browser the caller had already given up on.
     if (
         not is_explicit_profile(profile)
-        and await _in_place(page.new_chat_in_place(15.0))
-        and await conversation.wait_composer(Deadline.in_seconds(20.0), 20)
+        and await _in_place(
+            page.new_chat_in_place(deadline.bounded(15.0, "switching to a fresh chat"))
+        )
+        and await conversation.wait_composer(deadline, 20)
     ):
         say("reusing the open ChatGPT tab (new chat, no page reload)")
         await enter_project(conversation, page, project, deadline, say)
