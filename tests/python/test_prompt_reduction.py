@@ -32,9 +32,11 @@ from chatgpt_use.domain.reduction import (
 from chatgpt_use.domain.turn import Deadline, RejectionReading
 
 
-def reading(text: str, counts: dict[str, int] | None = None) -> RejectionReading:
-    """A page snapshot: the notices it shows, and how many of each."""
-    return RejectionReading(text=text, counts=counts or {})
+def reading(
+    text: str, counts: dict[str, int] | None = None, rewrites: dict[str, int] | None = None
+) -> RejectionReading:
+    """A page snapshot: the notices it shows, how many of each, and the writes."""
+    return RejectionReading(text=text, counts=counts or {}, rewrites=rewrites or {})
 
 
 # ---------------------------------------------------------------------------
@@ -451,8 +453,48 @@ def test_an_identical_second_refusal_is_fresh() -> None:
 
 def test_the_same_node_with_new_text_is_fresh() -> None:
     """One alert, re-filled: the count is unchanged but the page changed."""
-    fresh = classify_rejection(reading("The message you submitted was too long"))
+    stale = "You have 3 credits left"
+    fresh = classify_rejection(
+        reading(_TOO_LONG, {_TOO_LONG: 1}), baseline=reading(stale, {stale: 1})
+    )
     assert fresh is not None
+
+
+def test_a_notice_filled_again_is_a_new_refusal() -> None:
+    """The same node, the same wording — only the WRITE tells the two apart.
+
+    The count of the phrase does not change, so a refusal that reuses the
+    notice it already had would look like the stale notice that never went
+    away, and the retry schedule would stop after a single reduction.
+    """
+    fresh = classify_rejection(
+        reading(_TOO_LONG, {_TOO_LONG: 1}, {_TOO_LONG: 1}),
+        baseline=reading(_TOO_LONG, {_TOO_LONG: 1}),
+    )
+    assert fresh is not None, "the notice was written again after the baseline"
+
+
+def test_a_notice_left_alone_is_not_a_new_refusal() -> None:
+    """The old notice stays and nothing was written: nothing may be reduced."""
+    assert (
+        classify_rejection(
+            reading(_TOO_LONG, {_TOO_LONG: 1}, {_TOO_LONG: 1}),
+            baseline=reading(_TOO_LONG, {_TOO_LONG: 1}, {_TOO_LONG: 1}),
+        )
+        is None
+    )
+
+
+def test_a_write_of_another_notice_is_not_a_refusal() -> None:
+    """A page that re-renders something else is not evidence of a refusal."""
+    other = "You have 3 credits left"
+    assert (
+        classify_rejection(
+            reading(_TOO_LONG, {_TOO_LONG: 1}, {other: 1}),
+            baseline=reading(_TOO_LONG, {_TOO_LONG: 1}),
+        )
+        is None
+    )
 
 
 def test_an_old_notice_alone_is_not_a_refusal() -> None:

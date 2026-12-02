@@ -35,6 +35,7 @@ from ..domain.models import (
     merge_submitted,
     valid_request_id,
 )
+from .atomic import fsync_dir, write_atomic
 from .filelock import file_lock, lock_path
 from .paths import Paths
 
@@ -139,12 +140,7 @@ class ReceiptStore:
         """
         path = self.path(receipt.request_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".json.{os.getpid()}.tmp")
-        with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(receipt.to_json(), handle, indent=2, ensure_ascii=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        write_atomic(path, json.dumps(receipt.to_json(), indent=2, ensure_ascii=False))
 
     def update(self, request_id: str, change: Callable[[Receipt], Receipt]) -> Receipt | None:
         """Read, change, write — under a lock, so two runs cannot clobber.
@@ -285,16 +281,27 @@ class ReceiptStore:
         error: str | None = None,
         conversation_id: str | None = None,
     ) -> Receipt | None:
-        """Close the receipt with the turn's outcome.
+        """Close the request with its outcome, in one step.
 
-        A reply that exists (even one that failed validation) means the turn
-        completed and the prompt was sent; otherwise the failure says how far
-        it got. `submitted` is never downgraded.
+        A reply that exists — `completed`, and also `schema_violation` and
+        `unparseable`, which are answers that failed processing — means the
+        prompt was sent and the request is over, whatever state it was in. One
+        operation, not `mark_submitted()` then `finish()`: the transition table
+        forbids `accepted → completed`, so a caller holding an answer cannot
+        report it by walking the state machine, and two writes are not one
+        (PR #48 review, round nine).
+
+        A request that had already ended keeps the outcome it recorded: a late
+        write does not reopen a finished request. `submitted` is never
+        downgraded.
         """
         replied = status in ("completed", "schema_violation", "unparseable")
         landed = Submitted.yes if replied else (submitted or Submitted.unknown)
 
         def change(receipt: Receipt) -> Receipt:
+            if receipt.state in (ReceiptState.completed, ReceiptState.failed):
+                # The request is over; a late write does not reopen it.
+                return receipt
             return Receipt(
                 **{
                     **_fields(receipt),
@@ -306,14 +313,39 @@ class ReceiptStore:
                 }
             )
 
-        return self.update(request_id, change)
+        # Closing a request is a terminal operation, not a step in the state
+        # machine: it applies the end state directly. `update`'s per-step guard
+        # exists to stop a caller wandering between steps, which is a different
+        # concern.
+        return self._write(request_id, change)
+
+    def _write(self, request_id: str, change: Callable[[Receipt], Receipt]) -> Receipt | None:
+        """Read, change, write — under the lock, without the per-step guard."""
+        try:
+            with self._locked(request_id):
+                current = self.load(request_id)
+                if current is None:
+                    print(
+                        f"warning: receipt {self.path(request_id)} is missing; not updated",
+                        file=sys.stderr,
+                    )
+                    return None
+                changed = change(current)
+                if changed == current:
+                    return current
+                updated = Receipt(**{**_fields(changed), "updated_at": now_secs()})
+                self.save(updated)
+                return updated
+        except OSError as exc:
+            print(f"warning: could not update receipt: {exc}", file=sys.stderr)
+            return None
 
     def cancel_marker(self, request_id: str, token: str) -> Path:
         """`requests/<id>.<token>.cancel` (`contract.json` → `paths.cancel_marker`).
 
         The token is part of the NAME, so each run watches and removes only
-        its own marker: a refused duplicate, a stale marker from an earlier
-        run and a later retry cannot act on each other's.
+        its own marker: a refused duplicate, a stale marker from an earlier run
+        and a later retry cannot act on each other's.
         """
         if not valid_request_id(request_id):
             raise ValueError(f"invalid request id: {request_id!r}")
@@ -355,6 +387,9 @@ def _create_new(path: Path, receipt: Receipt) -> bool:
         json.dump(receipt.to_json(), handle, indent=2, ensure_ascii=False)
         handle.flush()
         os.fsync(handle.fileno())
+    # The claim is the one write that must not be lost: it is what proves a
+    # crash did not send the prompt.
+    fsync_dir(path.parent)
     return True
 
 

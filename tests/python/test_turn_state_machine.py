@@ -176,6 +176,8 @@ class FakePage:
         self.rejection_text = ""
         #: How many times each notice is on the page.
         self.rejection_counts: dict[str, int] = {}
+        #: Which notices were written again since the reading before.
+        self.rejection_rewrites: dict[str, int] | Callable[[], dict[str, int]] = {}
         self.rejection_error: BaseException | None = None
         #: The image paths the turn uploaded.
         self.uploaded: list[str] = []
@@ -338,7 +340,14 @@ class FakePage:
             raise self.rejection_error
         if callable(self.rejection_text):
             return RejectionReading(text=self.rejection_text(), counts={})
-        return RejectionReading(text=self.rejection_text, counts=dict(self.rejection_counts))
+        rewrites = self.rejection_rewrites
+        if callable(rewrites):
+            rewrites = rewrites()
+        return RejectionReading(
+            text=self.rejection_text,
+            counts=dict(self.rejection_counts),
+            rewrites=dict(rewrites),
+        )
 
     async def tag_upload(self, timeout: float) -> bool:
         self.tagged.append(True)
@@ -1457,6 +1466,42 @@ def test_a_cancel_during_the_submit_ladder_stops_the_fallbacks() -> None:
     # button, and it must not be pressed after a cancellation.
     assert SEND_BUTTON_SELECTOR not in page.clicks, "no send-button fallback"
     assert page.dispatches == 0, "no synthetic Enter after a cancellation"
+
+
+# ---------------------------------------------------------------------------
+# A refusal that reuses the notice it already had
+# ---------------------------------------------------------------------------
+
+_TOO_LONG = "The message you submitted was too long, please edit it and resubmit"
+
+
+def test_a_notice_filled_again_is_a_refusal_and_not_a_lost_submit() -> None:
+    """The same node, the same wording: only the write tells it apart.
+
+    The phrase is on the page exactly as often as before the attempt, so
+    without the write the refusal looks like the stale notice that never went
+    away — and the turn reports a lost submit instead of a refusal, which
+    ends the reduction schedule after one try.
+    """
+    page = FakePage()
+    page.swallow_enter = True  # no user turn appears, so the ladder runs
+    page.rejection_text = _TOO_LONG
+    page.rejection_counts = {_TOO_LONG: 1}
+    reads = {"count": 0}
+
+    def rewrites() -> dict[str, int]:
+        # The reading before Enter sees no write; the ladder's read sees one.
+        reads["count"] += 1
+        return {} if reads["count"] == 1 else {_TOO_LONG: 1}
+
+    page.rejection_rewrites = rewrites
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5))
+
+    assert caught.value.kind is ErrorKind.not_submitted
+    assert "too long" in caught.value.message
 
 
 # ---------------------------------------------------------------------------

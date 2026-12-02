@@ -299,7 +299,8 @@ class Page(Protocol):
 
         `counts` is how many times each distinct notice is on the page, which
         is what separates a *second identical* refusal from the old one that
-        never went away.
+        never went away. `rewrites` is which notices were written again, which
+        is what separates a refusal that reused its notice from that notice.
         """
         ...
 
@@ -502,13 +503,11 @@ class ChromeUsePage:
     async def rejection(self, timeout: float) -> RejectionReading:
         value = await self.chrome.eval(JS_REJECTION, timeout=timeout)
         data = _mapping(value) or {}
-        raw = data.get("counts")
-        counts = (
-            {str(key): int(count) for key, count in raw.items() if isinstance(count, int)}
-            if isinstance(raw, dict)
-            else {}
+        return RejectionReading(
+            text=_text(data.get("text")),
+            counts=_int_map(data.get("counts")),
+            rewrites=_int_map(data.get("rewrites")),
         )
-        return RejectionReading(text=_text(data.get("text")), counts=counts)
 
     async def tag_upload(self, timeout: float) -> bool:
         value = await self.chrome.eval(JS_TAG_UPLOAD, timeout=timeout)
@@ -694,6 +693,13 @@ def _int(value: Any) -> int:
 
 def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
+
+
+def _int_map(value: Any) -> dict[str, int]:
+    """A mapping of texts to counts, as the rejection probe reports them."""
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): count for key, count in value.items() if isinstance(count, int)}
 
 
 def _list(value: Any) -> list[Any]:

@@ -755,11 +755,42 @@ test("rejection: one notice reads as one", () => {
   assert.equal(run("rejection").counts[TOO_LONG], 1);
 });
 
+// A refusal that reuses the notice it already had leaves the count alone:
+// the phrase is on the page exactly as often as before. What tells it apart
+// is the WRITE, so the probe watches for one.
+
+test("rejection: a notice filled again is a rewrite", async () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert" id="n">${TOO_LONG}</div>`);
+  const first = run("rejection");
+  assert.equal(first.counts[TOO_LONG], 1);
+  assert.deepEqual(first.rewrites, {}, "nothing was written yet");
+  // The page fills the same notice again, with the same wording.
+  run.doc.getElementById("n").textContent = TOO_LONG;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const second = run("rejection");
+  assert.equal(second.rewrites[TOO_LONG], 1, "the write is what the count cannot show");
+  assert.equal(second.counts[TOO_LONG], 1, "and the count did not change");
+});
+
+test("rejection: another notice filled again is not a refusal", async () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert" id="n">${TOO_LONG}</div>
+    <div role="alert" id="other">Your subscription renews on Monday</div>`);
+  run("rejection");
+  run.doc.getElementById("other").textContent = "Your subscription renews on Tuesday";
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const second = run("rejection");
+  assert.deepEqual(second.rewrites, {}, "a notice that is not a refusal is not a rewrite");
+});
+
 let failed = 0;
 let skipped = 0;
 for (const [name, fn] of cases) {
   try {
-    fn();
+    await fn();
     console.log(`ok   ${name}`);
   } catch (e) {
     if (e instanceof MissingProbe) {

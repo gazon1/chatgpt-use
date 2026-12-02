@@ -283,17 +283,36 @@ def classify_rejection(
       refusal is not read as one;
     - how many times each phrase is on the page, so a **second identical
       refusal** is seen even when the old notice never went away.
+
+    And a third, for the refusal that reuses the notice it already had: a
+    phrase that was **written** again after the baseline. Its count does not
+    change, so without the write a new refusal and the stale one it filled
+    in are the same thing.
     """
     counts = _snapshot_counts(reading)
     earlier = _snapshot_counts(baseline) if baseline is not None else {}
+    rewrites = _snapshot_rewrites(reading)
+    earlier_rewrites = _snapshot_rewrites(baseline) if baseline is not None else {}
+    # The page's own order first, so the evidence of two equally likely
+    # refusals does not depend on the order a set happens to have.
+    phrases = list(counts) + [phrase for phrase in rewrites if phrase not in counts]
     raised = [
-        (phrase, count)
-        for phrase, count in counts.items()
-        if _REJECTION_START.search(phrase) and count > earlier.get(phrase, 0)
+        (phrase, counts.get(phrase, 0))
+        for phrase in phrases
+        if _REJECTION_START.search(phrase)
+        and (
+            counts.get(phrase, 0) > earlier.get(phrase, 0)
+            or rewrites.get(phrase, 0) > earlier_rewrites.get(phrase, 0)
+        )
     ]
     if not raised:
         return None
     return Rejection(evidence=max(raised, key=lambda item: item[1])[0][:400])
+
+
+def _snapshot_rewrites(reading: RejectionReading) -> dict[str, int]:
+    """One snapshot's writes, normalised."""
+    return {_normalise(phrase): count for phrase, count in reading.rewrites.items()}
 
 
 def _snapshot_counts(reading: RejectionReading) -> dict[str, int]:

@@ -19,6 +19,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from .atomic import write_atomic
 from .filelock import file_lock
 from .ledger import count_recent
 from .receipts import now_secs
@@ -181,9 +182,7 @@ class Throttle:
             with file_lock(self.path):
                 state = after_hit(self.load(), now)
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = self.path.with_suffix(f".json.{os.getpid()}")
-                tmp.write_text(json.dumps(state.to_json()), encoding="utf-8")
-                os.replace(tmp, self.path)
+                write_atomic(self.path, json.dumps(state.to_json()))
         except OSError as exc:
             print(f"warning: could not record the rate-limit cooldown: {exc}", file=sys.stderr)
             return after_hit(self.load(), now)

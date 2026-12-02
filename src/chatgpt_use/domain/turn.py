@@ -474,10 +474,16 @@ class RejectionReading:
     appear twice — the old notice stays and the next attempt is refused with
     identical wording — and a count is the only thing that tells a new refusal
     from a stale one (issue #33).
+
+    `rewrites` is how many times each notice was WRITTEN after the reading was
+    first taken. A notice that is filled again in place leaves its count
+    unchanged, so the write is what tells that refusal from the stale one it
+    replaced.
     """
 
     text: str = ""
     counts: Mapping[str, int] = field(default_factory=dict)
+    rewrites: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
