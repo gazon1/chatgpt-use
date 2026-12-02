@@ -416,3 +416,60 @@ def test_named_conversation_in_place_reopen_skips_project(rig: Rig, monkeypatch:
     assert opened == ["in-place"]
     assert seen == ["123e4567-e89b-12d3-a456-426614174000"]
     assert not any("open" == c[0] for c in rig.chromes[0].calls)
+
+
+def test_named_conversation_uses_explicit_profile(rig: Rig) -> None:
+    seen: list[str] = []
+    asyncio.run(
+        connect(
+            binary="/nonexistent/chrome-use",
+            session="s",
+            profile="work",
+            timeout=30.0,
+            conversation_id="123e4567-e89b-12d3-a456-426614174000",
+            on_latch=seen.append,
+        )
+    )
+    assert rig.opens() == [
+        ("open", "https://chatgpt.com/c/123e4567-e89b-12d3-a456-426614174000", "work")
+    ]
+    assert seen == ["123e4567-e89b-12d3-a456-426614174000"]
+
+
+def test_named_conversation_open_failure_does_not_latch(rig: Rig) -> None:
+    rig.world.open_errors[None] = AppError(ErrorKind.error, "the page did not load")
+    seen: list[str] = []
+    with pytest.raises(AppError):
+        asyncio.run(
+            connect(
+                binary="/nonexistent/chrome-use",
+                session="s",
+                profile="relay",
+                timeout=30.0,
+                conversation_id="123e4567-e89b-12d3-a456-426614174000",
+                on_latch=seen.append,
+            )
+        )
+    assert seen == []
+
+
+def test_named_conversation_composer_never_ready_does_not_latch(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def never_ready(self: Any, deadline: Any, tries: int) -> bool:
+        return False
+
+    monkeypatch.setattr(conversation_module.Conversation, "wait_composer", never_ready)
+    seen: list[str] = []
+    with pytest.raises(AppError):
+        asyncio.run(
+            connect(
+                binary="/nonexistent/chrome-use",
+                session="s",
+                profile="relay",
+                timeout=5.0,
+                conversation_id="123e4567-e89b-12d3-a456-426614174000",
+                on_latch=seen.append,
+            )
+        )
+    assert seen == []

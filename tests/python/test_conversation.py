@@ -106,3 +106,17 @@ def test_a_timeout_while_verifying_does_not_reconnect() -> None:
 
     assert caught.value.kind is ErrorKind.timeout
     assert page.in_place_opens == []
+
+
+def test_latch_calls_callback_only_once() -> None:
+    seen: list[str] = []
+    conversation = Conversation(FakePage(), on_latch=seen.append)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    conversation.latch("chat-1")
+    assert seen == ["chat-1"]
+
+
+def test_latch_rejects_unsafe_conversation_id() -> None:
+    conversation = _conversation(FakePage())
+    with pytest.raises(Exception):
+        conversation.latch("bad/id")
