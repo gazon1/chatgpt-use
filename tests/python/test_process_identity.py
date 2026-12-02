@@ -13,6 +13,7 @@ place, so they say what they mean on every platform.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -21,7 +22,7 @@ import pytest
 
 from chatgpt_use.domain.models import OwnerState
 from chatgpt_use.infrastructure import process as process_module
-from chatgpt_use.infrastructure.process import owner_state
+from chatgpt_use.infrastructure.process import owner_state, self_create_time
 
 #: When the fake process started.
 STARTED = 1_700_000_000.5
@@ -102,6 +103,32 @@ def test_a_pid_reused_by_another_run_of_the_same_program_is_a_finished_owner(
     """
     given(monkeypatch, FakeProcess())
     assert owner_state(4242, STARTED + 60) is OwnerState.finished
+
+
+def test_our_own_pid_is_an_alive_owner_however_we_were_launched() -> None:
+    """Our own pid and our own creation time are ours, whatever the command line says.
+
+    The command line depends on how the process was started: an absolute path
+    carries our name, a relative one (`python -m pytest`, `./chatgpt-use`)
+    does not. A receipt that names our pid and our start is ours all the
+    same, or a resume would find the request free while we are still working
+    on it.
+    """
+    started = self_create_time()
+    assert started is not None
+    assert owner_state(os.getpid(), started) is OwnerState.alive
+
+
+def test_the_creation_time_speaks_louder_than_the_command_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A process launched relatively is still the owner when the times match.
+
+    The pid and the creation time are the identity; the command line is only
+    what the program happens to call itself.
+    """
+    given(monkeypatch, FakeProcess(cmdline=("python", "-m", "pytest"), name="python"))
+    assert owner_state(4242, STARTED) is OwnerState.alive
 
 
 def test_a_zombie_is_not_an_owner_that_holds_a_request(

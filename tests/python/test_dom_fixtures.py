@@ -34,7 +34,9 @@ REFERENCE = REPO / "scripts" / "probe-js"
 PORT_PROBES = frozenset(
     {
         "assistant_count.js",
+        "chat_loading.js",
         "clear_composer.js",
+        "click_retry.js",
         "click_stop.js",
         "composer.js",
         "composer_fingerprint.js",
@@ -48,6 +50,13 @@ PORT_PROBES = frozenset(
         "user_turns.js",
     }
 )
+
+#: The probes the port has that the Rust reference does not. They are the page
+#: recovery's (#32): the chat-specific load limit and its own Retry control,
+#: which the reference never classified. They share `scripts/probe-js` with the
+#: reference's probes — that directory is what the harness reads — and they are
+#: declared here so the parity tests can tell the two kinds apart.
+PORT_ONLY = frozenset({"chat_loading.js", "click_retry.js"})
 
 #: The reference probes the port does not have yet, and the reason for each:
 #: the file picker, the model picker and the `@`-mention menu belong to
@@ -140,6 +149,9 @@ def test_the_probes_are_the_rust_reference_probes_byte_for_byte(tmp_path: Path) 
     assert dumped.returncode == 0, dumped.stdout + dumped.stderr
 
     for rust_probe in sorted(reference.glob("*.js")):
+        if rust_probe.name in PORT_ONLY:
+            # The port's own probe: there is no Rust twin to be byte-equal to.
+            continue
         port_probe = probes / rust_probe.name
         if not port_probe.exists():
             # A probe the port does not have: a declared gap, pinned by the
@@ -197,3 +209,7 @@ def test_the_probes_the_port_does_not_have_are_the_declared_ones(tmp_path: Path)
         probe.name for probe in probes.glob("*.js")
     }
     assert missing == NOT_PORTED_YET
+    # The other direction: a probe the port added on its own carries no Rust
+    # twin, and the declaration above is what says which ones those are.
+    assert PORT_ONLY.isdisjoint(missing)
+    assert {probe.name for probe in probes.glob("*.js")} >= PORT_ONLY

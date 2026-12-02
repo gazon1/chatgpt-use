@@ -105,6 +105,7 @@ machine or the input", and `meaning` says which. Where the two fields disagree,
 |---|---|---|
 | `--port` | `8787` | Port for the Anthropic-compatible endpoint. |
 | `--host` | `127.0.0.1` | Bind host. |
+| `--token` | `CHATGPT_USE_SERVE_TOKEN` | Shared secret callers must present as a Bearer token. Required when `--host` is not loopback. An explicit `--token` wins over the environment; an empty value counts as no token. |
 
 ### `mcp`
 
@@ -356,6 +357,13 @@ Two more groups are read, and both are policy a port must copy:
 | `CHATGPT_USE_WARN_LOADS_PER_HOUR` | `15` | Page loads in the last hour that trigger the pace warning; `0` disables it. |
 | `CHATGPT_USE_WARN_SENDS_PER_HOUR` | `40` | Prompts sent in the last hour that trigger the pace warning; `0` disables it. |
 
+**Serve token.** The one secret a caller may put in the environment instead of in
+argv, where every process on the machine can read it.
+
+| Variable | Meaning |
+|---|---|
+| `CHATGPT_USE_SERVE_TOKEN` | The shared secret `serve` asks callers for. An explicit `--token` wins over it; an empty value counts as no token at all. |
+
 **Install scripts.** Not the binary, but part of what a caller observes.
 
 | Variable | Meaning |
@@ -364,7 +372,7 @@ Two more groups are read, and both are policy a port must copy:
 | `CHATGPT_USE_VERSION` | The release tag `install.sh` installs; without it the tag is resolved from the API. |
 | `CGU_BIN_DIR` | The directory `install.ps1` installs into. |
 
-Nothing else is read, and no secret is read from the environment: the `bash`
+Nothing else is read, and no other secret is read from the environment: the `bash`
 tool rebuilds the child's environment without secret-looking names. A test in
 `src/contract.rs` scans the shipped source and fails if a variable is read
 without being listed here.
