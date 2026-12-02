@@ -90,8 +90,8 @@ class Receipts(Protocol):
 
     def load(self, request_id: str) -> Receipt | None: ...
 
-    def owner(self, pid: int) -> OwnerState:
-        """What is known about the process `pid` names."""
+    def owner(self, receipt: Receipt) -> OwnerState:
+        """What is known about the process that owns `receipt`."""
         ...
 
     def cancel_marker(self, request_id: str, token: str) -> os.PathLike[str]: ...
@@ -141,7 +141,7 @@ def status(request_id: str, *, receipts: Receipts) -> CommandOutcome:
     receipt = receipts.load(request_id)
     if receipt is None:
         return _refused(f'no receipt for request "{request_id}"')
-    fields = status_json(receipt, receipts.owner(receipt.pid))
+    fields = status_json(receipt, receipts.owner(receipt))
     return CommandOutcome(
         status=RequestStatus.completed,
         text=json.dumps(fields, ensure_ascii=False),
@@ -331,7 +331,7 @@ async def cancel(
             _failure(ErrorKind.error, f'no receipt for request "{request_id}"', None), request_id
         )
 
-    route = cancel_route(receipt, receipts.owner(receipt.pid))
+    route = cancel_route(receipt, receipts.owner(receipt))
     if route is CancelRoute.settled:
         return _tagged(finished(receipt), request_id)
     if route is CancelRoute.marker:

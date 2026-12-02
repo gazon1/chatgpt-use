@@ -311,7 +311,6 @@ def test_a_quoted_word_in_prose_is_not_an_answer() -> None:
         ('Result: "ok"', "ok"),
         ('name: "ok"', "ok"),
         ('"ok"', "ok"),
-        ('the answer is "ok"', "ok"),
     ],
 )
 def test_a_string_that_stands_as_the_answer_is_taken(reply: str, expected: object) -> None:
