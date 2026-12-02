@@ -209,15 +209,24 @@ def _first_structure(text: str) -> str | None:
     inside it, and a value nested in a damaged structure is a fragment of it,
     not an answer (PR #48 review, finding 5).
 
-    shortcut: prose with an unbalanced brace before the JSON hides the JSON.
-    Upgrade when a real reply shows that shape — the fix is to tell prose
-    braces from JSON ones, not to weaken the nesting rule.
+    An opener that cannot begin a JSON value is prose — `{some explanatory
+    text` opens nothing — so the scan goes on to the next candidate instead of
+    stopping on a brace that was never a structure (PR #48 review, round
+    three, finding 5).
+
+    shortcut: prose that opens a JSON-looking structure (`{"` inside a
+    sentence) still hides the JSON below it. Upgrade when a real reply shows
+    that shape — the fix is to tell prose braces from JSON ones, not to weaken
+    the nesting rule.
     """
     at = 0
     while True:
         start = _next_opener(text, at)
         if start < 0:
             return None
+        if not _looks_like_json(text, start):
+            at = start + 1  # a brace in prose: it opens nothing
+            continue
         end = _balanced_end(text, start)
         if end < 0:
             return None  # a damaged structure: no fragment is taken out of it
@@ -228,6 +237,22 @@ def _first_structure(text: str) -> str | None:
             at = end  # not JSON after all (`{false}` in a code block); keep looking
             continue
         return span
+
+
+def _looks_like_json(text: str, start: int) -> bool:
+    """Is the opener at `start` the start of a JSON value, or prose?
+
+    JSON continues an object with a key or an empty pair, and an array with a
+    value — so the character after the opener decides. A brace that is followed
+    by a word opens nothing.
+    """
+    rest = text[start + 1 :].lstrip()
+    if not rest:
+        return False
+    first = rest[0]
+    if text[start] == "{":
+        return first in ('"', "}")
+    return first in ('"', "{", "[", "]", "-", "t", "f", "n") or first.isdigit()
 
 
 def _next_opener(text: str, at: int) -> int:

@@ -13,10 +13,32 @@ know what is in it, and it does not keep a copy.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 from pathlib import Path
 
 __all__ = ["fsync_dir", "write_atomic"]
+
+#: The errors that mean "this platform cannot sync a directory", not "the disk
+#: failed". Windows cannot open a directory for syncing at all (EACCES), and
+#: some file systems refuse the call (EINVAL, ENOTSUP). A real I/O failure
+#: (EIO) is not among them and must not be reported as a durable write.
+_UNSUPPORTED = frozenset(
+    code
+    for code in (
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "EBADF", None),
+        getattr(errno, "EACCES", None),
+        getattr(errno, "EPERM", None),
+    )
+    if code is not None
+)
+
+
+def _unsupported(exc: OSError) -> bool:
+    return exc.errno in _UNSUPPORTED
 
 
 def fsync_dir(directory: Path) -> None:
@@ -24,18 +46,25 @@ def fsync_dir(directory: Path) -> None:
 
     A rename is a change to the directory, so the directory has to be synced
     too — otherwise the file's contents are on disk but the name is not, and a
-    crash can lose the rename. Not every platform lets a directory be opened
+    crash can lose the rename. Not every platform lets a directory be synced
     (Windows does not), and there the rename is as durable as the platform
     allows, so a refusal is not an error.
+
+    A refusal and a failure are different things: an unsupported platform is
+    ignored, a real I/O error is raised, because a write whose rename was not
+    confirmed is not a durable write (PR #48 review, round three, finding 4).
     """
     try:
         handle = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
+    except OSError as exc:
+        if _unsupported(exc):
+            return
+        raise
     try:
         os.fsync(handle)
-    except OSError:
-        pass
+    except OSError as exc:
+        if not _unsupported(exc):
+            raise
     finally:
         os.close(handle)
 

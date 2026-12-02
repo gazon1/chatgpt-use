@@ -22,6 +22,8 @@ __all__ = [
     "Receipt",
     "ReceiptState",
     "ReceiptWriteError",
+    "ResumeClaim",
+    "ResumeStatus",
     "can_close",
     "can_transition",
     "has_reply",
@@ -160,6 +162,41 @@ class Receipt:
             "updated_at": self.updated_at,
         }
         return payload
+
+
+class ResumeStatus(StrEnum):
+    """What a resume claim decided.
+
+    A claim has more than one answer: the request may be taken, held by
+    somebody else, already over, or not resumable at all. They are different
+    answers, and collapsing them into "no receipt" is what made a resume act
+    on a state it had read before the claim (PR #48 review, round three).
+    """
+
+    claimed = "claimed"
+    busy = "busy"
+    finished = "finished"
+    refused = "refused"
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeClaim:
+    """The decision a resume claim made, under the receipt's lock.
+
+    The decision travels back with the receipt it was made on: the caller
+    never acts on a state it read before the claim, and the conversation to
+    attach to is the one the claimed receipt names.
+    """
+
+    status: ResumeStatus
+    #: The receipt as it was read under the lock.
+    receipt: Receipt | None = None
+    #: The receipt as it was claimed — what a rollback has to match.
+    claimed: Receipt | None = None
+    #: The conversation the claim may attach to.
+    conversation_id: str | None = None
+    #: The refusal to report, when the claim did not take the request.
+    outcome: CommandOutcome | None = None
 
 
 #: The frozen lifecycle of a receipt (`src/receipt.rs` in the Rust

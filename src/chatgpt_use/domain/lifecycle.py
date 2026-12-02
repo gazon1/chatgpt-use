@@ -27,6 +27,7 @@ from .models import (
 
 __all__ = [
     "CancelRoute",
+    "busy",
     "cancel_route",
     "finished",
     "quoted",
@@ -138,6 +139,21 @@ def resume_plan(receipt: Receipt, owner_alive: bool) -> str | CommandOutcome:
         f'request "{request_id}" has no recorded conversation (state {state}); there is '
         "nothing to attach to, and it will not be resent. Check the ChatGPT sidebar.",
         Submitted.yes if receipt.submitted is Submitted.yes else Submitted.unknown,
+    )
+
+
+def busy(receipt: Receipt) -> CommandOutcome:
+    """Somebody else holds the request: `busy`, and nothing is attached to it.
+
+    The receipt's own state may still look resumable — a request that failed
+    while waiting for its answer, for instance — but a live owner is working on
+    it, and a second wait on one conversation is exactly what must not happen.
+    """
+    return _refusal(
+        RequestStatus.busy,
+        ErrorKind.busy,
+        f'request "{receipt.request_id}" is being resumed by another process; not attaching to it',
+        receipt.submitted,
     )
 
 

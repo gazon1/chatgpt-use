@@ -25,12 +25,16 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
-from ..domain.errors import ErrorKind, Submitted
+from ..domain.errors import ErrorKind, RequestStatus, Submitted
+from ..domain.lifecycle import busy, resume_plan
 from ..domain.models import (
+    CommandOutcome,
     ErrorInfo,
     Receipt,
     ReceiptState,
     ReceiptWriteError,
+    ResumeClaim,
+    ResumeStatus,
     can_close,
     may_send,
     merge_submitted,
@@ -123,18 +127,22 @@ class ReceiptStore:
         try:
             if _create_new(path, fresh):
                 return True
+            # The id is taken. Deciding whether it may be reused is a
+            # read-check-write that two processes can interleave, so it runs
+            # under the receipt's lock and re-reads the receipt inside it:
+            # otherwise both would see the same old `failed/no` and both would
+            # send.
+            with self._locked(request_id):
+                existing, unreadable = self.load_unreadable(request_id)
+                if unreadable or not may_send(existing):
+                    return False
+                self._save(fresh)
+                return True
         except OSError as exc:
+            # A lock that cannot be taken, a receipt that cannot be read or
+            # written: the state of the request is unknown, which is not the
+            # same as "the id is free" (PR #48 review, round three, finding 3).
             raise ReceiptWriteError(f"could not claim the request {request_id}: {exc}") from exc
-        # The id is taken. Deciding whether it may be reused is a
-        # read-check-write that two processes can interleave, so it runs under
-        # the receipt's lock and re-reads the receipt inside it: otherwise both
-        # would see the same old `failed/no` and both would send.
-        with self._locked(request_id):
-            existing, unreadable = self.load_unreadable(request_id)
-            if unreadable or not may_send(existing):
-                return False
-            self._save(fresh)
-            return True
 
     def _save(self, receipt: Receipt) -> None:
         """Replace the receipt atomically (temp file, fsync, rename).
@@ -168,42 +176,59 @@ class ReceiptStore:
         """Is `pid` still a chatgpt-use process? The store's owner check."""
         return owner_alive(pid)
 
-    def claim_resume(self, request_id: str) -> Receipt | None:
+    def claim_resume(self, request_id: str) -> ResumeClaim:
         """Take ownership of a request to wait for its reply, atomically.
 
-        `None` means another live process holds it, or it cannot be taken:
-        the caller reports `busy` instead of attaching. The eligibility check
-        and the write are one critical section — two `resume` runs racing on
-        the same receipt would otherwise both read a dead owner, both decide
-        they may attach, and both open a session on one conversation, with the
-        last writer's pid lying about who is really working (PR #48 review,
-        finding 1).
+        The eligibility check, the ownership check and the write are one
+        critical section, and the decision comes back with the receipt it was
+        made on. A caller that read the receipt before the claim therefore
+        cannot act on a state that has changed since: a request that finished
+        in between is reported, never waited for, and the conversation to
+        attach to is the one the claimed receipt names (PR #48 review, round
+        three, finding 1).
+
+        A request that is over is not claimed at all: its pid and timestamp
+        stay as they are. A failure that may still be answered is a recovery —
+        it keeps its state and outcome, and only the ownership changes, so
+        that the answer can close it (`can_close`).
         """
         try:
             with self._locked(request_id):
                 current, unreadable = self.load_unreadable(request_id)
                 if unreadable or current is None:
-                    return None
-                # A live owner is somebody else's request, whatever its state.
-                # Our own pid counts too: the same process can hold a receipt
-                # for a request that a different command of ours is serving, and
-                # two awaits on one conversation is exactly what this prevents.
+                    return ResumeClaim(status=ResumeStatus.refused)
+                decision = resume_plan(current, owner_alive(current.pid))
+                if isinstance(decision, CommandOutcome):
+                    # The request is over, or cannot be resumed: nothing is
+                    # written, so the receipt keeps its owner and its stamp.
+                    return ResumeClaim(
+                        status=_claim_status(decision),
+                        receipt=current,
+                        outcome=decision,
+                    )
                 if current.pid and owner_alive(current.pid):
-                    return None
-                # A request that already ended is read, never re-opened: taking
-                # it would turn `completed` back into `submitted` and make a
-                # later `cancel` or `status` see work that is not happening.
-                settled = current.state in (ReceiptState.completed, ReceiptState.failed)
+                    # A live owner holds it, whatever the plan says: two waits
+                    # on one conversation would both look like its owner.
+                    return ResumeClaim(
+                        status=ResumeStatus.busy,
+                        receipt=current,
+                        outcome=busy(current),
+                    )
                 taken = Receipt(
                     **{
                         **_fields(current),
-                        "state": current.state if settled else ReceiptState.submitted,
+                        "state": _claimed_state(current.state),
                         "pid": os.getpid(),
                         "updated_at": now_secs(),
                     }
                 )
                 self._save(taken)
-                return taken
+                return ResumeClaim(
+                    status=ResumeStatus.claimed,
+                    receipt=current,
+                    claimed=taken,
+                    conversation_id=decision,
+                )
         except OSError as exc:
             # A lock that cannot be taken and a receipt that cannot be written
             # are persistence failures, not "somebody else holds it": saying
@@ -211,23 +236,27 @@ class ReceiptStore:
             # issue 3).
             raise ReceiptWriteError(f"could not claim the request {request_id}: {exc}") from exc
 
-    def release_resume(self, request_id: str, *, pid: int, state: ReceiptState) -> Receipt | None:
+    def release_resume(
+        self, request_id: str, *, claimed: Receipt, previous: Receipt
+    ) -> Receipt | None:
         """Give a request back: this process stops looking like its owner.
 
-        The receipt goes back to the owner and the state it had before this
-        process took it — a rollback, not a step of the lifecycle. A receipt
-        that ended meanwhile keeps the outcome it recorded, and one that
-        another run owns now is not touched: a failed wait must neither undo a
-        finished request nor steal a request somebody else is working on (PR
-        #48 review, issue 1).
+        A rollback, not a step of the lifecycle: the receipt goes back to the
+        pid and the state it had before this process took it. It happens only
+        while the claim still stands — the receipt is in the state this
+        process left it in, with the same outcome, and is still owned here. A
+        request that ended meanwhile (a confirmed `cancelled`, a `failed`
+        another run recorded) keeps the outcome it recorded: a rollback must
+        never resurrect a request that is over (PR #48 review, round three,
+        finding 2).
         """
 
         def change(receipt: Receipt) -> Receipt | None:
-            if receipt.state is ReceiptState.completed:
-                return None  # a finished request keeps the outcome it recorded
+            if receipt.state is not claimed.state or receipt.outcome != claimed.outcome:
+                return None  # the receipt changed since our claim: it is not ours to undo
             if receipt.pid != os.getpid():
                 return None  # somebody else owns it now
-            return Receipt(**{**_fields(receipt), "pid": pid, "state": state})
+            return Receipt(**{**_fields(receipt), "pid": previous.pid, "state": previous.state})
 
         return self._apply(request_id, change)
 
@@ -370,6 +399,25 @@ class ReceiptStore:
         if not valid_request_id(request_id):
             raise ValueError(f"invalid request id: {request_id!r}")
         return self.paths.requests_dir / f"{request_id}.{token}.cancel"
+
+
+def _claim_status(outcome: CommandOutcome) -> ResumeStatus:
+    """The kind of refusal a claim came back with."""
+    if outcome.status is RequestStatus.busy:
+        return ResumeStatus.busy
+    if outcome.status is RequestStatus.already_finished:
+        return ResumeStatus.finished
+    return ResumeStatus.refused
+
+
+def _claimed_state(state: ReceiptState) -> ReceiptState:
+    """The state a claimed receipt carries while the wait lasts.
+
+    A failure that may still be answered keeps its state: the answer closes
+    it (`can_close`), and a rollback puts it back exactly as it was. Anything
+    else is in flight, which is what `submitted` says.
+    """
+    return ReceiptState.failed if state is ReceiptState.failed else ReceiptState.submitted
 
 
 def _fields(receipt: Receipt) -> dict[str, Any]:

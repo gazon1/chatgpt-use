@@ -31,7 +31,6 @@ from ..domain.lifecycle import (
     cancel_route,
     finished,
     quoted,
-    resume_plan,
     status_json,
     waiting,
 )
@@ -41,6 +40,8 @@ from ..domain.models import (
     Receipt,
     ReceiptState,
     ReceiptWriteError,
+    ResumeClaim,
+    ResumeStatus,
     valid_request_id,
 )
 from ..domain.structured import Schema
@@ -91,11 +92,13 @@ class Receipts(Protocol):
 
     def cancel_marker(self, request_id: str, token: str) -> os.PathLike[str]: ...
 
-    def claim_resume(self, request_id: str) -> Receipt | None:
-        """Take ownership of a request, atomically, or report it as taken."""
+    def claim_resume(self, request_id: str) -> ResumeClaim:
+        """Take ownership of a request, atomically, and say what it decided."""
         ...
 
-    def release_resume(self, request_id: str, *, pid: int, state: ReceiptState) -> Receipt | None:
+    def release_resume(
+        self, request_id: str, *, claimed: Receipt, previous: Receipt
+    ) -> Receipt | None:
         """Give the request back: this process stops being its owner."""
         ...
 
@@ -163,47 +166,39 @@ async def resume(
 
     The receipt is claimed as `submitted` and owned by this process while the
     wait lasts, so `status` and `cancel` treat the wait as live and reach THIS
-    process. A re-read that fails puts the receipt back as it was: a throttled
-    or cancelled re-read does not undo a request that had completed.
+    process. The claim decides under the receipt's lock, so a request that
+    ended between the first read and the claim is reported instead of waited
+    for, and the conversation to attach to is the one the claim read. A re-read
+    that fails puts the receipt back as it was: a throttled or cancelled
+    re-read does not undo a request that had completed.
     """
     if not valid_request_id(request_id):
         return _failure(ErrorKind.error, f'invalid request id "{request_id}"', Submitted.no)
     receipt = receipts.load(request_id)
     if receipt is None:
         return _failure(ErrorKind.error, f'no receipt for request "{request_id}"', Submitted.no)
-    planned = resume_plan(receipt, receipts.alive(receipt.pid))
-    if isinstance(planned, CommandOutcome):
-        return _tagged(planned, request_id)
-    prior = receipt
     try:
-        claimed = receipts.claim_resume(request_id)
+        claim = receipts.claim_resume(request_id)
     except ReceiptWriteError as exc:
         # The request could not be taken, so nothing was waited for: this is a
         # persistence failure, not `busy` (PR #48 review, issue 3).
         return _tagged(
-            _failure(ErrorKind.error, f"the request could not be claimed: {exc}", prior.submitted),
-            request_id,
-        )
-    if claimed is None:
-        # Another live process holds it (or the receipt cannot be taken):
-        # two `resume` runs waiting on one conversation would both look like
-        # its owner, and a cancel could only reach one of them.
-        return _tagged(
-            CommandOutcome(
-                status=RequestStatus.busy,
-                error=ErrorInfo(
-                    kind=ErrorKind.busy,
-                    message=(
-                        f'request "{request_id}" is being resumed by another process; '
-                        "not attaching to it"
-                    ),
-                    submitted=prior.submitted,
-                ),
+            _failure(
+                ErrorKind.error, f"the request could not be claimed: {exc}", receipt.submitted
             ),
             request_id,
         )
+    if claim.status is not ResumeStatus.claimed:
+        # The claim decided, under the lock, that this request is not waited
+        # for: it is over, somebody else holds it, or it cannot be resumed.
+        refused = claim.outcome or _failure(
+            ErrorKind.error, f'no receipt for request "{request_id}"', Submitted.no
+        )
+        return _tagged(refused, request_id)
+    conversation = claim.conversation_id or ""
+    prior = claim.receipt or receipt
     try:
-        reply = await channel.await_reply(planned, budget=channel.timeout)
+        reply = await channel.await_reply(conversation, budget=channel.timeout)
         outcome = envelope_for(reply, schema)
     except AppError as exc:
         outcome = _failure(exc.kind, exc.message, exc.submitted or Submitted.yes)
@@ -220,7 +215,7 @@ async def resume(
                 status=str(outcome.status),
                 submitted=None,
                 error=outcome.error,
-                conversation_id=planned,
+                conversation_id=conversation,
             )
         except ReceiptWriteError as exc:
             # The reply arrived; the record of it did not. The answer is still
@@ -231,9 +226,11 @@ async def resume(
         # This process is done waiting, so it must stop looking like the
         # request's owner: the receipt goes back to the pid it had, or to no
         # owner at all. Otherwise a later `cancel` sees a live owner (us), and
-        # a later `status` reports `running` for work nobody is doing.
+        # a later `status` reports `running` for work nobody is doing. The
+        # rollback matches the claim it undoes, so a request that ended
+        # meanwhile keeps the outcome it recorded.
         try:
-            receipts.release_resume(request_id, pid=prior.pid, state=prior.state)
+            receipts.release_resume(request_id, claimed=claim.claimed or prior, previous=prior)
         except ReceiptWriteError as exc:
             _persistence_warning(say, exc)
     # A timeout, a throttle or a lost transport during the re-read says
@@ -243,7 +240,7 @@ async def resume(
     # a stale value over whatever another run recorded meanwhile (round seven).
     text = None if outcome.result is None else outcome.result.get("text")
     return _tagged(
-        _with_conversation(outcome, planned, text=text if isinstance(text, str) else None),
+        _with_conversation(outcome, conversation, text=text if isinstance(text, str) else None),
         request_id,
     )
 

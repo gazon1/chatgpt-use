@@ -44,6 +44,7 @@ from chatgpt_use.domain.models import (
     Receipt,
     ReceiptState,
     ReceiptWriteError,
+    ResumeStatus,
 )
 from chatgpt_use.domain.reduction import PromptRejectedTooLong
 from chatgpt_use.domain.turn import Deadline
@@ -1210,10 +1211,11 @@ import json, sys, time
 from pathlib import Path
 from chatgpt_use.infrastructure.paths import Paths
 from chatgpt_use.infrastructure.receipts import ReceiptStore
+from chatgpt_use.domain.models import ResumeStatus
 
 store = ReceiptStore(Paths(home=Path(sys.argv[1])))
-taken = store.claim_resume(sys.argv[2])
-Path(sys.argv[3]).write_text(json.dumps({"won": taken is not None}))
+claim = store.claim_resume(sys.argv[2])
+Path(sys.argv[3]).write_text(json.dumps({"won": claim.status is ResumeStatus.claimed}))
 while not Path(sys.argv[4]).exists():
     time.sleep(0.01)
 """
@@ -1274,7 +1276,8 @@ def test_a_live_owner_cannot_be_taken_by_a_resume(store: ReceiptStore) -> None:
             pid=os.getpid(),  # a live process, not us
         )
     )
-    assert store.claim_resume("pr-1") is None
+    claim = store.claim_resume("pr-1")
+    assert claim.status is ResumeStatus.busy, "a live owner keeps the request"
 
 
 def test_a_resume_of_a_taken_request_reports_busy(store: ReceiptStore) -> None:
@@ -1344,7 +1347,7 @@ def test_a_receipt_naming_another_request_is_never_trusted(store: ReceiptStore) 
 
     receipt, unreadable = store.load_unreadable("a")
     assert receipt is None and unreadable, "a mismatched id is a damaged receipt"
-    assert store.claim_resume("a") is None
+    assert store.claim_resume("a").status is ResumeStatus.refused
     assert not store.path("b").exists(), "the other request's file must not be written"
     assert store.load("a") is None, "and `a` was not silently accepted either"
 
@@ -1575,10 +1578,14 @@ def test_a_completed_receipt_is_never_reopened_by_a_claim(store: ReceiptStore) -
             pid=999_999,
         )
     )
-    taken = store.claim_resume("pr-1")
-    assert taken is not None
-    assert taken.state is ReceiptState.completed, "the request stays over"
-    assert taken.outcome == "completed"
+    claim = store.claim_resume("pr-1")
+    assert claim.status is ResumeStatus.finished
+    assert claim.receipt is not None
+    assert claim.receipt.state is ReceiptState.completed, "the request stays over"
+    assert claim.receipt.outcome == "completed"
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.pid == 999_999, "a finished request keeps its owner"
 
 
 # ---------------------------------------------------------------------------
@@ -1940,3 +1947,165 @@ def test_the_atomic_write_reports_a_failure_to_its_caller(tmp_path: Path) -> Non
     """The helper does not swallow: the caller decides what a failed write means."""
     with pytest.raises(OSError):
         write_atomic(tmp_path / "missing" / "state.json", "broken")
+
+
+# ---------------------------------------------------------------------------
+# Review round ten: the claim decides under the lock, and the disk tells the
+# truth
+# ---------------------------------------------------------------------------
+
+
+def test_a_resume_that_loses_the_race_reports_the_finished_request(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plan is made where the state is read, not before (PR #48, round ten).
+
+    Another run finished the request between the first read and the claim:
+    the resume must report it and open no browser, and the finished receipt
+    must keep its owner and its stamp.
+    """
+    store._save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            pid=999_999,  # a dead owner
+        )
+    )
+    original_load = store.load
+    stamped: list[int] = []
+    finished = False
+
+    def load_then_finish(request_id: str) -> Receipt | None:
+        nonlocal finished
+        current = original_load(request_id)
+        if not finished:
+            # The other run finishes the request between the first read and
+            # the claim. The flag goes up first: the write reads the receipt
+            # too, and it must not finish it a second time.
+            finished = True
+            store.finish(
+                request_id,
+                status="completed",
+                submitted=Submitted.yes,
+                error=None,
+                conversation_id="c-1",
+            )
+            done = original_load(request_id)
+            assert done is not None
+            stamped.append(done.updated_at)
+        return current
+
+    monkeypatch.setattr(store, "load", load_then_finish)
+    channel = FakeChannel()
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.already_finished
+    assert channel.waited == [], "a request that finished must not open a browser"
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.state is ReceiptState.completed
+    assert receipt.pid == 999_999, "the claim must not take a finished request"
+    assert receipt.updated_at == stamped[0], "and must not restamp it either"
+
+
+def test_a_rollback_never_resurrects_a_cancelled_request(store: ReceiptStore) -> None:
+    """A request that was stopped on purpose keeps its outcome (PR #48, round ten).
+
+    The wait failed and another run recorded the stop: the rollback puts the
+    request back only when its claim still stands, never over an outcome
+    somebody else recorded.
+    """
+    store._save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            pid=999_999,
+        )
+    )
+    claim = store.claim_resume("pr-1")
+    assert claim.status is ResumeStatus.claimed
+    assert claim.claimed is not None and claim.receipt is not None
+    store.record_stop("pr-1", status="cancelled")
+    store.release_resume("pr-1", claimed=claim.claimed, previous=claim.receipt)
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.state is ReceiptState.failed
+    assert receipt.outcome == "cancelled"
+
+
+def test_a_claim_that_cannot_take_the_lock_is_a_persistence_failure(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock that cannot be opened is not a free id (PR #48, round ten)."""
+
+    @contextmanager
+    def refuse(_target: Path) -> Iterator[None]:
+        raise OSError("the lock file cannot be opened")
+        yield
+
+    store._save(Receipt(request_id="pr-1", state=ReceiptState.failed, submitted=Submitted.no))
+    monkeypatch.setattr(receipts_module, "file_lock", refuse)
+    with pytest.raises(ReceiptWriteError):
+        store.claim("pr-1")
+
+
+def test_a_directory_sync_that_fails_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused sync is a platform limit; a failed one is a broken disk.
+
+    Only the first may pass unnoticed: a rename whose durability was not
+    confirmed is not a durable write (PR #48, round ten).
+    """
+    import errno
+
+    from chatgpt_use.infrastructure import atomic
+
+    def failing(_handle: int) -> None:
+        raise OSError(errno.EIO, "input/output error")
+
+    monkeypatch.setattr(os, "fsync", failing)
+    with pytest.raises(OSError):
+        atomic.fsync_dir(tmp_path)
+
+    def unsupported(_handle: int) -> None:
+        raise OSError(errno.EINVAL, "invalid argument")
+
+    monkeypatch.setattr(os, "fsync", unsupported)
+    atomic.fsync_dir(tmp_path)  # a platform that cannot: not an error
+
+
+def test_a_receipt_that_cannot_be_synced_is_not_a_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store says so when the disk refuses the rename (PR #48, round ten)."""
+    from chatgpt_use.infrastructure import atomic
+
+    def failing(_directory: Path) -> None:
+        raise OSError("the directory could not be synced")
+
+    monkeypatch.setattr(atomic, "fsync_dir", failing)
+    with pytest.raises(OSError):
+        write_atomic(tmp_path / "state.json", "{}")
+
+    monkeypatch.setattr(receipts_module, "fsync_dir", failing)
+    store = ReceiptStore(Paths(home=tmp_path))
+    with pytest.raises(ReceiptWriteError):
+        store.claim("pr-1")
+
+
+def test_a_brace_in_prose_does_not_hide_the_json_below_it() -> None:
+    """Prose braces open nothing (PR #48, round ten).
+
+    A `{` that cannot begin a JSON value is prose, and the JSON below it is
+    still the answer — while a damaged JSON structure still hides what is
+    inside it.
+    """
+    from chatgpt_use.domain.structured import extract_value
+
+    assert extract_value('Here is the result {some explanatory text\n{"ok": true}') == {"ok": True}
+    with pytest.raises(ValueError):
+        extract_value('{"a": {"b": 1}')
