@@ -8,6 +8,7 @@ process in its place, so they say what they mean on every platform.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -73,6 +74,25 @@ def test_no_pid_at_all_is_a_finished_owner() -> None:
 def test_our_own_running_process_is_an_alive_owner(monkeypatch: pytest.MonkeyPatch) -> None:
     given(monkeypatch, FakeProcess())
     assert owner_state(4242) is OwnerState.alive
+
+
+def test_our_own_pid_is_an_alive_owner_however_we_were_launched() -> None:
+    """Our own pid is ours, whatever the command line says.
+
+    The command line depends on how the process was started: an absolute path
+    carries our name, a relative one (`python -m pytest`, `./chatgpt-use`)
+    does not. A receipt that names our pid is ours all the same, or a resume
+    would find the request free while we are still working on it.
+    """
+    assert owner_state(os.getpid()) is OwnerState.alive
+
+
+def test_our_own_pid_is_an_alive_owner_even_under_another_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The process table may say something else; our pid is still ours."""
+    given(monkeypatch, FakeProcess(cmdline=("python", "-m", "pytest"), name="python"))
+    assert owner_state(os.getpid()) is OwnerState.alive
 
 
 def test_a_zombie_is_not_an_owner_that_holds_a_request(

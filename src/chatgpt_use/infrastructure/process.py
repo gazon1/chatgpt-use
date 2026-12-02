@@ -13,6 +13,8 @@ holds a request.
 
 from __future__ import annotations
 
+import os
+
 import psutil
 
 from ..domain.models import OwnerState
@@ -38,9 +40,17 @@ def owner_state(pid: int) -> OwnerState:
     - nothing running under that pid, a zombie, or another program that
       inherited the pid: `finished`;
     - something running that could not be identified: `unknown`.
+
+    Our own process is recognised by its pid, not by its command line: the
+    command line depends on how the process was launched, and a relative path
+    (`python -m pytest`, `./chatgpt-use`) does not carry our name, which used
+    to make us look like a stranger that inherited the pid.
     """
     if pid <= 0:
         return OwnerState.finished
+    if pid == os.getpid():
+        # This very process: ours, whatever it was launched as.
+        return OwnerState.alive
     try:
         process = _lookup(pid)
     except psutil.NoSuchProcess:
