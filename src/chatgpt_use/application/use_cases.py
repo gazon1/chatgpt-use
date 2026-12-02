@@ -13,6 +13,7 @@ CLI and again inside `refresh`, which is a loop inside a loop.
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -50,11 +51,14 @@ ChannelFactory = Callable[[ChannelOptions], Channel]
 
 
 class ReceiptStore(Protocol):
-    """The receipts, as the use cases need them."""
+    """The receipts, as the use cases need them.
+
+    The store owns the receipt lifecycle: the use cases say what happened, and
+    the store decides what the receipt becomes. There is no `save` here — a
+    receipt is not written by hand (PR #48 review, issue 1).
+    """
 
     def load(self, request_id: str) -> Receipt | None: ...
-
-    def save(self, receipt: Receipt) -> None: ...
 
     def alive(self, pid: int) -> bool: ...
 
@@ -64,8 +68,6 @@ class ReceiptStore(Protocol):
         self, request_id: str, *, owner: str | None = None, token: str | None = None
     ) -> bool: ...
 
-    def mark_submitted(self, request_id: str, conversation_id: str | None) -> object: ...
-
     def note_attempt(self, request_id: str, attempts: int, omitted: int) -> object: ...
 
     def finish(
@@ -74,7 +76,7 @@ class ReceiptStore(Protocol):
         *,
         status: str,
         submitted: Submitted | None,
-        error: str | None,
+        error: ErrorInfo | None,
         conversation_id: str | None,
     ) -> object: ...
 
@@ -132,12 +134,14 @@ async def execute(
             receipts=_receipts(ports),
             channel=channel(_resume_options(request)),
             schema=schema,
+            say=_say(ports),
         )
     if isinstance(request, CancelRequest):
         return await lifecycle.cancel(
             request.request_id,
             receipts=_receipts(ports),
             channel=channel(_cancel_options(request)),
+            say=_say(ports),
         )
     issue = _OWNER_ISSUES.get(request.command)
     raise PendingPortError(
@@ -149,6 +153,15 @@ def _receipts(ports: Ports | None) -> lifecycle.Receipts:
     if ports is None or ports.receipts is None:
         raise PendingPortError("the receipt store is not wired")
     return ports.receipts  # type: ignore[return-value]
+
+
+def _say(ports: Ports | None) -> Callable[[str], None]:
+    """Where the diagnostics of a command go: stderr, never the envelope."""
+    return ports.say if ports is not None else _diagnostic
+
+
+def _diagnostic(line: str) -> None:
+    print(line, file=sys.stderr)
 
 
 def _schema(path: object) -> Schema | None:
@@ -227,7 +240,7 @@ async def _ask(request: AskRequest, factory: ChannelFactory, ports: Ports | None
         )
     channel = factory(request.channel)
     store = ports.receipts if ports is not None else None
-    say = ports.say if ports is not None else print
+    say = _say(ports)
     outcome = await ask.execute(
         ask.AskInput(
             prompt=request.prompt,

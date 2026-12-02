@@ -15,13 +15,22 @@ from __future__ import annotations
 from enum import StrEnum
 
 from .errors import ErrorKind, RequestStatus, Submitted
-from .models import CommandOutcome, ErrorInfo, Receipt, ReceiptState, has_reply, reported_state
+from .models import (
+    CommandOutcome,
+    ErrorInfo,
+    Receipt,
+    ReceiptState,
+    has_reply,
+    recoverable,
+    reported_state,
+)
 
 __all__ = [
     "CancelRoute",
     "cancel_route",
     "finished",
     "quoted",
+    "recoverable",
     "resume_plan",
     "status_json",
     "waiting",
@@ -88,6 +97,10 @@ def resume_plan(receipt: Receipt, owner_alive: bool) -> str | CommandOutcome:
     owner; one that was never sent is left to `ask`; one that may have been
     sent but recorded no conversation cannot be attached to, and resending it
     could post the same prompt twice.
+
+    A request that is over is reported, not waited for: a completed request
+    has no reply left to wait for, so no browser is opened for it (PR #48
+    review, finding 3).
     """
     request_id = receipt.request_id
     state = reported_state(receipt, owner_alive)
@@ -98,14 +111,25 @@ def resume_plan(receipt: Receipt, owner_alive: bool) -> str | CommandOutcome:
             f'request "{request_id}" is still running (pid {receipt.pid}); not attaching to it',
             receipt.submitted,
         )
-    if receipt.state is ReceiptState.failed and receipt.submitted is Submitted.no:
-        return _refusal(
-            RequestStatus.failed,
-            ErrorKind.not_submitted,
-            f'request "{request_id}" was never sent, so there is nothing to resume; '
-            "send it again with ask",
-            Submitted.no,
-        )
+    if receipt.state is ReceiptState.completed:
+        return finished(receipt)
+    if receipt.state is ReceiptState.failed:
+        if receipt.submitted is Submitted.no:
+            return _refusal(
+                RequestStatus.failed,
+                ErrorKind.not_submitted,
+                f'request "{request_id}" was never sent, so there is nothing to resume; '
+                "send it again with ask",
+                Submitted.no,
+            )
+        if not recoverable(receipt):
+            return _refusal(
+                RequestStatus.failed,
+                ErrorKind.error,
+                f'request "{request_id}" failed ({receipt.outcome or "unknown"}) and cannot '
+                "be resumed; it will not be resent",
+                receipt.submitted,
+            )
     if receipt.conversation_id is not None:
         return receipt.conversation_id
     return _refusal(

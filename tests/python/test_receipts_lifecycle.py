@@ -18,7 +18,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -36,9 +37,18 @@ from chatgpt_use.application.ask import (
 )
 from chatgpt_use.application.requests import AskRequest, ResumeRequest
 from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
-from chatgpt_use.domain.models import CommandOutcome, Receipt, ReceiptState
+from chatgpt_use.domain.models import (
+    CommandOutcome,
+    ErrorInfo,
+    Receipt,
+    ReceiptState,
+    ReceiptWriteError,
+)
 from chatgpt_use.domain.reduction import PromptRejectedTooLong
 from chatgpt_use.domain.turn import Deadline
+from chatgpt_use.infrastructure import receipts as receipts_module
+from chatgpt_use.infrastructure.atomic import write_atomic
+from chatgpt_use.infrastructure.ledger import Ledger
 from chatgpt_use.infrastructure.paths import Paths
 from chatgpt_use.infrastructure.receipts import ReceiptStore
 
@@ -141,7 +151,9 @@ def test_a_receipt_is_created_before_anything_is_sent(store: ReceiptStore) -> No
 def test_an_id_whose_prompt_may_have_landed_cannot_be_claimed_again(store: ReceiptStore) -> None:
     """The acceptance criterion: a duplicate id cannot submit twice."""
     assert store.claim("pr-1")
-    store.mark_submitted("pr-1", "c-1")
+    store.finish(
+        "pr-1", status="completed", submitted=Submitted.yes, error=None, conversation_id="c-1"
+    )
     assert not store.claim("pr-1"), "a submitted request must not be sent again"
     assert store.load("pr-1").conversation_id == "c-1"  # type: ignore[union-attr]
 
@@ -150,7 +162,11 @@ def test_an_unsent_failure_frees_its_id_and_an_unknown_one_does_not(store: Recei
     """`contract.json` → `receipts.may_send_rule`, through the store."""
     assert store.claim("never")
     store.finish(
-        "never", status="failed", submitted=Submitted.no, error="boom", conversation_id=None
+        "never",
+        status="failed",
+        submitted=Submitted.no,
+        error=ErrorInfo(kind=ErrorKind.error, message="boom"),
+        conversation_id=None,
     )
     assert store.claim("never"), "a failure that certainly sent nothing frees the id"
 
@@ -159,7 +175,7 @@ def test_an_unsent_failure_frees_its_id_and_an_unknown_one_does_not(store: Recei
         "maybe",
         status="incomplete",
         submitted=Submitted.unknown,
-        error="lost",
+        error=ErrorInfo(kind=ErrorKind.timeout, message="lost"),
         conversation_id=None,
     )
     assert not store.claim("maybe"), "an unknown submission must never free the id"
@@ -168,7 +184,14 @@ def test_an_unsent_failure_frees_its_id_and_an_unknown_one_does_not(store: Recei
 def test_a_receipt_is_written_atomically(store: ReceiptStore) -> None:
     """No `.tmp` file survives, and the body round-trips."""
     assert store.claim("pr-1")
-    store.mark_submitted("pr-1", "c-9")
+    store._save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-9",
+        )
+    )
     leftovers = list(store.paths.requests_dir.glob("*.tmp"))
     assert leftovers == []
     loaded = store.load("pr-1")
@@ -180,9 +203,20 @@ def test_a_receipt_is_written_atomically(store: ReceiptStore) -> None:
 def test_a_submission_is_never_downgraded(store: ReceiptStore) -> None:
     """`submitted: yes` stays `yes`, whatever a later update claims."""
     assert store.claim("pr-1")
-    store.mark_submitted("pr-1", "c-1")
+    store._save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
     store.finish(
-        "pr-1", status="failed", submitted=Submitted.no, error="late", conversation_id=None
+        "pr-1",
+        status="failed",
+        submitted=Submitted.no,
+        error=ErrorInfo(kind=ErrorKind.error, message="late"),
+        conversation_id=None,
     )
     assert store.load("pr-1").submitted is Submitted.yes  # type: ignore[union-attr]
 
@@ -234,7 +268,14 @@ def test_ask_claims_the_receipt_and_closes_it_with_the_reply(store: ReceiptStore
 
 def test_a_duplicate_request_never_reaches_the_page(store: ReceiptStore) -> None:
     assert store.claim("pr-1")
-    store.mark_submitted("pr-1", "c-1")
+    store._save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
     prompt = FakePrompt()
     outcome = asyncio.run(
         run_ask(
@@ -275,7 +316,6 @@ def test_images_are_checked_before_anything_is_sent(tmp_path: Path) -> None:
 def test_status_answers_from_the_receipt_with_the_owner_gone(store: ReceiptStore) -> None:
     """The acceptance criterion: status works after owner exit, browser or not."""
     assert store.claim("pr-1")
-    store.mark_submitted("pr-1", "c-1234")
     store.finish(
         "pr-1", status="completed", submitted=Submitted.yes, error=None, conversation_id="c-1234"
     )
@@ -299,7 +339,7 @@ def test_status_of_an_unfinished_receipt_whose_owner_died_is_submission_unknown(
     """A dead owner that never recorded a submission may still have pressed
     Enter: that is `submission_unknown`, never permission to resend."""
     assert store.claim("pr-1")
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.accepted,
@@ -341,7 +381,7 @@ def test_status_of_an_invalid_id_is_refused(store: ReceiptStore) -> None:
 def test_resume_never_sends_the_prompt(store: ReceiptStore) -> None:
     """The acceptance criterion: resume observes the existing conversation."""
     assert store.claim("pr-1")
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -359,7 +399,7 @@ def test_resume_never_sends_the_prompt(store: ReceiptStore) -> None:
 def test_resume_of_a_running_request_is_busy_and_attaches_to_nothing(
     store: ReceiptStore,
 ) -> None:
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -376,7 +416,7 @@ def test_resume_of_a_running_request_is_busy_and_attaches_to_nothing(
 
 
 def test_resume_of_a_request_that_was_never_sent_is_left_to_ask(store: ReceiptStore) -> None:
-    store.save(Receipt(request_id="pr-1", state=ReceiptState.failed, submitted=Submitted.no))
+    store._save(Receipt(request_id="pr-1", state=ReceiptState.failed, submitted=Submitted.no))
     channel = FakeChannel()
     outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
     assert outcome.error is not None
@@ -387,7 +427,7 @@ def test_resume_of_a_request_that_was_never_sent_is_left_to_ask(store: ReceiptSt
 def test_resume_without_a_conversation_is_submission_unknown_and_not_resent(
     store: ReceiptStore,
 ) -> None:
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -403,15 +443,14 @@ def test_resume_without_a_conversation_is_submission_unknown_and_not_resent(
     assert outcome.error.submitted is not Submitted.no
 
 
-def test_a_failed_reread_never_undoes_a_completed_request(store: ReceiptStore) -> None:
-    """A throttled or cancelled re-read does not rewrite a finished receipt."""
-    store.save(
+def test_a_failed_reread_never_undoes_a_request(store: ReceiptStore) -> None:
+    """A throttled or cancelled re-read does not rewrite a running request."""
+    store._save(
         Receipt(
             request_id="pr-1",
-            state=ReceiptState.completed,
+            state=ReceiptState.submitted,
             submitted=Submitted.yes,
             conversation_id="c-1",
-            outcome="completed",
         )
     )
 
@@ -423,8 +462,119 @@ def test_a_failed_reread_never_undoes_a_completed_request(store: ReceiptStore) -
     assert outcome.status is RequestStatus.unavailable
     receipt = store.load("pr-1")
     assert receipt is not None
+    assert receipt.state is ReceiptState.submitted
+    assert receipt.outcome is None
+
+
+def test_a_completed_request_is_reported_without_a_browser(store: ReceiptStore) -> None:
+    """A finished request needs no re-read: no browser, no new owner.
+
+    `resume` of a `completed` receipt reports it and stops there (PR #48
+    review, finding 3).
+    """
+    store._save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.completed,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            outcome="completed",
+            pid=4242,
+        )
+    )
+
+    channel = FakeChannel()
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.already_finished
+    assert outcome.request_id == "pr-1"
+    assert channel.waited == [], "a finished request must not open a browser"
+    receipt = store.load("pr-1")
+    assert receipt is not None
     assert receipt.state is ReceiptState.completed
+    assert receipt.pid == 4242, "the owner of a finished request does not change"
+
+
+def test_a_successful_resume_finishes_a_failed_request(store: ReceiptStore) -> None:
+    """A request that failed while waiting for its answer may still be answered.
+
+    The recovery is allowed for a failure that was only waiting for a reply,
+    never for an arbitrary terminal error (PR #48 review, finding 2).
+    """
+    store._save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.failed,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            outcome="failed",
+            error=ErrorInfo(kind=ErrorKind.timeout, message="the wait timed out"),
+        )
+    )
+
+    channel = FakeChannel(reply="the answer")
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.completed
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.state is ReceiptState.completed
+    assert receipt.submitted is Submitted.yes
     assert receipt.outcome == "completed"
+    assert receipt.error is None, "the answer supersedes the failure it waited for"
+
+
+def test_a_cancelled_request_is_not_resumed(store: ReceiptStore) -> None:
+    """A request that was stopped on purpose is over: nothing rewrites it."""
+    store._save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.failed,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+            outcome="cancelled",
+            error=ErrorInfo(kind=ErrorKind.cancelled, message="stopped on purpose"),
+        )
+    )
+
+    channel = FakeChannel(reply="the answer")
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    assert outcome.status is RequestStatus.failed
+    assert channel.waited == [], "a request that cannot be resumed opens no browser"
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.state is ReceiptState.failed
+    assert receipt.outcome == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("reply", "outcome_name"),
+    [
+        ("not json at all", "unparseable"),
+        ('{"status": 42}', "schema_violation"),
+    ],
+)
+def test_a_reply_that_failed_processing_still_closes_the_receipt(
+    store: ReceiptStore, reply: str, outcome_name: str
+) -> None:
+    """`schema_violation` and `unparseable` are answers: the prompt was sent.
+
+    The receipt says so in one write — the reply itself is the proof of the
+    submission (PR #48 review, finding 1).
+    """
+    from chatgpt_use.domain.structured import load_schema
+
+    schema = load_schema({"type": "object", "properties": {"status": {"type": "string"}}})
+    outcome = asyncio.run(
+        run_ask(
+            AskInput(prompt="hello", request_id="pr-1", schema=schema),
+            Ports(prompt=FakePrompt(reply), receipts=store),
+        )
+    )
+    assert str(outcome.status) == outcome_name
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.state is ReceiptState.completed
+    assert receipt.submitted is Submitted.yes
+    assert receipt.outcome == outcome_name
 
 
 # ---------------------------------------------------------------------------
@@ -433,7 +583,7 @@ def test_a_failed_reread_never_undoes_a_completed_request(store: ReceiptStore) -
 
 
 def test_a_settled_request_is_reported_not_touched(store: ReceiptStore) -> None:
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.completed,
@@ -450,7 +600,7 @@ def test_a_settled_request_is_reported_not_touched(store: ReceiptStore) -> None:
 
 def test_a_cancel_that_the_record_confirms_is_cancelled(store: ReceiptStore) -> None:
     """The acceptance criterion: only a confirmed stop reports `cancelled`."""
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -465,7 +615,7 @@ def test_a_cancel_that_the_record_confirms_is_cancelled(store: ReceiptStore) -> 
 
 
 def test_a_cancel_the_record_cannot_confirm_is_cancel_requested(store: ReceiptStore) -> None:
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -484,7 +634,7 @@ def test_a_cancel_the_record_cannot_confirm_is_cancel_requested(store: ReceiptSt
 def test_a_request_without_a_conversation_and_a_dead_owner_cannot_be_stopped(
     store: ReceiptStore,
 ) -> None:
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -512,7 +662,7 @@ def test_cancel_always_carries_the_request_id(store: ReceiptStore) -> None:
 
 def test_an_mcp_owner_is_asked_through_its_marker_not_signalled(store: ReceiptStore) -> None:
     """A live `agent-mcp` server holds other requests: a signal would end them."""
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -554,7 +704,7 @@ def test_a_cli_owner_takes_the_signal_and_a_dead_one_is_attached(store: ReceiptS
 def test_one_cancel_does_not_stop_another_request(store: ReceiptStore) -> None:
     """Cancellation is per request: the other receipts are untouched."""
     for name in ("pr-1", "pr-2"):
-        store.save(
+        store._save(
             Receipt(
                 request_id=name,
                 state=ReceiptState.submitted,
@@ -618,7 +768,7 @@ def test_the_cancel_without_a_conversation_envelope_is_the_contract_envelope(
 ) -> None:
     """A dead owner with no recorded chat: nothing to stop, and it says so."""
     expected = CONTRACT["envelopes"]["cancel"]["no_conversation"]
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-42",
             state=ReceiptState.submitted,
@@ -664,7 +814,7 @@ def test_the_resume_envelopes_match_the_contract(store: ReceiptStore) -> None:
     assert planned.to_json() == resume["busy"]
 
     done = FakeChannel(reply="the answer")
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-42",
             state=ReceiptState.submitted,
@@ -717,7 +867,7 @@ def test_status_prints_its_object_and_a_failure_on_stderr(tmp_path: Path) -> Non
     from chatgpt_use.infrastructure.upgrade import SystemUpgrade
 
     store = ReceiptStore(Paths(home=tmp_path))
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.completed,
@@ -859,7 +1009,7 @@ def test_a_resume_failure_does_not_make_a_running_request_terminal(store: Receip
 
     The receipt keeps its state, so `cancel` can still reach the conversation.
     """
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -888,7 +1038,7 @@ def test_a_resume_failure_does_not_make_a_running_request_terminal(store: Receip
 
 def test_a_confirmed_cancel_of_a_dead_owner_is_recorded(store: ReceiptStore) -> None:
     """#48/7: the CLI and the receipt must not disagree about the outcome."""
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -910,7 +1060,7 @@ def test_a_confirmed_cancel_of_a_dead_owner_is_recorded(store: ReceiptStore) -> 
 
 def test_an_unconfirmed_cancel_is_recorded_as_cancel_requested(store: ReceiptStore) -> None:
     """#48/7: a stop nobody confirmed is not a claim that the request ended."""
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -1051,7 +1201,7 @@ def test_two_resumes_cannot_both_take_one_request(tmp_path: Path) -> None:
     import sys
 
     store = ReceiptStore(Paths(home=tmp_path))
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -1081,7 +1231,7 @@ def test_two_resumes_cannot_both_take_one_request(tmp_path: Path) -> None:
 
 def test_a_live_owner_cannot_be_taken_by_a_resume(store: ReceiptStore) -> None:
     """The owner check is under the lock, not read and then trusted."""
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -1095,7 +1245,7 @@ def test_a_live_owner_cannot_be_taken_by_a_resume(store: ReceiptStore) -> None:
 
 def test_a_resume_of_a_taken_request_reports_busy(store: ReceiptStore) -> None:
     """The use case turns a lost claim into `busy`, not into an attachment."""
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -1220,7 +1370,7 @@ def test_a_bad_schema_is_a_schema_error_not_a_traceback(
         schema.write_bytes(content)
 
     store = ReceiptStore(Paths(home=tmp_path))
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -1311,7 +1461,7 @@ def test_a_cancel_does_not_overwrite_a_state_recorded_meanwhile(tmp_path: Path) 
     """
     paths = Paths(home=tmp_path)
     store = _Interleaved(paths)
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -1323,7 +1473,7 @@ def test_a_cancel_does_not_overwrite_a_state_recorded_meanwhile(tmp_path: Path) 
 
     def record_completion() -> None:
         # Another run finishes the request while cancel is deciding.
-        store.save(
+        store._save(
             Receipt(
                 request_id="pr-1",
                 state=ReceiptState.completed,
@@ -1354,7 +1504,7 @@ def test_a_resume_that_finishes_does_not_leave_its_own_pid_as_the_owner(
     makes `cancel` believe a live owner exists — so it signals this very
     process instead of stopping the conversation.
     """
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.submitted,
@@ -1381,7 +1531,7 @@ def test_a_resume_that_finishes_does_not_leave_its_own_pid_as_the_owner(
 
 def test_a_completed_receipt_is_never_reopened_by_a_claim(store: ReceiptStore) -> None:
     """Taking a settled request for a resume would un-finish it."""
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.completed,
@@ -1453,6 +1603,58 @@ def test_a_truncated_value_still_says_so() -> None:
         extract_value('{"a": [1, 2')
 
 
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ('answer: "42"', "42"),
+        ('answer: "true"', "true"),
+        ('answer: "null"', "null"),
+        ('answer: "a \\"quote\\" inside"', 'a "quote" inside'),
+        ('answer: "back\\\\slash"', "back\\slash"),
+    ],
+)
+def test_a_quoted_scalar_stays_a_string(reply: str, expected: object) -> None:
+    """A quoted value is a string, whatever it looks like (PR #48, finding 4).
+
+    `"42"` is the string "42", not the number 42 — a schema that says
+    `type: string` has to see the string, and one that says `type: number`
+    has to refuse it.
+    """
+    from chatgpt_use.domain.structured import extract_value
+
+    assert extract_value(reply) == expected
+
+
+def test_a_string_wins_over_a_number_that_comes_first() -> None:
+    """The quoted value is the answer, even when a number precedes it."""
+    from chatgpt_use.domain.structured import extract_value
+
+    assert extract_value('the answer is "42"') == "42"
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ('[1, 2, 3]\n{"value": 42}', [1, 2, 3]),
+        ('{"value": 42}\n[1, 2, 3]', {"value": 42}),
+        ('{"outer": {"inner": 1}}', {"outer": {"inner": 1}}),
+    ],
+)
+def test_structures_are_scanned_in_source_order(reply: str, expected: object) -> None:
+    """The first structure in the reply is the answer (PR #48, finding 5)."""
+    from chatgpt_use.domain.structured import extract_value
+
+    assert extract_value(reply) == expected
+
+
+def test_a_damaged_structure_yields_no_fragment() -> None:
+    """A value inside a broken structure is a fragment of it, not an answer."""
+    from chatgpt_use.domain.structured import extract_value
+
+    with pytest.raises(ValueError):
+        extract_value('{"broken": {"value": 42}')
+
+
 def test_a_malformed_ledger_line_never_raises() -> None:
     """Telemetry must not be able to stop a turn.
 
@@ -1489,11 +1691,10 @@ def test_a_fractional_cooldown_timestamp_is_damage(tmp_path: Path) -> None:
 def test_an_illegal_transition_is_refused_by_the_store(store: ReceiptStore) -> None:
     """The lifecycle is the contract's, and the store is where it is enforced.
 
-    A caller that builds an illegal receipt gets a warning and the previous
-    value, rather than a file the contract forbids (PR #48 review, round
-    eight).
+    A receipt that is over keeps the outcome it recorded: a late write does
+    not reopen a finished request (PR #48 review, round eight).
     """
-    store.save(
+    store._save(
         Receipt(
             request_id="pr-1",
             state=ReceiptState.completed,
@@ -1502,38 +1703,206 @@ def test_an_illegal_transition_is_refused_by_the_store(store: ReceiptStore) -> N
             outcome="completed",
         )
     )
-    kept = store.update(
+    kept = store.finish(
         "pr-1",
-        lambda current: Receipt(**{**_fields_of(current), "state": ReceiptState.submitted}),
+        status="failed",
+        submitted=Submitted.yes,
+        error=ErrorInfo(kind=ErrorKind.error, message="late"),
+        conversation_id=None,
     )
     assert kept is not None
     assert kept.state is ReceiptState.completed
     assert store.load("pr-1").state is ReceiptState.completed  # type: ignore[union-attr]
 
 
-def _fields_of(receipt: Receipt) -> dict[str, object]:
-    return {
-        "request_id": receipt.request_id,
-        "state": receipt.state,
-        "submitted": receipt.submitted,
-        "outcome": receipt.outcome,
-        "conversation_id": receipt.conversation_id,
-        "pid": receipt.pid,
-        "error": receipt.error,
-        "created_at": receipt.created_at,
-        "updated_at": receipt.updated_at,
-        "extra": dict(receipt.extra),
-    }
-
-
 def test_a_legal_transition_still_passes(store: ReceiptStore) -> None:
     """The guard must not block the transitions the lifecycle uses."""
-    store.save(Receipt(request_id="pr-1", state=ReceiptState.accepted))
-    moved = store.update(
+    assert store.claim("pr-1")
+    moved = store.finish(
         "pr-1",
-        lambda current: Receipt(
-            **{**_fields_of(current), "state": ReceiptState.submitted, "submitted": Submitted.yes}
-        ),
+        status="completed",
+        submitted=Submitted.yes,
+        error=None,
+        conversation_id="c-1",
     )
     assert moved is not None
-    assert moved.state is ReceiptState.submitted
+    assert moved.state is ReceiptState.completed
+    assert moved.submitted is Submitted.yes
+
+
+# ---------------------------------------------------------------------------
+# Review round nine: the persistence failures the user has to hear about
+# ---------------------------------------------------------------------------
+
+
+def _broken_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every receipt write fails, the way a full disk does."""
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(receipts_module, "write_atomic", refuse)
+
+
+def test_a_failed_receipt_write_is_raised_by_the_store(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A receipt that could not be written is not a receipt."""
+    assert store.claim("pr-1")
+    _broken_write(monkeypatch)
+    with pytest.raises(ReceiptWriteError) as caught:
+        store.finish("pr-1", status="completed", submitted=None, error=None, conversation_id="c-1")
+    assert "could not save the receipt" in str(caught.value)
+
+
+def test_a_failed_atomic_replace_leaves_the_old_receipt_alone(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rename is the write: if it fails, the old receipt is still there."""
+    assert store.claim("pr-1")
+    before = store.load("pr-1")
+    assert before is not None
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise OSError("the rename did not happen")
+
+    monkeypatch.setattr("chatgpt_use.infrastructure.atomic.os.replace", refuse)
+    with pytest.raises(ReceiptWriteError):
+        store.finish("pr-1", status="completed", submitted=None, error=None, conversation_id="c-1")
+    after = store.load("pr-1")
+    assert after is not None
+    assert after.state is ReceiptState.accepted, "the receipt that was there is untouched"
+    assert not list(store.path("pr-1").parent.glob("*.tmp")), "the temp file is cleaned up"
+
+
+def test_a_failed_lock_is_not_reported_as_busy(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock that cannot be taken is a persistence failure, not `busy`."""
+
+    @contextmanager
+    def refuse(_target: Path) -> Iterator[None]:
+        raise OSError("the lock file cannot be opened")
+        yield
+
+    monkeypatch.setattr(receipts_module, "file_lock", refuse)
+    with pytest.raises(ReceiptWriteError):
+        store.claim_resume("pr-1")
+
+
+def test_an_unreadable_receipt_refuses_to_send(store: ReceiptStore) -> None:
+    """A receipt nobody can read proves nothing, so the id is not free."""
+    store.path("pr-1").parent.mkdir(parents=True, exist_ok=True)
+    store.path("pr-1").write_text("{not json", encoding="utf-8")
+    assert not store.claim("pr-1")
+
+
+def test_the_answer_is_returned_when_the_receipt_cannot_be_saved(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ChatGPT answered; only the record of it is missing.
+
+    The answer is still the answer — but the request's state is not durable,
+    and the caller has to hear that.
+    """
+    said: list[str] = []
+    _broken_write(monkeypatch)
+    outcome = asyncio.run(
+        run_ask(
+            AskInput(prompt="hello", request_id="pr-1"),
+            Ports(prompt=FakePrompt("the answer"), receipts=store, say=said.append),
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert outcome.result == {"text": "the answer"}
+    assert said, "the caller has to hear that the state was not saved"
+    assert "could not be saved" in said[0]
+
+
+def test_a_request_that_cannot_be_claimed_is_never_sent(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The claim comes before the prompt: a failed claim means nothing went out."""
+
+    def refuse(*_args: object, **_kwargs: object) -> bool:
+        raise OSError("the receipt directory cannot be written")
+
+    monkeypatch.setattr(receipts_module, "_create_new", refuse)
+    prompt = FakePrompt("the answer")
+    outcome = asyncio.run(
+        run_ask(
+            AskInput(prompt="hello", request_id="pr-1"),
+            Ports(prompt=prompt, receipts=store),
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert outcome.error.submitted is Submitted.no
+    assert prompt.sent == [], "nothing may be sent when the request was not recorded"
+
+
+def test_a_resume_that_cannot_save_its_receipt_still_returns_the_answer(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reply arrived; the receipt that records it did not."""
+    store._save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
+    said: list[str] = []
+    real = receipts_module.write_atomic
+    calls: list[object] = []
+
+    def flaky(path: Path, text: str) -> None:
+        # The claim works; the write that closes the request does not.
+        calls.append(path)
+        if len(calls) > 1:
+            raise OSError("no space left on device")
+        real(path, text)
+
+    monkeypatch.setattr(receipts_module, "write_atomic", flaky)
+    channel = FakeChannel(reply="the answer")
+    outcome = asyncio.run(
+        lifecycle.resume("pr-1", receipts=store, channel=channel, say=said.append)  # type: ignore[arg-type]
+    )
+    assert outcome.status is RequestStatus.completed
+    assert said, "the caller has to hear that the state was not saved"
+
+
+def test_a_resume_that_cannot_claim_the_request_is_not_busy(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`busy` means somebody else holds the request; a broken store is not that."""
+    store._save(
+        Receipt(
+            request_id="pr-1",
+            state=ReceiptState.submitted,
+            submitted=Submitted.yes,
+            conversation_id="c-1",
+        )
+    )
+    _broken_write(monkeypatch)
+    channel = FakeChannel(reply="the answer")
+    outcome = asyncio.run(
+        lifecycle.resume("pr-1", receipts=store, channel=channel)  # type: ignore[arg-type]
+    )
+    assert outcome.status is RequestStatus.failed
+    assert channel.waited == [], "nothing is waited for when the request cannot be claimed"
+
+
+def test_a_ledger_that_cannot_be_written_only_warns(tmp_path: Path) -> None:
+    """Telemetry never breaks the turn it describes."""
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+    Ledger(blocked / "ledger.jsonl").record("page_load", {})
+    assert Ledger(blocked / "ledger.jsonl").tail() == ""
+
+
+def test_the_atomic_write_reports_a_failure_to_its_caller(tmp_path: Path) -> None:
+    """The helper does not swallow: the caller decides what a failed write means."""
+    with pytest.raises(OSError):
+        write_atomic(tmp_path / "missing" / "state.json", "broken")

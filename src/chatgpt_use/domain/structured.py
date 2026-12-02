@@ -18,7 +18,6 @@ lives in the use case.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -180,153 +179,76 @@ def extract_value(reply: str) -> Any:
         raise ValueError(f"the JSON in the reply does not parse: {exc}") from None
 
 
-#: Where a bare JSON scalar can start in prose. A digit or `-` starts a number;
-#: the words are the three literals JSON has. A quote is handled separately,
-#: because prose is full of them.
-_SCALAR_START = re.compile(r"(?:true|false|null|-?\d)")
-
-
 def _first_value(text: str) -> str | None:
     """The first balanced JSON value in `text`, of any type.
 
-    Objects and arrays are found by bracket balance. A scalar is only taken
-    when it parses on its own at that position, so "3 credits left" does not
-    become the number 3; and a bracketed span that parses wins over a scalar
-    earlier in the prose, because it is the more deliberate answer.
+    Objects and arrays are found by bracket balance, in the order they appear
+    in the reply: the first value offered is the answer, whatever its type.
+    A scalar is only taken when it parses on its own at that position, so
+    "3 credits left" does not become the number 3; and a bracketed span that
+    parses wins over a scalar earlier in the prose, because it is the more
+    deliberate answer.
     """
     if "{" in text or "[" in text:
         # The reply opened a structure. Either it balanced and parses — in
         # which case that is the answer — or it did not, and picking a number
         # out of the wreckage would invent a value nobody offered.
-        return _balanced_any(text)
+        return _first_structure(text)
     return _scalar(text)
 
 
-#: Text that makes a nearby number prose rather than a JSON answer. A bare
-#: scalar in a sentence is a word, not a value (""3 credits left"").
-_PROSE_AROUND = re.compile(r"[A-Za-z]\s*$|[A-Za-z]")
+#: The one JSON parser: the standard decoder does the reading, this module
+#: only decides WHERE a value starts.
+_DECODER = json.JSONDecoder()
 
 
-def _scalar(text: str) -> str | None:
-    """The first parseable JSON scalar in `text`, if there is one.
+def _first_structure(text: str) -> str | None:
+    """The first balanced `{...}` or `[...]` in `text`, in source order.
 
-    A number or literal embedded in a sentence is prose, not an answer, so a
-    candidate sitting inside words is skipped: only a scalar that stands on its
-    own — after a colon, on its own line, after punctuation — counts.
+    A structure that never closes ends the scan: everything after it is
+    inside it, and a value nested in a damaged structure is a fragment of it,
+    not an answer (PR #48 review, finding 5).
+
+    shortcut: prose with an unbalanced brace before the JSON hides the JSON.
+    Upgrade when a real reply shows that shape — the fix is to tell prose
+    braces from JSON ones, not to weaken the nesting rule.
     """
-    for match in _SCALAR_START.finditer(text):
-        end = match.start()
-        if _inside_prose(text, end):
-            continue
-        for stop in _scalar_ends(text, end):
-            try:
-                json.loads(text[end:stop])
-            except json.JSONDecodeError:
-                continue
-            return text[end:stop]
-    quoted = re.search(r'"(?:[^"\\]|\\.)*"', text)
-    if quoted is not None:
-        try:
-            json.loads(quoted.group(0))
-        except json.JSONDecodeError:
-            return None
-        return quoted.group(0)
-    return None
-
-
-def _inside_prose(text: str, start: int) -> bool:
-    """Is the value at `start` a word in a sentence rather than an answer?
-
-    A scalar is prose when a letter butts against it on either side, or when a
-    bare word follows it on the same line. `count: 42` is an answer; `"3
-    credits left"` is the number 3 inside a sentence.
-    """
-    before = text[start - 1] if start > 0 else ""
-    if before.isalpha():
-        return True
-    tail = text[start:]
-    value_end = 0
-    while value_end < len(tail) and not tail[value_end].isspace():
-        value_end += 1
-    rest = tail[value_end:].lstrip()
-    if rest.startswith(",") or rest.startswith("\n") or rest == "":
-        return False
-    # The next word decides: `42` alone or `42,` is a value, `3 credits` is not.
-    return bool(rest) and rest[0].isalpha()
-
-
-def _scalar_ends(text: str, start: int) -> list[int]:
-    """Where a scalar starting at `start` could end, longest first."""
-    ends: list[int] = []
-    index = start
-    while index < len(text) and text[index] not in ' \t\n,]}"':
-        index += 1
-        ends.append(index)
-    return sorted(set(ends), reverse=True)
-
-
-def _balanced_any(text: str) -> str | None:
-    """The first balanced `{...}` or `[...]` in `text` that parses."""
-    for opener, closer in (("{", "}"), ("[", "]")):
-        at = 0
-        while (start := text.find(opener, at)) != -1:
-            span = _balanced(text, start, opener, closer)
-            if span is not None:
-                try:
-                    json.loads(span)
-                except json.JSONDecodeError:
-                    if span is not None:
-                        at = start + len(span)
-                        continue
-                else:
-                    return span
-            at = start + 1
-    return None
-
-
-def _json_object(text: str) -> str | None:
-    """The first balanced `{...}` span that parses as an object, else the first.
-
-    Not simply the first brace: the conversation record wraps code as
-    `<CodeBlock editable={false}>`, and that attribute is a balanced pair
-    ahead of the real object. Only sibling spans are candidates, never one
-    nested inside a malformed span — so a broken reply cannot yield a partial
-    value by accident.
-    """
-    fenced = _fenced_json(text)
-    if fenced is not None:
-        return fenced
-    first: str | None = None
     at = 0
-    while (start := text.find("{", at)) != -1:
-        span = _balanced(text, start)
-        if span is None:
-            return first
-        if _parses_as_object(span):
-            return span
-        if first is None:
-            first = span
-        at = start + len(span)
-    return first
+    while True:
+        start = _next_opener(text, at)
+        if start < 0:
+            return None
+        end = _balanced_end(text, start)
+        if end < 0:
+            return None  # a damaged structure: no fragment is taken out of it
+        span = text[start:end]
+        try:
+            _DECODER.decode(span)
+        except json.JSONDecodeError:
+            at = end  # not JSON after all (`{false}` in a code block); keep looking
+            continue
+        return span
 
 
-def _fenced_json(text: str) -> str | None:
-    """The body of a ```json fence, if the reply has one."""
-    lowered = text.lower()
-    opened = lowered.find("```json")
-    if opened == -1:
-        return None
-    body_start = text.find("\n", opened)
-    if body_start == -1:
-        return None
-    closed = text.find("```", body_start)
-    body = text[body_start + 1 : closed if closed != -1 else len(text)].strip()
-    return body or None
+def _next_opener(text: str, at: int) -> int:
+    """The index of the next `{` or `[` at or after `at`, or -1."""
+    index = text.find("{", at)
+    bracket = text.find("[", at)
+    if index < 0:
+        return bracket
+    if bracket < 0:
+        return index
+    return min(index, bracket)
 
 
-def _balanced(text: str, start: int, opener: str = "{", closer: str = "}") -> str | None:
-    """The balanced `opener…closer` span at `start`, honouring strings."""
-    depth = 0
+def _balanced_end(text: str, start: int) -> int:
+    """The index just past the closer that ends the structure at `start`.
+
+    -1 when the structure never closes, or when a closer does not match the
+    opener it belongs to. Strings are honoured, so a brace inside a string is
+    not a structure.
+    """
+    stack: list[str] = []
     index = start
     in_string = False
     escaped = False
@@ -341,18 +263,94 @@ def _balanced(text: str, start: int, opener: str = "{", closer: str = "}") -> st
                 in_string = False
         elif char == '"':
             in_string = True
-        elif char == opener:
-            depth += 1
-        elif char == closer:
-            depth -= 1
-            if depth == 0:
-                return text[start : index + 1]
+        elif char in "{[":
+            stack.append("}" if char == "{" else "]")
+        elif char in "}]":
+            if not stack or stack[-1] != char:
+                return -1  # a closer that does not match: the structure is damaged
+            stack.pop()
+            if not stack:
+                return index + 1
         index += 1
+    return -1
+
+
+def _scalar(text: str) -> str | None:
+    """The first parseable JSON scalar in `text`, if there is one.
+
+    A string is looked for before an unquoted scalar: `"42"` is the string
+    "42", not the number 42, and a schema that says `type: string` has to see
+    the string (PR #48 review, finding 4).
+
+    A number or literal embedded in a sentence is prose, not an answer, so a
+    candidate sitting inside words is skipped: only a scalar that stands on
+    its own — after a colon, on its own line, after punctuation — counts.
+    """
+    quoted = _first_string(text)
+    if quoted is not None:
+        return quoted
+    return _first_number(text)
+
+
+def _first_string(text: str) -> str | None:
+    """The first JSON string in `text`, escapes and all.
+
+    The string is read with the standard decoder, so an escaped quote or a
+    doubled backslash ends the string where it really ends — not where the
+    next quote happens to be.
+    """
+    at = text.find('"')
+    while at >= 0:
+        try:
+            value, end = _DECODER.raw_decode(text, at)
+        except json.JSONDecodeError:
+            at = text.find('"', at + 1)
+            continue
+        if isinstance(value, str):
+            return text[at:end]
+        at = text.find('"', at + 1)
     return None
 
 
-def _parses_as_object(span: str) -> bool:
-    try:
-        return isinstance(json.loads(span), dict)
-    except json.JSONDecodeError:
-        return False
+def _first_number(text: str) -> str | None:
+    """The first number or literal in `text` that stands on its own."""
+    for index, char in enumerate(text):
+        if char not in "-0123456789tfn":
+            continue
+        try:
+            _value, end = _DECODER.raw_decode(text, index)
+        except json.JSONDecodeError:
+            continue
+        if _inside_prose(text, index, end):
+            continue
+        return text[index:end]
+    return None
+
+
+def _inside_prose(text: str, start: int, end: int) -> bool:
+    """Is the value between `start` and `end` a word in a sentence?
+
+    A scalar is prose when a letter butts against it on either side, or when
+    a bare word follows it. `count: 42` is an answer; `"3 credits left"` is
+    the number 3 inside a sentence.
+    """
+    before = text[start - 1] if start > 0 else ""
+    if before.isalpha():
+        return True
+    rest = text[end:].lstrip()
+    # The next word decides: `42` alone or `42,` is a value, `3 credits` is not.
+    return bool(rest) and rest[0].isalpha()
+
+
+def _fenced_json(text: str) -> str | None:
+    """The body of a ```json fence, if the reply has one."""
+    lowered = text.lower()
+    opened = lowered.find("```json")
+    if opened == -1:
+        return None
+    body_start = text.find("\n", opened)
+    if body_start == -1:
+        return None
+    closed = text.find("```", body_start)
+    body = text[body_start + 1 : closed if closed != -1 else len(text)].strip()
+    return body or None

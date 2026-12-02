@@ -20,7 +20,7 @@ from typing import Protocol
 
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from ..domain.lifecycle import quoted
-from ..domain.models import CommandOutcome, ErrorInfo
+from ..domain.models import CommandOutcome, ErrorInfo, ReceiptWriteError
 from ..domain.reduction import (
     REDUCTION_SCHEDULE,
     Message,
@@ -123,8 +123,6 @@ class ReceiptPort(Protocol):
 
     def claim(self, request_id: str) -> bool: ...
 
-    def mark_submitted(self, request_id: str, conversation_id: str | None) -> object: ...
-
     def note_attempt(self, request_id: str, attempts: int, omitted: int) -> object: ...
 
     def finish(
@@ -133,7 +131,7 @@ class ReceiptPort(Protocol):
         *,
         status: str,
         submitted: Submitted | None,
-        error: str | None,
+        error: ErrorInfo | None,
         conversation_id: str | None,
     ) -> object: ...
 
@@ -309,7 +307,12 @@ async def _attempts(
                 ports.say(omission.describe())
             if ports.receipts is not None and request_id is not None:
                 omitted = sum(one.omitted for one in plan.omissions)
-                ports.receipts.note_attempt(request_id, attempt, omitted)
+                try:
+                    ports.receipts.note_attempt(request_id, attempt, omitted)
+                except ReceiptWriteError as exc:
+                    # The counter is diagnostic: a receipt that cannot record
+                    # it does not stop the turn (PR #48 review, issue 3).
+                    ports.say(f"warning: the attempt count could not be recorded: {exc}")
         payload = plan.message.render()
         if attempt > 1 and len(payload) >= len(previous.render()):
             raise _exhausted_from_schedule()
@@ -338,12 +341,16 @@ def _exhausted_from_schedule() -> AppError:
 
 async def execute(input: AskInput, ports: Ports) -> CommandOutcome:
     """One plain ask: one envelope, whatever happens."""
-    if (
-        input.request_id is not None
-        and ports.receipts is not None
-        and not ports.receipts.claim(input.request_id)
-    ):
-        return _duplicate(input.request_id)
+    if input.request_id is not None and ports.receipts is not None:
+        try:
+            claimed = ports.receipts.claim(input.request_id)
+        except ReceiptWriteError as exc:
+            # The request could not even be recorded, so nothing was sent: the
+            # honest answer says so, and the id stays unusable until its
+            # receipt is readable again (PR #48 review, issue 3).
+            return _persistence_failure(exc)
+        if not claimed:
+            return _duplicate(input.request_id)
     try:
         images = check_images(input.images)
         message = message_for(input)
@@ -373,15 +380,23 @@ def _finish(input: AskInput, ports: Ports, outcome: CommandOutcome) -> CommandOu
     if tagged.conversation_id is None and conversation is not None:
         tagged = _with_conversation(tagged, conversation)
     if input.request_id is not None and ports.receipts is not None:
-        if tagged.error is None:
-            ports.receipts.mark_submitted(input.request_id, conversation)
-        ports.receipts.finish(
-            input.request_id,
-            status=str(tagged.status),
-            submitted=tagged.error.submitted if tagged.error else None,
-            error=tagged.error.message if tagged.error else None,
-            conversation_id=tagged.conversation_id,
-        )
+        # One write, not two: the store reads the receipt, decides whether the
+        # prompt was sent and saves the end state in one locked operation. A
+        # reply that failed to parse still means the prompt reached ChatGPT,
+        # and the receipt has to say so (PR #48 review, finding 1).
+        try:
+            ports.receipts.finish(
+                input.request_id,
+                status=str(tagged.status),
+                submitted=tagged.error.submitted if tagged.error else None,
+                error=tagged.error,
+                conversation_id=tagged.conversation_id,
+            )
+        except ReceiptWriteError as exc:
+            # The answer is the answer — but the receipt that records it is
+            # not on disk, so the request's state is not durable and the
+            # caller has to hear that (PR #48 review, issue 3).
+            ports.say(f"warning: the request state could not be saved: {exc}")
     return tagged
 
 
@@ -410,6 +425,22 @@ def _with_conversation(outcome: CommandOutcome, conversation_id: str) -> Command
         stderr=outcome.stderr,
         extra=outcome.extra,
         exit_override=outcome.exit_override,
+    )
+
+
+def _persistence_failure(exc: ReceiptWriteError) -> CommandOutcome:
+    """The request could not be recorded, so nothing was sent.
+
+    `submitted=no` is a fact here, not a guess: the claim is what comes
+    before the prompt leaves, and it is the claim that failed.
+    """
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        error=ErrorInfo(
+            kind=ErrorKind.error,
+            message=f"the request could not be recorded: {exc}",
+            submitted=Submitted.no,
+        ),
     )
 
 

@@ -51,7 +51,7 @@ def test_the_cooldown_is_written_with_an_fsync(tmp_path: Path, synced: list[int]
 
 def test_a_receipt_is_written_with_an_fsync(tmp_path: Path, synced: list[int]) -> None:
     store = ReceiptStore(Paths(tmp_path))
-    store.save(_receipt("r1"))
+    store._save(_receipt("r1"))
     assert synced, "the receipt was written without an fsync"
 
 
@@ -76,7 +76,7 @@ def test_a_failed_write_leaves_no_temp_file(
 def test_the_receipt_on_disk_is_complete_json(tmp_path: Path) -> None:
     """A reader never sees half a receipt: the rename is the atomic step."""
     store = ReceiptStore(Paths(tmp_path))
-    store.save(_receipt("r1"))
+    store._save(_receipt("r1"))
     payload = json.loads(store.path("r1").read_text(encoding="utf-8"))
     assert payload["request_id"] == "r1"
 

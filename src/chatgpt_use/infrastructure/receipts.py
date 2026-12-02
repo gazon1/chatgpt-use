@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -28,11 +27,14 @@ from typing import Any
 
 from ..domain.errors import ErrorKind, Submitted
 from ..domain.models import (
+    ErrorInfo,
     Receipt,
     ReceiptState,
-    can_transition,
+    ReceiptWriteError,
+    can_close,
     may_send,
     merge_submitted,
+    recoverable,
     valid_request_id,
 )
 from .atomic import fsync_dir, write_atomic
@@ -118,8 +120,11 @@ class ReceiptStore:
             extra={"owner": owner, "owner_token": token} if owner else {},
         )
         path = self.path(request_id)
-        if _create_new(path, fresh):
-            return True
+        try:
+            if _create_new(path, fresh):
+                return True
+        except OSError as exc:
+            raise ReceiptWriteError(f"could not claim the request {request_id}: {exc}") from exc
         # The id is taken. Deciding whether it may be reused is a
         # read-check-write that two processes can interleave, so it runs under
         # the receipt's lock and re-reads the receipt inside it: otherwise both
@@ -128,11 +133,16 @@ class ReceiptStore:
             existing, unreadable = self.load_unreadable(request_id)
             if unreadable or not may_send(existing):
                 return False
-            self.save(fresh)
+            self._save(fresh)
             return True
 
-    def save(self, receipt: Receipt) -> None:
+    def _save(self, receipt: Receipt) -> None:
         """Replace the receipt atomically (temp file, fsync, rename).
+
+        Private on purpose: the store owns the receipt lifecycle, so the
+        application layer has no way to write a receipt that skipped the
+        transition check (PR #48 review, issue 1).
+
 
         The file is chosen by the receipt's own id. `_parse` refuses a receipt
         whose id differs from the file it came from, so a value read from disk
@@ -140,51 +150,13 @@ class ReceiptStore:
         """
         path = self.path(receipt.request_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(path, json.dumps(receipt.to_json(), indent=2, ensure_ascii=False))
-
-    def update(self, request_id: str, change: Callable[[Receipt], Receipt]) -> Receipt | None:
-        """Read, change, write — under a lock, so two runs cannot clobber.
-
-        Best effort like the Rust reference: a receipt that cannot be updated
-        must not fail the turn it describes, so the failure is only reported.
-        """
         try:
-            with self._locked(request_id):
-                current = self.load(request_id)
-                if current is None:
-                    print(
-                        f"warning: receipt {self.path(request_id)} is missing; not updated",
-                        file=sys.stderr,
-                    )
-                    return None
-                changed = change(current)
-                if changed == current:
-                    return current
-                # The lifecycle is the contract's (`contract.json` →
-                # `receipts.states`), and this is the one place every write
-                # goes through — so this is where it is enforced. A transition
-                # the state machine forbids is refused here rather than trusted
-                # to whichever caller produced it (PR #48 review, round eight).
-                if changed.state is not current.state and not can_transition(
-                    current.state, changed.state
-                ):
-                    print(
-                        f"warning: refusing to move receipt {request_id} from "
-                        f"{current.state} to {changed.state}; it is not a legal transition",
-                        file=sys.stderr,
-                    )
-                    return current
-                updated = Receipt(
-                    **{
-                        **_fields(changed),
-                        "updated_at": now_secs(),
-                    }
-                )
-                self.save(updated)
-                return updated
+            write_atomic(path, json.dumps(receipt.to_json(), indent=2, ensure_ascii=False))
         except OSError as exc:
-            print(f"warning: could not update receipt: {exc}", file=sys.stderr)
-            return None
+            # A receipt that cannot be written is not a receipt: the caller has
+            # to say so, because the state of the request is then unknown
+            # (PR #48 review, issue 3).
+            raise ReceiptWriteError(f"could not save the receipt {path}: {exc}") from exc
 
     def _locked(self, request_id: str) -> AbstractContextManager[None]:
         """Hold this receipt's cross-process lock."""
@@ -230,30 +202,34 @@ class ReceiptStore:
                         "updated_at": now_secs(),
                     }
                 )
-                self.save(taken)
+                self._save(taken)
                 return taken
         except OSError as exc:
-            print(f"warning: could not claim the request: {exc}", file=sys.stderr)
-            return None
+            # A lock that cannot be taken and a receipt that cannot be written
+            # are persistence failures, not "somebody else holds it": saying
+            # `busy` here would hide a broken state directory (PR #48 review,
+            # issue 3).
+            raise ReceiptWriteError(f"could not claim the request {request_id}: {exc}") from exc
 
-    def mark_submitted(self, request_id: str, conversation_id: str | None) -> Receipt | None:
-        """Record that the prompt reached ChatGPT, and which chat it is in.
+    def release_resume(self, request_id: str, *, pid: int, state: ReceiptState) -> Receipt | None:
+        """Give a request back: this process stops looking like its owner.
 
-        The submission is never downgraded (`merge_submitted`), and the
-        conversation id is recorded only when one is known.
+        The receipt goes back to the owner and the state it had before this
+        process took it — a rollback, not a step of the lifecycle. A receipt
+        that ended meanwhile keeps the outcome it recorded, and one that
+        another run owns now is not touched: a failed wait must neither undo a
+        finished request nor steal a request somebody else is working on (PR
+        #48 review, issue 1).
         """
 
-        def change(receipt: Receipt) -> Receipt:
-            return Receipt(
-                **{
-                    **_fields(receipt),
-                    "state": ReceiptState.submitted,
-                    "submitted": merge_submitted(receipt.submitted, Submitted.yes),
-                    "conversation_id": conversation_id or receipt.conversation_id,
-                }
-            )
+        def change(receipt: Receipt) -> Receipt | None:
+            if receipt.state is ReceiptState.completed:
+                return None  # a finished request keeps the outcome it recorded
+            if receipt.pid != os.getpid():
+                return None  # somebody else owns it now
+            return Receipt(**{**_fields(receipt), "pid": pid, "state": state})
 
-        return self.update(request_id, change)
+        return self._apply(request_id, change)
 
     def note_attempt(self, request_id: str, attempts: int, omitted: int) -> Receipt | None:
         """Record how many rejected attempts this request has taken.
@@ -270,7 +246,7 @@ class ReceiptStore:
                 }
             )
 
-        return self.update(request_id, change)
+        return self._apply(request_id, change)
 
     def finish(
         self,
@@ -278,67 +254,111 @@ class ReceiptStore:
         *,
         status: str,
         submitted: Submitted | None = None,
-        error: str | None = None,
+        error: ErrorInfo | None = None,
         conversation_id: str | None = None,
     ) -> Receipt | None:
-        """Close the request with its outcome, in one step.
+        """Close the request with its outcome, in one locked operation.
 
         A reply that exists — `completed`, and also `schema_violation` and
         `unparseable`, which are answers that failed processing — means the
         prompt was sent and the request is over, whatever state it was in. One
-        operation, not `mark_submitted()` then `finish()`: the transition table
-        forbids `accepted → completed`, so a caller holding an answer cannot
-        report it by walking the state machine, and two writes are not one
-        (PR #48 review, round nine).
+        operation, not a "mark it submitted" write followed by this one: the
+        read, the decision about the submission and the write are one thing,
+        and the transition is checked against the lifecycle instead of being
+        trusted to the caller (PR #48 review, finding 1).
 
         A request that had already ended keeps the outcome it recorded: a late
-        write does not reopen a finished request. `submitted` is never
-        downgraded.
+        write does not reopen a finished request. The one exception is the
+        recovery a `resume` performs — a failed request that was only waiting
+        for an answer is finished by the answer that arrived. `submitted` is
+        never downgraded.
         """
         replied = status in ("completed", "schema_violation", "unparseable")
         landed = Submitted.yes if replied else (submitted or Submitted.unknown)
 
-        def change(receipt: Receipt) -> Receipt:
-            if receipt.state in (ReceiptState.completed, ReceiptState.failed):
-                # The request is over; a late write does not reopen it.
-                return receipt
+        def change(receipt: Receipt) -> Receipt | None:
+            if receipt.state is ReceiptState.completed:
+                return None  # a late write does not reopen a finished request
+            # A terminal error is not rewritten; only a failure that was
+            # waiting for an answer may be finished by that answer.
+            if receipt.state is ReceiptState.failed and not (replied and recoverable(receipt)):
+                return None
+            target = ReceiptState.completed if replied else ReceiptState.failed
+            final = merge_submitted(receipt.submitted, landed)
+            if not can_close(receipt, target, submitted=final):
+                return None
+            recorded = receipt.error
+            if error is not None:
+                recorded = error
+            elif replied:
+                recorded = None  # the answer supersedes the failure it waited for
             return Receipt(
                 **{
                     **_fields(receipt),
-                    "state": ReceiptState.completed if replied else ReceiptState.failed,
-                    "submitted": merge_submitted(receipt.submitted, landed),
+                    "state": target,
+                    "submitted": final,
                     "outcome": status,
-                    "error": (None if error is None else _error_for(receipt.error, error)),
+                    "error": recorded,
                     "conversation_id": conversation_id or receipt.conversation_id,
                 }
             )
 
-        # Closing a request is a terminal operation, not a step in the state
-        # machine: it applies the end state directly. `update`'s per-step guard
-        # exists to stop a caller wandering between steps, which is a different
-        # concern.
-        return self._write(request_id, change)
+        return self._apply(request_id, change)
 
-    def _write(self, request_id: str, change: Callable[[Receipt], Receipt]) -> Receipt | None:
-        """Read, change, write — under the lock, without the per-step guard."""
+    def record_stop(
+        self, request_id: str, *, status: str, conversation_id: str | None = None
+    ) -> Receipt | None:
+        """Record what a stop achieved, in one locked operation.
+
+        A confirmed stop is the request's outcome; a stop nobody confirmed is
+        `cancel_requested`, which is also what a later `cancel` and `status`
+        must report. A conversation with nothing left to stop is the completed
+        request it already was — and a request that was already over is never
+        rewritten (PR #48 review, finding 7).
+        """
+        over = status == "already_finished"
+
+        def change(receipt: Receipt) -> Receipt | None:
+            if receipt.state in (ReceiptState.completed, ReceiptState.failed):
+                return None
+            target = ReceiptState.completed if over else ReceiptState.failed
+            if not can_close(receipt, target):
+                return None
+            return Receipt(
+                **{
+                    **_fields(receipt),
+                    "state": target,
+                    "outcome": "completed" if over else status,
+                    "conversation_id": receipt.conversation_id or conversation_id,
+                }
+            )
+
+        return self._apply(request_id, change)
+
+    def _apply(
+        self, request_id: str, change: Callable[[Receipt], Receipt | None]
+    ) -> Receipt | None:
+        """Read, change, write — under the lock.
+
+        The store owns the receipt lifecycle: the read, the decision and the
+        write are one operation, so two runs cannot interleave them. `change`
+        returns the receipt to write, or `None` to leave the receipt as it is.
+        """
         try:
             with self._locked(request_id):
                 current = self.load(request_id)
                 if current is None:
-                    print(
-                        f"warning: receipt {self.path(request_id)} is missing; not updated",
-                        file=sys.stderr,
+                    raise ReceiptWriteError(
+                        f"the receipt {self.path(request_id)} is missing; its state was not updated"
                     )
-                    return None
                 changed = change(current)
-                if changed == current:
+                if changed is None or changed == current:
                     return current
                 updated = Receipt(**{**_fields(changed), "updated_at": now_secs()})
-                self.save(updated)
+                self._save(updated)
                 return updated
         except OSError as exc:
-            print(f"warning: could not update receipt: {exc}", file=sys.stderr)
-            return None
+            raise ReceiptWriteError(f"could not update the receipt {request_id}: {exc}") from exc
 
     def cancel_marker(self, request_id: str, token: str) -> Path:
         """`requests/<id>.<token>.cancel` (`contract.json` → `paths.cancel_marker`).
@@ -366,14 +386,6 @@ def _fields(receipt: Receipt) -> dict[str, Any]:
         "updated_at": receipt.updated_at,
         "extra": dict(receipt.extra),
     }
-
-
-def _error_for(previous: Any, message: str) -> Any:
-    """The error a finished receipt carries: its kind, with the new message."""
-    from ..domain.models import ErrorInfo  # local: keeps the import list honest
-
-    kind = getattr(previous, "kind", None) or ErrorKind.error
-    return ErrorInfo(kind=kind, message=message)
 
 
 def _create_new(path: Path, receipt: Receipt) -> bool:
@@ -449,9 +461,7 @@ def _count(value: Any) -> int:
     return number if number >= 0 else 0
 
 
-def _error_from(value: Any) -> Any:
-    from ..domain.models import ErrorInfo
-
+def _error_from(value: Any) -> ErrorInfo | None:
     if not isinstance(value, dict):
         return None
     kind = str(value.get("kind") or ErrorKind.error)

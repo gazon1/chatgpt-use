@@ -35,7 +35,14 @@ from ..domain.lifecycle import (
     status_json,
     waiting,
 )
-from ..domain.models import CommandOutcome, ErrorInfo, Receipt, ReceiptState, valid_request_id
+from ..domain.models import (
+    CommandOutcome,
+    ErrorInfo,
+    Receipt,
+    ReceiptState,
+    ReceiptWriteError,
+    valid_request_id,
+)
 from ..domain.structured import Schema
 from .ask import envelope_for
 from .channel import Channel
@@ -56,21 +63,29 @@ CANCEL_WAIT_SECS = 45.0
 CANCEL_POLL_SECS = 0.5
 
 
+def _silent(_line: str) -> None:
+    """The default diagnostic channel: nothing to say to."""
+
+
+def _persistence_warning(say: Callable[[str], None], exc: ReceiptWriteError) -> None:
+    """Say that the state of a request is not durable.
+
+    A receipt that could not be written is not a receipt: the request's state
+    is unknown, and the caller has to hear that rather than read a clean
+    envelope (PR #48 review, issue 3).
+    """
+    say(f"warning: the request state could not be saved: {exc}")
+
+
 class Receipts(Protocol):
-    """The receipt store, as these use cases need it."""
+    """The receipt store, as these use cases need it.
+
+    The store owns the receipt lifecycle: these use cases say what happened,
+    and the store decides what the receipt becomes. Nothing here builds a
+    receipt by hand (PR #48 review, issue 1).
+    """
 
     def load(self, request_id: str) -> Receipt | None: ...
-
-    def save(self, receipt: Receipt) -> None: ...
-
-    def update(self, request_id: str, change: Callable[[Receipt], Receipt]) -> Receipt | None:
-        """Read the CURRENT receipt, change it, write it — under the lock.
-
-        A caller must not build a receipt from an earlier read and save it:
-        the read and the write are then two decisions about two different
-        values, and a concurrent `resume` or `cancel` loses its transition.
-        """
-        ...
 
     def alive(self, pid: int) -> bool: ...
 
@@ -78,6 +93,28 @@ class Receipts(Protocol):
 
     def claim_resume(self, request_id: str) -> Receipt | None:
         """Take ownership of a request, atomically, or report it as taken."""
+        ...
+
+    def release_resume(self, request_id: str, *, pid: int, state: ReceiptState) -> Receipt | None:
+        """Give the request back: this process stops being its owner."""
+        ...
+
+    def finish(
+        self,
+        request_id: str,
+        *,
+        status: str,
+        submitted: Submitted | None,
+        error: ErrorInfo | None,
+        conversation_id: str | None,
+    ) -> Receipt | None:
+        """Close the request with its outcome, in one locked operation."""
+        ...
+
+    def record_stop(
+        self, request_id: str, *, status: str, conversation_id: str | None
+    ) -> Receipt | None:
+        """Record what a stop achieved, in one locked operation."""
         ...
 
 
@@ -120,6 +157,7 @@ async def resume(
     receipts: Receipts,
     channel: Channel,
     schema: Schema | None = None,
+    say: Callable[[str], None] = _silent,
 ) -> CommandOutcome:
     """Wait for a lost request's reply on the server. Never sends anything.
 
@@ -137,7 +175,15 @@ async def resume(
     if isinstance(planned, CommandOutcome):
         return _tagged(planned, request_id)
     prior = receipt
-    claimed = receipts.claim_resume(request_id)
+    try:
+        claimed = receipts.claim_resume(request_id)
+    except ReceiptWriteError as exc:
+        # The request could not be taken, so nothing was waited for: this is a
+        # persistence failure, not `busy` (PR #48 review, issue 3).
+        return _tagged(
+            _failure(ErrorKind.error, f"the request could not be claimed: {exc}", prior.submitted),
+            request_id,
+        )
     if claimed is None:
         # Another live process holds it (or the receipt cannot be taken):
         # two `resume` runs waiting on one conversation would both look like
@@ -166,19 +212,30 @@ async def resume(
         # what the caller needs is whether the ORIGINAL request reached ChatGPT.
         outcome = _with_prior_submission(outcome, prior)
     if _replied(outcome):
-        receipts.update(
-            request_id,
-            lambda current: _closed(current, outcome, planned),
-        )
+        # One write closes the request: the store reads it, decides that the
+        # reply proves the submission and saves the end state.
+        try:
+            receipts.finish(
+                request_id,
+                status=str(outcome.status),
+                submitted=None,
+                error=outcome.error,
+                conversation_id=planned,
+            )
+        except ReceiptWriteError as exc:
+            # The reply arrived; the record of it did not. The answer is still
+            # returned, and the state is reported as unreliable (PR #48 review,
+            # issue 3).
+            _persistence_warning(say, exc)
     else:
         # This process is done waiting, so it must stop looking like the
         # request's owner: the receipt goes back to the pid it had, or to no
         # owner at all. Otherwise a later `cancel` sees a live owner (us), and
         # a later `status` reports `running` for work nobody is doing.
-        receipts.update(
-            request_id,
-            lambda current: Receipt(**{**_fields(current), "pid": prior.pid, "state": prior.state}),
-        )
+        try:
+            receipts.release_resume(request_id, pid=prior.pid, state=prior.state)
+        except ReceiptWriteError as exc:
+            _persistence_warning(say, exc)
     # A timeout, a throttle or a lost transport during the re-read says
     # nothing about the generation: it may still be running server-side, so
     # the receipt is left exactly as it is (PR #48 review, round two). That is
@@ -196,23 +253,6 @@ def _replied(outcome: CommandOutcome) -> bool:
         RequestStatus.completed,
         RequestStatus.schema_violation,
         RequestStatus.unparseable,
-    )
-
-
-def _closed(prior: Receipt, outcome: CommandOutcome, conversation_id: str) -> Receipt:
-    reply = _replied(outcome)
-    landed = Submitted.yes if reply else (outcome.error.submitted if outcome.error else None)
-    return Receipt(
-        **{
-            **_fields(prior),
-            "state": ReceiptState.completed if reply else ReceiptState.failed,
-            "submitted": prior.submitted if landed is None else landed,
-            "outcome": str(outcome.status),
-            "error": None
-            if outcome.error is None
-            else ErrorInfo(kind=outcome.error.kind, message=outcome.error.message),
-            "conversation_id": conversation_id,
-        }
     )
 
 
@@ -238,7 +278,13 @@ def _with_prior_submission(outcome: CommandOutcome, prior: Receipt) -> CommandOu
 # ---------------------------------------------------------------------------
 
 
-async def cancel(request_id: str, *, receipts: Receipts, channel: Channel) -> CommandOutcome:
+async def cancel(
+    request_id: str,
+    *,
+    receipts: Receipts,
+    channel: Channel,
+    say: Callable[[str], None] = _silent,
+) -> CommandOutcome:
     """Stop one request's generation, and say whether that is confirmed.
 
     With its owner alive the owner does the stopping: it is signalled, presses
@@ -266,11 +312,17 @@ async def cancel(request_id: str, *, receipts: Receipts, channel: Channel) -> Co
     if route is CancelRoute.signal:
         return _tagged(_signal_owner(receipts, request_id, receipt.pid), request_id)
     outcome = await _stop_conversation(channel, receipt)
-    _record_stop(receipts, receipt, outcome)
+    _record_stop(receipts, receipt, outcome, say=say)
     return _tagged(outcome, request_id)
 
 
-def _record_stop(receipts: Receipts, receipt: Receipt, outcome: CommandOutcome) -> None:
+def _record_stop(
+    receipts: Receipts,
+    receipt: Receipt,
+    outcome: CommandOutcome,
+    *,
+    say: Callable[[str], None] = _silent,
+) -> None:
     """Persist what a stop achieved, so CLI and receipt cannot disagree.
 
     A confirmed stop is the request's outcome; a stop nobody confirmed is
@@ -278,43 +330,26 @@ def _record_stop(receipts: Receipts, receipt: Receipt, outcome: CommandOutcome) 
     report. A conversation with nothing left to stop is the completed request
     it already was — and a request that was already over is never rewritten
     (PR #48 review, finding 7).
+
+    The store decides what the receipt becomes; this only says what happened.
+    A receipt that cannot be written does not undo the stop — the stop
+    happened — but the state of the request is then unknown, and the caller
+    has to hear that (PR #48 review, issue 3).
     """
-    settled = outcome.status in (
+    if outcome.status not in (
         RequestStatus.cancelled,
         RequestStatus.cancel_requested,
         RequestStatus.already_finished,
-    )
-    if not settled:
+    ):
         return
-    receipts.update(
-        receipt.request_id,
-        lambda current: Receipt(
-            **{
-                **_fields(current),
-                # A request that ended between the read and this write keeps
-                # the outcome it recorded: a late cancel does not reopen it.
-                "state": (
-                    current.state
-                    if current.state in (ReceiptState.completed, ReceiptState.failed)
-                    else (
-                        ReceiptState.completed
-                        if outcome.status is RequestStatus.already_finished
-                        else ReceiptState.failed
-                    )
-                ),
-                "outcome": (
-                    current.outcome
-                    if current.state in (ReceiptState.completed, ReceiptState.failed)
-                    else (
-                        "completed"
-                        if outcome.status is RequestStatus.already_finished
-                        else str(outcome.status)
-                    )
-                ),
-                "conversation_id": current.conversation_id or receipt.conversation_id,
-            }
-        ),
-    )
+    try:
+        receipts.record_stop(
+            receipt.request_id,
+            status=str(outcome.status),
+            conversation_id=outcome.conversation_id,
+        )
+    except ReceiptWriteError as exc:
+        _persistence_warning(say, exc)
 
 
 def _mark_owner(receipts: Receipts, request_id: str, receipt: Receipt) -> CommandOutcome:
@@ -425,21 +460,6 @@ def _failure(kind: ErrorKind, message: str, submitted: Submitted | None) -> Comm
         status=error.status,
         error=ErrorInfo(kind=kind, message=message, submitted=submitted),
     )
-
-
-def _fields(receipt: Receipt) -> dict[str, object]:
-    return {
-        "request_id": receipt.request_id,
-        "state": receipt.state,
-        "submitted": receipt.submitted,
-        "outcome": receipt.outcome,
-        "conversation_id": receipt.conversation_id,
-        "pid": receipt.pid,
-        "error": receipt.error,
-        "created_at": receipt.created_at,
-        "updated_at": receipt.updated_at,
-        "extra": dict(receipt.extra),
-    }
 
 
 def _tagged(outcome: CommandOutcome, request_id: str) -> CommandOutcome:
