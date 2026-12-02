@@ -72,6 +72,13 @@ def test_an_invalid_request_id_never_becomes_a_path(request_id: str) -> None:
         paths.receipt(request_id)
 
 
+@pytest.mark.parametrize("name", ["../escape", "..", "a/b", ".hidden", "", "a" * 129])
+def test_an_invalid_conversation_name_never_becomes_a_path(name: str) -> None:
+    paths = Paths(home=Path("/home/dev"))
+    with pytest.raises(ValueError):
+        paths.conversation(name)
+
+
 def test_the_home_directory_comes_from_the_environment(env: pytest.MonkeyPatch) -> None:
     env.setenv("HOME", "/home/dev")
     env.setenv("USERPROFILE", r"C:\Users\dev")
@@ -96,6 +103,9 @@ def test_every_contract_path_is_the_path_the_tool_uses(env: pytest.MonkeyPatch) 
     assert str(paths.throttle_file) == under_home(contract["throttle"])
     assert str(paths.surface_lock) == under_home(contract["surface_lock"])
     assert str(paths.receipt("req-1")) == under_home(contract["receipts"]).replace("<id>", "req-1")
+    assert str(paths.conversation("review")) == under_home(
+        contract["conversations"]
+    ).replace("<name>", "review")
     assert str(paths.update_check_cache) == under_home(
         contract["update_check_cache"].replace("${XDG_CACHE_HOME:-~/.cache}", "~/.cache")
     )

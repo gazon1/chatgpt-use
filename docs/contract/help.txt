@@ -44,6 +44,7 @@ Options:
       --no-stdin              Never read stdin
       --output-schema <FILE>  Ask for one JSON value, validate it against this JSON Schema file and print ONE result envelope on stdout: status completed | schema_violation | unparseable | incomplete | unavailable | failed | schema_error, with a matching exit code. Plain ask mode only; implies JSON output
       --request-id <ID>       Caller-chosen id for this request (letters, digits, . _ -; up to 128). A receipt at ~/.chatgpt-use/requests/<id>.json records it from before submission to the end of the turn; `chatgpt-use status <id>` reads it. An id whose request may have reached ChatGPT is never sent again
+      --conversation <NAME>   Name of a persistent ChatGPT conversation. On first use a new conversation is created and its id is stored under ~/.chatgpt-use/conversations/; later uses with the same name reopen that conversation, including after CLI restarts. Different names are independent. Omit it to keep the current one-shot behavior
       --profile <PROFILE>     Which Chrome profile to drive: auto (default) | relay | "Profile 3" [default: auto]
       --session <SESSION>     chrome-use session name. Defaults to the shared "chatgpt-web" session so every run reuses ONE ChatGPT window; override only to get a separate tab
       --project <PROJECT>     File the conversation under a ChatGPT Project (empty = plain chat) [default: chatgpt-use]

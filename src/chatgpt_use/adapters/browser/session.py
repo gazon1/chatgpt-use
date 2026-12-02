@@ -73,6 +73,8 @@ class BrowserOpener:
         progress: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
         poll_interval: float = POLL_INTERVAL,
+        conversation_id: str | None = None,
+        on_latch: Callable[[str], None] | None = None,
     ) -> None:
         self.binary = binary
         self.session = session
@@ -83,6 +85,8 @@ class BrowserOpener:
         self.progress = progress
         self.cancelled = cancelled
         self.poll_interval = poll_interval
+        self.conversation_id = conversation_id
+        self.on_latch = on_latch
 
     async def open(self) -> BrowserSession:
         """Open ChatGPT and return the session."""
@@ -94,6 +98,8 @@ class BrowserOpener:
             project=self.project,
             progress=self.progress,
             cancelled=self.cancelled,
+            conversation_id=self.conversation_id,
+            on_latch=self.on_latch,
         )
         return BrowserSession(
             connected,

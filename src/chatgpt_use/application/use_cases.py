@@ -23,6 +23,8 @@ from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from ..domain.models import CommandOutcome, ErrorInfo, Receipt
 from ..domain.structured import Schema, load_schema
 from ..domain.turn import RefreshOutcome
+from ..infrastructure.conversations import ConversationStore, validate_conversation_name
+from ..infrastructure.paths import Paths
 from . import ask, lifecycle
 from .channel import Channel
 from .requests import (
@@ -46,8 +48,9 @@ class PendingPortError(RuntimeError):
 
 
 #: What builds the channel a command drives. The application layer asks for
-#: one; the composition root is what knows how to build it.
-ChannelFactory = Callable[[ChannelOptions], Channel]
+#: one; the composition root is what knows how to build it. Keyword arguments
+#: are for optional browser-session wiring such as a named conversation pin.
+ChannelFactory = Callable[..., Channel]
 
 
 class ReceiptStore(Protocol):
@@ -110,7 +113,11 @@ _OWNER_ISSUES = {
 
 
 async def execute(
-    request: CommandRequest, *, channel: ChannelFactory, ports: Ports | None = None
+    request: CommandRequest,
+    *,
+    channel: ChannelFactory,
+    ports: Ports | None = None,
+    conversations: ConversationStore | None = None,
 ) -> CommandOutcome:
     """Run one command request."""
     if isinstance(request, UpgradeRequest):
@@ -120,7 +127,7 @@ async def execute(
     if isinstance(request, RefreshRequest):
         return await _refresh(request, channel)
     if isinstance(request, AskRequest):
-        return await _ask(request, channel, ports)
+        return await _ask(request, channel, ports, conversations)
     if isinstance(request, StatusRequest):
         return lifecycle.status(request.request_id, receipts=_receipts(ports))
     if isinstance(request, ResumeRequest):
@@ -222,7 +229,12 @@ def _plain(options: ChannelOptions) -> ChannelOptions:
     return replace(options, project="", model=None)
 
 
-async def _ask(request: AskRequest, factory: ChannelFactory, ports: Ports | None) -> CommandOutcome:
+async def _ask(
+    request: AskRequest,
+    factory: ChannelFactory,
+    ports: Ports | None,
+    conversations: ConversationStore | None,
+) -> CommandOutcome:
     """Send one ask and report one envelope.
 
     The stdin is read by the CLI (it owns the terminal); the files are read
@@ -232,30 +244,45 @@ async def _ask(request: AskRequest, factory: ChannelFactory, ports: Ports | None
     try:
         files = ask.read_context(request.files)
         schema = _schema(request.output_schema)
+        if request.conversation is not None:
+            validate_conversation_name(request.conversation)
     except (AppError, OSError, ValueError) as exc:
         return _asked(_failure_of(exc), request)
     if request.mode is not request.mode.__class__.ask:
         raise PendingPortError(
             "ask --mode plan|review|debug|research is not ported to Python yet (issue #17)"
         )
-    channel = factory(request.channel)
     store = ports.receipts if ports is not None else None
     say = _say(ports)
-    outcome = await ask.execute(
-        ask.AskInput(
-            prompt=request.prompt,
-            files=files,
-            images=request.images,
-            schema=schema,
-            request_id=request.request_id,
-        ),
-        ask.Ports(
-            prompt=channel,
-            receipts=store,  # type: ignore[arg-type]
-            say=say,
-        ),
-    )
-    return _asked(outcome, request)
+    convo_store = conversations or ConversationStore(Paths.from_environment())
+    if request.conversation is None:
+        return await _ask_once(request, factory, store, say, files, schema, convo_store, None)
+
+    # Same-name invocations must not race to create or redirect a named
+    # conversation. The global ChatGPT surface lock serializes turns, but the
+    # mapping must be resolved and persisted under a name-specific lock so a
+    # concurrent process cannot send into a freshly-created chat that loses the
+    # name race.
+    from ..infrastructure.filelock import file_lock
+
+    name = request.conversation
+    path = convo_store.path(name)
+    try:
+        with file_lock(path):
+            record = convo_store.load(name)
+            conversation_id = record.conversation_id if record is not None else None
+            return await _ask_once(request, factory, store, say, files, schema, convo_store, conversation_id)
+    except OSError as exc:
+        return _asked(
+            _failure_of(
+                AppError(
+                    ErrorKind.error,
+                    f"could not lock conversation {name!r}: {exc}",
+                    submitted=Submitted.no,
+                )
+            ),
+            request,
+        )
 
 
 def _asked(outcome: CommandOutcome, request: AskRequest) -> CommandOutcome:
@@ -325,3 +352,47 @@ def _refresh_failed(connector: str, outcome: RefreshOutcome) -> str:
         f"Finish manually: ChatGPT → Settings → Apps → {connector} → Refresh.\n"
         f"Controls I saw: {seen}"
     )
+
+
+async def _ask_once(
+    request: AskRequest,
+    factory: ChannelFactory,
+    store: object,
+    say: Callable[[str], None],
+    files: tuple[ask.ContextFile, ...],
+    schema: Schema | None,
+    convo_store: ConversationStore,
+    conversation_id: str | None,
+) -> CommandOutcome:
+    try:
+        channel = factory(
+            request.channel,
+            conversation_id=conversation_id,
+            on_latch=(
+                (lambda cid: convo_store.ensure(request.conversation, cid))  # type: ignore[arg-type]
+                if request.conversation is not None
+                else None
+            ),
+        )
+    except AppError as exc:
+        return _asked(_failure_of(exc), request)
+    outcome = await ask.execute(
+        ask.AskInput(
+            prompt=request.prompt,
+            files=files,
+            images=request.images,
+            schema=schema,
+            request_id=request.request_id,
+        ),
+        ask.Ports(
+            prompt=channel,
+            receipts=store,  # type: ignore[arg-type]
+            say=say,
+        ),
+    )
+    if request.conversation is not None and channel.conversation_id:
+        try:
+            convo_store.ensure(request.conversation, channel.conversation_id)
+        except OSError as exc:
+            say(f"warning: the conversation name could not be saved: {exc}")
+    return _asked(outcome, request)

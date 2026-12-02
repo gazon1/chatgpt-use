@@ -126,6 +126,7 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_mcp_protocol.py::test_an_argument_the_caller_omitted_is_not_passed_to_the_runner",
     ),
     "paths.auth": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
+    "paths.conversations": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
     "paths.home": (
         "test_paths.py::test_the_home_directory_comes_from_the_environment",
         "test_paths.py::test_unix_uses_home_and_ignores_userprofile",

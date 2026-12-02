@@ -50,6 +50,21 @@ class Paths:
         return self.requests_dir / f"{request_id}.json"
 
     @property
+    def conversations_dir(self) -> Path:
+        return self.state_dir / "conversations"
+
+    def conversation(self, name: str) -> Path:
+        """The persisted mapping of one named conversation.
+
+        The name becomes a file name, so it has to obey the same conservative
+        rules as a request id: a name that could escape the directory, or that
+        a platform cannot store, is refused before it touches the filesystem.
+        """
+        if not valid_request_id(name):
+            raise ValueError(f"invalid conversation name: {name!r}")
+        return self.conversations_dir / f"{name}.json"
+
+    @property
     def auth_file(self) -> Path:
         return self.state_dir / "auth.json"
 

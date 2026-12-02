@@ -297,7 +297,7 @@ def test_a_finished_refresh_reports_what_it_did() -> None:
     result = asyncio.run(
         execute(
             RefreshRequest(connector="chatgpt-use"),
-            channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+            channel=lambda _options, **_kw: FakeChannel(),  # type: ignore[arg-type,return-value]
         )
     )
 
@@ -316,7 +316,7 @@ def test_a_missed_refresh_says_how_to_finish_it_by_hand() -> None:
     result = asyncio.run(
         execute(
             RefreshRequest(connector="chatgpt-use"),
-            channel=lambda _options: FakeChannel(),  # type: ignore[arg-type,return-value]
+            channel=lambda _options, **_kw: FakeChannel(),  # type: ignore[arg-type,return-value]
         )
     )
 

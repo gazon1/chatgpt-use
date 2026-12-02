@@ -15,6 +15,8 @@ import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from collections.abc import Callable
+
 from .adapters.browser.chrome_use import find_binary
 from .adapters.browser.session import BrowserOpener
 from .application.channel import Channel
@@ -23,6 +25,7 @@ from .application.use_cases import Ports, execute
 from .domain.enums import BusyPolicy
 from .domain.errors import AppError, ErrorKind
 from .domain.models import CommandOutcome
+from .infrastructure.conversations import ConversationStore
 from .infrastructure.paths import Paths
 from .infrastructure.receipts import ReceiptStore
 from .infrastructure.surface_lock import SurfaceLock
@@ -45,7 +48,12 @@ class Runtime:
     execute: Callable[[CommandRequest], Awaitable[CommandOutcome]]
 
 
-def build_channel(options: ChannelOptions) -> Channel:
+def build_channel(
+    options: ChannelOptions,
+    *,
+    conversation_id: str | None = None,
+    on_latch: Callable[[str], None] | None = None,
+) -> Channel:
     """The channel a command drives the ChatGPT window through.
 
     The lock is the Rust reference's: the same file, the same primitive, so
@@ -68,6 +76,8 @@ def build_channel(options: ChannelOptions) -> Channel:
         profile=options.profile,
         project=options.project,
         timeout=float(options.timeout),
+        conversation_id=conversation_id,
+        on_latch=on_latch,
     )
     return Channel(
         surface=lock,
@@ -87,7 +97,12 @@ def build_runtime() -> Runtime:
         receipts=ReceiptStore(paths),
         say=_diagnostic,
     )
-    return Runtime(execute=lambda request: execute(request, channel=build_channel, ports=ports))
+    conversations = ConversationStore(paths)
+    return Runtime(
+        execute=lambda request: execute(
+            request, channel=build_channel, ports=ports, conversations=conversations
+        )
+    )
 
 
 def _diagnostic(line: str) -> None:

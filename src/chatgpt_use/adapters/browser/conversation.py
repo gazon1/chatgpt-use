@@ -69,7 +69,13 @@ RETRY_PAUSE = 3.0
 class Conversation:
     """The chat this channel is talking to."""
 
-    def __init__(self, page: Page, project: str = "") -> None:
+    def __init__(
+        self,
+        page: Page,
+        project: str = "",
+        *,
+        on_latch: Callable[[str], None] | None = None,
+    ) -> None:
         self.page = page
         self.convo_id: str | None = None
         #: The ChatGPT Project the conversation belongs to.
@@ -78,10 +84,14 @@ class Conversation:
         #: would not render and the conversation had to be born in a plain
         #: chat instead.
         self.pending_project: str | None = None
+        self._on_latch = on_latch
 
     def latch(self, convo_id: str) -> None:
         """Remember the conversation id."""
+        first = self.convo_id is None
         self.convo_id = convo_id
+        if first and self._on_latch is not None:
+            self._on_latch(convo_id)
 
     async def current_id(self, timeout: float) -> str | None:
         """The conversation this tab is showing, or `None`.
@@ -234,6 +244,8 @@ async def connect(
     project: str = "",
     progress: Callable[[str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
+    conversation_id: str | None = None,
+    on_latch: Callable[[str], None] | None = None,
 ) -> Connected:
     """Open ChatGPT in the session's tab and make sure it is usable.
 
@@ -244,11 +256,14 @@ async def connect(
     The timeout is the budget of the whole call: the reuse of the open tab
     spends it like every other step does, so the connection cannot outlive
     the timeout it was given.
+
+    `conversation_id` pins the session to an existing ChatGPT conversation:
+    the tab is moved to it before the first turn, instead of starting fresh.
     """
     say = progress or (lambda _message: None)
     chrome = ChromeUse(binary, session, cancelled=cancelled)
     page = ChromeUsePage(chrome)
-    conversation = Conversation(page, project=project)
+    conversation = Conversation(page, project=project, on_latch=on_latch)
     deadline = Deadline.in_seconds(timeout)
 
     # Reuse the tab this session already has, if it is a usable ChatGPT page.
@@ -265,16 +280,22 @@ async def connect(
     # the composer wait gets what is left after that. A fresh budget here
     # would let the connection outlive the timeout the caller gave it — and
     # return a browser the caller had already given up on.
-    if (
-        not is_explicit_profile(profile)
-        and await _in_place(
+    if not is_explicit_profile(profile):
+        if conversation_id:
+            if await _in_place(
+                page.open_convo_in_place(
+                    conversation_id, deadline.bounded(20.0, "reopening the conversation")
+                )
+            ) and await conversation.wait_composer(deadline, 20):
+                say(f"reusing the open ChatGPT tab (conversation {conversation_id})")
+                conversation.latch(conversation_id)
+                return Connected(chrome=chrome, page=page, conversation=conversation)
+        elif await _in_place(
             page.new_chat_in_place(deadline.bounded(15.0, "switching to a fresh chat"))
-        )
-        and await conversation.wait_composer(deadline, 20)
-    ):
-        say("reusing the open ChatGPT tab (new chat, no page reload)")
-        await enter_project(conversation, page, project, deadline, say)
-        return Connected(chrome=chrome, page=page, conversation=conversation)
+        ) and await conversation.wait_composer(deadline, 20):
+            say("reusing the open ChatGPT tab (new chat, no page reload)")
+            await enter_project(conversation, page, project, deadline, say)
+            return Connected(chrome=chrome, page=page, conversation=conversation)
 
     candidates = profile_candidates(profile, _signed_in_profiles(profile))
     saw_login = False
@@ -282,7 +303,7 @@ async def connect(
     for candidate in candidates:
         label = candidate or "current Chrome (relay)"
         say(f"opening ChatGPT via {label}")
-        opened = await _open_candidate(page, conversation, deadline, candidate)
+        opened = await _open_candidate(page, conversation, deadline, candidate, conversation_id)
         if not opened.ready and not opened.login:
             # Observed twice: opening right after the previous run closed its
             # tab gave a page whose composer never appeared, and an unchanged
@@ -291,10 +312,13 @@ async def connect(
             say("the ChatGPT page never showed its composer; retrying once")
             await page.close(min(15.0, deadline.left()))
             await asyncio.sleep(min(RETRY_PAUSE, deadline.left()))
-            opened = await _open_candidate(page, conversation, deadline, candidate)
+            opened = await _open_candidate(page, conversation, deadline, candidate, conversation_id)
         if opened.ready:
             say(f"using {label}")
-            await enter_project(conversation, page, project, deadline, say)
+            if conversation_id:
+                conversation.latch(conversation_id)
+            else:
+                await enter_project(conversation, page, project, deadline, say)
             return Connected(chrome=chrome, page=page, conversation=conversation)
         await page.close(min(15.0, deadline.left()))
         if opened.login:
@@ -316,13 +340,16 @@ async def connect(
 
 
 async def _open_candidate(
-    page: Page, conversation: Conversation, deadline: Deadline, profile: str | None
+    page: Page,
+    conversation: Conversation,
+    deadline: Deadline,
+    profile: str | None,
+    conversation_id: str | None = None,
 ) -> _Open:
     """Open ChatGPT through one profile candidate."""
+    target = WEB_CONVO_URL + conversation_id if conversation_id else WEB_NEW_CHAT_URL
     try:
-        await page.open(
-            WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening ChatGPT"), profile=profile
-        )
+        await page.open(target, deadline.bounded(30.0, "opening ChatGPT"), profile=profile)
     except AppError as exc:
         if "driving is gone" not in exc.message:
             _raise_for_open_failure(exc)
@@ -331,9 +358,7 @@ async def _open_candidate(
         # session drops the dead binding; the next open gets a fresh tab.
         await page.close(min(15.0, deadline.left()))
         try:
-            await page.open(
-                WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening ChatGPT"), profile=profile
-            )
+            await page.open(target, deadline.bounded(30.0, "opening ChatGPT"), profile=profile)
         except AppError as again:
             _raise_for_open_failure(again)
             return _Open(detail=again.message)

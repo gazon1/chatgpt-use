@@ -114,6 +114,27 @@ validation is **not** repaired with a follow-up turn: that would be another paid
 ask for, so the decision to retry stays with the caller. Schemas must be self-contained, because
 a remote `$ref` is not fetched.
 
+#### Named conversations — `--conversation`
+
+Use `--conversation <NAME>` to keep several `ask` invocations on the same ChatGPT
+conversation:
+
+```bash
+chatgpt-use ask --conversation code-review "Review the architecture"
+chatgpt-use ask --conversation code-review "Now inspect the error handling"
+chatgpt-use ask --conversation code-review "Suggest the smallest fix"
+```
+
+The name is a local alias stored under `~/.chatgpt-use/conversations/<NAME>.json`; the file
+contains the ChatGPT `conversation_id`. On first use chatgpt-use creates a new conversation and
+persists its id as soon as it becomes available. Later invocations reopen that conversation,
+including after CLI restarts. Different names map to independent conversations. Omit
+`--conversation` to keep the current one-shot behavior.
+
+`--conversation` names the ChatGPT conversation. It is distinct from `--session`, which selects a
+Chrome/chrome-use session (tab). Named conversations still follow the same global ChatGPT surface
+lock: they do not permit parallel ChatGPT turns.
+
 #### Request receipts — `--request-id`, `status`, `--busy`
 
 A caller that might lose track of a request (a timeout, a crash, a kill) should name it:
