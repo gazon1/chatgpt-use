@@ -41,6 +41,7 @@ from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submit
 from chatgpt_use.domain.models import (
     CommandOutcome,
     ErrorInfo,
+    OwnerState,
     Receipt,
     ReceiptState,
     ReceiptWriteError,
@@ -132,6 +133,37 @@ def store(tmp_path: Path) -> ReceiptStore:
 
 def alive_nobody(_pid: int) -> bool:
     return False
+
+
+class RunningProcess:
+    """A process table entry that is one of ours."""
+
+    def status(self) -> str:
+        return "running"
+
+    def cmdline(self) -> list[str]:
+        return ["chatgpt-use", "ask"]
+
+    def name(self) -> str:
+        return "chatgpt-use"
+
+
+def ours(monkeypatch: pytest.MonkeyPatch, pid: int) -> None:
+    """Make `pid` look like one of our own running processes.
+
+    The owner check reads the process table; a test that depends on the name
+    of the test runner is a test that breaks when the checkout is renamed.
+    """
+    import psutil
+
+    from chatgpt_use.infrastructure import process as process_module
+
+    def lookup(wanted: int) -> RunningProcess:
+        if wanted != pid:
+            raise psutil.NoSuchProcess(wanted)
+        return RunningProcess()
+
+    monkeypatch.setattr(process_module, "_lookup", lookup)
 
 
 # ---------------------------------------------------------------------------
@@ -685,8 +717,11 @@ def test_cancel_always_carries_the_request_id(store: ReceiptStore) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_an_mcp_owner_is_asked_through_its_marker_not_signalled(store: ReceiptStore) -> None:
+def test_an_mcp_owner_is_asked_through_its_marker_not_signalled(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A live `agent-mcp` server holds other requests: a signal would end them."""
+    ours(monkeypatch, os.getpid())
     store._save(
         Receipt(
             request_id="pr-1",
@@ -701,12 +736,16 @@ def test_an_mcp_owner_is_asked_through_its_marker_not_signalled(store: ReceiptSt
 
     receipt = store.load("pr-1")
     assert receipt is not None
-    assert cancel_route(receipt, store.alive(receipt.pid)) is CancelRoute.marker
+    assert cancel_route(receipt, store.owner(receipt.pid)) is CancelRoute.marker
     assert store.cancel_marker("pr-1", "run-7").name == "pr-1.run-7.cancel"
 
 
-def test_a_cli_owner_takes_the_signal_and_a_dead_one_is_attached(store: ReceiptStore) -> None:
+def test_a_cli_owner_takes_the_signal_and_a_dead_one_is_attached(
+    store: ReceiptStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from chatgpt_use.domain.lifecycle import CancelRoute, cancel_route
+
+    ours(monkeypatch, os.getpid())
 
     live = Receipt(
         request_id="pr-1",
@@ -722,8 +761,8 @@ def test_a_cli_owner_takes_the_signal_and_a_dead_one_is_attached(store: ReceiptS
         conversation_id="c-1",
         pid=999_999,
     )
-    assert cancel_route(live, store.alive(live.pid)) is CancelRoute.signal
-    assert cancel_route(dead, store.alive(dead.pid)) is CancelRoute.attach
+    assert cancel_route(live, store.owner(live.pid)) is CancelRoute.signal
+    assert cancel_route(dead, store.owner(dead.pid)) is CancelRoute.attach
 
 
 def test_one_cancel_does_not_stop_another_request(store: ReceiptStore) -> None:
@@ -769,7 +808,7 @@ def test_the_status_shape_is_the_contract_shape(store: ReceiptStore) -> None:
     )
     from chatgpt_use.domain.lifecycle import status_json
 
-    assert status_json(receipt, True) == CONTRACT["envelopes"]["status"]
+    assert status_json(receipt, OwnerState.alive) == CONTRACT["envelopes"]["status"]
 
 
 def test_the_cancel_envelopes_match_the_contract() -> None:
@@ -814,7 +853,7 @@ def test_the_resume_envelopes_match_the_contract(store: ReceiptStore) -> None:
     resume = CONTRACT["envelopes"]["resume"]
 
     never_sent = Receipt(request_id="pr-42", state=ReceiptState.failed, submitted=Submitted.no)
-    planned = resume_plan(never_sent, False)
+    planned = resume_plan(never_sent, OwnerState.finished)
     assert isinstance(planned, CommandOutcome)
     assert planned.to_json() == resume["not_submitted"]
 
@@ -823,7 +862,7 @@ def test_the_resume_envelopes_match_the_contract(store: ReceiptStore) -> None:
     detached = Receipt(
         request_id="pr-42", state=ReceiptState.submitted, submitted=Submitted.unknown
     )
-    planned = resume_plan(detached, False)
+    planned = resume_plan(detached, OwnerState.finished)
     assert isinstance(planned, CommandOutcome)
     assert planned.to_json() == resume["no_conversation"]
 
@@ -834,7 +873,7 @@ def test_the_resume_envelopes_match_the_contract(store: ReceiptStore) -> None:
         conversation_id="c-1234",
         pid=123,
     )
-    planned = resume_plan(running, True)
+    planned = resume_plan(running, OwnerState.alive)
     assert isinstance(planned, CommandOutcome)
     assert planned.to_json() == resume["busy"]
 

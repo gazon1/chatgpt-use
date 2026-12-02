@@ -30,6 +30,11 @@ dependencies = [
     # directly, so it is a direct dependency rather than a transitive one.
     "litestar>=2,<3",
     "uvicorn>=0.30,<1",
+    # A receipt names the pid that owns it, and a cancel signals it: the
+    # process table has to be read to tell our own process from a stranger
+    # that inherited the pid. psutil reads it on every platform, so the
+    # project does not hand-roll `/proc` and `tasklist` (PR #48 review).
+    "psutil>=5.9,<8",
 ]
 # The matrix CI proves: Linux, macOS (arm64 and x86_64) and Windows, on the
 # Python versions the test job runs.

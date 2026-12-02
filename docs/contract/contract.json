@@ -1498,7 +1498,7 @@
       }
     ],
     "name": "chatgpt-use",
-    "version": "0.2.2"
+    "version": "0.3.0"
   },
   "contract_version": 1,
   "delegation": {
@@ -2122,7 +2122,7 @@
           "protocolVersion": "2025-06-18",
           "serverInfo": {
             "name": "chatgpt-use",
-            "version": "0.2.2"
+            "version": "0.3.0"
           }
         },
         "ping": {
@@ -2465,7 +2465,7 @@
   },
   "package": {
     "name": "chatgpt-use",
-    "version": "0.2.2"
+    "version": "0.3.0"
   },
   "paths": {
     "auth": "~/.chatgpt-use/auth.json",
