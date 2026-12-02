@@ -12,6 +12,8 @@ import asyncio
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -84,9 +86,13 @@ class FakeTurn:
         self.error = error
         self.submitted = submitted
         self.messages: list[str] = []
+        self.images: list[str] = []
+        #: The conversation the turn landed in, as the channel reports it.
+        self.conversation_id: str | None = None
 
-    async def run(self, message: str, *, budget: float) -> str:
+    async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
         self.messages.append(message)
+        self.images = list(images)
         if self.error is not None:
             raise self.error
         return self.reply
@@ -99,6 +105,16 @@ class FakeSession:
         self.turn = turn
         self.outcome = outcome or RefreshOutcome()
         self.refreshed: list[tuple[str, str]] = []
+        #: The conversations `resume` waited on, and `cancel` stopped.
+        self.waited: list[str] = []
+        self.stopped: list[str] = []
+
+    async def await_reply(self, conversation_id: str, *, budget: float) -> str:
+        self.waited.append(conversation_id)
+        return self.turn.reply
+
+    async def stop(self, conversation_id: str, *, budget: float) -> None:
+        self.stopped.append(conversation_id)
 
     async def refresh(self, connector: str, url: str, *, timeout: float) -> RefreshOutcome:
         self.refreshed.append((connector, url))
@@ -309,3 +325,382 @@ def test_a_missed_refresh_says_how_to_finish_it_by_hand() -> None:
     assert "connector-not-found" in result.error.message
     assert "Settings → Apps" in result.error.message
     assert "chatgpt-useDEV" in result.error.message
+
+
+# ---------------------------------------------------------------------------
+# PR #48 review, finding 4: one hold per logical request
+# ---------------------------------------------------------------------------
+
+
+class _CountingSurface:
+    """A surface that records how many times it was held, and by whom."""
+
+    def __init__(self) -> None:
+        self.holds = 0
+        self.entered = 0
+
+    async def __aenter__(self) -> _CountingSurface:
+        self.holds += 1
+        self.entered += 1
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.entered -= 1
+
+
+class _RefusingOnceThenAccepting:
+    """A turn that refuses the first attempt for size, then answers."""
+
+    def __init__(self) -> None:
+        self.submitted = False
+        self.conversation_id = "c-1"
+        self.messages: list[str] = []
+
+    async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
+        self.messages.append(message)
+        if len(self.messages) == 1:
+            from chatgpt_use.domain.reduction import PromptRejectedTooLong
+
+            raise PromptRejectedTooLong("too long")
+        self.submitted = True
+        return "the answer"
+
+
+def _holding_channel(turn: object) -> tuple[Channel, _CountingSurface]:
+    surface = _CountingSurface()
+    channel = Channel(
+        surface=surface,  # type: ignore[arg-type]
+        opener=FakeOpener(FakeSession(turn)),  # type: ignore[arg-type]
+        timeout=30.0,
+    )
+    return channel, surface
+
+
+def test_a_reduced_retry_keeps_the_surface_for_the_whole_request() -> None:
+    """#48/4: another run must not get the tab between the refusal and the retry.
+
+    The rejected prompt is typed into the tab's conversation; if the lock were
+    released between attempts, another run could move that tab first.
+    """
+    turn = _RefusingOnceThenAccepting()
+    channel, surface = _holding_channel(turn)
+
+    async def attempts() -> object:
+        yield "the first attempt"
+        yield "the smaller attempt"
+
+    reply = asyncio.run(channel.send_attempts(attempts()))  # type: ignore[arg-type]
+
+    assert reply == "the answer"
+    assert turn.messages == ["the first attempt", "the smaller attempt"]
+    assert surface.holds == 1, "the surface is taken once for the logical request"
+    assert surface.entered == 0, "and given back once, at the end"
+
+
+def test_a_normal_send_still_takes_and_releases_the_surface() -> None:
+    """The single-attempt path is unchanged: one hold, released."""
+    turn = FakeTurn("the reply")
+    channel, surface = _holding_channel(turn)
+
+    assert asyncio.run(channel.send("hello")) == "the reply"
+    assert surface.holds == 1
+    assert surface.entered == 0
+
+
+def test_the_session_is_opened_once_for_a_reduced_retry() -> None:
+    """Reopening per attempt would also cost a page load per attempt."""
+    turn = _RefusingOnceThenAccepting()
+    surface = _CountingSurface()
+    opener = FakeOpener(FakeSession(turn))  # type: ignore[arg-type]
+    channel = Channel(surface=surface, opener=opener, timeout=30.0)  # type: ignore[arg-type]
+
+    async def attempts() -> object:
+        yield "first"
+        yield "second"
+
+    asyncio.run(channel.send_attempts(attempts()))  # type: ignore[arg-type]
+    assert opener.opened == 1
+
+
+class _SlowRefusingTurn:
+    """A turn that refuses at size, after burning part of its budget."""
+
+    def __init__(self, delay: float = 0.2) -> None:
+        self.submitted = False
+        self.conversation_id = "c-1"
+        self.delay = delay
+        self.budgets: list[float] = []
+
+    async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
+        from chatgpt_use.domain.reduction import PromptRejectedTooLong
+
+        self.budgets.append(budget)
+        await asyncio.sleep(self.delay)
+        raise PromptRejectedTooLong("too long")
+
+
+def test_every_attempt_gets_what_is_left_of_one_budget() -> None:
+    """#48/2: five retries must not mean five timeouts.
+
+    The caller sets `--timeout`; that is the budget of the whole request, the
+    retries included, so each attempt gets what is left and no attempt starts
+    once it is gone.
+    """
+    from chatgpt_use.domain.turn import Deadline
+
+    turn = _SlowRefusingTurn(delay=0.2)
+    channel, _surface = _holding_channel(turn)  # type: ignore[arg-type]
+    channel.timeout = 999.0  # the whole timeout must NOT be handed out per attempt
+
+    async def attempts() -> object:
+        for index in range(10):
+            yield f"attempt {index}"
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send_attempts(attempts(), deadline=Deadline.in_seconds(0.9)))  # type: ignore[arg-type]
+
+    assert caught.value.kind is ErrorKind.timeout
+    assert len(turn.budgets) < 10, "a spent budget stops the retries"
+    assert all(later < earlier for earlier, later in pairwise(turn.budgets)), (
+        f"each attempt gets the remainder, not a fresh timeout: {turn.budgets}"
+    )
+    assert max(turn.budgets) <= 0.9
+
+
+def test_no_attempt_starts_after_the_budget_is_spent() -> None:
+    """The last failure turns into the turn's own `timeout`, not a new try."""
+    from chatgpt_use.domain.turn import Deadline
+
+    turn = _SlowRefusingTurn(delay=0.15)
+    channel, _surface = _holding_channel(turn)  # type: ignore[arg-type]
+
+    async def attempts() -> object:
+        for index in range(20):
+            yield f"attempt {index}"
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send_attempts(attempts(), deadline=Deadline.in_seconds(0.4)))  # type: ignore[arg-type]
+    assert caught.value.kind is ErrorKind.timeout
+    assert "no time left" in caught.value.message
+
+
+# ---------------------------------------------------------------------------
+# PR #48 review, third round
+# ---------------------------------------------------------------------------
+
+
+class _CoolingPacing:
+    """A pacing port that starts clear, then reports a cooldown."""
+
+    def __init__(self) -> None:
+        self.cooling = False
+        self.reads = 0
+
+    def refuse_message(self) -> str | None:
+        self.reads += 1
+        return "rate-limited: cooling down" if self.cooling else None
+
+    def page_load(self) -> None:
+        return None
+
+    def sent(self) -> None:
+        return None
+
+    def rate_limited(self) -> None:
+        self.cooling = True
+
+
+class _WaitingSurface:
+    """A surface whose wait is when the cooldown appears."""
+
+    def __init__(self, pacing: _CoolingPacing) -> None:
+        self.pacing = pacing
+        self.entered = 0
+
+    async def __aenter__(self) -> _WaitingSurface:
+        # The run we queue behind finishes and records its throttle here.
+        self.pacing.cooling = True
+        self.entered += 1
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+def test_the_cooldown_is_read_again_after_waiting_for_the_surface() -> None:
+    """#48/1: the run we waited for may be the one that tripped the throttle.
+
+    Checking only before the wait lets a queued run open the browser — about 45
+    requests — while the account is already cooling down, which is exactly what
+    deepens a throttle.
+    """
+    pacing = _CoolingPacing()
+    surface = _WaitingSurface(pacing)
+    turn = FakeTurn("the reply")
+    opener = FakeOpener(FakeSession(turn))
+    channel = Channel(
+        surface=surface,  # type: ignore[arg-type]
+        opener=opener,  # type: ignore[arg-type]
+        timeout=30.0,
+        pacing=pacing,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send("hello"))
+
+    assert caught.value.kind is ErrorKind.rate_limited
+    assert opener.opened == 0, "the browser must not be opened during a cooldown"
+    assert pacing.reads >= 2, "the cooldown is read before and after the wait"
+
+
+def test_send_attempts_also_rechecks_the_cooldown_after_the_wait() -> None:
+    """Both paths, because both open the browser."""
+    pacing = _CoolingPacing()
+    surface = _WaitingSurface(pacing)
+    turn = FakeTurn("the reply")
+    opener = FakeOpener(FakeSession(turn))
+    channel = Channel(
+        surface=surface,  # type: ignore[arg-type]
+        opener=opener,  # type: ignore[arg-type]
+        timeout=30.0,
+        pacing=pacing,  # type: ignore[arg-type]
+    )
+
+    async def attempts() -> object:
+        yield "the message"
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send_attempts(attempts()))  # type: ignore[arg-type]
+    assert caught.value.kind is ErrorKind.rate_limited
+    assert opener.opened == 0
+
+
+def test_a_clear_cooldown_after_the_wait_still_opens() -> None:
+    """The re-check must not block a run that is genuinely allowed."""
+    pacing = _CoolingPacing()
+    surface = _CountingSurface()
+    turn = FakeTurn("the reply")
+    opener = FakeOpener(FakeSession(turn))
+    channel = Channel(
+        surface=surface,  # type: ignore[arg-type]
+        opener=opener,  # type: ignore[arg-type]
+        timeout=30.0,
+        pacing=pacing,  # type: ignore[arg-type]
+    )
+    assert asyncio.run(channel.send("hello")) == "the reply"
+    assert opener.opened == 1
+
+
+# ---------------------------------------------------------------------------
+# PR #48 review, fourth round: one opening policy, no bypasses
+# ---------------------------------------------------------------------------
+
+
+class _RecordingPacing:
+    """A pacing port that records page loads and reports a cooldown."""
+
+    def __init__(self, cooling: bool = False) -> None:
+        self.cooling = cooling
+        self.loads = 0
+        self.reads = 0
+
+    def refuse_message(self) -> str | None:
+        self.reads += 1
+        return "rate-limited: cooling down" if self.cooling else None
+
+    def page_load(self) -> None:
+        self.loads += 1
+
+    def sent(self) -> None:
+        return None
+
+    def rate_limited(self) -> None:
+        self.cooling = True
+
+
+def _channel_with(
+    pacing: _RecordingPacing, *, turn: FakeTurn | None = None
+) -> tuple[Channel, FakeOpener]:
+    opener = FakeOpener(FakeSession(turn or FakeTurn("the reply")))
+    channel = Channel(
+        surface=FakeSurface(),  # type: ignore[arg-type]
+        opener=opener,  # type: ignore[arg-type]
+        timeout=30.0,
+        pacing=pacing,  # type: ignore[arg-type]
+    )
+    return channel, opener
+
+
+def test_resume_refuses_to_open_the_browser_during_a_cooldown() -> None:
+    """#48/1: `resume` used to open the page during a known cooldown."""
+    pacing = _RecordingPacing(cooling=True)
+    channel, opener = _channel_with(pacing)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.await_reply("c-1", budget=10.0))
+
+    assert caught.value.kind is ErrorKind.rate_limited
+    assert opener.opened == 0
+    assert pacing.loads == 0, "a refused run is not a page load"
+
+
+def test_refresh_refuses_to_open_the_browser_during_a_cooldown() -> None:
+    """The same policy, because a refresh also loads a page."""
+    pacing = _RecordingPacing(cooling=True)
+    channel, opener = _channel_with(pacing)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.refresh("connector", "https://chatgpt.com/#settings/Connectors"))
+
+    assert caught.value.kind is ErrorKind.rate_limited
+    assert opener.opened == 0
+    assert pacing.loads == 0
+
+
+def test_cancel_still_runs_during_a_cooldown_and_counts_the_load() -> None:
+    """A stop ends traffic instead of adding it.
+
+    Refusing it would leave a generation running with nobody able to stop it,
+    which is worse than the page load it costs. The load is still counted.
+    """
+    pacing = _RecordingPacing(cooling=True)
+    channel, opener = _channel_with(pacing)
+
+    asyncio.run(channel.cancel_pinned("c-1", budget=10.0))
+
+    assert opener.opened == 1, "a safety stop is not blocked by the cooldown"
+    assert pacing.loads == 1, "but its page load is part of the account's traffic"
+
+
+@pytest.mark.parametrize("command", ["send", "send_attempts", "await_reply", "refresh", "cancel"])
+def test_every_browser_open_is_counted_as_a_page_load(command: str) -> None:
+    """Pacing is about the requests the account sees, not about one command."""
+    pacing = _RecordingPacing()
+    channel, opener = _channel_with(pacing)
+
+    async def run() -> object:
+        if command == "send":
+            return await channel.send("hello")
+        if command == "send_attempts":
+
+            async def attempts() -> object:
+                yield "hello"
+
+            return await channel.send_attempts(attempts())  # type: ignore[arg-type]
+        if command == "await_reply":
+            return await channel.await_reply("c-1", budget=10.0)
+        if command == "refresh":
+            return await channel.refresh("connector", "https://chatgpt.com/#settings/Connectors")
+        return await channel.cancel_pinned("c-1", budget=10.0)
+
+    asyncio.run(run())
+    assert opener.opened == 1, command
+    assert pacing.loads == 1, f"{command} must be counted in the pacing ledger"
+
+
+def test_the_cooldown_is_only_read_once_per_open_when_there_is_no_contention() -> None:
+    """The pre-lock refusal is a cheap check; the open reads it once more."""
+    pacing = _RecordingPacing()
+    channel, _opener = _channel_with(pacing)
+    asyncio.run(channel.send("hello"))
+    assert pacing.reads == 2, "one cheap refusal, one read inside the lock"

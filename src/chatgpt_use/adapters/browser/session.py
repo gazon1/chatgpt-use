@@ -43,6 +43,16 @@ class BrowserSession:
             poll_interval=poll_interval,
         )
 
+    async def await_reply(self, conversation_id: str, *, budget: float) -> str:
+        """Wait for a conversation's reply in the server record, typing nothing."""
+        self.connected.conversation.latch(conversation_id)
+        return await self.turn.await_record(budget)
+
+    async def stop(self, conversation_id: str, *, budget: float) -> None:
+        """Press stop on one pinned conversation, and nothing else."""
+        self.connected.conversation.latch(conversation_id)
+        await self.turn.cancel_pinned(budget)
+
     async def refresh(self, connector: str, url: str, *, timeout: float) -> RefreshOutcome:
         """Open the connector's settings page and click its Refresh button."""
         return await self.connected.page.refresh(connector, url, timeout=timeout)

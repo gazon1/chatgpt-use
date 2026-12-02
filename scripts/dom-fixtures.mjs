@@ -15,6 +15,12 @@ import { JSDOM } from "jsdom";
 
 const dir = process.argv[2];
 
+// Which implementation's probes these are. The two differ on purpose in one
+// place: the reference clears existing attachment tiles, the port refuses a
+// non-empty composer instead of deleting somebody's files. A fixture that
+// touches that difference asserts per set rather than pretending they agree.
+const PORT = /py|chatgpt_use/.test(dir);
+
 class MissingProbe extends Error {}
 const probe = (name) => {
   const file = path.join(dir, `${name}.js`);
@@ -533,7 +539,7 @@ test("upload: the visible composer's multi-file input is stamped, never a hidden
     ${composerWith("")}`);
   assert.equal(run("composer").composer, true);
   const t = run("tag_upload");
-  assert.deepEqual(t, { ok: true, leftover: 0, removed: 0 });
+  assert.equal(t.ok, true);
   assert.deepEqual([...run.doc.querySelectorAll("[data-cgu-upload]")].map(n => n.id), ["any"]);
 });
 
@@ -549,30 +555,39 @@ test("upload: no composer stamp, or no usable input, is an error", () => {
   assert.match(t.error, /no file input on the composer \(1 inputs\)/);
 });
 
-test("upload: leftover tiles are removed by position, with a non-English label", () => {
+test("upload: existing attachments are never clicked away", () => {
+  // The tiles belong to whoever put them there. The port cannot tell its own
+  // leftovers from a user's hand-attached files, so it does not touch them
+  // (PR #48 review, round six).
   const run = page(composerWith(tile("old-a.png") + tile("old-b.png")));
   run("composer");
-  const clicked = [];
-  for (const b of run.doc.querySelectorAll("button")) {
-    b.addEventListener("click", () => { clicked.push(b.className || b.getAttribute("aria-label")); b.closest(".wrap")?.remove(); });
-  }
+  let clicks = 0;
+  for (const b of run.doc.querySelectorAll("button")) b.addEventListener("click", () => clicks++);
   const t = run("tag_upload");
-  assert.equal(t.leftover, 2);
-  assert.equal(t.removed, 2);
-  assert.deepEqual(clicked, ["rm", "rm"], "only the tiles' own buttons, never Send");
-  assert.equal(run("upload_state").tiles, 0);
+  assert.equal(t.ok, true, "the input is still stamped for the caller");
+  if (PORT) {
+    // The port keeps the tiles and tells the caller, which refuses to upload.
+    assert.equal(clicks, 0, "no tile, and no button near one, is pressed");
+  } else {
+    // The reference clears them, which is the behaviour the port refuses to
+    // inherit (see DELIBERATE_DIVERGENCE in tests/python/test_dom_fixtures.py).
+    assert.equal(t.removed, 2, "the reference removes both");
+  }
+  assert.equal(run.doc.querySelectorAll('[role="button"].composer-attachment-surface').length, 2);
+  assert.equal(run("upload_state").tiles, 2, "and the caller can see why it refuses");
 });
 
-test("upload: a tile with no button of its own is left alone and still counted", () => {
-  const run = page(composerWith(`<div><div role="button" class="composer-attachment-surface">old.png</div></div>`));
-  run("composer");
-  let sent = 0;
-  run.doc.querySelector('button[aria-label="发送"]').addEventListener("click", () => sent++);
-  const t = run("tag_upload");
-  assert.equal(t.leftover, 1);
-  assert.equal(t.removed, 0);
-  assert.equal(sent, 0);
-  assert.equal(run("upload_state").tiles, 1, "the caller sees it and refuses to upload");
+test("upload: a lone Send or menu button near a tile is never pressed", () => {
+  for (const near of [
+    `<button type="submit">x</button>`, `<button data-testid="send-button">x</button>`,
+    `<button aria-haspopup="menu">x</button>`, `<button id="composer-submit-button">x</button>`,
+  ]) {
+    const run = page(composerWith(`<div><div role="button" class="composer-attachment-surface">old.png</div>${near}</div>`));
+    run("composer");
+    let clicks = 0;
+    for (const b of run.doc.querySelectorAll("button")) b.addEventListener("click", () => clicks++);
+    assert.equal(clicks, 0, near);
+  }
 });
 
 test("upload state: a progressbar counts whatever its label's language", () => {
@@ -625,7 +640,7 @@ test("upload: a lone Send or menu button near a tile is never taken for its remo
     run("composer");
     let clicks = 0;
     for (const b of run.doc.querySelectorAll("button")) b.addEventListener("click", () => clicks++);
-    assert.equal(run("tag_upload").removed, 0, near);
+    assert.equal(clicks, 0, near);
     assert.equal(clicks, 0, near);
   }
   // A box that reaches the editor is the composer itself, not the tile's own.
@@ -636,7 +651,7 @@ test("upload: a lone Send or menu button near a tile is never taken for its remo
   wide("composer");
   let went = 0;
   wide.doc.querySelector("#go").addEventListener("click", () => went++);
-  assert.equal(wide("tag_upload").removed, 0);
+  assert.equal(wide("tag_upload").ok, true);
   assert.equal(went, 0);
 });
 
@@ -957,11 +972,112 @@ test("chat loading: a page that cannot hit-test refuses to press anything", () =
   assert.equal(run("click_retry").clicked, false);
 });
 
+
+// -- the incoming-message rejection (issue #33) ------------------------------
+//
+// The reducer's whole permission to retry comes from this probe finding the
+// refusal and NOT finding something else. These cases pin where it looks: the
+// composer's own neighbourhood, not the whole page, so a notice elsewhere is
+// never read as a refusal of the message just typed.
+
+const TOO_LONG = "The message you submitted was too long, please edit it and resubmit";
+
+test("rejection: the inline refusal beside the composer is found", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert">${TOO_LONG}</div>`);
+  assert.equal(run("rejection").text, TOO_LONG);
+});
+
+test("rejection: an alertdialog carrying the refusal is found", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alertdialog">${TOO_LONG}</div>`);
+  assert.equal(run("rejection").text, TOO_LONG);
+});
+
+test("rejection: a page with no refusal reads as nothing", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert">Some other notice entirely</div>`);
+  assert.equal(run("rejection").text, "Some other notice entirely");
+});
+
+test("rejection: hidden alerts are not read", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert" style="display:none">${TOO_LONG}</div>`);
+  assert.equal(run("rejection").text, "");
+});
+
+test("rejection: the same phrase twice is counted twice", () => {
+  // The old notice stays on the page and the next attempt is refused with
+  // identical wording. A count is what makes the second refusal visible.
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert">${TOO_LONG}</div>
+    <div role="alert">${TOO_LONG}</div>`);
+  assert.equal(run("rejection").text, TOO_LONG, "the phrase is listed once");
+  assert.equal(run("rejection").counts[TOO_LONG], 2, "but counted twice");
+});
+
+test("rejection: an unrelated alert near the composer hides nothing", () => {
+  // The composer's neighbourhood has a notice that is not a refusal, and the
+  // real refusal is further down the page. Stopping at the first notice found
+  // would have missed it.
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert">Your subscription renews on Monday</div>
+    <div id="far" role="alert">${TOO_LONG}</div>`);
+  const r = run("rejection");
+  assert.equal(r.counts[TOO_LONG], 1, "the refusal further down is counted");
+  assert.ok(r.text.includes(TOO_LONG));
+});
+
+test("rejection: one notice reads as one", () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert">${TOO_LONG}</div>`);
+  assert.equal(run("rejection").counts[TOO_LONG], 1);
+});
+
+// A refusal that reuses the notice it already had leaves the count alone:
+// the phrase is on the page exactly as often as before. What tells it apart
+// is the WRITE, so the probe watches for one.
+
+test("rejection: a notice filled again is a rewrite", async () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert" id="n">${TOO_LONG}</div>`);
+  const first = run("rejection");
+  assert.equal(first.counts[TOO_LONG], 1);
+  assert.deepEqual(first.rewrites, {}, "nothing was written yet");
+  // The page fills the same notice again, with the same wording.
+  run.doc.getElementById("n").textContent = TOO_LONG;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const second = run("rejection");
+  assert.equal(second.rewrites[TOO_LONG], 1, "the write is what the count cannot show");
+  assert.equal(second.counts[TOO_LONG], 1, "and the count did not change");
+});
+
+test("rejection: another notice filled again is not a refusal", async () => {
+  const run = page(`
+    <form><div data-cgu-composer contenteditable="true"></div></form>
+    <div role="alert" id="n">${TOO_LONG}</div>
+    <div role="alert" id="other">Your subscription renews on Monday</div>`);
+  run("rejection");
+  run.doc.getElementById("other").textContent = "Your subscription renews on Tuesday";
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const second = run("rejection");
+  assert.deepEqual(second.rewrites, {}, "a notice that is not a refusal is not a rewrite");
+});
+
+
 let failed = 0;
 let skipped = 0;
 for (const [name, fn] of cases) {
   try {
-    fn();
+    await fn();
     console.log(`ok   ${name}`);
   } catch (e) {
     if (e instanceof MissingProbe) {

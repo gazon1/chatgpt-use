@@ -16,6 +16,7 @@ carries `src/chatgpt_use/__init__.py`, and the Rust tree reads the version from
 there instead of keeping one of its own.
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -44,7 +45,15 @@ RELEASABLE = re.compile(r"^(feat|fix)(\([^)]*\))?(!)?: ")
 
 
 def git(*args):
-    return subprocess.check_output(("git", *args), text=True)
+    """`git` without the caller's `GIT_*`: the tags and the log belong to the
+    repository this script runs in.
+
+    A git hook (or any script that exported them) points `GIT_DIR` at *its*
+    repository, and `git` would then read that one instead of the checkout the
+    release is prepared from.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.check_output(("git", *args), text=True, env=env)
 
 
 def _current_version():

@@ -146,16 +146,24 @@ def plugin_installs(home: Path) -> list[SkillInstall]:
     return found
 
 
+def _git_env() -> dict[str, str]:
+    """The environment a `git` child gets: the caller's, without any `GIT_*`.
+
+    A caller running inside a git hook (or any script that exported them) has
+    `GIT_DIR` pointing at *its* repository. `git -C` then takes the directory
+    asked about as the work tree of that repository: an unversioned folder
+    reads as a clone of the caller's repo, and a pull writes to a checkout the
+    user never named. Every `git` this project starts goes through here.
+    """
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _git_toplevel(directory: Path) -> Path | None:
     """The root of the git work tree containing `directory`, if any.
 
-    The inherited `GIT_*` environment is dropped on purpose: a caller running
-    inside a git hook (or any script that exported them) has `GIT_DIR` pointing
-    at *its* repository, and `git -C` would then answer about that repository
-    instead of the directory asked about — turning an unversioned folder into a
-    clone of the caller's repo.
+    The inherited `GIT_*` environment is dropped on purpose (see `_git_env`).
     """
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = _git_env()
     try:
         done = subprocess.run(  # noqa: S603 - the git binary, no user input
             ("git", "-C", str(directory), "rev-parse", "--show-toplevel"),  # noqa: S607
@@ -352,13 +360,34 @@ class SystemUpgrade:
                 f"{label} `claude plugin update {key}`",
             )
         if skill.channel == "git":
-            return self._run(
-                ("git", "-C", skill.path, "pull", "--ff-only"),
-                f"{label} `git pull --ff-only`",
-            )
+            return self._refresh_git(skill, label)
         return self._refresh_copy(skill, label)
 
     # -- the outside effects ------------------------------------------------
+
+    def _refresh_git(self, skill: SkillInstall, label: str) -> tuple[bool, str]:
+        """Pull the clone the skill path names — and only that clone.
+
+        The decision (issue #42): a refresh acts on the repository the skill
+        path *is the top level of*. A path that is not the top level of its own
+        repository is refused: pulling it would move a checkout the user never
+        asked to touch. The `git` child also runs without the caller's
+        `GIT_*`, so it can only ever act on the repository the path names.
+        """
+        path = Path(skill.path)
+        top = _git_toplevel(path)
+        if top is None:
+            return False, f"{label} not refreshed: {skill.path} is not a git checkout"
+        if top != path.resolve():
+            return False, (
+                f"{label} not refreshed: {skill.path} is inside the checkout at {top}, "
+                "not its top level"
+            )
+        return self._run(
+            ("git", "-C", skill.path, "pull", "--ff-only"),
+            f"{label} `git pull --ff-only`",
+            env=_git_env(),
+        )
 
     def _refresh_copy(self, skill: SkillInstall, label: str) -> tuple[bool, str]:
         """Write the packaged skill over a copied one."""
@@ -371,9 +400,11 @@ class SystemUpgrade:
             return False, f"{label} not updated ({exc})"
         return True, f"{label} updated"
 
-    def _run(self, command: tuple[str, ...], label: str) -> tuple[bool, str]:
+    def _run(
+        self, command: tuple[str, ...], label: str, env: dict[str, str] | None = None
+    ) -> tuple[bool, str]:
         try:
-            done = self.runner(command, capture_output=True, text=True, check=False)
+            done = self.runner(command, capture_output=True, text=True, check=False, env=env)
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"{label} failed: {exc}"
         if done.returncode == 0:

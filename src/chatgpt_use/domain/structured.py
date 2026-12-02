@@ -1,0 +1,381 @@
+"""`--output-schema`: extract the one JSON value from a reply and judge it.
+
+The rule this module exists to enforce: a turn that failed, stalled or
+answered in the wrong shape must never read as an answer. `completed` means
+the reply held one JSON value that validated; every other status says what
+went wrong.
+
+There are no repair turns. A reply that fails validation is reported with the
+raw text: asking the model to fix its JSON would be another paid turn the
+caller did not ask for, and issue #33 is explicit that schema violations stay
+terminal.
+
+The extraction and the validation are pure — a reply in, errors out — so the
+whole thing is decided offline. Only reading the schema file is I/O, and that
+lives in the use case.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+
+__all__ = [
+    "Schema",
+    "ValidationError",
+    "extract_value",
+    "instruction",
+    "load_schema",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationError:
+    """One schema violation: where it is, and what is wrong.
+
+    `path` is JSON Pointer-ish (`/findings/0/line`), the same shape the Rust
+    reference writes (`instance_path`), so a caller's tooling keeps working.
+    """
+
+    path: str
+    message: str
+
+    def to_json(self) -> dict[str, str]:
+        return {"path": self.path, "message": self.message}
+
+
+@dataclass(frozen=True, slots=True)
+class Schema:
+    """A caller's JSON Schema, compiled once."""
+
+    source: Mapping[str, Any]
+    _validator: Draft202012Validator
+
+    def errors(self, value: Any) -> list[ValidationError]:
+        """Every violation of `value`, in the validator's order."""
+        return [
+            ValidationError(path=_pointer(error.absolute_path), message=str(error.message))
+            for error in self._validator.iter_errors(value)
+        ]
+
+    def accepts(self, value: Any) -> bool:
+        return not self.errors(value)
+
+
+def _pointer(parts: Any) -> str:
+    """A JSON path as `/a/0/b`, escaping the two characters JSON Pointer does."""
+    out = ""
+    for part in parts:
+        text = str(part).replace("~", "~0").replace("/", "~1")
+        out += f"/{text}"
+    return out
+
+
+def load_schema(source: Any) -> Schema:
+    """Compile a caller's schema, or raise `ValueError` saying why.
+
+    A schema that references a remote document cannot compile here: nothing is
+    fetched, so a caller's schema has to be self-contained. Saying so is
+    better than leaving them with a resolver error.
+    """
+    if not isinstance(source, Mapping):
+        raise ValueError("a JSON Schema must be a JSON object")
+    remote = _remote_ref(source)
+    if remote is not None:
+        # Nothing is fetched, so this would only fail later — during the
+        # answer, after a browser turn has been spent. Say so now.
+        raise ValueError(
+            f"the schema references {remote}, which is not fetched (schemas must be self-contained)"
+        )
+    # The constructor does not raise for every malformed schema; `check_schema`
+    # is the explicit validation. Without it a bad schema compiles and fails
+    # later, during the answer — after a browser turn has been spent.
+    try:
+        Draft202012Validator.check_schema(source)
+        validator = Draft202012Validator(source)
+    except SchemaError as exc:
+        raise ValueError(_schema_problem(exc)) from None
+    return Schema(source=dict(source), _validator=validator)
+
+
+def _remote_ref(node: Any) -> str | None:
+    """The first `$ref` that is not a fragment of this document, if any."""
+    if isinstance(node, Mapping):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref and not ref.startswith("#"):
+            return ref
+        for value in node.values():
+            found = _remote_ref(value)
+            if found is not None:
+                return found
+        return None
+    if isinstance(node, list):
+        for item in node:
+            found = _remote_ref(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _schema_problem(exc: SchemaError) -> str:
+    """What is wrong with a schema, in terms a caller can act on."""
+    message = str(exc)
+    if "$ref" in message or "etriev" in message or "esolv" in message:
+        return f"{message} (schemas must be self-contained: external $ref is not fetched)"
+    return message
+
+
+def instruction(schema: Schema) -> str:
+    """What the model is told to answer in, exactly as the Rust reference says it.
+
+    It is a `required` segment of the message, not a post-processing step: a
+    model that never saw the schema cannot be expected to answer in its shape.
+    """
+    pretty = json.dumps(dict(schema.source), indent=2, ensure_ascii=False)
+    return (
+        "\n\n---\nAnswer with exactly one JSON value that validates against the JSON "
+        "Schema below. Output only that JSON, with no explanation before or after it.\n\n"
+        f"```json\n{pretty}\n```"
+    )
+
+
+def extract_value(reply: str) -> Any:
+    """The one JSON value in `reply`, or `ValueError` saying why there is none.
+
+    A caller's schema may describe ANY JSON value, so the extraction is not
+    limited to objects: an array, a string, a number, a boolean and `null` are
+    all values a schema can accept, and refusing them here would make
+    `Draft202012Validator` promise more than this module delivers (PR #48
+    review, round seven).
+
+    Order: the whole reply, then a fenced ```json block, then the first
+    balanced value in the prose. A truncated reply yields what is there and
+    fails to parse, which is the honest answer.
+    """
+    text = reply.strip()
+    if not text:
+        raise ValueError("the reply was empty")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    fenced = _fenced_json(text)
+    if fenced is not None:
+        try:
+            return json.loads(fenced)
+        except json.JSONDecodeError:
+            pass  # fall through to the prose scan
+    candidate = _first_value(text)
+    if candidate is None:
+        raise ValueError("no JSON value found in the reply")
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"the JSON in the reply does not parse: {exc}") from None
+
+
+def _first_value(text: str) -> str | None:
+    """The first balanced JSON value in `text`, of any type.
+
+    Objects and arrays are found by bracket balance, in the order they appear
+    in the reply: the first value offered is the answer, whatever its type.
+    A scalar is only taken when it parses on its own at that position, so
+    "3 credits left" does not become the number 3; and a bracketed span that
+    parses wins over a scalar earlier in the prose, because it is the more
+    deliberate answer.
+    """
+    if "{" in text or "[" in text:
+        # The reply opened a structure. Either it balanced and parses — in
+        # which case that is the answer — or it did not, and picking a number
+        # out of the wreckage would invent a value nobody offered.
+        return _first_structure(text)
+    return _scalar(text)
+
+
+#: The one JSON parser: the standard decoder does the reading, this module
+#: only decides WHERE a value starts.
+_DECODER = json.JSONDecoder()
+
+
+def _first_structure(text: str) -> str | None:
+    """The first balanced `{...}` or `[...]` in `text`, in source order.
+
+    A structure that never closes ends the scan: everything after it is
+    inside it, and a value nested in a damaged structure is a fragment of it,
+    not an answer (PR #48 review, finding 5).
+
+    An opener that cannot begin a JSON value is prose — `{some explanatory
+    text` opens nothing — so the scan goes on to the next candidate instead of
+    stopping on a brace that was never a structure (PR #48 review, round
+    three, finding 5).
+
+    shortcut: prose that opens a JSON-looking structure (`{"` inside a
+    sentence) still hides the JSON below it. Upgrade when a real reply shows
+    that shape — the fix is to tell prose braces from JSON ones, not to weaken
+    the nesting rule.
+    """
+    at = 0
+    while True:
+        start = _next_opener(text, at)
+        if start < 0:
+            return None
+        if not _looks_like_json(text, start):
+            at = start + 1  # a brace in prose: it opens nothing
+            continue
+        end = _balanced_end(text, start)
+        if end < 0:
+            return None  # a damaged structure: no fragment is taken out of it
+        span = text[start:end]
+        try:
+            _DECODER.decode(span)
+        except json.JSONDecodeError:
+            at = end  # not JSON after all (`{false}` in a code block); keep looking
+            continue
+        return span
+
+
+def _looks_like_json(text: str, start: int) -> bool:
+    """Is the opener at `start` the start of a JSON value, or prose?
+
+    JSON continues an object with a key or an empty pair, and an array with a
+    value — so the character after the opener decides. A brace that is followed
+    by a word opens nothing.
+    """
+    rest = text[start + 1 :].lstrip()
+    if not rest:
+        return False
+    first = rest[0]
+    if text[start] == "{":
+        return first in ('"', "}")
+    return first in ('"', "{", "[", "]", "-", "t", "f", "n") or first.isdigit()
+
+
+def _next_opener(text: str, at: int) -> int:
+    """The index of the next `{` or `[` at or after `at`, or -1."""
+    index = text.find("{", at)
+    bracket = text.find("[", at)
+    if index < 0:
+        return bracket
+    if bracket < 0:
+        return index
+    return min(index, bracket)
+
+
+def _balanced_end(text: str, start: int) -> int:
+    """The index just past the closer that ends the structure at `start`.
+
+    -1 when the structure never closes, or when a closer does not match the
+    opener it belongs to. Strings are honoured, so a brace inside a string is
+    not a structure.
+    """
+    stack: list[str] = []
+    index = start
+    in_string = False
+    escaped = False
+    while index < len(text):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "{[":
+            stack.append("}" if char == "{" else "]")
+        elif char in "}]":
+            if not stack or stack[-1] != char:
+                return -1  # a closer that does not match: the structure is damaged
+            stack.pop()
+            if not stack:
+                return index + 1
+        index += 1
+    return -1
+
+
+def _scalar(text: str) -> str | None:
+    """The first parseable JSON scalar in `text`, if there is one.
+
+    A string is looked for before an unquoted scalar: `"42"` is the string
+    "42", not the number 42, and a schema that says `type: string` has to see
+    the string (PR #48 review, finding 4).
+
+    A number or literal embedded in a sentence is prose, not an answer, so a
+    candidate sitting inside words is skipped: only a scalar that stands on
+    its own — after a colon, on its own line, after punctuation — counts.
+    """
+    quoted = _first_string(text)
+    if quoted is not None:
+        return quoted
+    return _first_number(text)
+
+
+def _first_string(text: str) -> str | None:
+    """The first JSON string in `text`, escapes and all.
+
+    The string is read with the standard decoder, so an escaped quote or a
+    doubled backslash ends the string where it really ends — not where the
+    next quote happens to be.
+    """
+    at = text.find('"')
+    while at >= 0:
+        try:
+            value, end = _DECODER.raw_decode(text, at)
+        except json.JSONDecodeError:
+            at = text.find('"', at + 1)
+            continue
+        if isinstance(value, str):
+            return text[at:end]
+        at = text.find('"', at + 1)
+    return None
+
+
+def _first_number(text: str) -> str | None:
+    """The first number or literal in `text` that stands on its own."""
+    for index, char in enumerate(text):
+        if char not in "-0123456789tfn":
+            continue
+        try:
+            _value, end = _DECODER.raw_decode(text, index)
+        except json.JSONDecodeError:
+            continue
+        if _inside_prose(text, index, end):
+            continue
+        return text[index:end]
+    return None
+
+
+def _inside_prose(text: str, start: int, end: int) -> bool:
+    """Is the value between `start` and `end` a word in a sentence?
+
+    A scalar is prose when a letter butts against it on either side, or when
+    a bare word follows it. `count: 42` is an answer; `"3 credits left"` is
+    the number 3 inside a sentence.
+    """
+    before = text[start - 1] if start > 0 else ""
+    if before.isalpha():
+        return True
+    rest = text[end:].lstrip()
+    # The next word decides: `42` alone or `42,` is a value, `3 credits` is not.
+    return bool(rest) and rest[0].isalpha()
+
+
+def _fenced_json(text: str) -> str | None:
+    """The body of a ```json fence, if the reply has one."""
+    lowered = text.lower()
+    opened = lowered.find("```json")
+    if opened == -1:
+        return None
+    body_start = text.find("\n", opened)
+    if body_start == -1:
+        return None
+    closed = text.find("```", body_start)
+    body = text[body_start + 1 : closed if closed != -1 else len(text)].strip()
+    return body or None

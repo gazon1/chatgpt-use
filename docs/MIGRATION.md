@@ -29,7 +29,7 @@ exact bytes**, and a port that changes them breaks that caller.
 | `ask --stdin` / `--no-stdin` | CLI | required | P1 | #14 | The auto-read deadlines (first byte, total) and the 512 KiB cap are behavior, not implementation. |
 | `ask --image` | CLI, browser | required | P1 | #14 | png/jpg/jpeg/gif/webp only; plain ask mode only. No new upload path is added. |
 | Receipts (`--request-id`, `status`) | CLI, files | required | P5, P12 | #16 | The "may this id be sent again" rule and the receipt field set are both frozen. |
-| `resume` | CLI, envelope | required | P3, P5 | #16 | Observes; never resubmits. A request with no conversation is `submission_unknown`. |
+| `resume` | CLI, envelope | required | P3, P5 | #16 | Observes; never resubmits. A request with no conversation is `submission_unknown`. A request that is already over is reported, not re-read: `already_finished`, and no browser is opened (PR #48 review — a deliberate divergence from the Rust reference, which attaches again). |
 | `cancel` | CLI, envelope | required | P3, P4, P5 | #16 | Exit 0 for `cancelled` *and* `already_finished`. Kills only its own process. |
 | The surface lock and global concurrency 1 | process | required | P13 | #4, #6 | The lock file is shared with the Rust binary during the transition. |
 | Subprocess deadlines | process | required | P13 | #2 | The `timeout` error kind is part of the contract, not a detail. |

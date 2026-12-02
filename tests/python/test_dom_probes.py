@@ -24,9 +24,15 @@ PROBES = ROOT / "scripts" / "probe-js"
 #: The probes the harness runs: `run("user_turns")`.
 RUN_PATTERN = re.compile(r'run\("([a-z_]+)"\)')
 
+#: Probes that exist only in the port. The reference has no such path, so
+#: there is nothing to check them in from `scripts/probe-js`; the Python set
+#: dumps them and the harness runs them there.
+PORT_ONLY = frozenset({"rejection"})
+
 
 def _used_probes() -> set[str]:
-    return set(RUN_PATTERN.findall(FIXTURES.read_text(encoding="utf-8")))
+    """The probes the harness runs that the reference is supposed to have."""
+    return set(RUN_PATTERN.findall(FIXTURES.read_text(encoding="utf-8"))) - PORT_ONLY
 
 
 def test_the_harness_runs_probes() -> None:

@@ -131,11 +131,26 @@ def _dispatch(runtime: Runtime, request: CommandRequest) -> None:
     except PendingPortError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+    _report(outcome)
+    raise typer.Exit(code=outcome.exit_code)
+
+
+def _report(outcome: CommandOutcome) -> None:
+    """Print what a command produced: its text, or its one JSON envelope.
+
+    A diagnostic that belongs on stderr is written there and never mixed into
+    the envelope: `status` reports a missing receipt with `error: …` and exit
+    1, while `--json` and `--output-schema` stay contract-clean on stdout.
+    """
+    if outcome.stderr is not None:
+        typer.echo(outcome.stderr, err=True)
     if outcome.text is not None:
         typer.echo(outcome.text)
-    else:
-        typer.echo(json.dumps(outcome.to_json()))
-    raise typer.Exit(code=outcome.exit_code)
+    elif outcome.stderr is None:
+        # `contract.json` → `envelopes.notes`: a failure of `status` is reported
+        # on stderr with exit 1, and nothing goes to stdout. Every other
+        # command prints its one envelope.
+        typer.echo(json.dumps(outcome.to_json(), ensure_ascii=False))
 
 
 async def _execute(runtime: Runtime, request: CommandRequest) -> CommandOutcome:
@@ -669,7 +684,7 @@ def status(
 ) -> None:
     """Report what happened to an `ask --request-id` request, from its receipt. Never
     touches the browser"""
-    _dispatch(build_runtime(), StatusRequest(request_id=_check_request_id(request_id)))
+    _dispatch(build_runtime(), StatusRequest(request_id=request_id))
 
 
 @app.command("resume")
@@ -693,7 +708,7 @@ def resume(
     _dispatch(
         build_runtime(),
         ResumeRequest(
-            request_id=_check_request_id(request_id),
+            request_id=request_id,
             output_schema=output_schema,
             channel=_channel(profile, session, project, timeout, model, busy),
         ),
@@ -715,7 +730,7 @@ def cancel(
     _dispatch(
         build_runtime(),
         CancelRequest(
-            request_id=_check_request_id(request_id),
+            request_id=request_id,
             channel=_channel(profile, session, project, timeout, model, busy),
         ),
     )

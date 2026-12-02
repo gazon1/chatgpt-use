@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -218,7 +218,7 @@ def _channel_over(browser_reply: str) -> tuple[Any, Any]:
         def __init__(self) -> None:
             self.prompts: list[str] = []
 
-        async def run(self, message: str, *, budget: float) -> str:
+        async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
             self.prompts.append(message)
             return browser_reply
 
@@ -499,7 +499,7 @@ def test_two_requests_share_the_one_lock_instead_of_interleaving() -> None:
     class _Turn:
         submitted = False
 
-        async def run(self, message: str, *, budget: float) -> str:
+        async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
             active[0] += 1
             peak[0] = max(peak[0], active[0])
             label = message[-1]  # the prompt ends with the caller's one word
