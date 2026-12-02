@@ -20,7 +20,7 @@ from typing import Protocol
 
 from ..domain.defaults import CONNECTORS_SETTINGS_URL
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
-from ..domain.models import CommandOutcome, ErrorInfo, Receipt
+from ..domain.models import CommandOutcome, ErrorInfo, OwnerState, Receipt
 from ..domain.structured import Schema, load_schema
 from ..domain.turn import RefreshOutcome
 from . import ask, lifecycle
@@ -60,7 +60,7 @@ class ReceiptStore(Protocol):
 
     def load(self, request_id: str) -> Receipt | None: ...
 
-    def alive(self, pid: int) -> bool: ...
+    def owner(self, pid: int) -> OwnerState: ...
 
     def cancel_marker(self, request_id: str, token: str) -> object: ...
 
