@@ -11,7 +11,8 @@ and the other infrastructure services arrive with the port that uses them
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from .adapters.browser.chrome_use import find_binary
@@ -23,7 +24,9 @@ from .domain.enums import BusyPolicy
 from .domain.errors import AppError, ErrorKind
 from .domain.models import CommandOutcome
 from .infrastructure.paths import Paths
+from .infrastructure.receipts import ReceiptStore
 from .infrastructure.surface_lock import SurfaceLock
+from .infrastructure.throttle import Throttle
 from .infrastructure.upgrade import SystemUpgrade
 
 __all__ = ["Runtime", "build_channel", "build_runtime"]
@@ -39,7 +42,7 @@ MISSING_BINARY = (
 class Runtime:
     """Everything a command handler is allowed to reach."""
 
-    execute: Callable[[CommandRequest], CommandOutcome]
+    execute: Callable[[CommandRequest], Awaitable[CommandOutcome]]
 
 
 def build_channel(options: ChannelOptions) -> Channel:
@@ -53,8 +56,9 @@ def build_channel(options: ChannelOptions) -> Channel:
     binary = find_binary()
     if binary is None:
         raise AppError(ErrorKind.error, MISSING_BINARY)
+    paths = Paths.from_environment()
     lock = SurfaceLock(
-        Paths.from_environment().surface_lock,
+        paths.surface_lock,
         busy_fail=options.busy is BusyPolicy.fail,
         wait_limit=float(max(options.timeout, 1)),
     )
@@ -65,12 +69,27 @@ def build_channel(options: ChannelOptions) -> Channel:
         project=options.project,
         timeout=float(options.timeout),
     )
-    return Channel(surface=lock, opener=opener, timeout=float(options.timeout))
+    return Channel(
+        surface=lock,
+        opener=opener,
+        timeout=float(options.timeout),
+        pacing=Throttle(paths.throttle_file, paths.ledger_file),
+    )
 
 
 def build_runtime() -> Runtime:
     # The channel factory is handed in rather than imported: the application
     # layer never builds a browser itself, and the composition root is the
     # only place that knows how.
-    ports = Ports(upgrade=SystemUpgrade())
+    paths = Paths.from_environment()
+    ports = Ports(
+        upgrade=SystemUpgrade(),
+        receipts=ReceiptStore(paths),
+        say=_diagnostic,
+    )
     return Runtime(execute=lambda request: execute(request, channel=build_channel, ports=ports))
+
+
+def _diagnostic(line: str) -> None:
+    """Everything the tool narrates goes to stderr: stdout is the envelope."""
+    print(line, file=sys.stderr)

@@ -45,7 +45,7 @@ def run_command(command: str, *args: str, monkeypatch: pytest.MonkeyPatch) -> Co
     """Run `chatgpt-use <command>` and return the request it built."""
     captured: list[CommandRequest] = []
 
-    def record(request: CommandRequest) -> CommandOutcome:
+    async def record(request: CommandRequest) -> CommandOutcome:
         captured.append(request)
         return CommandOutcome(status=RequestStatus.completed)
 

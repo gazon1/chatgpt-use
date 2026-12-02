@@ -60,6 +60,19 @@ COVERED: dict[str, tuple[str, ...]] = {
     "envelopes.ask_json": (
         "test_contract_envelopes.py::test_the_ask_envelopes_are_the_contract_envelopes",
     ),
+    "envelopes.ask_output_schema": (
+        "test_receipts_lifecycle.py::test_the_ask_output_schema_envelopes_are_the_contract_envelopes",
+    ),
+    "envelopes.cancel": (
+        "test_receipts_lifecycle.py::test_the_cancel_envelopes_match_the_contract",
+        "test_receipts_lifecycle.py::test_the_cancel_without_a_conversation_envelope_is_the_contract_envelope",
+    ),
+    "envelopes.resume": (
+        "test_receipts_lifecycle.py::test_the_resume_envelopes_match_the_contract",
+    ),
+    "envelopes.status": (
+        "test_receipts_lifecycle.py::test_the_status_shape_is_the_contract_shape",
+    ),
     "errors.kinds": (
         "test_contract_envelopes.py::test_every_contract_error_kind_carries_its_status",
     ),
@@ -130,6 +143,9 @@ COVERED: dict[str, tuple[str, ...]] = {
     "paths.update_check_cache": (
         "test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",
     ),
+    "paths.cancel_marker": (
+        "test_receipts_lifecycle.py::test_an_mcp_owner_is_asked_through_its_marker_not_signalled",
+    ),
     "receipts.fields": (
         "test_contract_envelopes.py::test_the_receipt_is_the_contract_receipt",
         "test_property_domain.py::test_a_receipt_keeps_its_own_fields",
@@ -187,18 +203,13 @@ COVERED: dict[str, tuple[str, ...]] = {
 #: #18. What is behind the protocol — the browser channel — is #15's business
 #: and is not part of the wire the contract fixes.
 PENDING = {
-    "delegation.packet": "#15 — the packet parser",
-    "delegation.prompts": "#15 — the prompt builder",
-    "delegation.rules": "#15 — the packet parser",
-    "envelopes.ask_output_schema": "#16 — the structured output",
-    "envelopes.cancel": "#16 — the cancellation routes",
-    "envelopes.resume": "#16 — the resume route",
-    "envelopes.status": "#16 — the receipt lifecycle",
+    "delegation.packet": "#17 — the packet parser",
+    "delegation.prompts": "#17 — the prompt builder",
+    "delegation.rules": "#17 — the packet parser",
     "environment": "#15 — the runtime environment",
     "mcp.http_server": "#18 — the MCP HTTP server",
     "oauth": "#16 — the auth store",
     "output": "#16 — the per-command output shapes",
-    "paths.cancel_marker": "#16 — the cancellation routes",
     "tools": "#17 — the tool families",
 }
 

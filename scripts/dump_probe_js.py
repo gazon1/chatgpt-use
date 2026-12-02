@@ -24,9 +24,12 @@ from chatgpt_use.adapters.browser.page import (
     JS_COMPOSER_FINGERPRINT,
     JS_DISMISS_DIALOG,
     JS_LAST_ASSISTANT,
+    JS_REJECTION,
     JS_STATE,
+    JS_TAG_UPLOAD,
     JS_USER_TURNS,
     js_insert_text,
+    js_upload_state,
 )
 
 #: The probe name the DOM fixtures use -> the Python probe behind it.
@@ -42,6 +45,9 @@ PROBES: dict[str, str] = {
     "clear_composer": JS_CLEAR_COMPOSER,
     "composer_fingerprint": JS_COMPOSER_FINGERPRINT,
     "insert_hello": js_insert_text("hello"),
+    "tag_upload": JS_TAG_UPLOAD,
+    "upload_state": js_upload_state(["login-failed.png"]),
+    "rejection": JS_REJECTION,
 }
 
 

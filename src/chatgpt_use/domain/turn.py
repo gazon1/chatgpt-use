@@ -21,7 +21,8 @@ The rules are transcribed from the Rust reference, not reinvented:
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 from .errors import AppError, ErrorKind, Submitted
@@ -38,6 +39,7 @@ __all__ = [
     "PageState",
     "ReadingKind",
     "RefreshOutcome",
+    "RejectionReading",
     "SendOptions",
     "ServerTurn",
     "SubmitFailure",
@@ -455,6 +457,33 @@ class PageReading:
     kind: ReadingKind = ReadingKind.ok
     state: PageState | None = None
     detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RejectionReading:
+    """What the page says back about the message just typed.
+
+    One snapshot, not two loosely-related values: `counts` is the state that
+    decisions are made from, and `text` is what a human reads in a message.
+    Keeping them together is what stops a baseline from being rebuilt out of
+    the display text while the current reading is compared by its keys — the
+    two would disagree exactly when a notice is long enough to be truncated
+    (PR #48 review, round six).
+
+    `counts` is how many times each notice is on the page: the same refusal can
+    appear twice — the old notice stays and the next attempt is refused with
+    identical wording — and a count is the only thing that tells a new refusal
+    from a stale one (issue #33).
+
+    `rewrites` is how many times each notice was WRITTEN after the reading was
+    first taken. A notice that is filled again in place leaves its count
+    unchanged, so the write is what tells that refusal from the stale one it
+    replaced.
+    """
+
+    text: str = ""
+    counts: Mapping[str, int] = field(default_factory=dict)
+    rewrites: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

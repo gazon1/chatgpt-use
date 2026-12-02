@@ -316,6 +316,7 @@ name = "chatgpt-use"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
+    { name = "jsonschema" },
     { name = "mcp" },
     { name = "packaging" },
     { name = "pydantic" },
@@ -338,6 +339,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4,<5" },
+    { name = "jsonschema", specifier = ">=4.21,<5" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "packaging", specifier = ">=24,<27" },
     { name = "pydantic", specifier = ">=2.7,<3" },

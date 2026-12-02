@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import pytest
 
@@ -37,6 +38,7 @@ from chatgpt_use.domain.turn import (
     PageReading,
     PageState,
     ReadingKind,
+    RejectionReading,
     SendOptions,
     ServerTurn,
     SubmitFailure,
@@ -170,6 +172,26 @@ class FakePage:
         self.navigation_switches = True
         #: What the conversation record holds about the last turn.
         self.final_turn: ServerTurn | None = None
+        #: What the page says back about the typed message (issue #33).
+        self.rejection_text = ""
+        #: How many times each notice is on the page.
+        self.rejection_counts: dict[str, int] = {}
+        #: Which notices were written again since the reading before.
+        self.rejection_rewrites: dict[str, int] | Callable[[], dict[str, int]] = {}
+        self.rejection_error: BaseException | None = None
+        #: The image paths the turn uploaded.
+        self.uploaded: list[str] = []
+        #: The tiles the composer already holds, and what stamping returns.
+        self.upload_tiles = 0
+        self.tag_upload_result = True
+        self.tagged: list[bool] = []
+        self.upload_error: AppError | None = None
+        #: A selector whose click is cancelled (issue: ladder must stop).
+        self.click_cancels: str | None = None
+        #: Whether the synthetic Enter dispatch is cancelled.
+        self.dispatch_cancels = False
+        #: Whether the send button does nothing (as it does once generating).
+        self.inert_send_button = False
         #: Set to make the next insert fail.
         self.insert_error: AppError | None = None
         #: Set to make the next Enter press fail.
@@ -312,6 +334,39 @@ class FakePage:
     async def login(self, timeout: float) -> LoginProbe:
         return LoginProbe()
 
+    async def rejection(self, timeout: float) -> RejectionReading:
+        """What the page says back about the message just typed."""
+        if self.rejection_error is not None:
+            raise self.rejection_error
+        if callable(self.rejection_text):
+            return RejectionReading(text=self.rejection_text(), counts={})
+        rewrites = self.rejection_rewrites
+        if callable(rewrites):
+            rewrites = rewrites()
+        return RejectionReading(
+            text=self.rejection_text,
+            counts=dict(self.rejection_counts),
+            rewrites=dict(rewrites),
+        )
+
+    async def tag_upload(self, timeout: float) -> bool:
+        self.tagged.append(True)
+        return self.tag_upload_result
+
+    async def upload_state(self, names: Sequence[str], timeout: float) -> Mapping[str, Any]:
+        return {
+            "form": self.tag_upload_result,
+            "tiles": self.upload_tiles,
+            "uploading": 0,
+            "failed": 0,
+        }
+
+    async def upload(self, paths: Sequence[str], timeout: float) -> None:
+        if self.upload_error is not None:
+            raise self.upload_error
+        self.uploaded.extend(paths)
+        self.upload_tiles = len(self.uploaded)
+
     async def blocking_dialog(self, timeout: float) -> str:
         if self.blocking_dialog_error is not None:
             raise self.blocking_dialog_error
@@ -343,6 +398,8 @@ class FakePage:
 
     async def dispatch_enter(self, timeout: float) -> bool:
         self.dispatches += 1
+        if self.dispatch_cancels:
+            raise AppError(ErrorKind.cancelled, "cancelled while pressing Enter")
         if self.prompts_sent == 0:
             # The synthetic Enter submits only while the prompt is not on the
             # server yet; afterwards it is inert.
@@ -351,7 +408,13 @@ class FakePage:
 
     async def click(self, selector: str, timeout: float) -> None:
         self.clicks.append(selector)
-        if selector == SEND_BUTTON_SELECTOR and self.prompts_sent == 0:
+        if self.click_cancels is not None and selector == self.click_cancels:
+            raise AppError(ErrorKind.cancelled, "cancelled while clicking send")
+        if (
+            selector == SEND_BUTTON_SELECTOR
+            and self.prompts_sent == 0
+            and not self.inert_send_button
+        ):
             # The send button submits the prompt — but only while the prompt
             # is not on the server. Once it is, the button has become the
             # stop button, and clicking it would stop the reply.
@@ -1354,3 +1417,226 @@ def test_a_broken_read_is_still_only_the_absence_of_a_verdict() -> None:
         asyncio.run(runner.run("hello", budget=0.2))
 
     assert caught.value.kind is ErrorKind.incomplete
+
+
+# ---------------------------------------------------------------------------
+# Review round five: a cancel must not be swallowed before anything is sent
+# ---------------------------------------------------------------------------
+
+
+def test_a_cancel_while_reading_the_rejection_stops_before_enter() -> None:
+    """A run the user stopped must not go on to send the prompt.
+
+    `_rejection_text` is read before Enter, so swallowing a cancellation there
+    would press Enter on a turn that was already cancelled.
+    """
+    page = FakePage()
+    page.rejection_error = AppError(ErrorKind.cancelled, "the run was cancelled")
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert page.presses == 0, "Enter must not be pressed after a cancellation"
+
+
+def test_a_cancel_during_the_submit_ladder_stops_the_fallbacks() -> None:
+    """The same policy inside the ladder: no further send attempts."""
+    page = FakePage()
+    page.press_raises = None
+    page.swallow_enter = True  # no user turn appears, so the ladder runs
+    # The first read (before Enter) succeeds, the ladder's read is cancelled.
+    reads = {"count": 0}
+
+    async def rejection(timeout: float) -> RejectionReading:
+        reads["count"] += 1
+        if reads["count"] > 1:
+            raise AppError(ErrorKind.cancelled, "cancelled while submitting")
+        return RejectionReading()
+
+    page.rejection = rejection  # type: ignore[method-assign]
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    # The composer click belongs to typing; the ladder's fallback is the send
+    # button, and it must not be pressed after a cancellation.
+    assert SEND_BUTTON_SELECTOR not in page.clicks, "no send-button fallback"
+    assert page.dispatches == 0, "no synthetic Enter after a cancellation"
+
+
+# ---------------------------------------------------------------------------
+# A refusal that reuses the notice it already had
+# ---------------------------------------------------------------------------
+
+_TOO_LONG = "The message you submitted was too long, please edit it and resubmit"
+
+
+def test_a_notice_filled_again_is_a_refusal_and_not_a_lost_submit() -> None:
+    """The same node, the same wording: only the write tells it apart.
+
+    The phrase is on the page exactly as often as before the attempt, so
+    without the write the refusal looks like the stale notice that never went
+    away — and the turn reports a lost submit instead of a refusal, which
+    ends the reduction schedule after one try.
+    """
+    page = FakePage()
+    page.swallow_enter = True  # no user turn appears, so the ladder runs
+    page.rejection_text = _TOO_LONG
+    page.rejection_counts = {_TOO_LONG: 1}
+    reads = {"count": 0}
+
+    def rewrites() -> dict[str, int]:
+        # The reading before Enter sees no write; the ladder's read sees one.
+        reads["count"] += 1
+        return {} if reads["count"] == 1 else {_TOO_LONG: 1}
+
+    page.rejection_rewrites = rewrites
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5))
+
+    assert caught.value.kind is ErrorKind.not_submitted
+    assert "too long" in caught.value.message
+
+
+# ---------------------------------------------------------------------------
+# Review round six: an upload never clears somebody else's attachments
+# ---------------------------------------------------------------------------
+
+
+def test_an_upload_refuses_a_composer_that_already_holds_attachments() -> None:
+    """The tiles may be the user's, and this tool cannot tell them apart.
+
+    The old code clicked whatever it guessed were remove buttons, which
+    silently deleted hand-attached files before sending (PR #48 review,
+    round six).
+    """
+    page = FakePage()
+    page.upload_tiles = 1  # the composer already holds something
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5, images=["shot.png"]))
+
+    assert caught.value.kind is ErrorKind.error
+    assert "already holds attachments" in caught.value.message
+    assert page.presses == 0, "nothing is sent"
+    assert page.uploaded == [], "and nothing is uploaded over it"
+    assert page.tagged == [], "the composer is not even touched"
+
+
+def test_an_upload_on_an_empty_composer_works() -> None:
+    page = FakePage()
+    page.upload_tiles = 0
+    runner = _runner(page)
+
+    runner_pages = asyncio.run(runner.run("hello", budget=5, images=["a.png", "b.png"]))
+    assert runner_pages == "the reply"
+    assert page.uploaded == ["a.png", "b.png"]
+    assert page.tagged != [], "the input is stamped before the upload"
+    assert page.presses == 1, "and the message is sent exactly once"
+
+
+def test_a_refused_upload_leaves_the_composer_untouched_for_the_next_run() -> None:
+    """A failed run must not leave a state the next run clears."""
+    page = FakePage()
+    page.upload_tiles = 2
+    runner = _runner(page)
+
+    with pytest.raises(AppError):
+        asyncio.run(runner.run("hello", budget=5, images=["a.png"]))
+
+    assert page.upload_tiles == 2, "the page still holds what it held"
+    assert page.uploaded == []
+
+
+def test_an_upload_that_fails_never_sends() -> None:
+    page = FakePage()
+    page.upload_tiles = 0
+    page.upload_error = AppError(ErrorKind.error, "the upload failed")
+    runner = _runner(page)
+
+    with pytest.raises(AppError):
+        asyncio.run(runner.run("hello", budget=5, images=["a.png"]))
+    assert page.presses == 0, "a failed upload is not a message to send"
+
+
+# ---------------------------------------------------------------------------
+# Review round seven: a cancellation never continues the submit ladder
+# ---------------------------------------------------------------------------
+
+
+def test_a_cancel_during_the_send_click_stops_the_ladder() -> None:
+    """`_ignore` swallowed every `AppError`, including a cancellation.
+
+    The send-button click runs after Enter, so continuing the ladder could
+    send the prompt a second time for a run the user had already stopped.
+    """
+    page = FakePage()
+    page.swallow_enter = True  # no user turn, so the ladder runs
+    page.click_cancels = SEND_BUTTON_SELECTOR
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert page.dispatches == 0, "no synthetic Enter after a cancellation"
+
+
+def test_a_cancel_while_waiting_for_the_user_turn_is_cancelled_not_ambiguous() -> None:
+    """The wait after Enter turns a page error into `ambiguous`.
+
+    A cancellation is not that: the user asked to stop, and reporting
+    `unknown` would invite the caller to retry the prompt they stopped.
+    """
+    page = FakePage()
+    page.swallow_enter = True
+    page.user_turns_error = AppError(ErrorKind.cancelled, "cancelled while waiting")
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert caught.value.kind is not ErrorKind.submit_unknown
+    assert page.dispatches == 0
+
+
+def test_a_cancel_between_the_second_and_third_rung_stops_the_ladder() -> None:
+    """The fallback Enter is the last rung, and a stop ends the ladder.
+
+    The send-button rung is inert here (the fake swallows it too), so the
+    synthetic Enter is the rung that gets cancelled — and nothing follows it.
+    """
+    page = FakePage()
+    page.swallow_enter = True
+    page.inert_send_button = True
+    page.dispatch_cancels = True
+    runner = _runner(page)
+
+    # The three wait windows are 3s, 5s and 5s: the budget has to outlast the
+    # first two for the third rung to be reached at all.
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30))
+
+    assert caught.value.kind is ErrorKind.cancelled
+    assert page.dispatches == 1, "the rung that cancelled ran once, and no more followed"
+
+
+def test_a_cancellation_after_enter_is_never_reported_as_not_submitted() -> None:
+    """The prompt may be on the server, so the report cannot say "not sent"."""
+    page = FakePage()
+    page.swallow_enter = True
+    page.click_cancels = SEND_BUTTON_SELECTOR
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=5))
+
+    assert caught.value.submitted is not Submitted.no

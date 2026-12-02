@@ -41,14 +41,17 @@ PORT_PROBES = frozenset(
         "dismiss_dialog.js",
         "insert_hello.js",
         "last_assistant.js",
+        "rejection.js",  # the port's probe; the reference has no such path
         "state.js",
+        "tag_upload.js",
+        "upload_state.js",
         "user_turns.js",
     }
 )
 
 #: The reference probes the port does not have yet, and the reason for each:
-#: the file picker, the upload tiles, the model picker and the `@`-mention
-#: menu belong to features that are still Rust-only (#16-#19).
+#: the file picker, the model picker and the `@`-mention menu belong to
+#: features that are still Rust-only (#17-#19).
 #:
 #: This is a **declared** gap, not a silent one. The tests below pin both
 #: sides of it exactly: a probe that goes missing without being listed here,
@@ -61,8 +64,7 @@ NOT_PORTED_YET = frozenset(
         "find_picker.js",  # the file picker
         "mention_menu.js",  # the `@`-mention menu
         "picker_menu.js",  # the file picker
-        "tag_upload.js",  # the upload tiles
-        "upload_state.js",  # the upload tiles
+        # `tag_upload.js`, `upload_state.js` are ported with `ask --image` (#16).
         "upload_state_short.js",  # the upload tiles
     }
 )
@@ -106,12 +108,25 @@ def test_the_probes_agree_with_the_dom_fixtures(tmp_path: Path, jsdom: Path) -> 
     assert "FAIL" not in result.stdout, result.stdout
 
 
+#: Probes the port deliberately does NOT share with the reference, and why.
+#: A divergence here is a decision, so it is listed rather than tolerated: the
+#: parity test below stays strict for everything else.
+DELIBERATE_DIVERGENCE = {
+    "tag_upload.js": (
+        "the reference clears existing attachment tiles; the port refuses a "
+        "non-empty composer instead, because it cannot tell a user's files "
+        "from its own leftovers"
+    ),
+}
+
+
 def test_the_probes_are_the_rust_reference_probes_byte_for_byte(tmp_path: Path) -> None:
     """The port's probes are the reference's probes, not a rewrite of them.
 
     The reference probes are checked in (`scripts/probe-js`, refreshed from
     the Rust source of truth by `scripts/update-probes.sh`); where the port
-    has the probe, the two must match byte for byte.
+    has the probe, the two must match byte for byte — except the ones named in
+    `DELIBERATE_DIVERGENCE`, whose difference is the point.
     """
     reference = REFERENCE
 
@@ -129,6 +144,11 @@ def test_the_probes_are_the_rust_reference_probes_byte_for_byte(tmp_path: Path) 
         if not port_probe.exists():
             # A probe the port does not have: a declared gap, pinned by the
             # test below — not a silent skip.
+            continue
+        if rust_probe.name in DELIBERATE_DIVERGENCE:
+            # The port's version must still be its own file, not a copy: it
+            # differs, and the reason is recorded above.
+            assert port_probe.read_bytes() != rust_probe.read_bytes(), rust_probe.name
             continue
         assert port_probe.read_bytes() == rust_probe.read_bytes(), rust_probe.name
 

@@ -16,6 +16,10 @@ dependencies = [
     # The MCP adapter serves the protocol with the official SDK (ADR 0001):
     # the server imports it at runtime, so it is a runtime dependency.
     "mcp>=2.3.0",
+    # `ask --output-schema` validates the reply against the caller's JSON
+    # Schema. It is imported at runtime, so it is declared here rather than
+    # borrowed from a transitive dependency (#16).
+    "jsonschema>=4.21,<5",
     "pydantic>=2.7,<3",
     "typer>=0.12",
 ]

@@ -216,35 +216,36 @@ const META: &[Meta] = &[
         "no offline decision yet: the lost-tab recovery lands with #32",
     ),
     // -- the oversized prompt recovery, owned by #33 -------------------------
-    Meta::owned(
+    // The Python tree decides these; the Rust reference has no such policy,
+    // so `test` stays empty on purpose.
+    Meta::in_python(
         "8.1",
-        "#33",
-        "no offline decision yet: the prompt reduction lands with #33",
+        "tests/python/test_prompt_reduction.py::\
+         test_case_8_1_a_confirmed_rejection_reduces_the_context_and_retries",
     ),
-    Meta::owned(
+    Meta::in_python(
         "8.2",
-        "#33",
-        "no offline decision yet: the prompt reduction lands with #33",
+        "tests/python/test_prompt_reduction.py::test_case_8_2_a_stale_rejection_reduces_nothing",
     ),
-    Meta::owned(
+    Meta::in_python(
         "8.3",
-        "#33",
-        "no offline decision yet: the prompt reduction lands with #33",
+        "tests/python/test_prompt_reduction.py::\
+         test_case_8_3_a_max_tokens_reply_is_not_a_prompt_rejection",
     ),
-    Meta::owned(
+    Meta::in_python(
         "8.4",
-        "#33",
-        "no offline decision yet: the prompt reduction lands with #33",
+        "tests/python/test_prompt_reduction.py::\
+         test_case_8_4_a_timeout_cancel_or_transport_failure_never_resends",
     ),
-    Meta::owned(
+    Meta::in_python(
         "8.5",
-        "#33",
-        "no offline decision yet: the prompt reduction lands with #33",
+        "tests/python/test_prompt_reduction.py::\
+         test_case_8_5_required_content_alone_too_large_is_an_actionable_terminal_error",
     ),
-    Meta::owned(
+    Meta::in_python(
         "8.6",
-        "#33",
-        "no offline decision yet: the prompt reduction lands with #33",
+        "tests/python/test_prompt_reduction.py::\
+         test_case_8_6_multibyte_text_and_required_content_survive_the_reduction",
     ),
 ];
 

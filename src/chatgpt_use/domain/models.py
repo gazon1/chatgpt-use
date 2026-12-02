@@ -16,14 +16,20 @@ from .errors import EXIT_CODES, ErrorKind, RequestStatus, Submitted
 
 __all__ = [
     "RECEIPT_TRANSITIONS",
+    "TERMINAL_OUTCOMES",
     "CommandOutcome",
     "ErrorInfo",
     "Receipt",
     "ReceiptState",
+    "ReceiptWriteError",
+    "ResumeClaim",
+    "ResumeStatus",
+    "can_close",
     "can_transition",
     "has_reply",
     "may_send",
     "merge_submitted",
+    "recoverable",
     "reported_state",
     "valid_request_id",
 ]
@@ -58,9 +64,30 @@ class ErrorInfo:
         return payload
 
 
+class ReceiptWriteError(RuntimeError):
+    """A required receipt write failed.
+
+    The receipt is the only durable record of what a request did, so a write
+    that fails is not a warning nobody sees: whoever asked for the write has to
+    say that the state of the request is unknown. It lives in the domain
+    because both sides of the write need it — the store raises it, the use
+    cases catch it (PR #48 review, issue 3).
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class CommandOutcome:
-    """What a command returns: a status, an optional result, an optional error."""
+    """What a command returns: a status, an optional result, an optional error.
+
+    `extra` is for the envelopes that carry a field of their own next to
+    `status` (`raw` and `errors` of a schema violation, `outcome` and
+    `submitted` of a cancel). It never overwrites a typed field.
+
+    `text` is what a text-mode command prints instead of the envelope, and
+    `stderr` is a diagnostic that belongs on stderr — `status` reports a
+    missing receipt that way, with an exit code, rather than pretending to be
+    a status envelope.
+    """
 
     status: RequestStatus
     result: Mapping[str, Any] | None = None
@@ -68,9 +95,14 @@ class CommandOutcome:
     conversation_id: str | None = None
     request_id: str | None = None
     text: str | None = None
+    stderr: str | None = None
+    extra: Mapping[str, Any] = field(default_factory=dict)
+    exit_override: int | None = None
 
     @property
     def exit_code(self) -> int:
+        if self.exit_override is not None:
+            return self.exit_override
         return EXIT_CODES[self.status]
 
     def to_json(self) -> dict[str, Any]:
@@ -85,6 +117,8 @@ class CommandOutcome:
             payload["request_id"] = self.request_id
         if self.text is not None:
             payload["text"] = self.text
+        for key, value in self.extra.items():
+            payload.setdefault(key, value)
         return payload
 
 
@@ -130,6 +164,41 @@ class Receipt:
         return payload
 
 
+class ResumeStatus(StrEnum):
+    """What a resume claim decided.
+
+    A claim has more than one answer: the request may be taken, held by
+    somebody else, already over, or not resumable at all. They are different
+    answers, and collapsing them into "no receipt" is what made a resume act
+    on a state it had read before the claim (PR #48 review, round three).
+    """
+
+    claimed = "claimed"
+    busy = "busy"
+    finished = "finished"
+    refused = "refused"
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeClaim:
+    """The decision a resume claim made, under the receipt's lock.
+
+    The decision travels back with the receipt it was made on: the caller
+    never acts on a state it read before the claim, and the conversation to
+    attach to is the one the claimed receipt names.
+    """
+
+    status: ResumeStatus
+    #: The receipt as it was read under the lock.
+    receipt: Receipt | None = None
+    #: The receipt as it was claimed — what a rollback has to match.
+    claimed: Receipt | None = None
+    #: The conversation the claim may attach to.
+    conversation_id: str | None = None
+    #: The refusal to report, when the claim did not take the request.
+    outcome: CommandOutcome | None = None
+
+
 #: The frozen lifecycle of a receipt (`src/receipt.rs` in the Rust
 #: reference): `accepted → submitted → completed | failed`. The two end states
 #: are terminal — a receipt that is over is never rewritten.
@@ -149,6 +218,59 @@ def can_transition(current: ReceiptState, target: ReceiptState) -> bool:
     submitted may still fail.
     """
     return target in RECEIPT_TRANSITIONS[current]
+
+
+def can_close(
+    receipt: Receipt,
+    target: ReceiptState,
+    *,
+    submitted: Submitted | None = None,
+) -> bool:
+    """May this receipt be closed in one write, to `target`?
+
+    The step table stays what it is — `accepted → submitted → completed |
+    failed`, the end states terminal — and a close is one write over it. Two
+    exceptions, and both are the same exception: a reply that exists proves
+    the prompt was submitted.
+
+    - `accepted → completed` is the path `accepted → submitted → completed`
+      closed in a single write, with the intermediate confirmation kept in
+      the receipt as `submitted=yes` (PR #48 review, finding 1);
+    - a `failed` receipt may only be closed by a recovery — the failure was a
+      wait for an answer that has now arrived (`recoverable`).
+
+    `submitted` is the submission the close will record, when the caller
+    knows it: the reply itself is the proof.
+    """
+    current = receipt.state
+    final = receipt.submitted if submitted is None else submitted
+    if can_transition(current, target):
+        return True
+    if current is ReceiptState.accepted and target is ReceiptState.completed:
+        return final is Submitted.yes
+    if current is ReceiptState.failed and target is ReceiptState.completed:
+        return recoverable(receipt)
+    return False
+
+
+#: The end a later reply may not rewrite: the request was stopped on purpose.
+TERMINAL_OUTCOMES = frozenset({"cancelled"})
+
+
+def recoverable(receipt: Receipt) -> bool:
+    """May a reply that arrives later still finish this failed request?
+
+    A request that failed while waiting for an answer that was already sent
+    may still be answered on the server — that is the recovery `resume` exists
+    for. A request that was never sent is `ask`'s to send again, and a request
+    whose end was confirmed (`cancelled`) is over: nothing rewrites it (PR #48
+    review, finding 2).
+    """
+    return (
+        receipt.state is ReceiptState.failed
+        and receipt.submitted is not Submitted.no
+        and (receipt.outcome or "") not in TERMINAL_OUTCOMES
+    )
 
 
 def may_send(receipt: Receipt | None) -> bool:
