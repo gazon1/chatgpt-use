@@ -16,14 +16,13 @@ The endpoint is four small modules, and each owns one thing:
 - `anthropic` — the request and response mapping;
 - `tool_protocol` — the text tool protocol.
 
-The shapes on the wire are deliberately the *supported subset*, not the API:
-
-- `POST /v1/messages` answers with a text block, or with a tool use when the
-  reply carries one, and nothing else;
-- every request becomes ONE prompt for the ChatGPT channel, so the caller's
-  sampling controls are not forwarded — see `UNSUPPORTED` below;
-- a channel failure is a 200 with an explanatory text block, so the caller
-  sees it in the conversation instead of crashing (the contract's note).
+The shapes on the wire are the contract's, not this file's:
+`docs/contract/contract.json` → `serve.endpoint` says what the endpoint
+serves, what it refuses and what it answers — the routes, the request fields,
+the ignored ones, the message and error bodies, the SSE events. They are not
+restated here: the code follows the contract, and
+`tests/python/test_http_protocol.py` checks it against it. What the Python
+port adds to the Rust reference is in `docs/contract/BASELINE.md`.
 
 The Rust reference is `src/cmd/serve.rs`. The protocol-level tests in
 `tests/python/test_http_protocol.py` drive this app with a real HTTP client.
@@ -57,8 +56,6 @@ __all__ = [
     "MESSAGE_ID",
     "MODEL_ENTRY",
     "MODEL_ID",
-    "STREAMING_NOTE",
-    "UNSUPPORTED",
     "WhatAnswers",
     "create_app",
     "sse_body",
@@ -71,37 +68,6 @@ MODEL_ENTRY = {
     "created": 1700000000,
     "owned_by": "chatgpt-use",
 }
-
-#: What the endpoint does NOT do, in the request's own vocabulary. The issue
-#: asks for this to be explicit rather than silently accepted: every field
-#: below is read by the Anthropic API and is meaningless over a browser chat,
-#: so a caller that depends on one would otherwise be quietly misled.
-UNSUPPORTED: Mapping[str, str] = {
-    "max_tokens": (
-        "the reply is whatever ChatGPT produces; the endpoint cannot cap it, "
-        "and the value is not forwarded"
-    ),
-    "temperature": "no sampling control exists behind the browser channel",
-    "top_p": "no sampling control exists behind the browser channel",
-    "top_k": "no sampling control exists behind the browser channel",
-    "stop_sequences": "the channel does not stop on a sequence",
-    "metadata": "there is no request metadata to carry",
-    "thinking": "ChatGPT's reasoning is not exposed through the browser",
-    "tool_choice": "the tool choice is ChatGPT's, not the caller's",
-}
-
-#: What `stream: true` really is, said plainly. The browser channel returns a
-#: COMPLETED reply — the turn's state machine returns `str` only when the
-#: reply has settled — so the endpoint cannot emit deltas as ChatGPT writes
-#: them. It emits the correct SSE event sequence, all at once, after the
-#: reply exists. `contract.json` → `serve.endpoint.sse.note` states the same
-#: thing: "the whole reply is computed first, then every event is written at
-#: once". A client that needs incremental text does not get it here.
-STREAMING_NOTE = (
-    "`stream: true` is buffered SSE compatibility, not incremental streaming: "
-    "the events are correct and in order, but they all arrive once the reply "
-    "has completed, because the browser channel returns a finished reply"
-)
 
 #: What answers a request: the prompt, and the answer.
 #:
@@ -254,8 +220,8 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
             # Buffered on purpose: `answer` is already complete, because the
             # channel returns a finished reply. The events are handed over as a
             # stream so Litestar owns the response lifecycle, but nothing is
-            # incremental here — `STREAMING_NOTE` says so, and the contract's
-            # own note states it too.
+            # incremental here — the contract's `serve.endpoint.sse.note` says
+            # the same.
             events = [
                 chunk
                 for chunk in anthropic.sse_body(

@@ -14,14 +14,10 @@ arguments are.
 The parse side is here too (`parse_reply`, `find_envelope`). The channel returns
 TEXT — the reply as ChatGPT wrote it — and an Anthropic client only acts on a
 `tool_use` block, so without the parse the endpoint advertises a workflow it
-cannot perform.
-
-The parse is STRICTER than the Rust reference's: the reply must BE the envelope
-(optionally under the whole-reply fence or the page's `JSON` label). The
-reference scans for a balanced object "wherever it sits", which is safe in its
-own loop — a text reply there means "done" — but not here, where the reply is
-relayed to another agent that acts on it. A reply that merely discusses or
-quotes the protocol must stay text.
+cannot perform. What counts as a tool call is the contract's:
+`contract.json` → `serve.endpoint.request.protocol_reply`. The port is
+stricter than the Rust reference here, and `docs/contract/BASELINE.md` says
+by how much.
 """
 
 from __future__ import annotations

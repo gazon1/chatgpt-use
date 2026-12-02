@@ -284,6 +284,16 @@ pub(crate) fn contract() -> serde_json::Value {
             "tools": "array of {name, description, input_schema}, optional; input_schema is required and must describe an object, names must be unique, and a schema carrying $ref or nesting too deep is refused — all before the browser turn runs. A call's input is validated against its tool's schema",
             "stream": "bool, optional — false by default",
             "unknown_fields": "ignored",
+            "ignored_fields": {
+                "max_tokens": "the reply is whatever ChatGPT produces; the endpoint cannot cap it, and the value is not forwarded",
+                "temperature": "no sampling control exists behind the browser channel",
+                "top_p": "no sampling control exists behind the browser channel",
+                "top_k": "no sampling control exists behind the browser channel",
+                "stop_sequences": "the channel does not stop on a sequence",
+                "metadata": "there is no request metadata to carry",
+                "thinking": "ChatGPT's reasoning is not exposed through the browser",
+                "tool_choice": "the tool choice is ChatGPT's, not the caller's"
+            },
             "unsupported_blocks": "a content block of any other type (image, document, thinking) is a 400: it cannot reach the model, and dropping it would answer a different question",
             "protocol_reply": "a tool call is only decoded when the WHOLE reply is the tool_calls envelope (optionally under the page's rendered `JSON` label): a reply that merely discusses or quotes the protocol stays text",
         },
@@ -321,6 +331,8 @@ pub(crate) fn contract() -> serde_json::Value {
              it asked for; `/v1/models` advertises `chatgpt-use-web`, which is the endpoint itself",
             "a non-loopback bind without --token is refused before the server starts, and a \
              token puts an `Authorization: Bearer` check in front of every route",
+            "the surface is concurrency-1: one turn runs at a time, so a second request waits \
+             for the first to finish instead of interleaving two prompts into one chat",
         ],
     })
 }

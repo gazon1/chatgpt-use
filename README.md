@@ -267,56 +267,26 @@ working). Claude Code never knows its brain was swapped.
   fidelity over a text protocol is imperfect, and the web surface rate-limits. **Experimental².**
 
 **What the endpoint serves is a subset of the Anthropic API, not the API.** It is an adapter over a
-browser chat, and the fields below are read by Anthropic and meaningless here — they are accepted and
-ignored, not honoured:
+browser chat: the sampling controls Anthropic defines (`max_tokens`, `temperature`, `top_p`, `top_k`,
+`stop_sequences`, `metadata`, `thinking`, `tool_choice`) are accepted and ignored — nothing behind a
+browser chat can honour them, and the contract says why, field by field. What it *does* serve is
+`POST /v1/messages` (streaming or not), text and `tool_use` blocks, `tool_result` inputs, and
+`GET /v1/models`; the `usage` fields are always zero, because the browser channel does not meter
+tokens.
 
-| field | why it cannot be honoured |
-|---|---|
-| `max_tokens` | the length is whatever ChatGPT produces; nothing caps it |
-| `temperature`, `top_p`, `top_k` | a browser chat exposes no sampling controls |
-| `stop_sequences` | the channel does not stop on a sequence |
-| `metadata` | there is no request metadata to carry |
-| `thinking` | ChatGPT's reasoning is not exposed through the page |
-| `tool_choice` | whether to call a tool is ChatGPT's decision, not the caller's |
+Two things are worth knowing before you point a client at it:
 
-What it *does* serve: `POST /v1/messages` with `stream` true or false, text blocks, `tool_use` blocks
-through the text tool-call protocol, `tool_result` inputs, `stop_reason`, message ids and the `usage`
-fields (always zero — the browser channel does not meter tokens), and `GET /v1/models`. A `tool_use`
-block is only emitted for a call the protocol accepted whole: the id is a non-empty string, the name
-is one the request advertised, ids are unique, and the arguments fit the `input_schema` the caller
-declared for that tool — a malformed envelope stays plain text rather than becoming a partly-valid
-call. And a call is only decoded when the *whole* reply is the `tool_calls` envelope: a reply that
-discusses, quotes or demonstrates the protocol is the model talking, not acting.
+- **`stream: true` is buffered SSE, not incremental streaming.** The browser channel returns a
+  *finished* reply, so the endpoint emits the correct event sequence in the correct order, all at
+  once, once the reply exists. A client that waits for `message_start` before showing anything will
+  see no progress until the whole turn is done.
+- **One ChatGPT turn runs at a time, globally.** A second request queues for the same cross-process
+  lock `ask` uses, so two prompts never interleave into one chat.
 
-The request body is checked against what the endpoint actually carries: `role` is `user` or
-`assistant`, `messages` is non-empty, and a content block is `text`, `tool_use` or `tool_result`. An
-image or document block is a **400**, not a silent drop — a block that vanished before the prompt
-would have the model answer a different question, and you could not tell. A block must also fit its
-role (`assistant`: `text`, `tool_use`; `user`: `text`, `tool_result`) and carry its identity — a
-`tool_use` needs an `id` and a `name`, a `tool_result` needs a `tool_use_id` — because an answer
-without them cannot be matched to the call it belongs to. The payload is required too: a
-`tool_use` carries its `input` and a `tool_result` its `content`, so a call that names no
-arguments is sent as `input: {}` and a result with no output as `content: ""` — but a field that
-is **missing** is refused, because the model cannot tell "the tool printed nothing" from "the
-caller never sent a result". The transcript itself is checked as a
-sequence: every `tool_result` must answer a call that was made **before** it, and only once, and a
-call id may not be used for two calls. All of these are **400**s, and all of them are refused before
-the browser is touched.
-
-`/v1/models` advertises `chatgpt-use-web` — the endpoint itself — while a reply echoes the `model` the
-caller sent, so a client can match a response to the model it asked for. Every reply also gets its own
-message id (`msg_<16 hex>`); two requests are never one message. One ChatGPT
-turn runs at a time, globally: a second request queues for the same cross-process lock `ask` uses,
-so two prompts never interleave into one chat. A client that hangs up cancels its turn — the
-answer nobody waits for is not paid for, and the shared window is free for the next request. A
-client that opens a connection and never finishes sending its body is refused with a **408** after
-`BODY_READ_TIMEOUT` seconds, and the turn never starts: the request slots are few, and a client
-that never finishes its body must not keep the others out.
-
-**`stream: true` is buffered SSE, not incremental streaming.** The browser channel returns a
-*finished* reply, so the endpoint emits the correct event sequence in the correct order, all at once,
-once the reply exists. A client that waits for `message_start` before showing anything will see no
-progress until the whole turn is done.
+The wire contract itself — every field, every refusal, every event — is
+[`docs/contract/contract.json`](docs/contract/contract.json) → `serve.endpoint`. It is the source of
+truth, and `tests/python/test_http_protocol.py` checks the endpoint against it; where the Python
+port is stricter than the Rust reference, `docs/contract/BASELINE.md` says so.
 
 **The endpoint binds to loopback by default, and refuses to leave it without a token.** Anything that
 can reach the port can spend your ChatGPT account, so binding beyond this machine needs `--token`, and

@@ -12,8 +12,8 @@ channel and the same cross-process lock. A second request while a turn runs
 queues for the lock instead of interleaving two prompts into one chat.
 
 What the endpoint serves is a *supported subset* of the Anthropic API; the
-adapter's `UNSUPPORTED` says what it cannot do, and the startup banner says the
-same thing to the user.
+contract says which one — `docs/contract/contract.json` → `serve.endpoint` —
+and the startup banner says the same thing to the user.
 """
 
 from __future__ import annotations

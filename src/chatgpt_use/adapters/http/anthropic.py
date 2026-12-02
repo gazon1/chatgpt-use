@@ -419,9 +419,9 @@ class Tool(BaseModel):
 class MessagesRequest(BaseModel):
     """The body of a `/v1/messages` request.
 
-    `contract.json` → `serve.endpoint.request`: the model and the messages are
-    required, the content of a message is a string or an array of blocks, and
-    the unknown fields are ignored.
+    `contract.json` → `serve.endpoint.request` is the source of truth: the
+    model and the messages are required, the content of a message is a string
+    or an array of blocks, and the unknown fields are ignored.
 
     The models are strict, and they check what the endpoint actually supports
     rather than only the outer shape: a role is `user` or `assistant` (not any
@@ -431,10 +431,12 @@ class MessagesRequest(BaseModel):
     transcript itself is checked too: a `tool_result` has to answer a call
     that was made before it, and only once. Everything else is the contract's
     400 — an accepted request is a promise that nothing was quietly dropped.
+    The places where the port is stricter than the Rust reference are listed
+    in `docs/contract/BASELINE.md`.
 
     Unknown fields are still ignored: a client may send the sampling controls
-    of `UNSUPPORTED` without being refused, because they do not change what the
-    endpoint answers.
+    the contract lists under `serve.endpoint.request.ignored_fields` without
+    being refused, because they do not change what the endpoint answers.
     """
 
     model_config = ConfigDict(extra="ignore", strict=True)

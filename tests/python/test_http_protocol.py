@@ -26,7 +26,6 @@ from chatgpt_use.adapters.http.app import (
     MAX_BODY_BYTES,
     MESSAGE_ID,
     MODEL_ID,
-    UNSUPPORTED,
     create_app,
     sse_body,
 )
@@ -687,13 +686,14 @@ def test_the_sampling_controls_of_a_claude_code_body_are_not_forwarded() -> None
     assert "max_tokens" not in seen[0]
 
 
-@pytest.mark.parametrize("field", sorted(UNSUPPORTED))
-def test_every_unsupported_field_is_ignored_rather_than_refused(field: str) -> None:
+@pytest.mark.parametrize("field", sorted(SERVE["request"]["ignored_fields"]))
+def test_every_field_the_contract_calls_ignored_is_ignored_rather_than_refused(field: str) -> None:
     """A client may send a field the endpoint cannot honour: it is accepted and
-    ignored, and `UNSUPPORTED` says why it is meaningless here."""
+    ignored, not refused. The contract names the fields and says why."""
+    ignored = SERVE["request"]["ignored_fields"]
     response = _run(lambda: _call({**REQUEST, field: [1, 2, 3]}))
-    assert response.status_code == 200, UNSUPPORTED[field]
-    assert UNSUPPORTED[field].strip(), field
+    assert response.status_code == 200, ignored[field]
+    assert ignored[field].strip(), field
 
 
 def test_the_streamed_claude_code_body_is_still_the_contract_stream() -> None:

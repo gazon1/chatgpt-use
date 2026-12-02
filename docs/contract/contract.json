@@ -2559,9 +2559,20 @@
         "the request is turned into one prompt for the ChatGPT channel; the tools are advertised through the text tool protocol",
         "the message id is `msg_` + a per-response counter (`msg_<16 hex>`): the examples show the first one, but every response carries its own — two requests are never one message id",
         "`model` is echoed back from the request, so a client can match a reply to the model it asked for; `/v1/models` advertises `chatgpt-use-web`, which is the endpoint itself",
-        "a non-loopback bind without --token is refused before the server starts, and a token puts an `Authorization: Bearer` check in front of every route"
+        "a non-loopback bind without --token is refused before the server starts, and a token puts an `Authorization: Bearer` check in front of every route",
+        "the surface is concurrency-1: one turn runs at a time, so a second request waits for the first to finish instead of interleaving two prompts into one chat"
       ],
       "request": {
+        "ignored_fields": {
+          "max_tokens": "the reply is whatever ChatGPT produces; the endpoint cannot cap it, and the value is not forwarded",
+          "metadata": "there is no request metadata to carry",
+          "stop_sequences": "the channel does not stop on a sequence",
+          "temperature": "no sampling control exists behind the browser channel",
+          "thinking": "ChatGPT's reasoning is not exposed through the browser",
+          "tool_choice": "the tool choice is ChatGPT's, not the caller's",
+          "top_k": "no sampling control exists behind the browser channel",
+          "top_p": "no sampling control exists behind the browser channel"
+        },
         "messages": "array of {role, content}, required and non-empty; role is `user` or `assistant`; content is a string or an array of text/tool_use/tool_result blocks",
         "model": "string, required",
         "protocol_reply": "a tool call is only decoded when the WHOLE reply is the tool_calls envelope (optionally under the page's rendered `JSON` label): a reply that merely discusses or quotes the protocol stays text",
