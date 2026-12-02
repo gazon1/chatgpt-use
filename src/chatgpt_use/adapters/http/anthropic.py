@@ -265,8 +265,10 @@ class ToolUseBlock(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True)
 
     type: Literal["tool_use"]
-    id: str
-    name: str
+    #: The id and the name identify the call: an empty one is not a call, and
+    #: a tool result that points at it could never be matched.
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
     input: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -276,7 +278,8 @@ class ToolResultBlock(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True)
 
     type: Literal["tool_result"]
-    tool_use_id: str
+    #: The call this result answers. An empty one answers nothing.
+    tool_use_id: str = Field(min_length=1)
     content: str | list[TextBlock] = ""
     is_error: bool = False
 

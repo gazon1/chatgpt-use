@@ -1726,3 +1726,23 @@ def test_a_cancel_during_a_page_probe_is_cancelled() -> None:
     assert caught.value.kind is ErrorKind.cancelled, caught.value.message
     assert caught.value.submitted is Submitted.no
     assert page.prompts_sent == 0
+
+
+def test_a_cancel_during_the_reattach_after_the_submit_says_the_prompt_was_sent() -> None:
+    """The prompt was sent, and the cancel lands while the turn is recovering
+    the page. The error must not claim the prompt was never sent: that is what
+    would let a caller send it a second time."""
+    page = FakePage(convo="chat-1")
+    page.reply_on_submit = False
+    page.detached_reads = 4  # the tab is gone, so the turn reattaches
+    page.open_error = AppError(ErrorKind.cancelled, "the run was cancelled")
+    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation.latch("chat-1")
+    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.cancelled, caught.value.message
+    assert caught.value.submitted is Submitted.yes
+    assert page.prompts_sent == 1, "the prompt was sent exactly once"

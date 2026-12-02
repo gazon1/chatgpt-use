@@ -1242,3 +1242,49 @@ def test_the_refusal_names_the_role_and_what_it_carries() -> None:
     assert "user" in text
     assert "ToolUseBlock" in text
     assert "ToolResultBlock" in text
+
+
+# -- a block has to identify itself -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "message"),
+    [
+        (
+            "a tool_use without an id",
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "", "name": "Read", "input": {}}],
+            },
+        ),
+        (
+            "a tool_use without a name",
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "call_1", "name": "", "input": {}}],
+            },
+        ),
+        (
+            "a tool_result without the call it answers",
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "", "content": "ok"}],
+            },
+        ),
+    ],
+)
+def test_a_block_without_an_identity_is_a_bad_request(label: str, message: dict[str, Any]) -> None:
+    """An empty id names nothing: the call cannot be told apart from any other,
+    and a result that points at no call cannot be matched to one. Refused
+    before the turn, so the browser is never touched for it."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(lambda: _call({**REQUEST, "messages": [message]}, turn=turn))
+
+    assert response.status_code == 400, label
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert seen == [], "the browser turn never ran"

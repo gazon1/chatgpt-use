@@ -633,6 +633,94 @@ def test_a_client_that_disconnects_cancels_the_turn() -> None:
     assert state["cancelled"] is True, "and it was cancelled when the caller left"
 
 
+def test_a_client_that_disconnects_cancels_the_turn_over_a_real_socket() -> None:
+    """The real thing: a socket, a real uvicorn, and a client that hangs up.
+
+    The test above cannot prove this — there the "disconnect" is the caller
+    cancelling its own request, which cancels everything anyway. Here the
+    connection is really closed while the turn runs, and the turn has to be
+    cancelled by THAT — and the next request has to be able to run, which means
+    the surface lock was really given back.
+    """
+
+    class _Surface:
+        """A channel with the lock the real one has."""
+
+        def __init__(self) -> None:
+            self.lock = asyncio.Lock()
+            self.started = 0
+            self.cancelled = 0
+
+        async def send(self, message: str) -> str:
+            async with self.lock:
+                self.started += 1
+                if self.started == 1:
+                    # The first turn runs until it is cancelled.
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        self.cancelled += 1
+                        raise
+                return "the answer"
+
+    async def body() -> None:
+        import time
+
+        import uvicorn
+
+        surface = _Surface()
+        config = uvicorn.Config(
+            create_app(surface.send),
+            host="127.0.0.1",
+            port=0,
+            log_level="warning",
+            access_log=False,
+        )
+        server = uvicorn.Server(config)
+        serving = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.05)
+            port = server.servers[0].sockets[0].getsockname()[1]
+
+            payload = json.dumps(
+                {"model": MODEL_ID, "messages": [{"role": "user", "content": "hi"}]}
+            ).encode()
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(
+                b"POST /v1/messages HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: " + str(len(payload)).encode() + b"\r\n"
+                b"\r\n" + payload
+            )
+            await writer.drain()
+            # The turn is running: now the client hangs up.
+            while surface.started == 0:
+                await asyncio.sleep(0.05)
+            writer.close()
+            await writer.wait_closed()
+
+            deadline = time.monotonic() + 15.0
+            while surface.cancelled == 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert surface.cancelled == 1, "the disconnect did not cancel the turn"
+
+            # And the next request may run: the lock was given back.
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                response = await client.post(
+                    "/v1/messages",
+                    json={"model": MODEL_ID, "messages": [{"role": "user", "content": "hi"}]},
+                )
+            assert response.status_code == 200, response.text
+            assert response.json()["content"] == [{"type": "text", "text": "the answer"}]
+        finally:
+            server.should_exit = True
+            await serving
+
+    asyncio.run(body())
+
+
 def test_a_serve_process_stops_on_sigint_and_frees_its_port(tmp_path: Path) -> None:
     """The real lifecycle, not a mock: the CLI runs uvicorn inside its own event
     loop, and a SIGINT has to end it cleanly — port released, no child left.

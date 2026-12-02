@@ -35,7 +35,7 @@ import asyncio
 import time
 from collections.abc import Callable
 
-from ...domain.errors import AppError, ErrorKind, Submitted
+from ...domain.errors import AppError, ErrorKind
 from ...domain.turn import (
     ChatLoading,
     Deadline,
@@ -125,11 +125,16 @@ class ChatLoadRecovery:
         A cancel is not a failed recovery. Reporting it as "the page would not
         load" tells the user something false about their own browser, and hides
         the fact that they asked to stop.
+
+        It says NOTHING about the submission: a recovery may run before the
+        prompt was typed and after it was sent, and this module cannot tell
+        which. The turn owns that flag — it is the only thing that knows when
+        the submit happened — so the error claims nothing here, and the caller
+        fills it in (the channel's classification has the last word).
         """
         return AppError(
             ErrorKind.cancelled,
             "cancelled while the ChatGPT page was being recovered",
-            submitted=Submitted.no,
         )
 
     async def ensure_ready(

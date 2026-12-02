@@ -301,6 +301,20 @@ def test_a_cancelled_reattach_is_raised_and_not_read_as_a_failed_recovery() -> N
     assert caught.value.kind is ErrorKind.cancelled
 
 
+def test_the_recovery_does_not_claim_whether_the_prompt_was_sent() -> None:
+    """The recovery cannot know: it runs both before a prompt is typed and after
+    one was sent. It says so by claiming nothing — the turn owns that flag, and
+    a recovery that guessed "not sent" could talk a caller into sending the
+    same prompt twice."""
+    page = FakePage()
+    recovery, _ = _recovery(page)
+
+    error = recovery.cancelled_error()
+
+    assert error.kind is ErrorKind.cancelled
+    assert error.submitted is None, "the recovery has no evidence about the submission"
+
+
 def test_a_cancel_interrupts_the_recovery_wait() -> None:
     """A recovery is a wait, and a wait the user cannot interrupt would hold the
     shared surface for it. The nap is sliced, so a cancel is noticed promptly —

@@ -14,18 +14,57 @@
   // screen. A control the page hides with `opacity: 0` (a common way to keep a
   // button in the DOM while it is not offered) is not something to click, and
   // neither is one scrolled out of the viewport.
+  const __cguEdges = (b) => {
+    const left = b.left || 0;
+    const top = b.top || 0;
+    return { left, top, right: left + (b.width || 0), bottom: top + (b.height || 0) };
+  };
+  // A container that clips its content hides whatever falls outside it. Both
+  // spellings are read: a browser reports the shorthand, and only the two
+  // longhands when they differ.
+  const __cguClips = (s) =>
+    s.overflowX === 'hidden' ||
+    s.overflowX === 'clip' ||
+    s.overflowY === 'hidden' ||
+    s.overflowY === 'clip' ||
+    /(^|\s)(hidden|clip)(\s|$)/.test(s.overflow || '');
   const __cguShown = (n) => {
     const style = getComputedStyle(n);
     if (style.display === 'none' || style.visibility === 'hidden') return false;
     if (parseFloat(style.opacity || '1') === 0) return false;
     const box = n.getBoundingClientRect();
-    if (!(box.width > 0 || box.height > 0)) return false;
+    // A box with no area is not a control anyone can see or press.
+    if (!(box.width > 0 && box.height > 0)) return false;
+    const me = __cguEdges(box);
+    // The ancestors decide as well. `opacity` is not inherited (a child of a
+    // faded box keeps its own opacity) and `display:none` removes the whole
+    // subtree, so the element's own style says nothing about what the page
+    // actually shows.
+    //
+    // `visibility` needs no such walk: it is inherited, so a hidden ancestor
+    // already shows up in this element's own computed style.
+    // A fixed box is placed against the viewport, not against its parents,
+    // so a clipping container above it does not hide it.
+    const escapesClip = style.position === 'fixed';
+    for (let p = n.parentElement; p; p = p.parentElement) {
+      const ps = getComputedStyle(p);
+      if (ps.display === 'none') return false;
+      if (parseFloat(ps.opacity || '1') === 0) return false;
+      // A clipping container hides what falls outside it.
+      if (!escapesClip && __cguClips(ps)) {
+        const pb = p.getBoundingClientRect();
+        if (!(pb.width > 0 && pb.height > 0)) return false;
+        const box2 = __cguEdges(pb);
+        if (me.right <= box2.left || me.left >= box2.right) return false;
+        if (me.bottom <= box2.top || me.top >= box2.bottom) return false;
+      }
+    }
     // A box with no position reported (a synthetic page) cannot be placed;
     // only an explicitly empty viewport is treated as "off screen".
     const vh = window.innerHeight || 0;
     const vw = window.innerWidth || 0;
-    if (vh > 0 && (box.bottom <= 0 || box.top >= vh)) return false;
-    if (vw > 0 && (box.right <= 0 || box.left >= vw)) return false;
+    if (vh > 0 && (me.bottom <= 0 || me.top >= vh)) return false;
+    if (vw > 0 && (me.right <= 0 || me.left >= vw)) return false;
     return true;
   };
   const __cguRetryText = /^(retry|try again|retry loading|重试|重試|再試行|다시 시도)$/i;

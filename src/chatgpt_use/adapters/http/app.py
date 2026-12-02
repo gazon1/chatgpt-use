@@ -27,11 +27,12 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
+import anyio
 from litestar import Litestar, Request, Response, get, post
 from litestar.response import Stream
 from pydantic import ValidationError
 
-from ...domain.errors import AppError
+from ...domain.errors import AppError, ErrorKind
 from . import anthropic, tool_protocol
 
 # The translation lives in `anthropic`; these names are re-exported because they
@@ -53,6 +54,9 @@ __all__ = [
 #: How big a request body the endpoint accepts. A body above it is refused
 #: instead of buffered: one client must not be able to exhaust the process.
 MAX_BODY_BYTES = 1_000_000
+
+#: The ASGI event that says the caller is gone.
+_DISCONNECT = "http.disconnect"
 
 #: The `/v1/models` entry — the endpoint is the model.
 MODEL_ENTRY = {
@@ -169,6 +173,63 @@ def _bad_request(message: str) -> Response[dict[str, Any]]:
     )
 
 
+async def _answer_the_turn(
+    request: Request, turn: WhatAnswers, prompt: str
+) -> str | Sequence[Mapping[str, Any]]:
+    """The turn, with the caller watched: a client that goes away cancels it.
+
+    A turn spends the shared ChatGPT surface for minutes. A caller that hangs
+    up in the meantime must not leave it running: the turn would keep the
+    browser busy for a reply nobody will read, and the next request would
+    queue behind it.
+
+    So the ASGI channel is watched for the disconnect, and the turn is
+    cancelled when it comes. The cancellation reaches the channel, whose
+    `finally` gives the surface lock back — so the next request may run.
+    """
+    answer: str | Sequence[Mapping[str, Any]] | None = None
+    failure: BaseException | None = None
+    disconnected = False
+
+    async with anyio.create_task_group() as group:
+
+        async def run() -> None:
+            nonlocal answer, failure
+            try:
+                answer = await turn(prompt)
+            except AppError as exc:
+                failure = exc
+            except Exception as exc:
+                failure = exc
+            finally:
+                # The turn is over, so there is nothing left to watch for.
+                group.cancel_scope.cancel()
+
+        async def watch() -> None:
+            nonlocal disconnected
+            while True:
+                message = await request.receive()
+                if message["type"] == _DISCONNECT:
+                    disconnected = True
+                    group.cancel_scope.cancel()
+                    return
+
+        group.start_soon(run)
+        group.start_soon(watch)
+
+    if disconnected:
+        # Nobody is left to answer, but the turn was cancelled and the surface
+        # is free again — which is what the next caller needs to know.
+        raise AppError(
+            ErrorKind.cancelled,
+            "the caller disconnected before the reply was ready, so the turn was "
+            "cancelled and the ChatGPT surface is free again",
+        )
+    if failure is not None:
+        raise failure
+    return answer if answer is not None else ""
+
+
 def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
     """The Litestar application of the Anthropic-compatible endpoint.
 
@@ -236,7 +297,7 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
             return _bad_request(str(error))
 
         try:
-            answer = await turn(anthropic.prompt(body, tools=tools))
+            answer = await _answer_the_turn(request, turn, anthropic.prompt(body, tools=tools))
         except AppError as error:
             # A channel failure is a 200 with an explanatory text block: the
             # caller sees it in the conversation instead of crashing.

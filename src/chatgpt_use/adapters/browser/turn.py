@@ -871,12 +871,32 @@ class TurnRunner:
         works; the reattach is the fallback, and it is the pinned one
         (corpus 7.1 through 7.3).
         """
-        if await self.recovery.observe(deadline) is Observation.chat_loading:
-            # A cancel during this recovery is the user's own; the turn reports
-            # it, so it is not swallowed into "the page would not load".
-            await self.recovery.ensure_ready(deadline)
-            return
-        await self.conversation.reopen_pinned(deadline)
+        try:
+            if await self.recovery.observe(deadline) is Observation.chat_loading:
+                # A cancel during this recovery is the user's own; the turn reports
+                # it, so it is not swallowed into "the page would not load".
+                await self.recovery.ensure_ready(deadline)
+                return
+            await self.conversation.reopen_pinned(deadline)
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                raise self._cancelled_after_sending() from None
+            raise
+
+    def _cancelled_after_sending(self) -> AppError:
+        """The cancel of a turn whose prompt had already been sent.
+
+        The flag follows the turn's own evidence and nothing else: a prompt
+        that reached ChatGPT stays sent, whatever the recovery was doing when
+        the user cancelled. Reporting that as "not sent" is exactly what would
+        let a caller send the same prompt a second time.
+        """
+        return AppError(
+            ErrorKind.cancelled,
+            "cancelled while the ChatGPT page was being recovered; the prompt had "
+            "already been sent",
+            submitted=Submitted.yes if self.submitted else Submitted.no,
+        )
 
     async def _expired_turn(self, deadline: Deadline) -> str:
         """The turn ran out of time: ask the server, then say what is in the way.

@@ -840,6 +840,40 @@ test("chat loading: a transparent or off-screen Retry is not clickable", () => {
   assert.equal(offscreen("click_retry").clicked, false);
 });
 
+test("chat loading: a control the page hides around it is not clickable", () => {
+  // `opacity` is not inherited: a button inside a faded box keeps its own
+  // opacity, so only the ancestor tells that nothing is shown.
+  const faded = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
+    <div style="opacity:0"><button type="button">Retry</button></div></div>`));
+  assert.equal(faded("chat_loading").retry, false, "a faded ancestor hides the Retry");
+  assert.equal(faded("click_retry").clicked, false);
+
+  // `display: none` removes the whole subtree: the button still has its own
+  // style and its own box, and is still not on the page.
+  const unrendered = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
+    <div style="display:none"><button type="button">Retry</button></div></div>`));
+  assert.equal(unrendered("chat_loading").retry, false, "an unrendered ancestor hides the Retry");
+  assert.equal(unrendered("click_retry").clicked, false);
+
+  // A container that clips its content hides what falls outside it.
+  const clipped = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
+    <div id="clip" style="overflow:hidden"><button type="button" id="out">Retry</button></div></div>`));
+  clipped.doc.getElementById("clip").getBoundingClientRect = () =>
+    ({top: 0, bottom: 20, left: 0, right: 100, width: 100, height: 20});
+  clipped.doc.getElementById("out").getBoundingClientRect = () =>
+    ({top: 200, bottom: 240, left: 10, right: 90, width: 80, height: 40});
+  assert.equal(clipped("chat_loading").retry, false, "a clipped Retry is not visible");
+  assert.equal(clipped("click_retry").clicked, false);
+
+  // A control with no area at all is not a control.
+  const flat = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
+    <button type="button" id="flat">Retry</button></div>`));
+  flat.doc.getElementById("flat").getBoundingClientRect = () =>
+    ({top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0});
+  assert.equal(flat("chat_loading").retry, false, "a Retry with no box is not visible");
+  assert.equal(flat("click_retry").clicked, false);
+});
+
 let failed = 0;
 let skipped = 0;
 for (const [name, fn] of cases) {
