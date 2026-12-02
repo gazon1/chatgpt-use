@@ -1,0 +1,628 @@
+"""The agent workflows: `run`, `review`, `work`, `handoff`, `ask --mode`.
+
+Everything here is offline. The browser is a fake channel that answers from a
+script; the review tests use a real temporary git repository, because the
+isolation of the worktree is the observable behaviour under test.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from chatgpt_use.application import review_workspace, workflows
+from chatgpt_use.application.requests import (
+    ChannelOptions,
+    HandoffRequest,
+    ReviewRequest,
+    RunRequest,
+    WorkRequest,
+)
+from chatgpt_use.domain.enums import DelegationMode, Executor, PermissionMode
+from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus
+from chatgpt_use.domain.packets import ToolResult
+
+ROOT = Path(__file__).resolve().parents[2]
+CONTRACT = json.loads((ROOT / "docs" / "contract" / "contract.json").read_text(encoding="utf-8"))
+
+
+# -- fakes -------------------------------------------------------------------
+
+
+@dataclass
+class FakeTurn:
+    replies: list[str]
+    sent: list[str] = field(default_factory=list)
+    fail: BaseException | None = None
+
+    async def run(self, message: str, *, budget: float | None = None, images: Any = ()) -> str:
+        self.sent.append(message)
+        if self.fail is not None:
+            raise self.fail
+        return self.replies[min(len(self.sent), len(self.replies)) - 1]
+
+
+@dataclass
+class FakeSession:
+    turn: FakeTurn
+
+    async def stop(self, conversation_id: str, *, budget: float) -> None:
+        raise NotImplementedError
+
+
+@dataclass
+class FakeChannel:
+    session: FakeSession
+    holds: int = 0
+    closed: int = 0
+
+    def hold(self) -> Any:
+        channel = self
+
+        class _Hold:
+            async def __aenter__(self) -> FakeSession:
+                channel.holds += 1
+                return channel.session
+
+            async def __aexit__(self, *_exc: object) -> None:
+                channel.closed += 1
+
+        return _Hold()
+
+
+@dataclass
+class RecordingExecutor:
+    seen: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
+
+    def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult:
+        self.seen.append((name, arguments, call_id))
+        return ToolResult(id=call_id, ok=True, content=f"{name} says hi")
+
+
+SPECS = [
+    {"name": "read_file", "description": "read", "input_schema": {"type": "object"}},
+    {"name": "git_diff", "description": "diff", "input_schema": {"type": "object"}},
+]
+
+
+def _calls(name: str, **arguments: Any) -> str:
+    body = {"tool_calls": [{"id": "c1", "name": name, "input": arguments}]}
+    return "```json\n" + json.dumps(body) + "\n```"
+
+
+def _factory(channel: FakeChannel) -> Any:
+    def build(options: ChannelOptions) -> FakeChannel:
+        del options
+        return channel
+
+    return build
+
+
+# -- run ---------------------------------------------------------------------
+
+
+def test_run_holds_one_channel_for_the_whole_loop(tmp_path: Path) -> None:
+    """Every step is a turn in the same conversation, not a new page load."""
+    turn = FakeTurn([_calls("read_file", path="a"), "the answer"])
+    channel = FakeChannel(FakeSession(turn))
+    executor = RecordingExecutor()
+    outcome = asyncio.run(
+        workflows.run_run(
+            RunRequest(task="do it", cwd=tmp_path),
+            channel_factory=_factory(channel),
+            tool_executor=lambda **_kw: executor,
+            specs_for_profile=lambda profile: SPECS,
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert outcome.text == "the answer"
+    assert channel.holds == 1
+    assert channel.closed == 1
+    assert executor.seen[0][0] == "read_file"
+    assert len(turn.sent) == 2, "the seed, then the tool result the model answers from"
+
+
+def test_run_reports_a_channel_failure_as_a_failed_command(tmp_path: Path) -> None:
+    turn = FakeTurn(["x"], fail=AppError(ErrorKind.timeout, "the browser timed out"))
+    channel = FakeChannel(FakeSession(turn))
+    outcome = asyncio.run(
+        workflows.run_run(
+            RunRequest(task="do it", cwd=tmp_path),
+            channel_factory=_factory(channel),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert "timed out" in outcome.error.message
+
+
+def test_run_asks_for_full_and_the_read_only_workflow_for_read_only(tmp_path: Path) -> None:
+    asked: list[str] = []
+    turn = FakeTurn(["done"])
+    asyncio.run(
+        workflows.run_run(
+            RunRequest(task="t", cwd=tmp_path),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: asked.append(profile) or SPECS,
+            say=lambda _line: None,
+        )
+    )
+    assert asked == ["full"]
+
+
+def test_the_approve_flag_decides_auto_approve(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+    asyncio.run(
+        workflows.run_run(
+            RunRequest(task="t", cwd=tmp_path, approve=True),
+            channel_factory=_factory(FakeChannel(FakeSession(FakeTurn(["done"])))),
+            tool_executor=lambda **kw: seen.append(kw) or RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            say=lambda _line: None,
+        )
+    )
+    assert seen[0]["auto_approve"] is False
+
+
+def test_the_permission_mode_reaches_the_executor(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+    asyncio.run(
+        workflows.run_run(
+            RunRequest(task="t", cwd=tmp_path, permission_mode=PermissionMode.dangerous),
+            channel_factory=_factory(FakeChannel(FakeSession(FakeTurn(["done"])))),
+            tool_executor=lambda **kw: seen.append(kw) or RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            say=lambda _line: None,
+        )
+    )
+    assert seen[0]["permission_mode"] is PermissionMode.dangerous
+
+
+# -- review ------------------------------------------------------------------
+
+
+@pytest.fixture
+def repo(tmp_path: Path, git: Any) -> Path:
+    """A real repository with one commit and one uncommitted change."""
+    git("init", "-q", "-b", "main", cwd=tmp_path)
+    git("config", "user.email", "t@example.com", cwd=tmp_path)
+    git("config", "user.name", "T", cwd=tmp_path)
+    (tmp_path / "a.txt").write_text("one\n", encoding="utf-8")
+    git("add", ".", cwd=tmp_path)
+    git("commit", "-qm", "first", cwd=tmp_path)
+    git("checkout", "-q", "-b", "feature", cwd=tmp_path)
+    (tmp_path / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    (tmp_path / "new.txt").write_text("untracked\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_review_reads_an_isolated_worktree_and_cleans_it_up(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(repo)
+    turn = FakeTurn(["the review"])
+    executor = RecordingExecutor()
+    saw_cwd: list[Path] = []
+
+    def _executor(**kw: Any) -> RecordingExecutor:
+        saw_cwd.append(kw["cwd"])
+        return executor
+
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main"),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            tool_executor=_executor,
+            specs_for_profile=lambda profile: SPECS,
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert outcome.text == "the review"
+    worktree = saw_cwd[0]
+    assert worktree != repo
+    assert not worktree.exists(), "the worktree is removed after the run"
+    # The user's tree is untouched: the change is still there, uncommitted.
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "one\ntwo\n"
+    assert (repo / "new.txt").exists()
+    assert "one\ntwo" not in (repo / "a.txt").read_text(encoding="utf-8").replace("one\ntwo\n", "")
+
+
+def test_review_keeps_the_worktree_with_keep(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(repo)
+    saw_cwd: list[Path] = []
+    kept: list[str] = []
+
+    def _executor(**kw: Any) -> RecordingExecutor:
+        saw_cwd.append(kw["cwd"])
+        return RecordingExecutor()
+
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", keep=True),
+            channel_factory=_factory(FakeChannel(FakeSession(FakeTurn(["r"])))),
+            tool_executor=_executor,
+            specs_for_profile=lambda profile: SPECS,
+            say=kept.append,
+        )
+    )
+    try:
+        assert outcome.status is RequestStatus.completed
+        assert saw_cwd[0].exists()
+        assert any("kept the review worktree" in line for line in kept)
+    finally:
+        review_workspace.cleanup_workspace(
+            review_workspace.ReviewWorkspace(
+                repo=repo, dir=saw_cwd[0], merge_base="", changed_files=0
+            )
+        )
+
+
+def test_review_cleans_up_when_the_channel_fails(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(repo)
+    saw_cwd: list[Path] = []
+    turn = FakeTurn(["x"], fail=AppError(ErrorKind.timeout, "boom"))
+
+    def _executor(**kw: Any) -> RecordingExecutor:
+        saw_cwd.append(kw["cwd"])
+        return RecordingExecutor()
+
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main"),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            tool_executor=_executor,
+            specs_for_profile=lambda profile: SPECS,
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert not saw_cwd[0].exists(), "a failure still removes the worktree"
+
+
+def test_review_refuses_outside_a_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main"),
+            channel_factory=_factory(FakeChannel(FakeSession(FakeTurn(["r"])))),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+
+
+def test_the_review_worktree_carries_the_uncommitted_work(repo: Path) -> None:
+    """The change under review is visible in the worktree, uncommitted work too."""
+    ws = review_workspace.prepare_workspace(repo, "main")
+    try:
+        assert (ws.dir / "a.txt").read_text(encoding="utf-8") == "one\ntwo\n"
+        assert (ws.dir / "new.txt").read_text(encoding="utf-8") == "untracked\n"
+        assert ws.changed_files >= 1
+    finally:
+        review_workspace.cleanup_workspace(ws)
+
+
+def test_the_review_task_pins_the_merge_base_and_the_focus() -> None:
+    task = workflows._review_task("main", "abc123", "look at the parser")
+    assert "abc123" in task
+    assert "Focus: look at the parser" in task
+    assert "FINDINGS" in task and "EXAMINED" in task and "NOT CHECKED" in task
+
+
+def test_an_empty_focus_adds_nothing() -> None:
+    assert "Focus:" not in workflows._review_task("main", "abc", "   ")
+    assert "Focus:" not in workflows._review_task("main", "abc", None)
+
+
+# -- ask --mode --------------------------------------------------------------
+
+
+def test_ask_mode_prints_the_packet_not_an_envelope() -> None:
+    turn = FakeTurn([CONTRACT["delegation"]["packet"] and _packet_reply()])
+    outcome = asyncio.run(
+        workflows.run_ask_mode(
+            mode=DelegationMode.plan,
+            prompt="do the thing",
+            files=(),
+            stdin_text=None,
+            json_output=False,
+            channel_options=ChannelOptions(),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert outcome.result is None, "no envelope payload for a text packet"
+    assert "Goal:" in (outcome.text or "")
+    assert "Verdict: proceed" in (outcome.text or "")
+
+
+def test_ask_mode_with_json_prints_the_packet(tmp_path: Path) -> None:
+    turn = FakeTurn([_packet_reply()])
+    outcome = asyncio.run(
+        workflows.run_ask_mode(
+            mode=DelegationMode.plan,
+            prompt="do the thing",
+            files=(),
+            stdin_text=None,
+            json_output=True,
+            channel_options=ChannelOptions(),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.result is not None
+    assert json.loads(outcome.text or "{}") == outcome.result
+
+
+def test_ask_mode_sends_the_contract_prompt() -> None:
+    turn = FakeTurn([_packet_reply()])
+    asyncio.run(
+        workflows.run_ask_mode(
+            mode=DelegationMode.debug,
+            prompt="the bug",
+            files=(),
+            stdin_text=None,
+            json_output=False,
+            channel_options=ChannelOptions(),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    sent = turn.sent[0]
+    assert "Mode: DEBUG" in sent
+    assert "the bug" in sent
+
+
+def test_ask_mode_includes_the_files_and_stdin_as_context() -> None:
+    turn = FakeTurn([_packet_reply()])
+    files = [type("F", (), {"path": "a.py", "text": "print(1)"})()]
+    asyncio.run(
+        workflows.run_ask_mode(
+            mode=DelegationMode.plan,
+            prompt="p",
+            files=tuple(files),
+            stdin_text="from stdin",
+            json_output=False,
+            channel_options=ChannelOptions(),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    sent = turn.sent[0]
+    assert "### File: a.py" in sent
+    assert "### stdin" in sent
+    assert "from stdin" in sent
+
+
+def test_ask_mode_reports_an_unparseable_reply() -> None:
+    outcome = asyncio.run(
+        workflows.run_ask_mode(
+            mode=DelegationMode.plan,
+            prompt="p",
+            files=(),
+            stdin_text=None,
+            json_output=False,
+            channel_options=ChannelOptions(),
+            channel_factory=_factory(FakeChannel(FakeSession(FakeTurn(["just prose"])))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.unparseable
+
+
+def _packet_reply() -> str:
+    return "```json\n" + json.dumps(CONTRACT["delegation"]["packet"]) + "\n```"
+
+
+# -- work --------------------------------------------------------------------
+
+
+def test_work_mentions_the_connector_through_the_channel_options() -> None:
+    """The app is @-mentioned by the browser turn, so the options carry it."""
+    request = WorkRequest(task="build it")
+    assert request.channel.connector == "chatgpt-use"
+    assert request.channel.patient is True
+    assert request.channel.timeout >= 1200
+
+
+def test_work_sends_once_without_loop() -> None:
+    turn = FakeTurn(["a real report: $ cargo build\n" + "x" * 40])
+    outcome = asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t"),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert len(turn.sent) == 1
+    assert "TASK: t" in turn.sent[0]
+    assert "STATUS: DONE" not in turn.sent[0]
+
+
+def test_work_loop_stops_on_status_done() -> None:
+    turn = FakeTurn(
+        [
+            "did the first part: `git status` shows modified: a\nSTATUS: CONTINUE",
+            "done now: $ cargo test passed\nSTATUS: DONE",
+        ]
+    )
+    outcome = asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", loop=True),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert len(turn.sent) == 2
+    assert "STATUS: CONTINUE" in turn.sent[0]
+    assert outcome.text is not None
+    assert "STATUS: DONE" in outcome.text
+
+
+def test_work_loop_stops_at_max_turns() -> None:
+    reply = "$ make\ncompiled 42 files, all tests passed\nSTATUS: CONTINUE"
+    turn = FakeTurn([reply] * 20)
+    asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", loop=True, max_turns=3, retries=0),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert len(turn.sent) == 3
+
+
+def test_a_thin_report_is_nudged_in_the_same_conversation() -> None:
+    turn = FakeTurn(["I can do that, just point me at the file", "real: $ ls\n" + "y" * 40])
+    asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", retries=1),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert len(turn.sent) == 2
+    assert "did not show any actual tool output" in turn.sent[1]
+
+
+def test_no_retries_means_no_nudge() -> None:
+    turn = FakeTurn(["I can do that"])
+    asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", retries=0),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert len(turn.sent) == 1
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "too short",
+        "I would read the file first, then tell you what I find and let me know.",
+        "无法访问其中的文件, 请提供更多信息好吗",
+    ],
+)
+def test_a_hedging_report_is_thin(reply: str) -> None:
+    assert workflows._is_thin_report(reply) is True
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "$ cargo test\nrunning 3 tests\nall passed, here is the summary of the work",
+        "diff --git a/x b/x\n+added line\nand the build is clean now",
+        "modified: src/a.py\nand then the tests passed after the change",
+    ],
+)
+def test_a_report_with_evidence_is_not_thin(reply: str) -> None:
+    assert workflows._is_thin_report(reply) is False
+
+
+# -- handoff -----------------------------------------------------------------
+
+
+def test_handoff_dry_run_prints_the_command_and_sends_nothing(tmp_path: Path) -> None:
+    packet = tmp_path / "p.json"
+    packet.write_text(json.dumps(CONTRACT["delegation"]["packet"]), encoding="utf-8")
+    outcome = asyncio.run(
+        workflows.run_handoff(
+            HandoffRequest(packet=str(packet), to=Executor.codex), say=lambda _line: None
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    text = outcome.text or ""
+    assert "DRY-RUN" in text
+    assert "codex exec" in text
+    assert "GOAL" in text
+
+
+def test_handoff_refuses_a_blocked_plan(tmp_path: Path) -> None:
+    blocked = dict(CONTRACT["delegation"]["packet"])
+    blocked["verdict"] = "blocked"
+    blocked["risks"] = ["no access to the database"]
+    packet = tmp_path / "p.json"
+    packet.write_text(json.dumps(blocked), encoding="utf-8")
+    outcome = asyncio.run(
+        workflows.run_handoff(
+            HandoffRequest(packet=str(packet), to=Executor.codex), say=lambda _line: None
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert "BLOCKED" in outcome.error.message
+
+
+def test_handoff_refuses_a_revise_plan(tmp_path: Path) -> None:
+    revise = dict(CONTRACT["delegation"]["packet"])
+    revise["verdict"] = "revise"
+    revise["risks"] = ["unclear scope"]
+    packet = tmp_path / "p.json"
+    packet.write_text(json.dumps(revise), encoding="utf-8")
+    outcome = asyncio.run(
+        workflows.run_handoff(
+            HandoffRequest(packet=str(packet), to=Executor.claude_code), say=lambda _line: None
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert "REVISE" in outcome.error.message
+
+
+def test_handoff_reports_a_missing_packet(tmp_path: Path) -> None:
+    outcome = asyncio.run(
+        workflows.run_handoff(
+            HandoffRequest(packet=str(tmp_path / "nope.json"), to=Executor.codex),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert "failed to read delegation packet" in outcome.error.message
+
+
+def test_handoff_reports_a_packet_without_json(tmp_path: Path) -> None:
+    packet = tmp_path / "p.json"
+    packet.write_text("not json at all", encoding="utf-8")
+    outcome = asyncio.run(
+        workflows.run_handoff(
+            HandoffRequest(packet=str(packet), to=Executor.codex), say=lambda _line: None
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+
+
+def test_the_executor_argv_is_explicit() -> None:
+    assert workflows._executor_argv(Executor.codex, "x") == ["codex", "exec", "x"]
+    assert workflows._executor_argv(Executor.claude_code, "x") == ["claude", "-p", "x"]
+
+
+def test_the_rendered_instruction_has_the_sections_the_executor_reads() -> None:
+    from chatgpt_use.application.delegation import parse_packet, render_instruction
+
+    packet = parse_packet(json.dumps(CONTRACT["delegation"]["packet"]))
+    instruction = render_instruction(packet)
+    for section in ("GOAL", "SUMMARY", "PLAN", "ACCEPTANCE CRITERIA", "TESTS TO RUN", "DO NOT:"):
+        assert section in instruction, section

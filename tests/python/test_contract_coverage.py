@@ -125,6 +125,44 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_mcp_protocol.py::test_the_runner_receives_the_validated_arguments",
         "test_mcp_protocol.py::test_an_argument_the_caller_omitted_is_not_passed_to_the_runner",
     ),
+    "tools.bash_policy": (
+        "test_tools.py::test_the_policy_lists_are_the_contract_lists",
+        "test_tools.py::test_dangerous_patterns_are_blocked_in_every_gated_mode",
+        "test_tools.py::test_dangerous_mode_gates_nothing",
+        "test_tools.py::test_trusted_allows_the_network_but_safe_does_not",
+        "test_tools.py::test_safe_blocks_substitution_and_the_network",
+        "test_tools.py::test_the_secret_env_filter_keeps_the_markers_out",
+        "test_tools.py::test_dangerous_mode_inherits_the_whole_environment",
+    ),
+    "tools.catalog": (
+        "test_tools.py::test_the_catalog_is_the_contract_catalog",
+        "test_tools.py::test_a_copied_spec_cannot_mutate_the_catalog",
+    ),
+    "tools.permission_modes": (
+        "test_tools.py::test_dangerous_patterns_are_blocked_in_every_gated_mode",
+        "test_tools.py::test_a_plain_command_passes_every_mode",
+    ),
+    "tools.profiles": (
+        "test_tools.py::test_the_read_only_profile_is_the_contract_profile",
+        "test_tools.py::test_the_full_profile_offers_every_tool",
+        "test_tools.py::test_an_unknown_profile_is_refused",
+    ),
+    "tools.mcp_result": (
+        "test_mcp_remote.py::test_a_tool_result_is_the_mcp_result_of_the_contract",
+        "test_mcp_remote.py::test_a_tool_error_is_the_mcp_error_of_the_contract",
+    ),
+    "tools.result": (
+        "test_tools.py::test_the_result_cap_and_its_note_are_the_contract",
+        "test_tools.py::test_a_result_over_the_cap_is_truncated_with_the_note",
+    ),
+    "delegation.prompts": ("test_delegation.py::test_every_mode_prompt_is_the_contract_prompt",),
+    "delegation.packet": ("test_delegation.py::test_the_sample_packet_is_the_contract_packet",),
+    "delegation.rules": (
+        "test_delegation.py::test_the_parser_tolerates_prose_around_a_fenced_block",
+        "test_delegation.py::test_the_parser_reads_a_bare_balanced_object",
+        "test_delegation.py::test_an_empty_goal_is_refused",
+        "test_delegation.py::test_a_reply_without_a_packet_is_refused",
+    ),
     "paths.auth": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
     "paths.home": (
         "test_paths.py::test_the_home_directory_comes_from_the_environment",
@@ -203,14 +241,10 @@ COVERED: dict[str, tuple[str, ...]] = {
 #: #18. What is behind the protocol — the browser channel — is #15's business
 #: and is not part of the wire the contract fixes.
 PENDING = {
-    "delegation.packet": "#17 — the packet parser",
-    "delegation.prompts": "#17 — the prompt builder",
-    "delegation.rules": "#17 — the packet parser",
     "environment": "#15 — the runtime environment",
     "mcp.http_server": "#18 — the MCP HTTP server",
-    "oauth": "#16 — the auth store",
+    "oauth": "#18 — the remote server's OAuth mode",
     "output": "#16 — the per-command output shapes",
-    "tools": "#17 — the tool families",
 }
 
 #: The leaves that are prose about the contract, not behavior.

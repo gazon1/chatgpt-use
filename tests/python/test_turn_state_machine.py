@@ -181,6 +181,12 @@ class FakePage:
         self.rejection_error: BaseException | None = None
         #: The image paths the turn uploaded.
         self.uploaded: list[str] = []
+        #: What was typed as keystrokes (the app mention, never the message).
+        self.typed: list[str] = []
+        #: How many mention rows carry the app's title.
+        self.mention_count = 1
+        #: Whether the chosen app shows up as a composer pill.
+        self.pill_present = True
         #: The tiles the composer already holds, and what stamping returns.
         self.upload_tiles = 0
         self.tag_upload_result = True
@@ -445,6 +451,18 @@ class FakePage:
             # appeared (corpus case 3.2).
             return
         self._submit()
+
+    async def type_text(self, text: str, timeout: float) -> None:
+        self.typed.append(text)
+        self.timeouts.append(timeout)
+
+    async def mention_menu(self, name: str, timeout: float) -> Mapping[str, Any]:
+        self.timeouts.append(timeout)
+        return {"titles": [name], "count": self.mention_count, "highlighted": True}
+
+    async def connector_pill(self, name: str, timeout: float) -> Mapping[str, Any]:
+        self.timeouts.append(timeout)
+        return {"ok": self.pill_present, "pills": [name] if self.pill_present else []}
 
     async def new_chat_in_place(self, timeout: float) -> bool:
         self.new_chats += 1

@@ -32,6 +32,7 @@ class BrowserSession:
         progress: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
         poll_interval: float = POLL_INTERVAL,
+        connector: str | None = None,
     ) -> None:
         self.connected = connected
         self.turn = TurnRunner(
@@ -41,6 +42,7 @@ class BrowserSession:
             progress=progress,
             cancelled=cancelled,
             poll_interval=poll_interval,
+            connector=connector,
         )
 
     async def await_reply(self, conversation_id: str, *, budget: float) -> str:
@@ -73,6 +75,7 @@ class BrowserOpener:
         progress: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
         poll_interval: float = POLL_INTERVAL,
+        connector: str | None = None,
     ) -> None:
         self.binary = binary
         self.session = session
@@ -83,6 +86,8 @@ class BrowserOpener:
         self.progress = progress
         self.cancelled = cancelled
         self.poll_interval = poll_interval
+        #: A ChatGPT app to @-mention into every message (see `work`).
+        self.connector = connector
 
     async def open(self) -> BrowserSession:
         """Open ChatGPT and return the session."""
@@ -101,4 +106,5 @@ class BrowserOpener:
             progress=self.progress,
             cancelled=self.cancelled,
             poll_interval=self.poll_interval,
+            connector=self.connector,
         )

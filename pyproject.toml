@@ -22,6 +22,9 @@ dependencies = [
     "jsonschema>=4.21,<5",
     "pydantic>=2.7,<3",
     "typer>=0.12",
+    # The remote MCP server (`chatgpt-use mcp`) serves the SDK's Streamable
+    # HTTP app on a real socket; `uvicorn` is imported at runtime (#18).
+    "uvicorn>=0.30,<1",
 ]
 # The matrix CI proves: Linux, macOS (arm64 and x86_64) and Windows, on the
 # Python versions the test job runs.
@@ -91,6 +94,15 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
 "src/chatgpt_use/cli.py" = ["B008"]
 # `AuthMode.token` is an auth mode, not a credential.
 "src/chatgpt_use/domain/enums.py" = ["S105"]
+# The tool catalog and the delegation prompts are DATA transcribed from
+# `docs/contract/contract.json`, which is generated from the Rust reference.
+# A description or a prompt sentence must stay byte-identical to the contract,
+# so it cannot be wrapped for line length: wrapping it in the source is fine
+# (adjacent literals), but the generator writes them as single strings and the
+# value is compared verbatim. The tests compare the produced *values*, so a
+# change here is still caught.
+"src/chatgpt_use/adapters/tools/catalog.py" = ["E501"]
+"src/chatgpt_use/application/delegation.py" = ["E501"]
 # The release script shells out to git with a fixed argument list.
 "scripts/prepare-release.py" = ["S603", "S607"]
 # The tests build subprocess arguments and temporary paths; the bandit's

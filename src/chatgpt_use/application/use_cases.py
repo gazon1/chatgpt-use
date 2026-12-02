@@ -14,26 +14,33 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 from ..domain.defaults import CONNECTORS_SETTINGS_URL
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from ..domain.models import CommandOutcome, ErrorInfo, Receipt
 from ..domain.structured import Schema, load_schema
 from ..domain.turn import RefreshOutcome
-from . import ask, lifecycle
+from . import ask, lifecycle, workflows
 from .channel import Channel
 from .requests import (
+    AgentMcpRequest,
     AskRequest,
     CancelRequest,
     ChannelOptions,
     CommandRequest,
+    HandoffRequest,
+    InitRequest,
+    McpRequest,
     RefreshRequest,
     ResumeRequest,
+    ReviewRequest,
+    RunRequest,
     StatusRequest,
     UpgradeRequest,
+    WorkRequest,
 )
 from .upgrade import UpgradePorts
 from .upgrade import run as run_upgrade
@@ -92,6 +99,14 @@ class Ports:
     upgrade: UpgradePorts
     receipts: ReceiptStore | None = None
     say: Callable[[str], None] = field(default=print)
+    #: The local tool catalog and executor, injected so this layer stays free
+    #: of `adapters.tools` (issue #17).
+    tool_specs: workflows.SpecsForProfile | None = None
+    tool_executor: workflows.ToolExecutorFactory | None = None
+    #: `init`: writes the MCP auth token.
+    init: Callable[[Any], CommandOutcome] | None = None
+    #: `mcp` and `agent-mcp`: the two servers, wired by the composition root.
+    server: Callable[[Any], Awaitable[CommandOutcome]] | None = None
 
 
 #: The issue that owns each command's behaviour (docs/migration-plan.md).
@@ -143,6 +158,19 @@ async def execute(
             channel=channel(_cancel_options(request)),
             say=_say(ports),
         )
+    if isinstance(request, (RunRequest, ReviewRequest, WorkRequest)):
+        return await _agent_command(request, channel, ports)
+    if isinstance(request, HandoffRequest):
+        return await workflows.run_handoff(request, _say(ports))
+    if isinstance(request, InitRequest):
+        if ports is None or ports.init is None:
+            raise PendingPortError("the auth store is not wired")
+        return ports.init(request)
+    if isinstance(request, (McpRequest, AgentMcpRequest)):
+        # The servers are adapters: the composition root owns them.
+        if ports is None or ports.server is None:
+            raise PendingPortError("the server is not wired to its ports yet")
+        return await ports.server(request)
     issue = _OWNER_ISSUES.get(request.command)
     raise PendingPortError(
         f"{request.command} is not ported to Python yet" + (f" (issue #{issue})" if issue else "")
@@ -153,6 +181,32 @@ def _receipts(ports: Ports | None) -> lifecycle.Receipts:
     if ports is None or ports.receipts is None:
         raise PendingPortError("the receipt store is not wired")
     return ports.receipts  # type: ignore[return-value]
+
+
+async def _agent_command(
+    request: Any, channel: ChannelFactory, ports: Ports | None
+) -> CommandOutcome:
+    """`run`, `review` and `work`: the workflows that drive local tools."""
+    if ports is None or ports.tool_specs is None or ports.tool_executor is None:
+        raise PendingPortError("the local tools are not wired to their ports yet")
+    say = _say(ports)
+    if isinstance(request, RunRequest):
+        return await workflows.run_run(
+            request,
+            channel_factory=channel,
+            tool_executor=ports.tool_executor,
+            specs_for_profile=ports.tool_specs,
+            say=say,
+        )
+    if isinstance(request, ReviewRequest):
+        return await workflows.run_review(
+            request,
+            channel_factory=channel,
+            tool_executor=ports.tool_executor,
+            specs_for_profile=ports.tool_specs,
+            say=say,
+        )
+    return await workflows.run_work(request, channel_factory=channel, say=say)
 
 
 def _say(ports: Ports | None) -> Callable[[str], None]:
@@ -235,8 +289,17 @@ async def _ask(request: AskRequest, factory: ChannelFactory, ports: Ports | None
     except (AppError, OSError, ValueError) as exc:
         return _asked(_failure_of(exc), request)
     if request.mode is not request.mode.__class__.ask:
-        raise PendingPortError(
-            "ask --mode plan|review|debug|research is not ported to Python yet (issue #17)"
+        # A delegation mode prints a PACKET, not an envelope — even with
+        # `--json`. The schema and the images are plain-ask only.
+        return await workflows.run_ask_mode(
+            mode=request.mode,
+            prompt=request.prompt,
+            files=files,
+            stdin_text=getattr(request, "context", None),
+            json_output=request.json_output,
+            channel_options=request.channel,
+            channel_factory=factory,
+            say=_say(ports),
         )
     channel = factory(request.channel)
     store = ports.receipts if ports is not None else None

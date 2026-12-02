@@ -1,0 +1,587 @@
+"""The agent workflows: `run`, `review`, `work`, `handoff`, `ask --mode`.
+
+Each workflow takes an injected channel factory and the local tool executor
+factory, so the application layer never builds a browser or a filesystem. The
+composition root supplies both.
+
+Transcribed from the Rust reference: `src/cmd/run.rs`, `review.rs`, `work.rs`,
+`handoff.rs` and the delegation half of `ask.rs`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any, Protocol
+
+from ..domain.enums import DelegationMode, Executor, PermissionMode
+from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
+from ..domain.models import CommandOutcome, ErrorInfo
+from ..domain.packets import DelegationPacket, DelegationVerdict
+from . import delegation, review_workspace
+from .agent_loop import AgentPorts, Send, run_agent_loop
+
+__all__ = [
+    "ChannelFactory",
+    "ToolExecutorFactory",
+    "run_ask_mode",
+    "run_handoff",
+    "run_review",
+    "run_run",
+    "run_work",
+]
+
+
+class Session(Protocol):
+    """One held browser session: the turn that runs messages in it."""
+
+    @property
+    def turn(self) -> Any: ...
+
+    async def stop(self, conversation_id: str, *, budget: float) -> None: ...
+
+
+class ChannelLike(Protocol):
+    """The channel, as these workflows use it.
+
+    `hold` is the one door: it opens the session once and hands it to the
+    workflow, so every step of a run is a turn in the SAME conversation.
+    """
+
+    def hold(self) -> Any: ...
+
+
+class ToolRunner(Protocol):
+    def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> Any: ...
+
+
+class ToolExecutorFactory(Protocol):
+    def __call__(
+        self,
+        *,
+        cwd: Path,
+        permission_mode: PermissionMode,
+        auto_approve: bool,
+        profile: str,
+    ) -> ToolRunner: ...
+
+
+class SpecsForProfile(Protocol):
+    def __call__(self, profile: str) -> list[dict[str, Any]]: ...
+
+
+#: What builds a channel from the request's options.
+ChannelFactory = Callable[[Any], ChannelLike]
+
+
+# -- run --------------------------------------------------------------------
+
+
+async def run_run(
+    request: Any,
+    *,
+    channel_factory: ChannelFactory,
+    tool_executor: ToolExecutorFactory,
+    specs_for_profile: SpecsForProfile,
+    say: Callable[[str], None],
+) -> CommandOutcome:
+    """Mode 2: ChatGPT drives local tools until it answers."""
+    cwd = Path(request.cwd) if request.cwd is not None else Path.cwd()
+    auto_approve = not request.approve
+    executor = tool_executor(
+        cwd=cwd,
+        permission_mode=request.permission_mode,
+        auto_approve=auto_approve,
+        profile="full",
+    )
+    specs = specs_for_profile("full")
+    try:
+        channel = channel_factory(request.channel)
+    except Exception as exc:
+        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+    try:
+        async with channel.hold() as session:
+            return await run_agent_loop(
+                request.task,
+                specs,
+                AgentPorts(
+                    send=_sender(session),
+                    executor=executor,
+                    max_steps=request.max_steps,
+                    say=say,
+                ),
+            )
+    except Exception as exc:
+        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+
+
+# -- review -----------------------------------------------------------------
+
+
+async def run_review(
+    request: Any,
+    *,
+    channel_factory: ChannelFactory,
+    tool_executor: ToolExecutorFactory,
+    specs_for_profile: SpecsForProfile,
+    say: Callable[[str], None],
+) -> CommandOutcome:
+    """Code review in a throwaway worktree, with the read-only tool set.
+
+    The user's working tree is never touched: the reviewer reads a detached
+    worktree of HEAD with the uncommitted and untracked work copied in, and it
+    is cleaned up on every exit unless `--keep`.
+    """
+    try:
+        ws = review_workspace.prepare_workspace(Path.cwd(), request.base)
+    except Exception as exc:
+        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+    say(
+        f"reviewing {ws.changed_files} change(s) since {request.base} "
+        f"({ws.merge_base[:12]}) in {ws.dir}"
+    )
+    try:
+        executor = tool_executor(
+            cwd=ws.dir,
+            permission_mode=PermissionMode.safe,
+            auto_approve=True,
+            profile="read-only",
+        )
+        channel = channel_factory(request.channel)
+        async with channel.hold() as session:
+            outcome = await run_agent_loop(
+                _review_task(request.base, ws.merge_base, request.focus),
+                specs_for_profile("read-only"),
+                AgentPorts(
+                    send=_sender(session),
+                    executor=executor,
+                    max_steps=request.max_steps,
+                    say=say,
+                ),
+            )
+    except Exception as exc:
+        _cleanup(ws, request.keep, say)
+        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+    _cleanup(ws, request.keep, say)
+    return outcome
+
+
+def _cleanup(ws: review_workspace.ReviewWorkspace, keep: bool, say: Callable[[str], None]) -> None:
+    """Remove the worktree, on every exit path."""
+    if keep:
+        say(f"kept the review worktree at {ws.dir}")
+        return
+    with contextlib.suppress(Exception):
+        review_workspace.cleanup_workspace(ws)
+
+
+def _review_task(base: str, merge_base: str, focus: str | None) -> str:
+    """What the reviewer is asked to do (the Rust `review_task`, verbatim)."""
+    task = (
+        f"Code review. The change under review is everything from commit {merge_base} (where "
+        f"this branch left {base}) to the current working tree, including new files. Start with "
+        f"git_diff with rev={merge_base} and stat=true, then git_diff with rev={merge_base} "
+        "(per path if it is long). Then read whatever else you need to judge the change for "
+        "real — callers, definitions, related tests, strings of code the change builds — and "
+        "choose for yourself what to read. Large files come in windows: use grep to find the "
+        "lines you need and read_file with offset/limit around them. "
+        "Look for real bugs: wrong logic, edge cases that break, error paths that leave state "
+        "wrong, races, resource leaks, security problems. Do not modify any file, and do not "
+        "run builds or test suites: passing tests are not a review, and the point is to find "
+        "what they miss by reading the code. Before you answer, read the changed code itself, "
+        "not only the diff.\n\n"
+        "Answer in exactly this shape:\n"
+        "FINDINGS — each verified issue, most severe first: file:line, what goes wrong, a "
+        'concrete failure scenario, a suggested fix. Write "none" if you found none.\n'
+        "EXAMINED — the files and functions you actually read to reach that verdict.\n"
+        "NOT CHECKED — parts of the change you did not get to."
+    )
+    if focus and focus.strip():
+        task += f"\n\nFocus: {focus}"
+    return task
+
+
+# -- ask --mode -------------------------------------------------------------
+
+
+async def run_ask_mode(
+    *,
+    mode: DelegationMode,
+    prompt: str,
+    files: Sequence[Any],
+    stdin_text: str | None,
+    json_output: bool,
+    channel_options: Any,
+    channel_factory: ChannelFactory,
+    say: Callable[[str], None],
+) -> CommandOutcome:
+    """`ask --mode plan|review|debug|research`: one packet, not an envelope.
+
+    The context files were already read by the caller, so a path that does not
+    read costs no page load.
+    """
+    del say
+    context = _context_of(files, stdin_text)
+    try:
+        channel = channel_factory(channel_options)
+    except Exception as exc:
+        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+    try:
+        async with channel.hold() as session:
+            reply = await session.turn.run(
+                delegation.build_prompt(mode, prompt, context), budget=None
+            )
+    except Exception as exc:
+        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+    try:
+        packet = delegation.parse_packet(reply)
+    except ValueError as exc:
+        return CommandOutcome(
+            status=RequestStatus.unparseable,
+            error=ErrorInfo(
+                kind=ErrorKind.unparseable, message=str(exc), submitted=Submitted.unknown
+            ),
+        )
+    if json_output:
+        return CommandOutcome(
+            status=RequestStatus.completed,
+            result=packet.model_dump(mode="json"),
+            text=delegation.render_packet_json(packet),
+        )
+    return CommandOutcome(status=RequestStatus.completed, text=_packet_summary(packet))
+
+
+def _context_of(files: Sequence[Any], stdin_text: str | None) -> str:
+    """The `--file` and stdin context, in the reference's one block."""
+    parts: list[str] = []
+    for file in files:
+        parts.append(f"### File: {file.path}\n{_fenced(file.text)}\n")
+    if stdin_text:
+        parts.append(f"### stdin\n{_fenced(stdin_text)}\n")
+    return "\n".join(parts)
+
+
+def _fenced(text: str) -> str:
+    """Wrap the text in a fence long enough to hold its own backticks."""
+    longest = 0
+    for run in text.split("`")[:-1]:
+        longest = max(longest, len(run.split("```")[-1]) + 3)
+    fence = "`" * max(3, longest)
+    return f"{fence}\n{text}\n{fence}"
+
+
+def _packet_summary(packet: DelegationPacket) -> str:
+    """The human-readable packet the reference prints without `--json`."""
+    out = [f"Goal: {packet.goal}", f"Verdict: {packet.verdict.value}"]
+    for title, lines in (
+        ("Summary", packet.summary),
+        ("Risks", packet.risks),
+        ("Tests", packet.tests),
+        ("Acceptance", packet.acceptance),
+        ("Do NOT do", packet.do_not_do),
+    ):
+        if lines:
+            out.append("")
+            out.append(f"{title}:")
+            out.extend(f"  - {line}" for line in lines)
+    if packet.plan:
+        out.append("")
+        out.append("Plan:")
+        for step in packet.plan:
+            out.append(f"  {step.step}. [{step.target}] {step.action}")
+            out.append(f"     Success: {step.success_criteria}")
+    return "\n".join(out)
+
+
+# -- work -------------------------------------------------------------------
+
+#: The sentinel ChatGPT must append so `--loop` can tell whether it is done.
+STATUS_LINE = (
+    "End your reply with a line that is exactly `STATUS: DONE` if the task is fully "
+    "complete, or `STATUS: CONTINUE` if more tool steps remain."
+)
+
+#: Phrases that mean the model described the work instead of doing it.
+HEDGE_MARKERS = (
+    "i would",
+    "i can ",
+    "i could",
+    "let me know",
+    "could you",
+    "can you",
+    "please provide",
+    "provide the",
+    "i don't have",
+    "i do not have",
+    "i'm unable",
+    "i am unable",
+    "i cannot access",
+    "no access",
+    "if you'd like",
+    "would you like",
+    "i'll need",
+    "i would need",
+    "to proceed",
+    "happy to help",
+    "被拦截",
+    "拦截了",
+    "无法访问",
+    "无法执行",
+    "没有权限",
+    "受限",
+    "需要你",
+    "请提供",
+    "请告诉我",
+    "我会继续尝试",
+    "未能执行",
+    "无法完成",
+)
+
+#: Evidence that the model really called a tool, not that it described one.
+_STRONG = ("```", "$ ", "diff --git", "commit ", "modified:", "error[", "warning:")
+
+
+async def run_work(
+    request: Any,
+    *,
+    channel_factory: ChannelFactory,
+    say: Callable[[str], None],
+) -> CommandOutcome:
+    """The connector-driven closed loop.
+
+    Experimental by contract: the connector's freshness and Instant-level tool
+    calling are both flaky, and this workflow preserves the observable
+    behaviour rather than promising reliability. The `chatgpt-use` app is
+    @-mentioned into every message, because a custom app's tools are only
+    offered to a message that mentions it.
+    """
+    try:
+        channel = channel_factory(request.channel)
+    except Exception as exc:
+        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+    try:
+        async with channel.hold() as session:
+            text = await _drive_work(
+                session,
+                request.task,
+                request.loop,
+                request.retries,
+                request.max_turns,
+                say,
+            )
+    except Exception as exc:
+        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+    return CommandOutcome(status=RequestStatus.completed, text=text)
+
+
+async def _drive_work(
+    session: Any,
+    task: str,
+    loop: bool,
+    retries: int,
+    max_turns: int,
+    say: Callable[[str], None],
+) -> str:
+    prompt = (
+        f"TASK: {task}\n\n"
+        "Carry out the TASK above RIGHT NOW on the local project using your connected "
+        "`chatgpt-use` tools — call them directly: read_file / list_dir / grep / git_status / "
+        "git_diff / git_log / git_show / git_blame / write_file / edit_file / bash (run "
+        "builds/tests and read the real output). Do NOT ask for clarification or for files, "
+        "and do NOT just describe what you would do — actually call the tools and do it. The "
+        "task is fully specified above; if any detail is ambiguous, make a reasonable choice "
+        "and proceed. When finished, reply with a concise report: the exact commands you ran, "
+        "their key output, and the final result/status."
+    )
+    if loop:
+        prompt += "\n\n" + STATUS_LINE
+
+    reply = await _send_until_substantive(session, prompt, retries, say)
+    transcript = reply
+    if not loop:
+        return transcript
+    turn = 1
+    limit = max(1, max_turns)
+    while turn < limit:
+        if _status_is_done(reply):
+            say(f"loop: ChatGPT reported STATUS: DONE after {turn} turn(s)")
+            return transcript
+        turn += 1
+        say(f"loop: turn {turn}/{max_turns} — sending continue")
+        cont = (
+            "Continue the TASK — keep calling your `chatgpt-use` tools to make real progress, "
+            "do not repeat already-finished steps, and report what you did this turn. "
+            f"{STATUS_LINE}"
+        )
+        reply = await _send_until_substantive(session, cont, retries, say)
+        transcript += "\n\n---\n\n" + reply
+        if turn >= limit and not _status_is_done(reply):
+            say(
+                f"loop: hit --max-turns {max_turns} without STATUS: DONE — "
+                "returning progress so far"
+            )
+    return transcript
+
+
+async def _send_until_substantive(
+    session: Any, message: str, retries: int, say: Callable[[str], None]
+) -> str:
+    """Send, and re-nudge in the same conversation while the report is thin."""
+    reply = await session.turn.run(message, budget=None)
+    attempt = 0
+    while attempt < retries and _is_thin_report(reply):
+        attempt += 1
+        say(
+            f"report looks thin (no evidence of a real tool call) — re-nudging "
+            f"({attempt}/{retries})"
+        )
+        nudge = (
+            "That did not show any actual tool output. Call your `chatgpt-use` tools NOW "
+            "(start with the one most relevant to the task), then report the REAL command "
+            "output you got back — not a description of what you would do."
+        )
+        reply = await session.turn.run(nudge, budget=None)
+    return reply
+
+
+def _is_thin_report(reply: str) -> bool:
+    """Does the reply show no evidence of a real tool call?"""
+    text = reply.strip()
+    if len(text) < 40:
+        return True
+    lower = text.lower()
+    if any(marker in lower for marker in _STRONG):
+        return False
+    return any(marker in lower for marker in HEDGE_MARKERS)
+
+
+def _status_is_done(reply: str) -> bool:
+    return any(line.strip().lower() == "status: done" for line in reply.splitlines()[-4:])
+
+
+# -- handoff ----------------------------------------------------------------
+
+
+async def run_handoff(request: Any, say: Callable[[str], None]) -> CommandOutcome:
+    """Assemble the executor instruction, and run it when `--execute`."""
+    raw = sys.stdin.read() if request.packet == "-" else None
+    if raw is None:
+        try:
+            raw = Path(request.packet).read_text(encoding="utf-8")
+        except Exception as exc:
+            return CommandOutcome(
+                status=RequestStatus.failed,
+                error=ErrorInfo(
+                    kind=ErrorKind.error,
+                    message=(f"failed to read delegation packet from '{request.packet}': {exc}"),
+                ),
+            )
+    try:
+        packet = delegation.parse_packet(raw)
+        _check_verdict(packet)
+    except ValueError as exc:
+        return CommandOutcome(
+            status=RequestStatus.failed,
+            error=ErrorInfo(kind=ErrorKind.error, message=str(exc)),
+        )
+
+    instruction = delegation.render_instruction(packet)
+    cwd = Path(request.cwd) if request.cwd is not None else Path.cwd()
+    executor_name = "Codex" if request.to is Executor.codex else "Claude Code"
+
+    if not request.execute:
+        return CommandOutcome(
+            status=RequestStatus.completed,
+            text=(
+                "=== DRY-RUN: executor handoff (pass --execute to actually run) ===\n"
+                f"Executor  : {executor_name}\n"
+                f"Directory : {cwd}\n"
+                f"Command   : {_command_line(request.to, instruction)}\n\n"
+                "--- instruction that would be sent ---\n"
+                f"{instruction}\n"
+                "--- end instruction ---"
+            ),
+        )
+
+    say(f"=== HANDOFF: executing via {executor_name} ===")
+    say(f"Working directory: {cwd}")
+    say("--- instruction ---")
+    say(instruction)
+    say("--- end instruction ---")
+    try:
+        # The argv is explicit and built from the two known executors; `cwd`
+        # is the caller's own directory.
+        proc = subprocess.run(  # noqa: S603
+            _executor_argv(request.to, instruction), cwd=str(cwd), check=False
+        )
+    except FileNotFoundError as exc:
+        return CommandOutcome(
+            status=RequestStatus.failed,
+            error=ErrorInfo(
+                kind=ErrorKind.error, message=f"failed to spawn {executor_name}: {exc}"
+            ),
+        )
+    except Exception as exc:
+        return CommandOutcome(
+            status=RequestStatus.failed,
+            error=ErrorInfo(kind=ErrorKind.error, message=f"failed to run {executor_name}: {exc}"),
+        )
+    if proc.returncode != 0:
+        return CommandOutcome(
+            status=RequestStatus.failed,
+            error=ErrorInfo(
+                kind=ErrorKind.error,
+                message=f"{executor_name} exited with status {proc.returncode}",
+            ),
+        )
+    return CommandOutcome(
+        status=RequestStatus.completed, text=f"{executor_name} completed successfully."
+    )
+
+
+def _check_verdict(packet: DelegationPacket) -> None:
+    """A plan that is not `proceed` is not executed."""
+    if packet.verdict is DelegationVerdict.proceed:
+        return
+    if packet.verdict is DelegationVerdict.revise:
+        risks = ", ".join(packet.risks) if packet.risks else "(no risks listed)"
+        raise ValueError(
+            "plan verdict is REVISE — another planning pass is needed before execution.\n"
+            f"Risks surfaced: {risks}"
+        )
+    blockers = ", ".join(packet.risks) if packet.risks else "(no blockers listed)"
+    raise ValueError(f"plan verdict is BLOCKED — execution refused.\nBlockers: {blockers}")
+
+
+def _executor_argv(executor: Executor, instruction: str) -> list[str]:
+    if executor is Executor.codex:
+        return ["codex", "exec", instruction]
+    if executor is Executor.claude_code:
+        return ["claude", "-p", instruction]
+    raise ValueError(f"unknown executor: {executor!r}")
+
+
+def _command_line(executor: Executor, instruction: str) -> str:
+    argv = _executor_argv(executor, instruction)
+    return " ".join(repr(part) if " " in part else part for part in argv)
+
+
+# -- shared -----------------------------------------------------------------
+
+
+def _sender(session: Any) -> Send:
+    """The agent loop's `send`: one turn, in the session the workflow holds."""
+
+    async def send(message: str) -> str:
+        return await session.turn.run(message, budget=None)
+
+    return send
+
+
+def _error_from_exc(exc: Exception) -> ErrorInfo:
+    if isinstance(exc, AppError):
+        return ErrorInfo(kind=exc.kind, message=exc.message, submitted=exc.submitted)
+    return ErrorInfo(kind=ErrorKind.error, message=str(exc))

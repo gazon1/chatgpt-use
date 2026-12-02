@@ -114,6 +114,19 @@ _UNREADABLE_MESSAGE = (
 #: How many times the composer is emptied before the turn is refused.
 _CLEAR_ATTEMPTS = 5
 
+#: How many times the app mention is typed before the turn is refused. The
+#: first keystroke often lands while the menu is still hydrating.
+_MENTION_ATTEMPTS = 3
+
+#: How long one attempt waits for the mention menu to offer the app.
+_MENTION_MENU_WAIT = 2.5
+
+#: How often the mention menu is re-read while it settles.
+_MENTION_POLL = 0.25
+
+#: How long the page gets to turn the chosen row into a composer pill.
+_MENTION_SETTLE = 0.3
+
 #: How long a cancel waits for the record to confirm the reply stopped.
 _STOP_GIVE_UP = 20.0
 
@@ -121,6 +134,12 @@ _STOP_GIVE_UP = 20.0
 #: right after the submit produced no user turn, and a page that will not
 #: answer in this long is not showing a refusal anybody can prove.
 _REJECTION_READ = 5.0
+
+
+def _count(menu: Mapping[str, Any]) -> int:
+    """How many mention rows carry the app's own title."""
+    value = menu.get("count")
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 class _Idle(StrEnum):
@@ -163,6 +182,7 @@ class TurnRunner:
         idle_wait: float = _IDLE_WAIT,
         expired_verdict_window: float = EXPIRED_VERDICT_WINDOW,
         expired_dialog_window: float = EXPIRED_DIALOG_WINDOW,
+        connector: str | None = None,
     ) -> None:
         self.page = page
         self.conversation = conversation
@@ -170,6 +190,9 @@ class TurnRunner:
         self.progress = progress or (lambda _message: None)
         self.cancelled = cancelled
         self.poll_interval = poll_interval
+        #: A ChatGPT app (connector) to @-mention into every message, so its
+        #: tools are offered to that turn. `None` mentions nothing.
+        self.connector = connector or None
         #: The windows the submit ladder waits for the submit receipt in.
         self.submit_windows = tuple(submit_windows)
         #: How long the composer may be busy before the page is reloaded.
@@ -410,8 +433,76 @@ class TurnRunner:
             )
         await self.page.click("[data-cgu-composer]", deadline.remaining("clicking the composer"))
         await self._clear_composer(deadline)
+        if self.connector:
+            # Before the text: the mention menu only offers the app while the
+            # composer holds nothing but `@name`.
+            await self._attach_connector(self.connector, deadline)
         await self._insert_text(message, deadline)
         await self._check_fingerprint(message, deadline)
+
+    async def _attach_connector(self, name: str, deadline: Deadline) -> None:
+        """@-mention the app `name` into this message.
+
+        A custom app's tools are only offered to a message that mentions it, so
+        `work` cannot make ChatGPT call anything without this. The menu is
+        retried: the first keystroke often lands while the popup is still
+        hydrating, and a mention chosen blind is the wrong row.
+        """
+        seen: Mapping[str, Any] = {}
+        for attempt in range(_MENTION_ATTEMPTS):
+            if attempt:
+                await self._clear_composer(deadline)
+                await self.page.click(
+                    "[data-cgu-composer]", deadline.remaining("focusing the composer")
+                )
+            await self.page.type_text(f"@{name}", deadline.remaining("typing the app mention"))
+            until = min(
+                time.monotonic() + _MENTION_MENU_WAIT,
+                deadline.at,
+            )
+            while True:
+                seen = await self.page.mention_menu(
+                    name, deadline.remaining("reading the mention menu")
+                )
+                if _count(seen) == 1 or time.monotonic() >= until:
+                    break
+                await asyncio.sleep(min(_MENTION_POLL, max(0.0, until - time.monotonic())))
+            if _count(seen) == 1:
+                break
+        if _count(seen) != 1:
+            await self._clear_composer(deadline)
+            titles = seen.get("titles") or []
+            raise _FatalPreparationError(
+                ErrorKind.error,
+                f"the ChatGPT app {name!r} is not available to this chat (mention menu "
+                f"showed {titles}). In ChatGPT, check Settings → Apps that {name!r} is "
+                "connected and enabled, and that its server and tunnel are up; then "
+                "`chatgpt-use refresh`.",
+            )
+        rows = seen.get("titles")
+        for _ in range(len(rows) if isinstance(rows, list) else 1):
+            if seen.get("highlighted") is True:
+                break
+            await self.page.press("ArrowDown", deadline.remaining("highlighting the app row"))
+            seen = await self.page.mention_menu(
+                name, deadline.remaining("reading the mention menu")
+            )
+        if seen.get("highlighted") is not True:
+            await self._clear_composer(deadline)
+            raise _FatalPreparationError(
+                ErrorKind.error,
+                f"could not highlight the {name!r} row in the mention menu",
+            )
+        await self.page.press("Enter", deadline.remaining("choosing the app in the mention menu"))
+        await asyncio.sleep(_MENTION_SETTLE)
+        pill = await self.page.connector_pill(name, deadline.remaining("checking the app mention"))
+        if pill.get("ok") is not True:
+            await self._clear_composer(deadline)
+            raise _FatalPreparationError(
+                ErrorKind.error,
+                f"chose {name!r} in the mention menu but no pill for it appeared ({pill})",
+            )
+        self.progress(f"attached the ChatGPT app {name!r} to this message")
 
     async def _wait_idle(self, deadline: Deadline) -> _Idle:
         """Wait until the page is not generating anything.
