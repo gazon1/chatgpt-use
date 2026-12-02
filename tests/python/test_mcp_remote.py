@@ -276,3 +276,95 @@ def test_the_stdio_server_is_a_separate_tool_set() -> None:
     names = {tool["name"] for tool in stdio.TOOLS}
     assert names == {"ask", "status", "resume", "cancel"}
     assert not names & {tool.name for tool in catalog_for_profile("full")}
+
+
+# -- the gate covers every method that can read or change state --------------
+
+
+@pytest.mark.parametrize("method", ["POST", "GET", "DELETE"])
+def test_the_token_gate_guards_every_stateful_method(method: str) -> None:
+    from chatgpt_use.adapters.mcp.remote import TokenGate
+
+    reached: list[str] = []
+    sent: list[dict[str, Any]] = []
+
+    async def body(scope: dict[str, Any], receive: object, send: object) -> None:
+        del scope, receive, send
+        reached.append("served")
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    gate = TokenGate(body, BearerVerifier("sekret"))
+    scope = {"type": "http", "method": method, "headers": [], "query_string": b""}
+    anyio.run(gate, scope, _no_message, send)
+    assert reached == [], method
+    assert sent[0]["status"] == 401
+
+
+def test_the_token_gate_lets_a_cors_preflight_through() -> None:
+    """`OPTIONS` carries no data; blocking it breaks clients for nothing."""
+    from chatgpt_use.adapters.mcp.remote import TokenGate
+
+    reached: list[str] = []
+
+    async def body(scope: dict[str, Any], receive: object, send: object) -> None:
+        del scope, receive, send
+        reached.append("served")
+
+    async def send(message: dict[str, Any]) -> None:
+        del message
+
+    gate = TokenGate(body, BearerVerifier("sekret"))
+    scope = {"type": "http", "method": "OPTIONS", "headers": [], "query_string": b""}
+    anyio.run(gate, scope, _no_message, send)
+    assert reached == ["served"]
+
+
+def test_the_token_gate_reads_a_percent_encoded_query_token() -> None:
+    """A connector URL-encodes the token; the gate has to undo that."""
+    from chatgpt_use.adapters.mcp.remote import TokenGate
+
+    reached: list[str] = []
+
+    async def body(scope: dict[str, Any], receive: object, send: object) -> None:
+        del scope, receive, send
+        reached.append("served")
+
+    async def send(message: dict[str, Any]) -> None:
+        del message
+
+    gate = TokenGate(body, BearerVerifier("a b+c"))
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "headers": [],
+        "query_string": b"token=a%20b%2Bc",
+    }
+    anyio.run(gate, scope, _no_message, send)
+    assert reached == ["served"]
+
+
+def test_an_error_result_carries_the_text_in_both_views() -> None:
+    """`content` and `structuredContent` stay one object, not two formats."""
+    from chatgpt_use.adapters.mcp.remote import _result
+
+    failed = _result("boom", is_error=True)
+    assert failed.is_error is True
+    assert _text(failed) == "boom"
+    assert failed.structured_content == {"content": "boom", "isError": True}
+
+    ok = _result("", is_error=False)
+    assert ok.is_error is False
+    assert _text(ok) == ""
+    assert ok.structured_content == {"content": "", "isError": False}
+
+
+def test_a_unicode_result_survives_the_serialisation() -> None:
+    from chatgpt_use.adapters.mcp.remote import _result
+
+    text = "привет — 日本語 — emoji 🎉"
+    result = _result(text, is_error=False)
+    assert _text(result) == text
+    assert result.structured_content is not None
+    assert result.structured_content["content"] == text

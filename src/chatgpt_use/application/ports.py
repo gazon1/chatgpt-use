@@ -1,0 +1,88 @@
+"""The ports `application` needs for the things it must not own.
+
+Issue #17 fixes the boundary: "Application workflows depend on explicit ports;
+concrete browser, filesystem, subprocess, git-worktree and MCP wiring stays in
+adapters/composition." These are the four ports that sentence needs, and each is
+here because there is a concrete second implementation (the tests) — not to
+build a framework.
+
+`ToolExecutor` deliberately does NOT live here: it is an adapter, and the agent
+loop receives it as a plain callable.
+
+The port modules are imported by the adapters that implement them, which is
+why `application` may not import an adapter but an adapter may import the port
+it satisfies. `ports` itself imports nothing from the project.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+__all__ = [
+    "AuthTokenStore",
+    "ProcessOutcome",
+    "ProcessRunner",
+    "ReviewWorkspace",
+    "ReviewWorkspacePort",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewWorkspace:
+    """A throwaway checkout: where it is, and what it holds.
+
+    `repo` and `dir` are paths the workspace implementation owns; `application`
+    only passes `dir` to the tool executor and later hands the value back to
+    `cleanup`.
+    """
+
+    dir: Path
+    merge_base: str
+    changed_files: int
+
+
+class ReviewWorkspacePort(Protocol):
+    """Creates and destroys the isolated tree `review` reads."""
+
+    def prepare(self, cwd: Path, base: str) -> ReviewWorkspace: ...
+
+    def cleanup(self, workspace: ReviewWorkspace) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessOutcome:
+    """What running an external command ended as."""
+
+    returncode: int
+    #: `None` when the process could not be started at all.
+    missing: bool = False
+
+
+class ProcessRunner(Protocol):
+    """Runs one external command, with a deadline and no orphaned children.
+
+    `handoff` needs this for two reasons the review named: a hung `codex` or
+    `claude` must not wait forever, and a cancelled workflow must take its
+    child process tree with it.
+    """
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        timeout: float | None = None,
+    ) -> ProcessOutcome: ...
+
+
+class AuthTokenStore(Protocol):
+    """The durable MCP token: read it, or write one atomically."""
+
+    def read(self) -> str | None: ...
+
+    def write(self, token: str) -> None: ...
+
+    def exists(self) -> bool: ...

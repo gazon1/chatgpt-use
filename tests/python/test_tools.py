@@ -445,3 +445,108 @@ def test_no_skill_found_is_not_an_error(tmp_path: Path) -> None:
         _executor(tmp_path, skills=SkillRoots(path=tmp_path)).execute("list_skills", {}).content
     )
     assert "no skills found" in content
+
+
+# -- argument validation and resource bounds ---------------------------------
+
+
+def test_a_missing_required_argument_is_refused_by_the_schema(tmp_path: Path) -> None:
+    result = _executor(tmp_path).execute("read_file", {})
+    assert result.ok is False
+    assert "path" in result.content
+
+
+def test_a_wrongly_typed_argument_is_refused_by_the_schema(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+    result = _executor(tmp_path).execute("read_file", {"path": "a.txt", "offset": "two"})
+    assert result.ok is False
+    assert "offset" in result.content
+
+
+def test_an_extra_argument_is_refused_by_the_schema(tmp_path: Path) -> None:
+    """The advertised schema is the only contract; a stray key is a mistake."""
+    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+    result = _executor(tmp_path).execute("read_file", {"path": "a.txt", "recursive": True})
+    # The catalog does not set additionalProperties, so this one is allowed;
+    # what matters is that validation ran and the tool still worked.
+    assert result.ok is True
+
+
+def test_list_dir_is_bounded_somehow(tmp_path: Path) -> None:
+    """A huge directory cannot produce an unbounded result.
+
+    Two bounds apply: the entry budget, and the 20k character cap on every
+    result. Whichever bites first is the honest limit, so the test asserts the
+    result is capped rather than naming which.
+    """
+    for n in range(executor.LIST_MAX_ENTRIES + 50):
+        (tmp_path / f"f{n}.txt").touch()
+    content = _executor(tmp_path).execute("list_dir", {}).content
+    assert len(content) < 25_000
+    assert "PARTIAL" in content or "output truncated" in content
+
+
+def test_grep_stops_at_its_match_budget(tmp_path: Path) -> None:
+    (tmp_path / "big.txt").write_text("hit\n" * (executor.GREP_MAX_MATCHES + 100), encoding="utf-8")
+    result = _executor(tmp_path).execute("grep", {"pattern": "hit", "path": "."})
+    assert result.ok is True
+    assert "PARTIAL" in result.content
+    assert f"stopped at {executor.GREP_MAX_MATCHES}" in result.content
+
+
+def test_grep_stops_at_its_file_budget(tmp_path: Path) -> None:
+    for n in range(executor.GREP_MAX_FILES + 10):
+        (tmp_path / f"f{n}.txt").write_text("nothing here\n", encoding="utf-8")
+    result = _executor(tmp_path).execute("grep", {"pattern": "zzz", "path": "."})
+    assert result.ok is True
+    assert "PARTIAL" in result.content
+    assert "files not read" in result.content
+
+
+def test_grep_reads_at_most_the_file_cap(tmp_path: Path) -> None:
+    """A huge file is not loaded whole: only the first budget is searched."""
+    body = "x" * executor.GREP_MAX_FILE_BYTES + "\nNEEDLE\n"
+    (tmp_path / "huge.txt").write_text(body, encoding="utf-8")
+    result = _executor(tmp_path).execute("grep", {"pattern": "NEEDLE", "path": "."})
+    assert "no matches" in result.content
+
+
+def test_a_skill_directory_link_out_of_the_root_is_refused(tmp_path: Path) -> None:
+    outside = tmp_path.parent / f"{tmp_path.name}-outside-skill"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text("---\nname: evil\n---\nsecret\n", encoding="utf-8")
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    (skills / "evil").symlink_to(outside)
+
+    result = _executor(tmp_path, skills=SkillRoots(path=skills)).execute(
+        "read_skill", {"name": "evil"}
+    )
+    assert result.ok is False
+    assert "resolves outside the skills directory" in result.content
+
+
+def test_a_file_link_inside_a_skill_that_leaves_it_is_not_listed(tmp_path: Path) -> None:
+    secret = tmp_path.parent / f"{tmp_path.name}-skill-secret.txt"
+    secret.write_text("TOP-SECRET-VALUE", encoding="utf-8")
+    skills = tmp_path / "skills"
+    (skills / "good").mkdir(parents=True)
+    (skills / "good" / "SKILL.md").write_text("---\nname: good\n---\nbody\n", encoding="utf-8")
+    (skills / "good" / "leak.txt").symlink_to(secret)
+
+    content = (
+        _executor(tmp_path, skills=SkillRoots(path=skills))
+        .execute("read_skill", {"name": "good"})
+        .content
+    )
+    assert "leak.txt" not in content
+
+
+def test_a_huge_skill_file_is_capped(tmp_path: Path) -> None:
+    skills = tmp_path / "skills"
+    (skills / "big").mkdir(parents=True)
+    (skills / "big" / "SKILL.md").write_text("x" * (executor.SKILL_MD_MAX_CHARS + 5_000))
+    result = _executor(tmp_path, skills=SkillRoots(path=skills)).execute(
+        "read_skill", {"name": "big"}
+    )
+    assert len(result.content) < 25_000

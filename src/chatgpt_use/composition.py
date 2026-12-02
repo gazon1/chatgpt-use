@@ -19,10 +19,13 @@ from typing import Any
 
 import anyio
 
+from .adapters.auth.token_store import FileTokenStore
 from .adapters.browser.chrome_use import find_binary
 from .adapters.browser.session import BrowserOpener
+from .adapters.process.runner import SubprocessRunner
 from .adapters.tools.catalog import catalog_for_profile
 from .adapters.tools.executor import SkillRoots, ToolExecutor
+from .adapters.tools.worktree import GitWorktree
 from .application import init
 from .application.channel import Channel
 from .application.requests import (
@@ -102,7 +105,11 @@ def build_runtime() -> Runtime:
         say=_diagnostic,
         tool_specs=_specs_for_profile,
         tool_executor=_tool_executor,
-        init=lambda request: init.run(paths.auth_file, force=request.force, say=_diagnostic),
+        workspace=GitWorktree(),
+        runner=SubprocessRunner(),
+        init=lambda request: init.run(
+            FileTokenStore(paths.auth_file), force=request.force, say=_diagnostic
+        ),
         server=lambda request: _server(request, paths),
     )
     return Runtime(execute=lambda request: execute(request, channel=build_channel, ports=ports))
@@ -120,7 +127,7 @@ async def _server(request: CommandRequest, paths: Paths) -> CommandOutcome:
     from .adapters.mcp import server as stdio
 
     if isinstance(request, McpRequest):
-        token = request.token or init.load_token(paths.auth_file)
+        token = request.token or FileTokenStore(paths.auth_file).read()
         cwd = Path(request.cwd) if request.cwd is not None else Path.cwd()
         skills = (
             SkillRoots(disabled=True)

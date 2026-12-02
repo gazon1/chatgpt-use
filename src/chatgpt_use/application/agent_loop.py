@@ -1,21 +1,23 @@
 """Agent loop: ChatGPT drives local tools (text protocol) until it answers.
 
-`run` and `review` share this loop. The channel sends a message and returns
-the assistant's reply text; the model is taught the tool protocol by
-`application.tool_protocol.system_prompt`, and tool execution is injected so
-the application layer stays free of adapter imports.
+`run` and `review` share this loop. The channel sends a message and returns the
+assistant's reply text; the model is taught the tool protocol by
+`application.tool_protocol.system_prompt`, and tool execution is injected so the
+application layer stays free of adapter imports.
 
 The loop holds ONE logical request on the channel: every step of a `run` is a
 turn in the same conversation, because the context the model accumulates lives
 there. Opening the tab per step would restart the conversation, and each open
 costs the account a page load.
 
-Transcribed from the Rust reference (`src/cmd/run.rs` → `agent_loop`).
+Transcribed from the Rust reference (`src/cmd/run.rs` → `agent_loop`), with the
+bounds the review asked for: a cap per response as well as per workflow, and a
+malformed envelope refused whole instead of half-executed.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -24,7 +26,7 @@ from ..domain.models import CommandOutcome
 from ..domain.packets import ToolResult
 from .tool_protocol import parse_reply, render_results, system_prompt
 
-__all__ = ["AgentPorts", "run_agent_loop"]
+__all__ = ["MAX_CALLS_PER_RESPONSE", "MAX_CALLS_PER_RUN", "AgentPorts", "run_agent_loop"]
 
 #: The one-shot nudge for a model that opens with prose instead of a call.
 #:
@@ -40,13 +42,28 @@ _NUDGE = (
     "single-line JSON shape for each tool call."
 )
 
+#: How many calls one response may ask for. `max_steps` bounds the ROUNDS; this
+#: bounds the work inside one round, which a model could otherwise use to turn
+#: one step into a thousand tool runs.
+MAX_CALLS_PER_RESPONSE = 25
+
+#: How many tool calls a whole workflow may run. Two independent bounds, because
+#: a model can stay under the per-response cap for many rounds.
+MAX_CALLS_PER_RUN = 200
+
 #: `contract.json` → `tools.result.max_chars` is enforced by the executor; the
 #: loop only decides what a call to an unoffered tool answers.
 _UNAVAILABLE = "tool '{}' is not available here"
 
+#: What the model is told when its envelope could not be used at all.
+_BAD_ENVELOPE = (
+    "That tool_calls block was rejected and NOTHING from it ran: {reason}. "
+    "Re-emit the whole block as valid JSON with one object per call, each carrying a unique "
+    "'id', a 'name', and an object 'input'."
+)
 
-class ToolRunner(Protocol):
-    def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult: ...
+#: Runs one blocking tool call and returns its result.
+Execute = Callable[[str, dict[str, Any], str], Awaitable[ToolResult]]
 
 
 class Send(Protocol):
@@ -55,10 +72,15 @@ class Send(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class AgentPorts:
-    """What the loop needs: one way to send, one way to run a tool."""
+    """What the loop needs: one way to send, one way to run a tool.
+
+    `execute` runs a blocking tool OFF the event loop. It is a callable rather
+    than the runner itself so this layer does not import `anyio`: the
+    composition root supplies the thread-offloading plumbing.
+    """
 
     send: Send
-    executor: ToolRunner
+    execute: Execute
     max_steps: int
     say: Callable[[str], None]
 
@@ -82,8 +104,16 @@ async def run_agent_loop(
         reply_text = await ports.send(_NUDGE)
 
     step = 0
+    spent = 0
     while True:
         reply = parse_reply(reply_text)
+        if reply.is_error:
+            # Nothing from that envelope ran. Tell the model exactly what was
+            # wrong and let it re-emit; a bad block is not a failed workflow,
+            # and it must not consume a step it never used.
+            ports.say(f"[step {step + 1}] rejected tool_calls: {reply.error}")
+            reply_text = await ports.send(_BAD_ENVELOPE.format(reason=reply.error))
+            continue
         if reply.is_text:
             return CommandOutcome(status=RequestStatus.completed, text=reply.text or "")
         step += 1
@@ -96,14 +126,36 @@ async def run_agent_loop(
                 ErrorKind.error,
                 f"max-steps limit ({ports.max_steps}) reached without a final answer",
             )
+        if len(reply.tool_calls) > MAX_CALLS_PER_RESPONSE:
+            raise AppError(
+                ErrorKind.error,
+                f"a single reply asked for {len(reply.tool_calls)} tool calls; the limit is "
+                f"{MAX_CALLS_PER_RESPONSE}. Nothing from it ran.",
+            )
+        if spent + len(reply.tool_calls) > MAX_CALLS_PER_RUN:
+            raise AppError(
+                ErrorKind.error,
+                f"this run has already made {spent} tool calls and this reply asks for "
+                f"{len(reply.tool_calls)} more; the limit is {MAX_CALLS_PER_RUN}. Nothing "
+                "from it ran.",
+            )
         for call in reply.tool_calls:
             ports.say(f"[step {step}] tool: {call.name}")
-        results = [_one_call(call, allowed, ports.executor) for call in reply.tool_calls]
+        results = [await _one_call(call, allowed, ports.execute) for call in reply.tool_calls]
+        spent += len(reply.tool_calls)
         reply_text = await ports.send(render_results(results))
 
 
-def _one_call(call: Any, allowed: set[str], executor: ToolRunner) -> ToolResult:
-    """One tool call, as the result the model sees next turn."""
+async def _one_call(call: Any, allowed: set[str], execute: Execute) -> ToolResult:
+    """One tool call, as the result the model sees next turn.
+
+    The executor runs off the event loop: it may do file I/O, a recursive grep,
+    a `git` subprocess or a shell command, and blocking the loop would stall
+    cancellation and every other task in the process.
+    """
     if call.name not in allowed:
         return ToolResult(id=call.id, ok=False, content=_UNAVAILABLE.format(call.name))
-    return executor.execute(call.name, call.input, call_id=call.id)
+    try:
+        return await execute(call.name, call.input, call.id)
+    except Exception as exc:  # a tool failure is a result, not a crash
+        return ToolResult(id=call.id, ok=False, content=str(exc))

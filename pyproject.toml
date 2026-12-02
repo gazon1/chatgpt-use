@@ -181,8 +181,10 @@ name = "the browser adapter depends on the domain and the infrastructure only"
 type = "forbidden"
 source_modules = ["chatgpt_use.adapters.browser"]
 forbidden_modules = [
+    "chatgpt_use.adapters.auth",
     "chatgpt_use.adapters.http",
     "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.process",
     "chatgpt_use.adapters.tools",
     "chatgpt_use.application",
     "chatgpt_use.cli",
@@ -190,16 +192,46 @@ forbidden_modules = [
 ]
 
 # The tools are driven by the use cases and talk to the domain; the durable
-# state belongs to the infrastructure, and the browser is its own thing.
+# state belongs to the infrastructure, and the browser is its own thing. They
+# may import `application.ports`, which is the interface they implement — that
+# is the direction the port exists for — but never an application use case.
 [[tool.importlinter.contracts]]
-name = "the tool adapter depends on the domain only"
+name = "the tool adapter depends on the domain and the ports only"
 type = "forbidden"
 source_modules = ["chatgpt_use.adapters.tools"]
 forbidden_modules = [
+    "chatgpt_use.adapters.auth",
     "chatgpt_use.adapters.browser",
     "chatgpt_use.adapters.http",
     "chatgpt_use.adapters.mcp",
-    "chatgpt_use.application",
+    "chatgpt_use.adapters.process",
+    "chatgpt_use.application.agent_loop",
+    "chatgpt_use.application.ask",
+    "chatgpt_use.application.channel",
+    "chatgpt_use.application.lifecycle",
+    "chatgpt_use.application.use_cases",
+    "chatgpt_use.application.workflows",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.infrastructure",
+]
+
+# The process runner and the token store implement application ports, so they
+# read `application.ports` and nothing else of the project's logic.
+[[tool.importlinter.contracts]]
+name = "the process and auth adapters depend on the domain and the ports only"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters.process", "chatgpt_use.adapters.auth"]
+forbidden_modules = [
+    "chatgpt_use.adapters.auth",
+    "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.process",
+    "chatgpt_use.adapters.http",
+    "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.tools",
+    "chatgpt_use.application.agent_loop",
+    "chatgpt_use.application.use_cases",
+    "chatgpt_use.application.workflows",
     "chatgpt_use.cli",
     "chatgpt_use.composition",
     "chatgpt_use.infrastructure",
@@ -213,9 +245,11 @@ name = "the protocol adapters depend on the application and the domain only"
 type = "forbidden"
 source_modules = ["chatgpt_use.adapters.http", "chatgpt_use.adapters.mcp"]
 forbidden_modules = [
+    "chatgpt_use.adapters.auth",
     "chatgpt_use.adapters.browser",
     "chatgpt_use.adapters.http",
     "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.process",
     "chatgpt_use.adapters.tools",
     "chatgpt_use.cli",
     "chatgpt_use.composition",

@@ -239,7 +239,40 @@ def serve_http(
         # the OAuth path (`?token=` is not part of it), and the contract fixes
         # both the header and the query form plus the -32000 body.
         app = TokenGate(app, BearerVerifier(token))
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    _install_token_redaction(token)
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        # No access log: every line of it is a request, and a request may
+        # carry `?token=` from a connector that cannot send a header. The
+        # startup lines on stderr are ours and carry no secret.
+        access_log=False,
+    )
+
+
+def _install_token_redaction(token: str | None) -> None:
+    """Make sure the token cannot surface through any logger that stays on.
+
+    `access_log=False` covers uvicorn's own logging, but a 401 from the gate, an
+    error traceback or a third-party logger could still quote a URL. Redacting
+    the literal secret at the logging filter is the belt to that brace.
+    """
+    if not token:
+        return
+    import logging
+
+    class _Redact(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            if token in record.getMessage():
+                record.msg = str(record.getMessage()).replace(token, "<redacted>")
+                record.args = ()
+            return True
+
+    redact = _Redact()
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "mcp", "starlette"):
+        logging.getLogger(name).addFilter(redact)
 
 
 class TokenGate:
@@ -262,9 +295,17 @@ class TokenGate:
         self.app = app
         self.verifier = verifier
 
+    #: The methods that can read or change state on the Streamable HTTP
+    #: transport: `POST` (JSON-RPC), `GET` (the server-to-client SSE stream) and
+    #: `DELETE` (session teardown). `OPTIONS` is a CORS preflight and carries no
+    #: data, so it passes unauthenticated — blocking it would break browsers
+    #: without protecting anything.
+    GUARDED = frozenset({"POST", "GET", "DELETE"})
+
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        is_post = scope.get("type") == "http" and scope.get("method") == "POST"
-        if is_post and not self.verifier.accepts(_presented(scope)):
+        is_http = scope.get("type") == "http"
+        guarded = is_http and scope.get("method") in self.GUARDED
+        if guarded and not self.verifier.accepts(_presented(scope)):
             body = json.dumps(self.UNAUTHORIZED).encode()
             await send(
                 {

@@ -15,7 +15,8 @@ from typing import Any
 
 import pytest
 
-from chatgpt_use.application import review_workspace, workflows
+from chatgpt_use.adapters.tools import worktree
+from chatgpt_use.application import workflows
 from chatgpt_use.application.requests import (
     ChannelOptions,
     HandoffRequest,
@@ -49,7 +50,7 @@ class FakeTurn:
 
 @dataclass
 class FakeSession:
-    turn: FakeTurn
+    turn: Any
 
     async def stop(self, conversation_id: str, *, budget: float) -> None:
         raise NotImplementedError
@@ -80,6 +81,7 @@ class RecordingExecutor:
     seen: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
 
     def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult:
+        """The synchronous tool, as the adapter exposes it."""
         self.seen.append((name, arguments, call_id))
         return ToolResult(id=call_id, ok=True, content=f"{name} says hi")
 
@@ -224,14 +226,15 @@ def test_review_reads_an_isolated_worktree_and_cleans_it_up(
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             tool_executor=_executor,
             specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
             say=lambda _line: None,
         )
     )
     assert outcome.status is RequestStatus.completed
     assert outcome.text == "the review"
-    worktree = saw_cwd[0]
-    assert worktree != repo
-    assert not worktree.exists(), "the worktree is removed after the run"
+    reviewed = saw_cwd[0]
+    assert reviewed != repo
+    assert not reviewed.exists(), "the worktree is removed after the run"
     # The user's tree is untouched: the change is still there, uncommitted.
     assert (repo / "a.txt").read_text(encoding="utf-8") == "one\ntwo\n"
     assert (repo / "new.txt").exists()
@@ -253,6 +256,7 @@ def test_review_keeps_the_worktree_with_keep(repo: Path, monkeypatch: pytest.Mon
             channel_factory=_factory(FakeChannel(FakeSession(FakeTurn(["r"])))),
             tool_executor=_executor,
             specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
             say=kept.append,
         )
     )
@@ -261,10 +265,8 @@ def test_review_keeps_the_worktree_with_keep(repo: Path, monkeypatch: pytest.Mon
         assert saw_cwd[0].exists()
         assert any("kept the review worktree" in line for line in kept)
     finally:
-        review_workspace.cleanup_workspace(
-            review_workspace.ReviewWorkspace(
-                repo=repo, dir=saw_cwd[0], merge_base="", changed_files=0
-            )
+        worktree.cleanup_workspace(
+            worktree.ReviewWorkspace(dir=saw_cwd[0], merge_base="", changed_files=0)
         )
 
 
@@ -285,6 +287,7 @@ def test_review_cleans_up_when_the_channel_fails(
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             tool_executor=_executor,
             specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
             say=lambda _line: None,
         )
     )
@@ -302,6 +305,7 @@ def test_review_refuses_outside_a_repository(
             channel_factory=_factory(FakeChannel(FakeSession(FakeTurn(["r"])))),
             tool_executor=lambda **_kw: RecordingExecutor(),
             specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
             say=lambda _line: None,
         )
     )
@@ -310,13 +314,13 @@ def test_review_refuses_outside_a_repository(
 
 def test_the_review_worktree_carries_the_uncommitted_work(repo: Path) -> None:
     """The change under review is visible in the worktree, uncommitted work too."""
-    ws = review_workspace.prepare_workspace(repo, "main")
+    ws = worktree.prepare_workspace(repo, "main")
     try:
         assert (ws.dir / "a.txt").read_text(encoding="utf-8") == "one\ntwo\n"
         assert (ws.dir / "new.txt").read_text(encoding="utf-8") == "untracked\n"
         assert ws.changed_files >= 1
     finally:
-        review_workspace.cleanup_workspace(ws)
+        worktree.cleanup_workspace(ws)
 
 
 def test_the_review_task_pins_the_merge_base_and_the_focus() -> None:
@@ -426,6 +430,19 @@ def test_ask_mode_reports_an_unparseable_reply() -> None:
         )
     )
     assert outcome.status is RequestStatus.unparseable
+
+
+class _Runner:
+    """A process runner that starts nothing."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def run(self, argv: Any, *, cwd: Path, timeout: float | None = None) -> Any:
+        from chatgpt_use.application.ports import ProcessOutcome
+
+        self.calls.append(list(argv))
+        return ProcessOutcome(returncode=0)
 
 
 def _packet_reply() -> str:
@@ -549,7 +566,9 @@ def test_handoff_dry_run_prints_the_command_and_sends_nothing(tmp_path: Path) ->
     packet.write_text(json.dumps(CONTRACT["delegation"]["packet"]), encoding="utf-8")
     outcome = asyncio.run(
         workflows.run_handoff(
-            HandoffRequest(packet=str(packet), to=Executor.codex), say=lambda _line: None
+            HandoffRequest(packet=str(packet), to=Executor.codex),
+            runner=_Runner(),
+            say=lambda _line: None,
         )
     )
     assert outcome.status is RequestStatus.completed
@@ -567,7 +586,9 @@ def test_handoff_refuses_a_blocked_plan(tmp_path: Path) -> None:
     packet.write_text(json.dumps(blocked), encoding="utf-8")
     outcome = asyncio.run(
         workflows.run_handoff(
-            HandoffRequest(packet=str(packet), to=Executor.codex), say=lambda _line: None
+            HandoffRequest(packet=str(packet), to=Executor.codex),
+            runner=_Runner(),
+            say=lambda _line: None,
         )
     )
     assert outcome.status is RequestStatus.failed
@@ -583,7 +604,9 @@ def test_handoff_refuses_a_revise_plan(tmp_path: Path) -> None:
     packet.write_text(json.dumps(revise), encoding="utf-8")
     outcome = asyncio.run(
         workflows.run_handoff(
-            HandoffRequest(packet=str(packet), to=Executor.claude_code), say=lambda _line: None
+            HandoffRequest(packet=str(packet), to=Executor.claude_code),
+            runner=_Runner(),
+            say=lambda _line: None,
         )
     )
     assert outcome.status is RequestStatus.failed
@@ -595,6 +618,7 @@ def test_handoff_reports_a_missing_packet(tmp_path: Path) -> None:
     outcome = asyncio.run(
         workflows.run_handoff(
             HandoffRequest(packet=str(tmp_path / "nope.json"), to=Executor.codex),
+            runner=_Runner(),
             say=lambda _line: None,
         )
     )
@@ -608,7 +632,9 @@ def test_handoff_reports_a_packet_without_json(tmp_path: Path) -> None:
     packet.write_text("not json at all", encoding="utf-8")
     outcome = asyncio.run(
         workflows.run_handoff(
-            HandoffRequest(packet=str(packet), to=Executor.codex), say=lambda _line: None
+            HandoffRequest(packet=str(packet), to=Executor.codex),
+            runner=_Runner(),
+            say=lambda _line: None,
         )
     )
     assert outcome.status is RequestStatus.failed
@@ -626,3 +652,135 @@ def test_the_rendered_instruction_has_the_sections_the_executor_reads() -> None:
     instruction = render_instruction(packet)
     for section in ("GOAL", "SUMMARY", "PLAN", "ACCEPTANCE CRITERIA", "TESTS TO RUN", "DO NOT:"):
         assert section in instruction, section
+
+
+# -- the review guarantees the review of PR #52 asked us to prove -------------
+
+
+def test_a_cancelled_review_removes_the_worktree(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`CancelledError` is a BaseException: only `finally` cleans up for it."""
+    import anyio
+
+    monkeypatch.chdir(repo)
+    saw_cwd: list[Path] = []
+    started = anyio.Event()
+
+    def _executor(**kw: Any) -> RecordingExecutor:
+        saw_cwd.append(kw["cwd"])
+        return RecordingExecutor()
+
+    class _CancellingTurn:
+        async def run(self, message: str, *, budget: float | None = None, images: Any = ()) -> str:
+            del message, budget, images
+            started.set()
+            # Never returns: the workflow is cancelled while this turn waits.
+            await anyio.sleep_forever()
+            return ""
+
+    async def scenario() -> None:
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: workflows.run_review(
+                    ReviewRequest(base="main"),
+                    channel_factory=_factory(FakeChannel(FakeSession(_CancellingTurn()))),
+                    tool_executor=_executor,
+                    specs_for_profile=lambda profile: SPECS,
+                    workspace=worktree.GitWorktree(),
+                    say=lambda _line: None,
+                )
+            )
+            await started.wait()
+            assert saw_cwd[0].exists(), "the worktree exists while the review runs"
+            group.cancel_scope.cancel()
+
+    anyio.run(scenario)
+    assert not saw_cwd[0].exists(), "cancellation still removes the worktree"
+
+
+def test_an_untracked_symlink_is_not_dereferenced(repo: Path) -> None:
+    """A link to a secret outside the repo must not become its contents."""
+    secret = repo.parent / f"{repo.name}-secret.txt"
+    secret.write_text("TOP-SECRET-VALUE", encoding="utf-8")
+    (repo / "leak.txt").symlink_to(secret)
+
+    ws = worktree.prepare_workspace(repo, "main")
+    try:
+        leaked = ws.dir / "leak.txt"
+        assert not leaked.exists(), "the escaping link is not carried into the worktree"
+    finally:
+        worktree.cleanup_workspace(ws)
+
+
+def _reads_through(path: Path) -> bool:
+    """Does the worktree's copy expose the external contents?"""
+    try:
+        return "TOP-SECRET-VALUE" in path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+def test_an_untracked_broken_symlink_does_not_fail_the_review(repo: Path) -> None:
+    """A link that resolves to nothing is skipped, not an error."""
+    (repo / "dangling.txt").symlink_to(repo / "does-not-exist")
+    ws = worktree.prepare_workspace(repo, "main")
+    try:
+        assert not (ws.dir / "dangling.txt").exists()
+    finally:
+        worktree.cleanup_workspace(ws)
+
+
+def test_an_untracked_symlink_inside_the_repo_is_carried(repo: Path) -> None:
+    """A link that stays inside the repository is reproduced as a link."""
+    (repo / "target.txt").write_text("inner", encoding="utf-8")
+    (repo / "inner-link.txt").symlink_to(repo / "target.txt")
+    ws = worktree.prepare_workspace(repo, "main")
+    try:
+        link = ws.dir / "inner-link.txt"
+        assert link.is_symlink()
+        assert link.read_text(encoding="utf-8") == "inner"
+    finally:
+        worktree.cleanup_workspace(ws)
+
+
+def test_prepare_never_deletes_a_directory_it_did_not_create(repo: Path) -> None:
+    """The old shape `rmtree`d a colliding name. A fresh name is made instead."""
+    first = worktree.prepare_workspace(repo, "main")
+    try:
+        # A second prepare must get its own directory, not reuse or delete this.
+        second = worktree.prepare_workspace(repo, "main")
+        try:
+            assert first.dir != second.dir
+            assert first.dir.exists(), "the first worktree is untouched"
+        finally:
+            worktree.cleanup_workspace(second)
+    finally:
+        worktree.cleanup_workspace(first)
+
+
+def test_work_reports_incomplete_when_max_turns_is_hit() -> None:
+    """Running out of turns is not the same as finishing the task."""
+    reply = "$ make\ncompiled 42 files, all tests passed\nSTATUS: CONTINUE"
+    turn = FakeTurn([reply] * 20)
+    outcome = asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", loop=True, max_turns=2, retries=0),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.incomplete
+    assert outcome.text is not None, "the transcript is still returned"
+
+
+def test_work_reports_completed_when_the_model_says_done() -> None:
+    turn = FakeTurn(["$ make\nall tests passed\nSTATUS: DONE"])
+    outcome = asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", loop=True, max_turns=3, retries=0),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed

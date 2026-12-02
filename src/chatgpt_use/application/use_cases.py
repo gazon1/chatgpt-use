@@ -25,6 +25,7 @@ from ..domain.structured import Schema, load_schema
 from ..domain.turn import RefreshOutcome
 from . import ask, lifecycle, workflows
 from .channel import Channel
+from .ports import ProcessRunner, ReviewWorkspacePort
 from .requests import (
     AgentMcpRequest,
     AskRequest,
@@ -103,6 +104,10 @@ class Ports:
     #: of `adapters.tools` (issue #17).
     tool_specs: workflows.SpecsForProfile | None = None
     tool_executor: workflows.ToolExecutorFactory | None = None
+    #: The throwaway worktree `review` reads (`ports.ReviewWorkspacePort`).
+    workspace: ReviewWorkspacePort | None = None
+    #: The external-command runner `handoff` uses (`ports.ProcessRunner`).
+    runner: ProcessRunner | None = None
     #: `init`: writes the MCP auth token.
     init: Callable[[Any], CommandOutcome] | None = None
     #: `mcp` and `agent-mcp`: the two servers, wired by the composition root.
@@ -161,7 +166,9 @@ async def execute(
     if isinstance(request, (RunRequest, ReviewRequest, WorkRequest)):
         return await _agent_command(request, channel, ports)
     if isinstance(request, HandoffRequest):
-        return await workflows.run_handoff(request, _say(ports))
+        if ports is None or ports.runner is None:
+            raise PendingPortError("the process runner is not wired")
+        return await workflows.run_handoff(request, runner=ports.runner, say=_say(ports))
     if isinstance(request, InitRequest):
         if ports is None or ports.init is None:
             raise PendingPortError("the auth store is not wired")
@@ -187,7 +194,12 @@ async def _agent_command(
     request: Any, channel: ChannelFactory, ports: Ports | None
 ) -> CommandOutcome:
     """`run`, `review` and `work`: the workflows that drive local tools."""
-    if ports is None or ports.tool_specs is None or ports.tool_executor is None:
+    if (
+        ports is None
+        or ports.tool_specs is None
+        or ports.tool_executor is None
+        or ports.workspace is None
+    ):
         raise PendingPortError("the local tools are not wired to their ports yet")
     say = _say(ports)
     if isinstance(request, RunRequest):
@@ -204,6 +216,7 @@ async def _agent_command(
             channel_factory=channel,
             tool_executor=ports.tool_executor,
             specs_for_profile=ports.tool_specs,
+            workspace=ports.workspace,
             say=say,
         )
     return await workflows.run_work(request, channel_factory=channel, say=say)

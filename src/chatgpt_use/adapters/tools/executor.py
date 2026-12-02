@@ -20,9 +20,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import jsonschema
+
 from ...domain.enums import PermissionMode
 from ...domain.packets import ToolResult
-from .catalog import RESULT_MAX_CHARS, TRUNCATION_NOTE
+from .catalog import RESULT_MAX_CHARS, TRUNCATION_NOTE, tool_spec
 from .policy import filtered_env, gate_command
 
 __all__ = [
@@ -38,6 +40,19 @@ READ_WINDOW_LINES = 600
 READ_MAX_LINES = 2000
 READ_MAX_CHARS = 30_000
 GIT_OUTPUT_CAP = 20_000
+
+#: How many directory entries `list_dir` will enumerate before it stops.
+LIST_MAX_ENTRIES = 5_000
+#: How many files `grep` will open before it stops looking.
+GREP_MAX_FILES = 2_000
+#: How many bytes of one file `grep` will read (it does not stream the rest).
+GREP_MAX_FILE_BYTES = 4_000_000
+#: How many matching lines `grep` will collect.
+GREP_MAX_MATCHES = 1_000
+#: How much of one SKILL.md is returned; instructions are prose, not a payload.
+SKILL_MD_MAX_CHARS = 100_000
+#: How many files one skill listing names.
+SKILL_MAX_FILES = 500
 
 
 class ApprovalDenied(RuntimeError):
@@ -128,6 +143,7 @@ class ToolExecutor:
         handler = handlers.get(name)
         if handler is None:
             raise ValueError(f"unknown tool: {name}")
+        _validate(name, args)
         return handler(args)
 
     # -- helpers -------------------------------------------------------------
@@ -206,7 +222,12 @@ class ToolExecutor:
             if not rel or rel == ".":
                 continue
             lines.append(f"{rel}/" if child.is_dir() else rel)
-        return "\n".join(lines) if lines else "(empty directory)"
+            if len(lines) >= LIST_MAX_ENTRIES:
+                break
+        body = "\n".join(lines) if lines else "(empty directory)"
+        if len(lines) >= LIST_MAX_ENTRIES:
+            body += _budget_note("list_dir", len(lines), LIST_MAX_ENTRIES)
+        return body
 
     def _grep(self, args: dict[str, Any]) -> str:
         pattern = self._require_string(args, "pattern")
@@ -216,13 +237,15 @@ class ToolExecutor:
             raise ValueError(f"grep: invalid regex {pattern!r}: {exc}") from exc
         raw = args.get("path")
         search = self._resolve(raw if isinstance(raw, str) and raw else ".", must_exist=True)
-        files = (
+        found = (
             [search] if search.is_file() else sorted(p for p in search.rglob("*") if p.is_file())
         )
+        files = found[:GREP_MAX_FILES]
         matches: list[str] = []
         for file_path in files:
             try:
-                data = file_path.read_bytes()
+                with file_path.open("rb") as handle:
+                    data = handle.read(GREP_MAX_FILE_BYTES)
             except OSError:
                 continue
             try:
@@ -233,7 +256,18 @@ class ToolExecutor:
             for line_no, line in enumerate(text.splitlines(), start=1):
                 if regex.search(line):
                     matches.append(f"{rel}:{line_no}: {line}")
-        return "\n".join(matches) if matches else f"(no matches for {pattern!r})"
+                    if len(matches) >= GREP_MAX_MATCHES:
+                        break
+            if len(matches) >= GREP_MAX_MATCHES:
+                break
+        body = "\n".join(matches) if matches else f"(no matches for {pattern!r})"
+        if len(matches) >= GREP_MAX_MATCHES:
+            body += _budget_note("grep", len(matches), GREP_MAX_MATCHES)
+        elif len(found) > GREP_MAX_FILES:
+            body += _budget_note(
+                "grep", len(files), GREP_MAX_FILES, f"{len(found) - len(files)} files not read. "
+            )
+        return body
 
     def _bash(self, args: dict[str, Any]) -> str:
         command = self._require_string(args, "command")
@@ -356,11 +390,19 @@ class ToolExecutor:
                 f"read_skill: no skill named {name!r} (no {skill_md}). "
                 "Use list_skills to see what's available."
             )
-        content = skill_md.read_text(encoding="utf-8", errors="replace")
+        # A skill directory that is a symlink could point anywhere; a read
+        # boundary that lets it would make the skill root an unrestricted
+        # reader. Checked after existence, so a missing skill still says so.
+        if not _within(root.resolve(), skill_root):
+            raise ValueError(f"read_skill: {name!r} resolves outside the skills directory")
+        content = skill_md.read_text(encoding="utf-8", errors="replace")[:SKILL_MD_MAX_CHARS]
         files: list[str] = []
         if skill_root.is_dir():
             for file_path in sorted(skill_root.rglob("*")):
-                if file_path.is_file():
+                if len(files) >= SKILL_MAX_FILES:
+                    break
+                # A link inside the skill that leaves it is not a skill file.
+                if file_path.is_file() and _within(skill_root.resolve(), file_path):
                     files.append(file_path.relative_to(skill_root).as_posix())
         files_block = "\n".join(f"- {item}" for item in files)
         return (
@@ -374,6 +416,42 @@ class ToolExecutor:
 
 
 # -- pure helpers ------------------------------------------------------------
+
+
+def _within(root: Path, candidate: Path) -> bool:
+    """Does `candidate` resolve to somewhere under `root`?
+
+    A broken link, a link out of the tree and an unreadable path all answer
+    no: the safe direction for a read boundary.
+    """
+    try:
+        return candidate.resolve(strict=True).is_relative_to(root)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _validate(name: str, args: dict[str, Any]) -> None:
+    """Check the call against the SAME schema the catalog advertises.
+
+    One source of truth: a tool cannot advertise a constraint it does not
+    enforce, and the model is told about a bad argument before anything runs.
+    """
+    spec = tool_spec(name)
+    if spec is None:
+        raise ValueError(f"unknown tool: {name}")
+    try:
+        jsonschema.validate(args, spec.input_schema)
+    except jsonschema.ValidationError as exc:
+        where = ".".join(str(part) for part in exc.absolute_path) or "input"
+        raise ValueError(f"{name}: invalid {where}: {exc.message}") from exc
+
+
+def _budget_note(kind: str, shown: int, limit: int, extra: str = "") -> str:
+    """The honest footer of a bounded result."""
+    return (
+        f"\n\n[{kind} stopped at {shown} (the limit is {limit}); the result is PARTIAL. "
+        f"{extra}Narrow the path or the pattern.]"
+    )
 
 
 def _int_arg(value: Any, *, default: int, minimum: int) -> int:

@@ -11,7 +11,6 @@ Transcribed from the Rust reference: `src/cmd/run.rs`, `review.rs`, `work.rs`,
 from __future__ import annotations
 
 import contextlib
-import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -21,8 +20,9 @@ from ..domain.enums import DelegationMode, Executor, PermissionMode
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.packets import DelegationPacket, DelegationVerdict
-from . import delegation, review_workspace
+from . import delegation
 from .agent_loop import AgentPorts, Send, run_agent_loop
+from .ports import ProcessRunner, ReviewWorkspace, ReviewWorkspacePort
 
 __all__ = [
     "ChannelFactory",
@@ -98,6 +98,7 @@ async def run_run(
         profile="full",
     )
     specs = specs_for_profile("full")
+    execute = _threaded(executor)
     try:
         channel = channel_factory(request.channel)
     except Exception as exc:
@@ -109,7 +110,7 @@ async def run_run(
                 specs,
                 AgentPorts(
                     send=_sender(session),
-                    executor=executor,
+                    execute=execute,
                     max_steps=request.max_steps,
                     say=say,
                 ),
@@ -127,6 +128,7 @@ async def run_review(
     channel_factory: ChannelFactory,
     tool_executor: ToolExecutorFactory,
     specs_for_profile: SpecsForProfile,
+    workspace: ReviewWorkspacePort,
     say: Callable[[str], None],
 ) -> CommandOutcome:
     """Code review in a throwaway worktree, with the read-only tool set.
@@ -136,7 +138,7 @@ async def run_review(
     is cleaned up on every exit unless `--keep`.
     """
     try:
-        ws = review_workspace.prepare_workspace(Path.cwd(), request.base)
+        ws = workspace.prepare(Path.cwd(), request.base)
     except Exception as exc:
         return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
     say(
@@ -152,30 +154,34 @@ async def run_review(
         )
         channel = channel_factory(request.channel)
         async with channel.hold() as session:
-            outcome = await run_agent_loop(
+            return await run_agent_loop(
                 _review_task(request.base, ws.merge_base, request.focus),
                 specs_for_profile("read-only"),
                 AgentPorts(
                     send=_sender(session),
-                    executor=executor,
+                    execute=_threaded(executor),
                     max_steps=request.max_steps,
                     say=say,
                 ),
             )
     except Exception as exc:
-        _cleanup(ws, request.keep, say)
         return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
-    _cleanup(ws, request.keep, say)
-    return outcome
+    finally:
+        # `finally`, not an except arm: a cancelled run raises
+        # `asyncio.CancelledError`, which is a `BaseException` and would slip
+        # past `except Exception`, leaving the worktree registered on disk.
+        _cleanup(ws, request.keep, say, workspace)
 
 
-def _cleanup(ws: review_workspace.ReviewWorkspace, keep: bool, say: Callable[[str], None]) -> None:
+def _cleanup(
+    ws: ReviewWorkspace, keep: bool, say: Callable[[str], None], workspace: ReviewWorkspacePort
+) -> None:
     """Remove the worktree, on every exit path."""
     if keep:
         say(f"kept the review worktree at {ws.dir}")
         return
     with contextlib.suppress(Exception):
-        review_workspace.cleanup_workspace(ws)
+        workspace.cleanup(ws)
 
 
 def _review_task(base: str, merge_base: str, focus: str | None) -> str:
@@ -364,7 +370,7 @@ async def run_work(
         return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
     try:
         async with channel.hold() as session:
-            text = await _drive_work(
+            text, reached_limit = await _drive_work(
                 session,
                 request.task,
                 request.loop,
@@ -374,6 +380,12 @@ async def run_work(
             )
     except Exception as exc:
         return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+    if reached_limit:
+        # The loop ran out of turns before ChatGPT said it was done. Reporting
+        # `completed` here would claim an unfinished task, so this is the
+        # contract's `incomplete` — the same status a turn that never settled
+        # gets. The transcript still carries what was done.
+        return CommandOutcome(status=RequestStatus.incomplete, text=text)
     return CommandOutcome(status=RequestStatus.completed, text=text)
 
 
@@ -384,7 +396,8 @@ async def _drive_work(
     retries: int,
     max_turns: int,
     say: Callable[[str], None],
-) -> str:
+) -> tuple[str, bool]:
+    """The transcript, and whether the turn budget ran out without `STATUS: DONE`."""
     prompt = (
         f"TASK: {task}\n\n"
         "Carry out the TASK above RIGHT NOW on the local project using your connected "
@@ -402,13 +415,13 @@ async def _drive_work(
     reply = await _send_until_substantive(session, prompt, retries, say)
     transcript = reply
     if not loop:
-        return transcript
+        return transcript, False
     turn = 1
     limit = max(1, max_turns)
     while turn < limit:
         if _status_is_done(reply):
             say(f"loop: ChatGPT reported STATUS: DONE after {turn} turn(s)")
-            return transcript
+            return transcript, False
         turn += 1
         say(f"loop: turn {turn}/{max_turns} — sending continue")
         cont = (
@@ -423,7 +436,7 @@ async def _drive_work(
                 f"loop: hit --max-turns {max_turns} without STATUS: DONE — "
                 "returning progress so far"
             )
-    return transcript
+    return transcript, True
 
 
 async def _send_until_substantive(
@@ -465,7 +478,9 @@ def _status_is_done(reply: str) -> bool:
 # -- handoff ----------------------------------------------------------------
 
 
-async def run_handoff(request: Any, say: Callable[[str], None]) -> CommandOutcome:
+async def run_handoff(
+    request: Any, *, runner: ProcessRunner, say: Callable[[str], None]
+) -> CommandOutcome:
     """Assemble the executor instruction, and run it when `--execute`."""
     raw = sys.stdin.read() if request.packet == "-" else None
     if raw is None:
@@ -512,29 +527,23 @@ async def run_handoff(request: Any, say: Callable[[str], None]) -> CommandOutcom
     say(instruction)
     say("--- end instruction ---")
     try:
-        # The argv is explicit and built from the two known executors; `cwd`
-        # is the caller's own directory.
-        proc = subprocess.run(  # noqa: S603
-            _executor_argv(request.to, instruction), cwd=str(cwd), check=False
-        )
-    except FileNotFoundError as exc:
-        return CommandOutcome(
-            status=RequestStatus.failed,
-            error=ErrorInfo(
-                kind=ErrorKind.error, message=f"failed to spawn {executor_name}: {exc}"
-            ),
-        )
+        outcome = runner.run(_executor_argv(request.to, instruction), cwd=cwd)
     except Exception as exc:
         return CommandOutcome(
             status=RequestStatus.failed,
             error=ErrorInfo(kind=ErrorKind.error, message=f"failed to run {executor_name}: {exc}"),
         )
-    if proc.returncode != 0:
+    if outcome.missing:
+        return CommandOutcome(
+            status=RequestStatus.failed,
+            error=ErrorInfo(kind=ErrorKind.error, message=f"failed to spawn {executor_name}"),
+        )
+    if outcome.returncode != 0:
         return CommandOutcome(
             status=RequestStatus.failed,
             error=ErrorInfo(
                 kind=ErrorKind.error,
-                message=f"{executor_name} exited with status {proc.returncode}",
+                message=f"{executor_name} exited with status {outcome.returncode}",
             ),
         )
     return CommandOutcome(
@@ -570,6 +579,29 @@ def _command_line(executor: Executor, instruction: str) -> str:
 
 
 # -- shared -----------------------------------------------------------------
+
+
+def _threaded(executor: ToolRunner) -> Any:
+    """Run a blocking tool call off the event loop.
+
+    The executor is synchronous by design (it is the adapter's own little
+    surface), and every tool it runs is blocking: file I/O, a recursive grep,
+    a `git` or shell subprocess. Awaiting it on the loop would stall
+    cancellation and every other task for the duration of a build.
+
+    `anyio` is already a runtime dependency of the package, and the composition
+    root already runs the whole command under it, so this needs no new one.
+    """
+
+    async def execute(name: str, arguments: dict[str, Any], call_id: str) -> Any:
+        import anyio
+
+        return await anyio.to_thread.run_sync(
+            lambda: executor.execute(name, arguments, call_id=call_id),
+            abandon_on_cancel=True,
+        )
+
+    return execute
 
 
 def _sender(session: Any) -> Send:

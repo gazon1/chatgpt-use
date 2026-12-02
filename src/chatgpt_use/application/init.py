@@ -1,26 +1,24 @@
 """`chatgpt-use init`: the auth token the MCP server loads (issue #18).
 
-`contract.json` → `paths.auth`: `~/.chatgpt-use/auth.json`, mode 0600 on unix,
-holding `{"token": ..., "v": 1}`. `mcp` loads it when `--token` is omitted.
+The application decides *what* to write and says so; the durable file is the
+`AuthTokenStore` port, implemented in `adapters/auth/token_store.py`.
 
-Transcribed from `src/cmd/init.rs`.
+`contract.json` → `paths.auth`: `~/.chatgpt-use/auth.json`, mode 0600 on unix.
+`mcp` loads it when `--token` is omitted.
 """
 
 from __future__ import annotations
 
-import json
-import os
 import secrets
 from collections.abc import Callable
-from pathlib import Path
 
 from ..domain.errors import RequestStatus
 from ..domain.models import CommandOutcome
+from .ports import AuthTokenStore
 
-__all__ = ["AUTH_VERSION", "load_token", "random_token", "run"]
+__all__ = ["AUTH_VERSION", "random_token", "run"]
 
-
-#: The version marker the reference writes next to the token.
+#: The version marker written next to the token.
 AUTH_VERSION = 1
 
 
@@ -29,45 +27,28 @@ def random_token() -> str:
     return "cgu-" + secrets.token_hex(16)
 
 
-def load_token(path: Path) -> str | None:
-    """The saved token, or `None` when there is no readable one."""
-    try:
-        body = path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    try:
-        value = json.loads(body)
-    except json.JSONDecodeError:
-        return None
-    token = value.get("token") if isinstance(value, dict) else None
-    return token if isinstance(token, str) and token else None
-
-
-def run(path: Path, *, force: bool, say: Callable[[str], None]) -> CommandOutcome:
+def run(store: AuthTokenStore, *, force: bool, say: Callable[[str], None]) -> CommandOutcome:
     """Write the token, or report the one already there."""
-    if path.exists() and not force:
-        existing = load_token(path)
+    where = str(getattr(store, "path", "the auth file"))
+    if store.exists() and not force:
+        existing = store.read()
         if existing is not None:
             return CommandOutcome(
                 status=RequestStatus.completed,
                 text=(
-                    f"auth token already exists at {path}\n"
+                    f"auth token already exists at {where}\n"
                     f"token: {existing}\n"
                     "(re-run with --force to regenerate)"
                 ),
             )
 
     token = random_token()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"token": token, "v": AUTH_VERSION}, indent=2), encoding="utf-8")
-    if os.name != "nt":
-        # Owner read/write only: the token is the gate on a tunneled server.
-        path.chmod(0o600)
-    say(f"wrote auth token to {path}")
+    store.write(token)
+    say(f"wrote auth token to {where}")
     return CommandOutcome(
         status=RequestStatus.completed,
         text=(
-            f"\u2713 wrote auth token to {path}\n"
+            f"\u2713 wrote auth token to {where}\n"
             f"  token: {token}\n"
             "\n"
             "Next steps:\n"

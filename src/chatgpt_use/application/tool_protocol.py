@@ -30,6 +30,8 @@ class ToolCall:
 class Reply:
     text: str | None = None
     tool_calls: tuple[ToolCall, ...] = ()
+    #: Why an envelope that carried `tool_calls` could not be used.
+    error: str | None = None
 
     @property
     def is_text(self) -> bool:
@@ -37,7 +39,11 @@ class Reply:
 
     @property
     def is_tools(self) -> bool:
-        return self.text is None
+        return self.text is None and self.error is None
+
+    @property
+    def is_error(self) -> bool:
+        return self.error is not None
 
 
 _HEAD = """You are the reasoning core of an automated coding system. The text below is a
@@ -116,22 +122,36 @@ def system_prompt(tools: Sequence[Mapping[str, Any]], task: str) -> str:
 
 
 def parse_reply(text: str) -> Reply:
+    """The reply as a final answer, or as the calls it asks for.
+
+    A malformed call rejects the WHOLE envelope rather than being dropped. The
+    Rust reference fails the parse on a bad call (`serde` refuses the envelope),
+    and a partial run is worse than a refused one: the model asked for three
+    actions, two happen, the third silently does not, and nothing asked it why.
+    So an unusable call becomes a `Reply.error` the loop feeds back as one
+    validation message, and the next turn re-emits a valid block.
+    """
     envelope = _find_envelope(text)
     if envelope is None:
         return Reply(text=text)
-    calls: list[ToolCall] = []
     raw_calls = envelope.get("tool_calls")
     if not isinstance(raw_calls, list) or not raw_calls:
         return Reply(text=text)
+    calls: list[ToolCall] = []
+    seen: set[str] = set()
     for index, raw in enumerate(raw_calls):
         if not isinstance(raw, dict):
-            continue
+            return Reply(error=f"tool_calls[{index}] is not an object")
         name = raw.get("name")
         if not isinstance(name, str) or not name:
-            continue
+            return Reply(error=f"tool_calls[{index}] has no 'name'")
         call_id = raw.get("id")
         if not isinstance(call_id, str) or not call_id:
             call_id = f"call_{index}"
+        if call_id in seen:
+            # Two results would be ambiguous for the same id.
+            return Reply(error=f"duplicate call id {call_id!r}")
+        seen.add(call_id)
         input_obj = raw.get("input")
         if input_obj is None:
             for alias in ("arguments", "parameters", "args"):
@@ -141,10 +161,8 @@ def parse_reply(text: str) -> Reply:
         if input_obj is None:
             input_obj = {}
         if not isinstance(input_obj, dict):
-            input_obj = {}
+            return Reply(error=f"tool_calls[{index}] ('{name}') has a non-object 'input'")
         calls.append(ToolCall(id=call_id, name=name, input=input_obj))
-    if not calls:
-        return Reply(text=text)
     return Reply(tool_calls=tuple(calls))
 
 
