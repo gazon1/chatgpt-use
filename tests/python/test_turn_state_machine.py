@@ -1413,7 +1413,7 @@ def test_case_7_1_the_load_limits_own_retry_is_pressed_once_and_the_chat_comes_b
         page,  # type: ignore[arg-type]
         conversation,
         poll_interval=0.01,
-        recovery_backoff=(0.01,),
+        recovery_backoff=0.01,
         recovery_retry_settle=0.05,
         recovery_settle_poll=0.01,
     )
@@ -1450,7 +1450,7 @@ def test_case_7_2_without_a_retry_the_page_reattaches_to_the_pinned_chat() -> No
         page,  # type: ignore[arg-type]
         conversation,
         poll_interval=0.01,
-        recovery_backoff=(0.01,),
+        recovery_backoff=0.01,
         recovery_retry_settle=0.05,
         recovery_settle_poll=0.01,
     )
@@ -1483,7 +1483,7 @@ def test_case_7_3_a_limit_that_survives_the_retry_navigates_once_back_to_the_pin
         page,  # type: ignore[arg-type]
         conversation,
         poll_interval=0.01,
-        recovery_backoff=(0.01,),
+        recovery_backoff=0.01,
         recovery_retry_settle=0.05,
         recovery_settle_poll=0.01,
     )
@@ -1540,7 +1540,7 @@ def test_case_7_5_a_finished_turn_behind_a_stale_tab_is_recovered_from_the_recor
         page,  # type: ignore[arg-type]
         conversation,
         poll_interval=0.01,
-        recovery_backoff=(0.01,),
+        recovery_backoff=0.01,
     )
 
     reply = asyncio.run(runner.run("hello", budget=5.0))
@@ -1575,7 +1575,7 @@ def test_case_7_6_an_open_turn_behind_a_quiet_dom_keeps_observing() -> None:
         page,  # type: ignore[arg-type]
         conversation,
         poll_interval=0.01,
-        recovery_backoff=(0.01,),
+        recovery_backoff=0.01,
     )
 
     reply = asyncio.run(runner.run("hello", budget=30.0))
@@ -1635,7 +1635,7 @@ def _limited_runner(page: FakePage, flag: list[bool]) -> TurnRunner:
         conversation,
         poll_interval=0.01,
         cancelled=lambda: flag[0],
-        recovery_backoff=(0.01, 0.01),
+        recovery_backoff=0.01,
         recovery_retry_settle=0.3,
         recovery_settle_poll=0.02,
     )
@@ -1683,7 +1683,7 @@ def test_a_cancel_during_the_reattach_backoff_is_cancelled() -> None:
         poll_interval=0.01,
         cancelled=lambda: flag[0],
         # A backoff long enough that the cancel lands inside it.
-        recovery_backoff=(0.5, 0.5),
+        recovery_backoff=0.5,
     )
 
     async def body() -> None:

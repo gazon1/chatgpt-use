@@ -50,7 +50,19 @@ from ...domain.turn import (
 )
 from .conversation import RATE_LIMIT_MSG, Conversation
 from .page import SEND_BUTTON_SELECTOR, Page
-from .recovery import ChatLoadRecovery
+
+# The recovery owns its policy, including these bounds: the turn asks for them,
+# it does not declare a second copy.
+from .recovery import (
+    RETRY_BACKOFF,
+    ChatLoadRecovery,
+)
+from .recovery import (
+    RETRY_SETTLE as RECOVERY_RETRY_SETTLE,
+)
+from .recovery import (
+    SETTLE_POLL as RECOVERY_SETTLE_POLL,
+)
 
 __all__ = [
     "EXPIRED_DIALOG_WINDOW",
@@ -58,8 +70,6 @@ __all__ = [
     "EXPIRED_VERDICT_WINDOW",
     "INSERT_CHUNK_CHARS",
     "POLL_INTERVAL",
-    "RECOVERY_ATTEMPTS",
-    "RECOVERY_BACKOFF",
     "RECOVERY_RETRY_SETTLE",
     "RECOVERY_SETTLE_POLL",
     "SERVER_CHECK_EVERY",
@@ -84,14 +94,6 @@ SUBMIT_WINDOWS = (3.0, 5.0, 5.0)
 
 #: The backoff ladder for a page that is rate-limiting mid-turn.
 _RATE_LIMIT_BACKOFF = (20.0, 45.0, 90.0)
-
-#: The bounds of the page-load recovery (corpus section 7). The defaults are
-#: the policy's own; a test gives them small values so the ladder runs in
-#: milliseconds instead of in seconds.
-RECOVERY_ATTEMPTS = 2
-RECOVERY_BACKOFF = (2.0, 5.0)
-RECOVERY_RETRY_SETTLE = 15.0
-RECOVERY_SETTLE_POLL = 1.0
 
 #: How long the composer may be busy before the page is reloaded.
 _IDLE_WAIT = 10.0
@@ -169,10 +171,9 @@ class TurnRunner:
         idle_wait: float = _IDLE_WAIT,
         expired_verdict_window: float = EXPIRED_VERDICT_WINDOW,
         expired_dialog_window: float = EXPIRED_DIALOG_WINDOW,
-        recovery_attempts: int = RECOVERY_ATTEMPTS,
-        recovery_backoff: tuple[float, ...] = RECOVERY_BACKOFF,
         recovery_retry_settle: float = RECOVERY_RETRY_SETTLE,
         recovery_settle_poll: float = RECOVERY_SETTLE_POLL,
+        recovery_backoff: float = RETRY_BACKOFF,
     ) -> None:
         self.page = page
         self.conversation = conversation
@@ -193,13 +194,13 @@ class TurnRunner:
         self.submitted = False
         #: The page-load recovery. It shares this runner's progress sink and
         #: its bounds, so a recovery is a bounded side step of the turn and
-        #: never a turn of its own (corpus section 7).
+        #: never a turn of its own (corpus section 7). The bounds are the
+        #: recovery's own; the turn only forwards them, so there is one policy.
         self.recovery = ChatLoadRecovery(
             page,
             conversation,
             progress=self.progress,
             cancelled=self.cancelled,
-            max_attempts=recovery_attempts,
             backoff=recovery_backoff,
             retry_settle=recovery_retry_settle,
             settle_poll=recovery_settle_poll,

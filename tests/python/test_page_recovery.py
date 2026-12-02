@@ -173,7 +173,7 @@ class FakePage:
 def _recovery(page: FakePage, conversation: Conversation | None = None, **kwargs: object):
     convo = conversation or Conversation(page)  # type: ignore[arg-type]
     defaults: dict[str, object] = {
-        "backoff": (0.01,),
+        "backoff": 0.01,
         "retry_settle": 0.02,
         "settle_poll": 0.01,
         "window": 2.0,
@@ -187,7 +187,7 @@ def test_the_retry_is_pressed_once_even_when_the_page_keeps_showing_the_limit() 
     page = FakePage()
     page.limit = ChatLoading(loading=True, message=LIMIT, retry=True)
     page.on_retry = lambda: None  # the panel stays, forever
-    recovery, _ = _recovery(page, max_attempts=1)
+    recovery, _ = _recovery(page)
 
     asyncio.run(recovery.ensure_ready(Deadline.in_seconds(10.0)))
 
@@ -252,12 +252,12 @@ def test_the_throttle_is_never_worked_on_by_the_recovery() -> None:
     assert page.limit_probes == 0, "a throttled page already said what it is"
 
 
-def test_the_recovery_stops_at_its_attempt_cap() -> None:
+def test_a_page_that_never_recovers_is_abandoned_after_one_episode() -> None:
     """A page that never recovers is abandoned, not looped over (corpus 7.2)."""
     page = FakePage()
     page.limit = ChatLoading(loading=True, message=LIMIT, retry=False)
     page.in_place = False
-    recovery, conversation = _recovery(page, max_attempts=2)
+    recovery, conversation = _recovery(page)
     conversation.latch("chat-1")
 
     observation = asyncio.run(recovery.ensure_ready(Deadline.in_seconds(10.0)))
@@ -273,7 +273,7 @@ def test_the_recovery_never_outlives_its_own_window() -> None:
     page = FakePage()
     page.limit = ChatLoading(loading=True, message=LIMIT, retry=True)
     page.on_retry = lambda: None
-    recovery, conversation = _recovery(page, window=0.0, max_attempts=2)
+    recovery, conversation = _recovery(page, window=0.0)
     conversation.latch("chat-1")
 
     observation = asyncio.run(recovery.ensure_ready(Deadline.in_seconds(600.0)))
@@ -311,7 +311,7 @@ def test_a_cancel_interrupts_the_recovery_wait() -> None:
     cancelled = [False]
     recovery, conversation = _recovery(
         page,
-        backoff=(30.0,),  # a long pause the test must not actually wait out
+        backoff=30.0,  # a long pause the test must not actually wait out
         window=60.0,
         cancelled=lambda: cancelled[0],
     )
@@ -376,7 +376,7 @@ def test_the_navigation_budget_is_owned_by_the_recovery_not_the_episodes() -> No
         opened.append(url)
 
     page.open = opener  # type: ignore[method-assign]
-    recovery, conversation = _recovery(page, max_attempts=5)
+    recovery, conversation = _recovery(page)
     conversation.latch("chat-1")
 
     asyncio.run(recovery.ensure_ready(Deadline.in_seconds(20.0)))

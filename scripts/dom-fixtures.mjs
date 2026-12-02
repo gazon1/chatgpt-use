@@ -824,6 +824,22 @@ test("chat loading: a dialog holding another action does not lend its Retry", ()
   assert.equal(nested("click_retry").clicked, true);
 });
 
+test("chat loading: a transparent or off-screen Retry is not clickable", () => {
+  // `opacity: 0` is how a page keeps a control in the DOM without offering it.
+  const transparent = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
+    <button type="button" style="opacity:0">Retry</button></div>`));
+  assert.equal(transparent("chat_loading").retry, false, "opacity 0 is not visible");
+  assert.equal(transparent("click_retry").clicked, false);
+
+  // A control scrolled out of the viewport is not on screen either.
+  const offscreen = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
+    <button type="button" id="off">Retry</button></div>`));
+  offscreen.doc.getElementById("off").getBoundingClientRect = () =>
+    ({top: -500, bottom: -460, left: 10, right: 80, width: 70, height: 40});
+  assert.equal(offscreen("chat_loading").retry, false, "off screen is not visible");
+  assert.equal(offscreen("click_retry").clicked, false);
+});
+
 let failed = 0;
 let skipped = 0;
 for (const [name, fn] of cases) {

@@ -22,7 +22,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
 
 from . import tool_protocol
 
@@ -291,13 +298,41 @@ Block = Annotated[
 Content = str | Annotated[list[Block], Field(min_length=1)]
 
 
+#: Which block kinds each role may carry. A `tool_use` is the assistant
+#: acting; a `tool_result` is the user reporting what happened to it. Sending
+#: one under the other role is a request that reads as a transcript but is not
+#: one — the model would see its own tool call labelled as the user's words.
+_ROLE_BLOCKS: dict[str, tuple[type, ...]] = {
+    "assistant": (TextBlock, ToolUseBlock),
+    "user": (TextBlock, ToolResultBlock),
+}
+
+
 class Message(BaseModel):
-    """One message of a request."""
+    """One message of a request.
+
+    The role and the blocks are checked TOGETHER, not just separately: each is
+    valid on its own, and the pair is what a transcript means.
+    """
 
     model_config = ConfigDict(extra="ignore", strict=True)
 
     role: Literal["user", "assistant"]
     content: Content
+
+    @model_validator(mode="after")
+    def _blocks_fit_the_role(self) -> Message:
+        """Refuse a block that belongs to the other role."""
+        if isinstance(self.content, str):
+            return self
+        allowed = _ROLE_BLOCKS[self.role]
+        for block in self.content:
+            if not isinstance(block, allowed):
+                raise ValueError(
+                    f"a {type(block).__name__} is not valid in a {self.role!r} message: "
+                    f"{self.role} carries " + ", ".join(kind.__name__ for kind in allowed)
+                )
+        return self
 
 
 def _object_schema(value: dict[str, Any]) -> dict[str, Any]:

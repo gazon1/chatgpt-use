@@ -263,8 +263,14 @@ equivalent mutant, not a hole in the tests.
 - The browser-facing behavior is proven against fixtures and the pure
   decision functions only. If something can only be confirmed live, it stays
   marked unverified — nobody runs it against the user's account.
-- The recovery policies of #32 and #33 are specified, not implemented: their
-  corpus cases are owned, not decided, until the policies land.
+- The chat-loading panel's own **Retry** is proven against jsdom fixtures
+  only. The real panel's markup — where the message sits, and which control
+  belongs to it — has no permitted snapshot in the tree, so the selector is
+  **not** production-verified. The fixtures cover what a user would call
+  invisible (collapsed, `opacity: 0`, off-screen, disabled, ambiguous), but a
+  panel that is shaped differently on the live page is not covered by them.
+- The oversized-prompt recovery of #33 is specified, not implemented: its
+  corpus cases are owned, not decided, until the policy lands.
 - The DOM harness proves the probes against the fixtures of the renderers it
   knows. A renderer that is not in the fixtures is not proven.
 - The endpoint is driven through `httpx` against the ASGI application, so

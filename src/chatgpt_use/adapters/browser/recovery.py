@@ -49,7 +49,6 @@ from .conversation import Conversation
 from .page import Page
 
 __all__ = [
-    "MAX_ATTEMPTS",
     "PROBE_WINDOW",
     "RECOVERY_WINDOW",
     "RETRY_BACKOFF",
@@ -58,16 +57,10 @@ __all__ = [
     "ChatLoadRecovery",
 ]
 
-#: How many recovery episodes a turn may run. ONE, because every rung is
-#: already once-per-turn (one Retry, one reattach) — a second episode could only
-#: repeat what the first just proved would not work, and its reattach would be a
-#: second full navigation to the same chat.
-MAX_ATTEMPTS = 1
-
-#: The pause before the single reattach, in seconds. A tuple rather than a
-#: number so a caller can tune it, but only the FIRST entry is used: one
-#: reattach per episode is what makes "at most one full navigation" true.
-RETRY_BACKOFF = (2.0,)
+#: The pause before the single reattach, in seconds. ONE reattach per turn is
+#: what makes "at most one full navigation" true, so this is a pause, not a
+#: ladder: there is no second step to wait for.
+RETRY_BACKOFF = 2.0
 
 #: How long the page is given to settle after the limit's own Retry was
 #: pressed. A press whose outcome cannot be read is not evidence the recovery
@@ -99,8 +92,7 @@ class ChatLoadRecovery:
         *,
         progress: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
-        max_attempts: int = MAX_ATTEMPTS,
-        backoff: tuple[float, ...] = RETRY_BACKOFF,
+        backoff: float = RETRY_BACKOFF,
         retry_settle: float = RETRY_SETTLE,
         settle_poll: float = SETTLE_POLL,
         window: float = RECOVERY_WINDOW,
@@ -111,8 +103,7 @@ class ChatLoadRecovery:
         #: The turn's cancel flag. A recovery is a wait, and a wait the user
         #: cannot interrupt is a wait that holds the surface lock for nothing.
         self.cancelled = cancelled
-        self.max_attempts = max(1, max_attempts)
-        self.backoff = tuple(backoff)
+        self.backoff = backoff
         self.retry_settle = retry_settle
         self.settle_poll = settle_poll
         self.window = window
@@ -163,16 +154,16 @@ class ChatLoadRecovery:
             at=min(deadline.at, time.monotonic() + self.window),
             budget=min(self.window, deadline.left()),
         )
-        episodes = 0
-        while is_transient(observation) and episodes < self.max_attempts:
+        # ONE episode per call. Every rung of the ladder is once-per-turn
+        # anyway — one Retry press, one reattach, one navigation — so a second
+        # episode could only repeat what the first just proved would not work.
+        # The budgets that matter live on this object (`retried`, `navigated`),
+        # not on a count of episodes.
+        if is_transient(observation):
             if self._cancel_requested():
                 raise self.cancelled_error()
-            if capped.expired():
-                break
-            episodes += 1
-            if not await self._episode(capped, observation):
-                break
-            observation = await self.observe(capped)
+            if not capped.expired() and await self._episode(capped, observation):
+                observation = await self.observe(capped)
         return observation
 
     async def observe(self, deadline: Deadline) -> Observation:
@@ -253,7 +244,7 @@ class ChatLoadRecovery:
             self.progress("the pinned conversation was already reopened once; not navigating again")
             return False
         self.navigated = True
-        pause = self.backoff[0] if self.backoff else 0.0
+        pause = self.backoff
         if deadline.left() <= pause:
             return False
         self.progress("recovering the page: reattaching to the pinned conversation")

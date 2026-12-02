@@ -10,11 +10,23 @@
   // "Visible" is the box, not the presence: both the real page and the offline
   // fixtures answer `getBoundingClientRect`, so a control that is there but not
   // rendered — a collapsed or display:none Retry — is not counted.
+  // "Visible" as a user would mean it: rendered, not transparent, and on
+  // screen. A control the page hides with `opacity: 0` (a common way to keep a
+  // button in the DOM while it is not offered) is not something to click, and
+  // neither is one scrolled out of the viewport.
   const __cguShown = (n) => {
     const style = getComputedStyle(n);
     if (style.display === 'none' || style.visibility === 'hidden') return false;
+    if (parseFloat(style.opacity || '1') === 0) return false;
     const box = n.getBoundingClientRect();
-    return box.width > 0 || box.height > 0;
+    if (!(box.width > 0 || box.height > 0)) return false;
+    // A box with no position reported (a synthetic page) cannot be placed;
+    // only an explicitly empty viewport is treated as "off screen".
+    const vh = window.innerHeight || 0;
+    const vw = window.innerWidth || 0;
+    if (vh > 0 && (box.bottom <= 0 || box.top >= vh)) return false;
+    if (vw > 0 && (box.right <= 0 || box.left >= vw)) return false;
+    return true;
   };
   const __cguRetryText = /^(retry|try again|retry loading|重试|重試|再試行|다시 시도)$/i;
   const __cguUsableButton = (b) =>

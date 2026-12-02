@@ -1159,3 +1159,86 @@ def test_a_successful_tool_result_keeps_the_plain_label() -> None:
 
     assert "[tool result for id=call_1]" in seen[0]
     assert "[tool error" not in seen[0]
+
+
+# -- a block belongs to a role ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "message"),
+    [
+        (
+            "tool_use in a user message",
+            {
+                "role": "user",
+                "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}],
+            },
+        ),
+        (
+            "tool_result in an assistant message",
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "x"}],
+            },
+        ),
+    ],
+)
+def test_a_block_from_the_other_role_is_a_bad_request(label: str, message: dict[str, Any]) -> None:
+    """A `tool_use` is the assistant acting; a `tool_result` is the user
+    reporting back. Each block is valid on its own — the PAIR is what a
+    transcript means, and the wrong pair would present the model's own call as
+    the user's words."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(lambda: _call({**REQUEST, "messages": [message]}, turn=turn))
+
+    assert response.status_code == 400, label
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert seen == [], "the browser turn never ran"
+
+
+@pytest.mark.parametrize(
+    ("label", "message"),
+    [
+        (
+            "a tool_use from the assistant",
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "reading"},
+                    {"type": "tool_use", "id": "call_1", "name": "Read", "input": {}},
+                ],
+            },
+        ),
+        (
+            "a tool_result from the user",
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}],
+            },
+        ),
+    ],
+)
+def test_the_blocks_a_role_does_carry_are_accepted(label: str, message: dict[str, Any]) -> None:
+    response = _run(lambda: _call({**REQUEST, "messages": [message]}))
+
+    assert response.status_code == 200, label
+
+
+def test_the_refusal_names_the_role_and_what_it_carries() -> None:
+    """The caller has to be able to fix the request from the message alone."""
+    message = {
+        "role": "user",
+        "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}],
+    }
+
+    response = _run(lambda: _call({**REQUEST, "messages": [message]}))
+
+    text = response.json()["error"]["message"]
+    assert "user" in text
+    assert "ToolUseBlock" in text
+    assert "ToolResultBlock" in text
