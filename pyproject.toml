@@ -22,6 +22,11 @@ dependencies = [
     "jsonschema>=4.21,<5",
     "pydantic>=2.7,<3",
     "typer>=0.12",
+    # A receipt names the pid that owns it, and a cancel signals it: the
+    # process table has to be read to tell our own process from a stranger
+    # that inherited the pid. psutil reads it on every platform, so the
+    # project does not hand-roll `/proc` and `tasklist` (PR #48 review).
+    "psutil>=5.9,<8",
 ]
 # The matrix CI proves: Linux, macOS (arm64 and x86_64) and Windows, on the
 # Python versions the test job runs.

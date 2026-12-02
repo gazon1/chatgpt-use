@@ -20,15 +20,26 @@ from pathlib import Path
 __all__ = ["fsync_dir", "write_atomic"]
 
 #: The errors that mean "this platform cannot sync a directory", not "the disk
-#: failed". Windows cannot open a directory for syncing at all (EACCES), and
-#: some file systems refuse the call (EINVAL, ENOTSUP). A real I/O failure
-#: (EIO) is not among them and must not be reported as a durable write.
+#: failed". A file system that refuses the call answers with EINVAL or
+#: ENOTSUP, and those are ignored everywhere. On POSIX a directory that
+#: cannot be opened is a real problem (EACCES, EPERM — a process may be
+#: allowed to rename files in it and not allowed to read it), and a durable
+#: write that skipped the sync did not happen, so those are raised.
 _UNSUPPORTED = frozenset(
     code
     for code in (
         getattr(errno, "EINVAL", None),
         getattr(errno, "ENOTSUP", None),
         getattr(errno, "EOPNOTSUPP", None),
+    )
+    if code is not None
+)
+
+#: On Windows a directory cannot be synced at all, and the refusals it
+#: answers with are expected rather than a sign of a broken disk.
+_UNSUPPORTED_WINDOWS = _UNSUPPORTED | frozenset(
+    code
+    for code in (
         getattr(errno, "EBADF", None),
         getattr(errno, "EACCES", None),
         getattr(errno, "EPERM", None),
@@ -38,7 +49,8 @@ _UNSUPPORTED = frozenset(
 
 
 def _unsupported(exc: OSError) -> bool:
-    return exc.errno in _UNSUPPORTED
+    allowed = _UNSUPPORTED_WINDOWS if os.name == "nt" else _UNSUPPORTED
+    return exc.errno in allowed
 
 
 def fsync_dir(directory: Path) -> None:

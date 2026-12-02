@@ -19,6 +19,7 @@ __all__ = [
     "TERMINAL_OUTCOMES",
     "CommandOutcome",
     "ErrorInfo",
+    "OwnerState",
     "Receipt",
     "ReceiptState",
     "ReceiptWriteError",
@@ -29,6 +30,7 @@ __all__ = [
     "has_reply",
     "may_send",
     "merge_submitted",
+    "owner_holds",
     "recoverable",
     "reported_state",
     "valid_request_id",
@@ -162,6 +164,36 @@ class Receipt:
             "updated_at": self.updated_at,
         }
         return payload
+
+
+class OwnerState(StrEnum):
+    """What is known about the process a receipt names.
+
+    "Does the pid exist?" and "may this pid be signalled?" are two
+    questions, and one answer for both is how a cancel ends up signalling a
+    stranger: the pid is there, so the process "lives", but it may be
+    somebody else's — the pid of a finished owner, reused.
+
+    - `alive`: our own process is running and holds the request;
+    - `finished`: it is gone, a zombie, or the pid belongs to another
+      program — the owner does not hold the request any more;
+    - `unknown`: something runs under that pid and it could not be
+      identified, so it is neither ours to signal nor proven gone.
+    """
+
+    alive = "alive"
+    finished = "finished"
+    unknown = "unknown"
+
+
+def owner_holds(owner: OwnerState) -> bool:
+    """Does the owner still hold the request?
+
+    An unknown owner does: nobody may take a request that somebody else may
+    still be working on, so `unknown` is treated like `alive` everywhere
+    except where a signal is sent (PR #48 review, round eleven).
+    """
+    return owner is not OwnerState.finished
 
 
 class ResumeStatus(StrEnum):

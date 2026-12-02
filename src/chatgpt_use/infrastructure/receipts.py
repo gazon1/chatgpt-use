@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -30,6 +29,7 @@ from ..domain.lifecycle import busy, resume_plan
 from ..domain.models import (
     CommandOutcome,
     ErrorInfo,
+    OwnerState,
     Receipt,
     ReceiptState,
     ReceiptWriteError,
@@ -38,18 +38,19 @@ from ..domain.models import (
     can_close,
     may_send,
     merge_submitted,
+    owner_holds,
     recoverable,
     valid_request_id,
 )
 from .atomic import fsync_dir, write_atomic
 from .filelock import file_lock, lock_path
 from .paths import Paths
+from .process import owner_state
 
 __all__ = [
     "OWNER_MCP",
     "ReceiptStore",
     "now_secs",
-    "owner_alive",
     "receipt_lock_path",
 ]
 
@@ -172,9 +173,9 @@ class ReceiptStore:
 
     # -- the lifecycle ---------------------------------------------------
 
-    def alive(self, pid: int) -> bool:
-        """Is `pid` still a chatgpt-use process? The store's owner check."""
-        return owner_alive(pid)
+    def owner(self, pid: int) -> OwnerState:
+        """What is known about the process `pid` names: ours, gone, unknown."""
+        return owner_state(pid)
 
     def claim_resume(self, request_id: str) -> ResumeClaim:
         """Take ownership of a request to wait for its reply, atomically.
@@ -197,7 +198,8 @@ class ReceiptStore:
                 current, unreadable = self.load_unreadable(request_id)
                 if unreadable or current is None:
                     return ResumeClaim(status=ResumeStatus.refused)
-                decision = resume_plan(current, owner_alive(current.pid))
+                owner = owner_state(current.pid)
+                decision = resume_plan(current, owner)
                 if isinstance(decision, CommandOutcome):
                     # The request is over, or cannot be resumed: nothing is
                     # written, so the receipt keeps its owner and its stamp.
@@ -206,9 +208,11 @@ class ReceiptStore:
                         receipt=current,
                         outcome=decision,
                     )
-                if current.pid and owner_alive(current.pid):
+                if current.pid and owner_holds(owner):
                     # A live owner holds it, whatever the plan says: two waits
-                    # on one conversation would both look like its owner.
+                    # on one conversation would both look like its owner. An
+                    # owner that could not be identified holds it too: nobody
+                    # may take a request somebody else may still be working on.
                     return ResumeClaim(
                         status=ResumeStatus.busy,
                         receipt=current,
@@ -522,56 +526,3 @@ def _error_from(value: Any) -> ErrorInfo | None:
 
 def _optional_str(value: Any) -> str | None:
     return None if value is None else str(value)
-
-
-def owner_alive(pid: int) -> bool:
-    """Is `pid` still a chatgpt-use process?
-
-    Pids are reused, and `cancel` signals this pid, so a live process that is
-    something else must not count. The Rust reference asks the OS for the
-    process name (`ps` / `tasklist`); this does the same, and additionally
-    reads `/proc` where it exists — cheaper, and it is the platform the
-    tests run on.
-    """
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        return _windows_alive(pid)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return _named_right(pid)
-
-
-def _named_right(pid: int) -> bool:
-    """Does `/proc` agree that this pid is a chatgpt-use process?
-
-    Without `/proc` the liveness check above is all there is: the pid exists,
-    which is what the caller needs to know before deciding a request is
-    running.
-    """
-    try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return True
-    return b"chatgpt-use" in cmdline or not cmdline
-
-
-def _windows_alive(pid: int) -> bool:
-    """`tasklist` says whether the pid lives, and whether it is ours."""
-    try:
-        out = subprocess.run(  # noqa: S603 - a fixed argument list
-            ["tasklist.exe", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],  # noqa: S607
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return out.returncode == 0 and "chatgpt-use" in out.stdout.lower()
