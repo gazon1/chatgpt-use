@@ -34,8 +34,10 @@ from chatgpt_use.domain.turn import (
     Deadline,
     Fingerprint,
     LoginProbe,
+    Observation,
     PageReading,
     PageState,
+    PageView,
     ReadingKind,
     SendOptions,
     ServerTurn,
@@ -1746,3 +1748,44 @@ def test_a_cancel_during_the_reattach_after_the_submit_says_the_prompt_was_sent(
     assert caught.value.kind is ErrorKind.cancelled, caught.value.message
     assert caught.value.submitted is Submitted.yes
     assert page.prompts_sent == 1, "the prompt was sent exactly once"
+
+
+class _CountingRecovery:
+    """A recovery that only records what it was asked to do."""
+
+    def __init__(self) -> None:
+        self.observes = 0
+        self.firsts: list[PageView | None] = []
+
+    async def observe(self, deadline: Deadline) -> PageView:
+        self.observes += 1
+        return PageView(
+            observation=Observation.chat_loading,
+            loading=ChatLoading(loading=True, message="A temporary limit", retry=False),
+        )
+
+    async def ensure_ready(
+        self, deadline: Deadline, *, first: PageView | None = None
+    ) -> Observation:
+        self.firsts.append(first)
+        return Observation.chat_loading
+
+
+def test_the_reattach_hands_over_the_reading_it_already_took() -> None:
+    """One read, one decision.
+
+    Every probe is a `chrome-use` process against a surface that throttles on
+    requests, so a caller that just observed the page must not make it observe
+    again for the same decision: the reading it took is handed to the
+    recovery instead.
+    """
+    page = FakePage()
+    runner = _runner(page)
+    recovery = _CountingRecovery()
+    runner.recovery = recovery  # type: ignore[assignment]
+
+    asyncio.run(runner._reattach(Deadline.in_seconds(10.0)))
+
+    assert recovery.observes == 1, "the page was observed once"
+    assert len(recovery.firsts) == 1
+    assert recovery.firsts[0] is not None, "the reading was handed over"

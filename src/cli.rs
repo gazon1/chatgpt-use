@@ -292,8 +292,9 @@ pub struct ServeArgs {
     pub host: String,
     /// Shared secret callers must present as a Bearer token. Required when
     /// --host is not loopback; without it the endpoint refuses to bind beyond
-    /// this machine.
-    #[arg(long)]
+    /// this machine. Also read from CHATGPT_USE_SERVE_TOKEN, so the secret does
+    /// not have to sit in the process list.
+    #[arg(long, env = "CHATGPT_USE_SERVE_TOKEN")]
     pub token: Option<String>,
     #[command(flatten)]
     pub channel: ChannelArgs,

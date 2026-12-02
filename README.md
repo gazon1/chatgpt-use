@@ -109,7 +109,9 @@ A reply that was stopped or cut off at the length limit is `incomplete`, never `
 conversation record marks such a turn as closed, just like a finished one, and only
 `finish_details` tells them apart. Failures carry `error: {kind, message, submitted}`. `submitted` is `no`, `yes` or `unknown`.
 `unknown` means Enter was pressed but no receipt appeared, so a retry could post the prompt
-twice. No failure is ever reported as `completed` with an empty result. A reply that fails
+twice. A cancelled turn says what is known: `no` when the prompt never went out, `yes` when the
+submit was confirmed, `unknown` when it cannot be told — a cancel never turns a known state into
+an unknown one. No failure is ever reported as `completed` with an empty result. A reply that fails
 validation is **not** repaired with a follow-up turn: that would be another paid turn you did not
 ask for, so the decision to retry stays with the caller. Schemas must be self-contained, because
 a remote `$ref` is not fetched.
@@ -289,13 +291,18 @@ discusses, quotes or demonstrates the protocol is the model talking, not acting.
 The request body is checked against what the endpoint actually carries: `role` is `user` or
 `assistant`, `messages` is non-empty, and a content block is `text`, `tool_use` or `tool_result`. An
 image or document block is a **400**, not a silent drop — a block that vanished before the prompt
-would have the model answer a different question, and you could not tell.
+would have the model answer a different question, and you could not tell. A block must also fit its
+role (`assistant`: `text`, `tool_use`; `user`: `text`, `tool_result`) and carry its identity — a
+`tool_use` needs an `id` and a `name`, a `tool_result` needs a `tool_use_id` — because an answer
+without them cannot be matched to the call it belongs to. Both are **400**s, and both are refused
+before the browser is touched.
 
 `/v1/models` advertises `chatgpt-use-web` — the endpoint itself — while a reply echoes the `model` the
 caller sent, so a client can match a response to the model it asked for. Every reply also gets its own
 message id (`msg_<16 hex>`); two requests are never one message. One ChatGPT
 turn runs at a time, globally: a second request queues for the same cross-process lock `ask` uses,
-so two prompts never interleave into one chat.
+so two prompts never interleave into one chat. A client that hangs up cancels its turn — the
+answer nobody waits for is not paid for, and the shared window is free for the next request.
 
 **`stream: true` is buffered SSE, not incremental streaming.** The browser channel returns a
 *finished* reply, so the endpoint emits the correct event sequence in the correct order, all at once,
@@ -307,8 +314,12 @@ can reach the port can spend your ChatGPT account, so binding beyond this machin
 the endpoint will not start otherwise:
 
 ```bash
-chatgpt-use serve --host 0.0.0.0 --token "$(head -c 32 /dev/urandom | base64)"
-# callers then send:  Authorization: Bearer <that token>
+# the secret goes in the environment, not in argv — every process on the machine can read argv
+export CHATGPT_USE_SERVE_TOKEN="$(head -c 32 /dev/urandom | base64)"
+chatgpt-use serve --host 0.0.0.0
+# callers then send:  Authorization: Bearer $CHATGPT_USE_SERVE_TOKEN
+# --token still works and wins over the environment:
+#   chatgpt-use serve --host 0.0.0.0 --token "$CHATGPT_USE_SERVE_TOKEN"
 ```
 
 Anthropic clients already send `ANTHROPIC_AUTH_TOKEN` as a Bearer token, so Claude Code needs no

@@ -548,7 +548,7 @@
             "action": "Set",
             "default": null,
             "effective_default": null,
-            "help": "Shared secret callers must present as a Bearer token. Required when --host is not loopback; without it the endpoint refuses to bind beyond this machine",
+            "help": "Shared secret callers must present as a Bearer token. Required when --host is not loopback; without it the endpoint refuses to bind beyond this machine. Also read from CHATGPT_USE_SERVE_TOKEN, so the secret does not have to sit in the process list",
             "id": "token",
             "long": "token",
             "possible_values": [],
@@ -1738,7 +1738,7 @@
         "name": "CGU_BIN_DIR"
       }
     ],
-    "note": "Nothing else is read from the environment. The `bash` tool rebuilds the child's environment without secret-looking names.",
+    "note": "Nothing else is read from the environment. The `serve` token is the one secret a caller may put in the environment instead of in argv, where every process on the machine can read it. The `bash` tool rebuilds the child's environment without secret-looking names.",
     "read": [
       {
         "meaning": "the home directory the state dir and the lock live in",
@@ -1783,6 +1783,12 @@
         "default": "40",
         "meaning": "prompt count per hour that triggers the pace warning; 0 disables it",
         "name": "CHATGPT_USE_WARN_SENDS_PER_HOUR"
+      }
+    ],
+    "read_for_serve": [
+      {
+        "meaning": "the shared secret `serve` asks callers for; an explicit --token wins over it",
+        "name": "CHATGPT_USE_SERVE_TOKEN"
       }
     ],
     "read_for_update_check": [

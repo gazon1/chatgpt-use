@@ -319,6 +319,43 @@ function withLayout(run) {
   return run;
 }
 
+/// jsdom has no hit testing either, and the Retry probe asks the browser what
+/// a click at the control's centre would reach. This is that answer: the
+/// topmost element whose box holds the point, minus anything a clipping
+/// ancestor hides — which is what a browser does. A fixture that puts
+/// something on top of the control says so with its own boxes.
+function withHitTest(run) {
+  run.window.eval(`document.elementFromPoint = (x, y) => {
+    let top = null;
+    for (const el of document.querySelectorAll('*')) {
+      const b = el.getBoundingClientRect();
+      if (!(b.width > 0 && b.height > 0)) continue;
+      if (x < b.left || x > b.left + b.width) continue;
+      if (y < b.top || y > b.top + b.height) continue;
+      let clipped = false;
+      for (let p = el.parentElement; p; p = p.parentElement) {
+        const s = getComputedStyle(p);
+        const clips = s.overflowX === 'hidden' || s.overflowX === 'clip' ||
+          s.overflowY === 'hidden' || s.overflowY === 'clip' ||
+          /(^|\\s)(hidden|clip)(\\s|$)/.test(s.overflow || '');
+        if (!clips) continue;
+        const pb = p.getBoundingClientRect();
+        if (x < pb.left || x > pb.left + pb.width ||
+            y < pb.top || y > pb.top + pb.height) { clipped = true; break; }
+      }
+      if (clipped) continue;
+      top = el;
+    }
+    return top;
+  };`);
+  return run;
+}
+
+/// A page with the layout and the hit test the Retry probe needs.
+function limitPage(html) {
+  return withHitTest(withLayout(page(html)));
+}
+
 test("picker: found by its test id, before any structural guess", () => {
   const run = withLayout(page(`<form data-chatgpt-composer>
     <button data-testid="composer-plus-btn" aria-haspopup="menu">+</button>
@@ -680,26 +717,26 @@ test("fingerprint: a connector pill is not message text", () => {
 const LIMIT = "A temporary limit is preventing this chat from loading. Try again later.";
 
 test("chat loading: the limit is seen, and separated from the account throttle", () => {
-  const limited = withLayout(page(`<main><div role="alert"><p>${LIMIT}</p>
-    <button type="button">Retry</button></div></main>`));
+  const limited = limitPage(`<main><div role="alert"><p>${LIMIT}</p>
+    <button type="button">Retry</button></div></main>`);
   const probe = limited("chat_loading");
   assert.equal(probe.loading, true, JSON.stringify(probe));
   assert.equal(probe.message, LIMIT);
   assert.equal(probe.retry, true, "the panel's own Retry is usable");
   // The account-wide throttle is a different message and must not match.
-  const throttled = withLayout(page(`<main><div role="alert">Too many requests. Try again later.</div></main>`));
+  const throttled = limitPage(`<main><div role="alert">Too many requests. Try again later.</div></main>`);
   assert.equal(throttled("chat_loading").loading, false);
   // A clean, ready page says nothing.
-  const ready = withLayout(page(`<form data-chatgpt-composer>
-    <div contenteditable="true" data-lexical-editor="true" role="textbox"></div></form>`));
+  const ready = limitPage(`<form data-chatgpt-composer>
+    <div contenteditable="true" data-lexical-editor="true" role="textbox"></div></form>`);
   assert.equal(ready("chat_loading").loading, false);
   assert.equal(ready("chat_loading").retry, false);
 });
 
 test("chat loading: Retry is only usable when it is inside the limit's own panel", () => {
   // A Retry elsewhere on the page belongs to something else and is refused.
-  const elsewhere = withLayout(page(`<main><div role="alert"><p>${LIMIT}</p></div>
-    <footer><button type="button">Retry</button></footer></main>`));
+  const elsewhere = limitPage(`<main><div role="alert"><p>${LIMIT}</p></div>
+    <footer><button type="button">Retry</button></footer></main>`);
   assert.equal(elsewhere("chat_loading").loading, true);
   assert.equal(elsewhere("chat_loading").retry, false, "a Retry outside the panel is not ours");
 
@@ -711,7 +748,7 @@ test("chat loading: Retry is only usable when it is inside the limit's own panel
     ["hidden", '<div hidden><button type="button">Retry</button></div>'],
     ["another action", '<button type="button">Reload</button>'],
   ]) {
-    const run = withLayout(page(`<main><div role="alert"><p>${LIMIT}</p>${button}</div></main>`));
+    const run = limitPage(`<main><div role="alert"><p>${LIMIT}</p>${button}</div></main>`);
     assert.equal(run("chat_loading").loading, true, label);
     assert.equal(run("chat_loading").retry, false, label);
     assert.equal(run("click_retry").clicked, false, label);
@@ -719,13 +756,17 @@ test("chat loading: Retry is only usable when it is inside the limit's own panel
 });
 
 test("chat loading: the Retry is clicked once, and only the panel's own", () => {
-  const run = withLayout(page(`<main><div role="alert"><p>${LIMIT}</p>
-    <button type="button">Retry</button></div></main>`));
+  const run = limitPage(`<main><div role="alert"><p>${LIMIT}</p>
+    <button type="button">Retry</button></div></main>`);
   let panelClicks = 0;
   let otherClicks = 0;
   run.doc.querySelector('[role="alert"] button').addEventListener("click", () => panelClicks++);
   run.doc.body.insertAdjacentHTML("beforeend", '<button type="button">Retry</button>');
-  run.doc.querySelectorAll("body > button").forEach((b) => b.addEventListener("click", () => otherClicks++));
+  // The other Retry sits elsewhere on the page, as it would in a real one.
+  run.doc.querySelectorAll("body > button").forEach((b) => {
+    b.getBoundingClientRect = () => ({top: 400, left: 400, width: 70, height: 40});
+    b.addEventListener("click", () => otherClicks++);
+  });
   const clicked = run("click_retry");
   assert.equal(clicked.clicked, true);
   assert.equal(panelClicks, 1, "the panel's Retry was pressed");
@@ -735,8 +776,8 @@ test("chat loading: the Retry is clicked once, and only the panel's own", () => 
 test("chat loading: the panel is reported after the retry was pressed, clicked false", () => {
   // The page drops the Retry the moment it is used: the probe still says what
   // it saw, so the caller knows the click landed on something.
-  const run = withLayout(page(`<main><div role="alert"><p>${LIMIT}</p>
-    <button type="button">Retry</button></div></main>`));
+  const run = limitPage(`<main><div role="alert"><p>${LIMIT}</p>
+    <button type="button">Retry</button></div></main>`);
   run.doc.querySelector('[role="alert"] button').addEventListener("click", (e) => e.target.remove());
   const clicked = run("click_retry");
   assert.equal(clicked.clicked, true);
@@ -749,15 +790,15 @@ test("chat loading: the panel is reported after the retry was pressed, clicked f
 test("chat loading: a broad ancestor never lends its unrelated Retry", () => {
   // The message sits in a plain `section` next to another function's Retry.
   // A layout element is not an error boundary, so that button is not ours.
-  const section = withLayout(page(`<section><div><p>${LIMIT}</p></div>
-    <div class="other"><button type="button">Retry</button></div></section>`));
+  const section = limitPage(`<section><div><p>${LIMIT}</p></div>
+    <div class="other"><button type="button">Retry</button></div></section>`);
   assert.equal(section("chat_loading").loading, true);
   assert.equal(section("chat_loading").retry, false, "a section is layout, not an error panel");
   assert.equal(section("click_retry").clicked, false);
 
   // The same for an article, and for the whole main.
   for (const wrap of ["article", "main"]) {
-    const run = withLayout(page(`<${wrap}><p>${LIMIT}</p><button>Retry</button></${wrap}>`));
+    const run = limitPage(`<${wrap}><p>${LIMIT}</p><button>Retry</button></${wrap}>`);
     assert.equal(run("chat_loading").loading, true, wrap);
     assert.equal(run("chat_loading").retry, false, wrap);
   }
@@ -766,9 +807,9 @@ test("chat loading: a broad ancestor never lends its unrelated Retry", () => {
 test("chat loading: only the panel that shows the message, when there are several", () => {
   // Two error surfaces; only the one with the chat-loading message can lend a
   // Retry, and the other's button is never pressed.
-  const run = withLayout(page(`
+  const run = limitPage(`
     <div role="alert"><p>A temporary limit is preventing this chat from loading. Try again later.</p></div>
-    <div role="alert"><p>Something else went wrong.</p><button>Retry</button></div>`));
+    <div role="alert"><p>Something else went wrong.</p><button>Retry</button></div>`);
   assert.equal(run("chat_loading").loading, true);
   assert.equal(run("chat_loading").retry, false, "the other panel's Retry is not ours");
   let other = 0;
@@ -779,8 +820,8 @@ test("chat loading: only the panel that shows the message, when there are severa
 });
 
 test("chat loading: a nested dialog resolves to the innermost declared panel", () => {
-  const run = withLayout(page(`<div role="dialog"><div><p>${LIMIT}</p></div>
-    <button type="button">Retry</button></div>`));
+  const run = limitPage(`<div role="dialog"><div><p>${LIMIT}</p></div>
+    <button type="button">Retry</button></div>`);
   assert.equal(run("chat_loading").retry, true);
   const clicked = run("click_retry");
   assert.equal(clicked.clicked, true);
@@ -792,7 +833,7 @@ test("chat loading: a control with no rendered box is not clickable", () => {
     ["display none", "display:none", '<button type="button" style="display:none">Retry</button>'],
     ["visibility hidden", "visibility:hidden", '<button type="button" style="visibility:hidden">Retry</button>'],
   ]) {
-    const run = withLayout(page(`<div role="alert"><p>${LIMIT}</p>${button}</div>`));
+    const run = limitPage(`<div role="alert"><p>${LIMIT}</p>${button}</div>`);
     assert.equal(run("chat_loading").retry, false, label);
     assert.equal(run("click_retry").clicked, false, label);
   }
@@ -801,39 +842,44 @@ test("chat loading: a control with no rendered box is not clickable", () => {
 test("chat loading: a dialog holding another action does not lend its Retry", () => {
   // The message and an unrelated control share one dialog. The dialog is a
   // BOUND on the search, not proof that every button in it is the error's.
-  const stray = withLayout(page(`<div role="dialog">
+  const stray = limitPage(`<div role="dialog">
     <div><p>${LIMIT}</p></div>
     <button type="button">Retry</button>
-    <button type="button">Buy more credits</button></div>`));
+    <button type="button">Buy more credits</button></div>`);
   assert.equal(stray("chat_loading").loading, true);
   assert.equal(stray("chat_loading").retry, false, "another action in the dialog is not ours");
   assert.equal(stray("click_retry").clicked, false);
 
   // Two Retry buttons in one dialog: which one is the error's cannot be known.
-  const ambiguous = withLayout(page(`<div role="dialog"><p>${LIMIT}</p>
-    <button type="button">Retry</button><button type="button">Retry</button></div>`));
+  const ambiguous = limitPage(`<div role="dialog"><p>${LIMIT}</p>
+    <button type="button">Retry</button><button type="button">Retry</button></div>`);
+  // Side by side, as they would be on a real page: both are on screen, so
+  // both are usable — and two usable ones are not a choice.
+  ambiguous.doc.querySelectorAll("button").forEach((b, i) => {
+    b.getBoundingClientRect = () => ({top: 0, left: i * 40, width: 30, height: 20});
+  });
   assert.equal(ambiguous("chat_loading").loading, true);
   assert.equal(ambiguous("click_retry").clicked, false, "ambiguous: nothing is pressed");
 
   // The same message, wrapped in a nested component inside the dialog, with
   // the Retry beside it: that is the real shape and it still works.
-  const nested = withLayout(page(`<div role="dialog">
+  const nested = limitPage(`<div role="dialog">
     <div class="body"><div class="error"><p>${LIMIT}</p>
-      <button type="button">Retry</button></div></div></div>`));
+      <button type="button">Retry</button></div></div></div>`);
   assert.equal(nested("chat_loading").retry, true);
   assert.equal(nested("click_retry").clicked, true);
 });
 
 test("chat loading: a transparent or off-screen Retry is not clickable", () => {
   // `opacity: 0` is how a page keeps a control in the DOM without offering it.
-  const transparent = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
-    <button type="button" style="opacity:0">Retry</button></div>`));
+  const transparent = limitPage(`<div role="alert"><p>${LIMIT}</p>
+    <button type="button" style="opacity:0">Retry</button></div>`);
   assert.equal(transparent("chat_loading").retry, false, "opacity 0 is not visible");
   assert.equal(transparent("click_retry").clicked, false);
 
   // A control scrolled out of the viewport is not on screen either.
-  const offscreen = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
-    <button type="button" id="off">Retry</button></div>`));
+  const offscreen = limitPage(`<div role="alert"><p>${LIMIT}</p>
+    <button type="button" id="off">Retry</button></div>`);
   offscreen.doc.getElementById("off").getBoundingClientRect = () =>
     ({top: -500, bottom: -460, left: 10, right: 80, width: 70, height: 40});
   assert.equal(offscreen("chat_loading").retry, false, "off screen is not visible");
@@ -843,21 +889,21 @@ test("chat loading: a transparent or off-screen Retry is not clickable", () => {
 test("chat loading: a control the page hides around it is not clickable", () => {
   // `opacity` is not inherited: a button inside a faded box keeps its own
   // opacity, so only the ancestor tells that nothing is shown.
-  const faded = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
-    <div style="opacity:0"><button type="button">Retry</button></div></div>`));
+  const faded = limitPage(`<div role="alert"><p>${LIMIT}</p>
+    <div style="opacity:0"><button type="button">Retry</button></div></div>`);
   assert.equal(faded("chat_loading").retry, false, "a faded ancestor hides the Retry");
   assert.equal(faded("click_retry").clicked, false);
 
   // `display: none` removes the whole subtree: the button still has its own
   // style and its own box, and is still not on the page.
-  const unrendered = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
-    <div style="display:none"><button type="button">Retry</button></div></div>`));
+  const unrendered = limitPage(`<div role="alert"><p>${LIMIT}</p>
+    <div style="display:none"><button type="button">Retry</button></div></div>`);
   assert.equal(unrendered("chat_loading").retry, false, "an unrendered ancestor hides the Retry");
   assert.equal(unrendered("click_retry").clicked, false);
 
   // A container that clips its content hides what falls outside it.
-  const clipped = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
-    <div id="clip" style="overflow:hidden"><button type="button" id="out">Retry</button></div></div>`));
+  const clipped = limitPage(`<div role="alert"><p>${LIMIT}</p>
+    <div id="clip" style="overflow:hidden"><button type="button" id="out">Retry</button></div></div>`);
   clipped.doc.getElementById("clip").getBoundingClientRect = () =>
     ({top: 0, bottom: 20, left: 0, right: 100, width: 100, height: 20});
   clipped.doc.getElementById("out").getBoundingClientRect = () =>
@@ -866,12 +912,49 @@ test("chat loading: a control the page hides around it is not clickable", () => 
   assert.equal(clipped("click_retry").clicked, false);
 
   // A control with no area at all is not a control.
-  const flat = withLayout(page(`<div role="alert"><p>${LIMIT}</p>
-    <button type="button" id="flat">Retry</button></div>`));
+  const flat = limitPage(`<div role="alert"><p>${LIMIT}</p>
+    <button type="button" id="flat">Retry</button></div>`);
   flat.doc.getElementById("flat").getBoundingClientRect = () =>
     ({top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0});
   assert.equal(flat("chat_loading").retry, false, "a Retry with no box is not visible");
   assert.equal(flat("click_retry").clicked, false);
+});
+
+test("chat loading: a Retry the page clips in half is not clickable", () => {
+  // The button sticks out of a clipping container, and the click would land
+  // on the part that is not there. The browser's own hit test knows that —
+  // hand-rolled rectangle arithmetic only guessed at it.
+  const run = limitPage(`<div role="alert"><p>${LIMIT}</p>
+    <div id="clip" style="overflow:hidden"><button type="button" id="half">Retry</button></div></div>`);
+  run.doc.getElementById("clip").getBoundingClientRect = () =>
+    ({top: 0, bottom: 20, left: 0, right: 100, width: 100, height: 20});
+  // The button spans 10..50, so its centre (30) is below the clip.
+  run.doc.getElementById("half").getBoundingClientRect = () =>
+    ({top: 10, bottom: 50, left: 10, right: 90, width: 80, height: 40});
+  assert.equal(run("chat_loading").retry, false, "a half-clipped Retry is not visible");
+  assert.equal(run("click_retry").clicked, false);
+});
+
+test("chat loading: a Retry that something else covers is not clickable", () => {
+  // A click at the button's centre would reach the element on top of it, so
+  // pressing "Retry" would press that instead.
+  const run = limitPage(`<div role="alert"><p>${LIMIT}</p>
+    <button type="button" id="retry">Retry</button>
+    <div id="cover"></div></div>`);
+  run.doc.getElementById("cover").getBoundingClientRect = () =>
+    ({top: 0, bottom: 10, left: 0, right: 10, width: 10, height: 10});
+  assert.equal(run("chat_loading").retry, false, "a covered Retry is not visible");
+  assert.equal(run("click_retry").clicked, false);
+});
+
+test("chat loading: a page that cannot hit-test refuses to press anything", () => {
+  // No hit test means no answer, and no answer is not a click: the recovery
+  // would rather reattach than press a control it cannot see.
+  const run = limitPage(`<div role="alert"><p>${LIMIT}</p>
+    <button type="button">Retry</button></div>`);
+  run.window.eval("delete document.elementFromPoint");
+  assert.equal(run("chat_loading").retry, false, "no hit test, no click");
+  assert.equal(run("click_retry").clicked, false);
 });
 
 let failed = 0;

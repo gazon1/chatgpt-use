@@ -37,6 +37,7 @@ __all__ = [
     "Observation",
     "PageReading",
     "PageState",
+    "PageView",
     "ReadingKind",
     "RefreshOutcome",
     "SendOptions",
@@ -515,6 +516,21 @@ class Observation(StrEnum):
     blocked = "blocked"
     detached = "detached"
     unreadable = "unreadable"
+
+
+@dataclass(frozen=True, slots=True)
+class PageView:
+    """One reading of the page: what it shows, and what the limit panel said.
+
+    The observation alone is not the whole reading. A page that refuses to load
+    also said whether it offered a Retry, and that answer belongs to the same
+    probe: keeping it here is what lets the recovery decide from ONE reading
+    instead of paying for another `chrome-use` process to ask the same question
+    again (the page surface throttles on requests).
+    """
+
+    observation: Observation
+    loading: ChatLoading | None = None
 
 
 def is_transient(observation: Observation) -> bool:

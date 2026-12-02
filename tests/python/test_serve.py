@@ -686,7 +686,7 @@ def test_a_client_that_disconnects_cancels_the_turn_over_a_real_socket() -> None
             payload = json.dumps(
                 {"model": MODEL_ID, "messages": [{"role": "user", "content": "hi"}]}
             ).encode()
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            _reader, writer = await asyncio.open_connection("127.0.0.1", port)
             writer.write(
                 b"POST /v1/messages HTTP/1.1\r\n"
                 b"Host: 127.0.0.1\r\n"
@@ -714,6 +714,16 @@ def test_a_client_that_disconnects_cancels_the_turn_over_a_real_socket() -> None
                 )
             assert response.status_code == 200, response.text
             assert response.json()["content"] == [{"type": "text", "text": "the answer"}]
+
+            # The watcher is gone. A request that got its answer has nothing
+            # left to watch for, and a task still waiting for the next ASGI
+            # event would sit in the server's loop for the rest of its life.
+            watchers = []
+            for task in asyncio.all_tasks():
+                code = getattr(task.get_coro(), "cr_code", None)
+                if code is not None and code.co_qualname.endswith("<locals>.watch"):
+                    watchers.append(task)
+            assert watchers == [], "a watcher is still waiting for the next ASGI event"
         finally:
             server.should_exit = True
             await serving

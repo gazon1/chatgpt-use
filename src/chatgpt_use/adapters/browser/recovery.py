@@ -37,10 +37,10 @@ from collections.abc import Callable
 
 from ...domain.errors import AppError, ErrorKind
 from ...domain.turn import (
-    ChatLoading,
     Deadline,
     Observation,
     PageReading,
+    PageView,
     ReadingKind,
     is_transient,
     observe,
@@ -138,7 +138,7 @@ class ChatLoadRecovery:
         )
 
     async def ensure_ready(
-        self, deadline: Deadline, *, first: Observation | None = None
+        self, deadline: Deadline, *, first: PageView | None = None
     ) -> Observation:
         """What the page is showing, recovering it while the state is transient.
 
@@ -151,7 +151,8 @@ class ChatLoadRecovery:
         """
         # One read always happens, on the caller's budget: it is the answer the
         # caller needs whatever happens next, and it costs one probe.
-        observation = first if first is not None else await self.observe(deadline)
+        view = first if first is not None else await self.observe(deadline)
+        observation = view.observation
         # The ladder below spends the recovery's OWN budget — never more than
         # `window`, and never more than the turn has left — so an unrecoverable
         # page fails here instead of draining the turn (corpus 7.3).
@@ -167,12 +168,18 @@ class ChatLoadRecovery:
         if is_transient(observation):
             if self._cancel_requested():
                 raise self.cancelled_error()
-            if not capped.expired() and await self._episode(capped, observation):
-                observation = await self.observe(capped)
+            if not capped.expired() and await self._episode(capped, view):
+                observation = (await self.observe(capped)).observation
         return observation
 
-    async def observe(self, deadline: Deadline) -> Observation:
-        """What the page is showing, in the vocabulary the policy is written in."""
+    async def observe(self, deadline: Deadline) -> PageView:
+        """What the page is showing, in the vocabulary the policy is written in.
+
+        The limit panel's own answer (the message, and whether it offers a
+        usable Retry) comes back with the observation: it was read by the same
+        probe, and asking again would cost another request against a surface
+        that throttles on them.
+        """
         reading = await self.page.state(deadline.bounded(PROBE_WINDOW, "reading the page"))
         loading = None
         if _worth_limit_probe(reading):
@@ -183,30 +190,30 @@ class ChatLoadRecovery:
                 deadline.bounded(PROBE_WINDOW, "probing the load limit")
             )
         observation, _detail = observe(reading, loading=loading)
-        return observation
+        return PageView(observation=observation, loading=loading)
 
     # -- the ladder ---------------------------------------------------------
 
-    async def _episode(self, deadline: Deadline, observation: Observation) -> bool:
+    async def _episode(self, deadline: Deadline, view: PageView) -> bool:
         """One pass down the ladder. True when the page became usable."""
-        if observation is Observation.chat_loading and await self._retry_once(deadline):
+        if view.observation is Observation.chat_loading and await self._retry_once(deadline, view):
             return True
         return await self._reattach(deadline)
 
-    async def _retry_once(self, deadline: Deadline) -> bool:
+    async def _retry_once(self, deadline: Deadline, view: PageView) -> bool:
         """Press the limit panel's own Retry, at most once, and verify it worked.
 
         The press happens only when the panel that shows the limit holds a
         visible, enabled Retry: the probe reports the message and the control
         together, so the decision cannot be made on a stale read of either.
+        That probe is the one the caller already paid for — it is carried in
+        the view, and it is not repeated here.
         """
         if self.retried:
             self.progress("the load limit's Retry was already pressed once; not pressing it again")
             return False
-        probe: ChatLoading = await self.page.chat_loading(
-            deadline.bounded(PROBE_WINDOW, "reading the load limit")
-        )
-        if not probe.loading or not probe.retry:
+        probe = view.loading
+        if probe is None or not probe.loading or not probe.retry:
             return False
         # The settle window has to fit in what the turn has left, or the press
         # cannot be judged — and an unjudged press is what corpus 7.3 exists
@@ -268,7 +275,7 @@ class ChatLoadRecovery:
             self.progress(f"reattaching did not work: {exc.message}")
             return False
         try:
-            return await self.observe(deadline) is Observation.ready
+            return (await self.observe(deadline)).observation is Observation.ready
         except AppError as exc:
             if exc.kind is ErrorKind.cancelled:
                 raise self.cancelled_error() from None
@@ -292,7 +299,7 @@ class ChatLoadRecovery:
             if self._cancel_requested():
                 raise self.cancelled_error()
             try:
-                observation = await self.observe(settle)
+                observation = (await self.observe(settle)).observation
             except AppError as exc:
                 if exc.kind is ErrorKind.cancelled:
                     raise self.cancelled_error() from None

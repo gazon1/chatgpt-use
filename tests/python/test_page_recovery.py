@@ -128,6 +128,8 @@ class FakePage:
         #: How many times the limit's Retry was pressed, and how often probed.
         self.retries = 0
         self.limit_probes = 0
+        #: How many times the page was read at all.
+        self.states = 0
         #: What pressing Retry does: by default it clears the limit.
         self.on_retry = self._clear
         #: Whether the sidebar's in-place switch works, and what it does.
@@ -140,6 +142,7 @@ class FakePage:
         self.limit = ChatLoading()
 
     async def state(self, timeout: float) -> PageReading:
+        self.states += 1
         return self.reading
 
     async def chat_loading(self, timeout: float) -> ChatLoading:
@@ -371,6 +374,28 @@ def test_the_settle_wait_spends_only_its_own_window() -> None:
     # No probe was given the whole 60s ceiling: each one is bounded by the
     # 0.3s settle window, and the last may be bounded by what is left of it.
     assert max(seen) <= 0.3 + 0.01, f"a probe asked for {max(seen):.2f}s"
+
+
+def test_one_read_decides_the_whole_episode() -> None:
+    """The page is read once for one decision.
+
+    Every probe is a `chrome-use` process against a surface that throttles on
+    requests, so the panel's own answer — does it offer a usable Retry? —
+    comes from the reading the caller already paid for, and the ladder does
+    not ask the same question again.
+    """
+    page = FakePage()
+    page.limit = ChatLoading(loading=True, message=LIMIT, retry=False)
+    recovery, _ = _recovery(page)  # nothing to go back to, so no second read
+
+    view = asyncio.run(recovery.observe(Deadline.in_seconds(10.0)))
+    assert page.states == 1 and page.limit_probes == 1
+
+    observation = asyncio.run(recovery.ensure_ready(Deadline.in_seconds(10.0), first=view))
+
+    assert page.states == 1, "the page was read again for the same decision"
+    assert page.limit_probes == 1, "the panel was asked again for the same decision"
+    assert observation is Observation.chat_loading
 
 
 def test_the_navigation_budget_is_owned_by_the_recovery_not_the_episodes() -> None:

@@ -452,11 +452,12 @@ class TurnRunner:
         (corpus 1.3, 7.2, 7.3).
         """
         try:
-            before = await self.recovery.observe(deadline)
+            view = await self.recovery.observe(deadline)
         except AppError as exc:
             if exc.kind is ErrorKind.cancelled:
                 raise self._cancelled_before_sending() from None
             raise
+        before = view.observation
         if before is Observation.rate_limited:
             # The account is cooling down. That is the caller's path, and one
             # Retry here would only dig deeper (corpus 7.4).
@@ -471,7 +472,7 @@ class TurnRunner:
             return None
         self.progress(f"the page is showing {before.value}; trying to recover it before typing")
         try:
-            after = await self.recovery.ensure_ready(deadline, first=before)
+            after = await self.recovery.ensure_ready(deadline, first=view)
         except AppError as exc:
             if exc.kind is ErrorKind.cancelled:
                 raise self._cancelled_before_sending() from None
@@ -872,10 +873,13 @@ class TurnRunner:
         (corpus 7.1 through 7.3).
         """
         try:
-            if await self.recovery.observe(deadline) is Observation.chat_loading:
+            view = await self.recovery.observe(deadline)
+            if view.observation is Observation.chat_loading:
                 # A cancel during this recovery is the user's own; the turn reports
                 # it, so it is not swallowed into "the page would not load".
-                await self.recovery.ensure_ready(deadline)
+                # The reading just taken is handed on: the ladder decides from
+                # it, so the page is not observed twice for one decision.
+                await self.recovery.ensure_ready(deadline, first=view)
                 return
             await self.conversation.reopen_pinned(deadline)
         except AppError as exc:

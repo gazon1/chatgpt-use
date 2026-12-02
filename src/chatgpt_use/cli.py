@@ -406,10 +406,12 @@ def serve(
     token: str | None = typer.Option(
         None,
         "--token",
+        envvar="CHATGPT_USE_SERVE_TOKEN",
         help=(
             "Shared secret callers must present as a Bearer token. Required when "
             "--host is not loopback; without it the endpoint refuses to bind beyond "
-            "this machine"
+            "this machine. Also read from CHATGPT_USE_SERVE_TOKEN, so the secret does "
+            "not have to sit in the process list."
         ),
         metavar="TOKEN",
     ),
