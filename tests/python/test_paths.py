@@ -72,7 +72,9 @@ def test_an_invalid_request_id_never_becomes_a_path(request_id: str) -> None:
         paths.receipt(request_id)
 
 
-@pytest.mark.parametrize("name", ["../escape", "..", "a/b", ".hidden", "", "a" * 129])
+@pytest.mark.parametrize(
+    "name", ["../escape", "..", "a/b", ".hidden", "", "a" * 129, "CON", "nul", "COM1", "LPT1"]
+)
 def test_an_invalid_conversation_name_never_becomes_a_path(name: str) -> None:
     paths = Paths(home=Path("/home/dev"))
     with pytest.raises(ValueError):

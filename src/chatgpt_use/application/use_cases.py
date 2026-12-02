@@ -20,12 +20,15 @@ from typing import Protocol
 
 from ..domain.defaults import CONNECTORS_SETTINGS_URL
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
-from ..domain.models import CommandOutcome, ErrorInfo, Receipt, ReceiptWriteError
+from ..domain.models import (
+    CommandOutcome,
+    ConversationStoreError,
+    ErrorInfo,
+    Receipt,
+)
+from ..domain.models import validate_conversation_name
 from ..domain.structured import Schema, load_schema
 from ..domain.turn import RefreshOutcome
-from ..infrastructure.conversations import ConversationStore, validate_conversation_name
-from ..infrastructure.filelock import LockTimeoutError
-from ..infrastructure.paths import Paths
 from . import ask, lifecycle
 from .channel import Channel
 from .requests import (
@@ -41,7 +44,13 @@ from .requests import (
 from .upgrade import UpgradePorts
 from .upgrade import run as run_upgrade
 
-__all__ = ["ChannelFactory", "PendingPortError", "Ports", "execute"]
+__all__ = [
+    "ChannelFactory",
+    "ConversationRepository",
+    "PendingPortError",
+    "Ports",
+    "execute",
+]
 
 
 class PendingPortError(RuntimeError):
@@ -63,6 +72,24 @@ class ChannelFactory(Protocol):
         conversation_id: str | None = None,
         on_latch: Callable[[str], None] | None = None,
     ) -> Channel: ...
+
+
+class ConversationRecord(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def conversation_id(self) -> str: ...
+
+
+class LockedConversation(Protocol):
+    def load(self) -> ConversationRecord | None: ...
+
+    def ensure(self, conversation_id: str) -> ConversationRecord: ...
+
+
+class ConversationRepository(Protocol):
+    def locked(self, name: str, *, timeout: float | None = None) -> object: ...
 
 
 class ReceiptStore(Protocol):
@@ -129,7 +156,7 @@ async def execute(
     *,
     channel: ChannelFactory,
     ports: Ports | None = None,
-    conversations: ConversationStore | None = None,
+    conversations: ConversationRepository | None = None,
 ) -> CommandOutcome:
     """Run one command request."""
     if isinstance(request, UpgradeRequest):
@@ -245,7 +272,7 @@ async def _ask(
     request: AskRequest,
     factory: ChannelFactory,
     ports: Ports | None,
-    conversations: ConversationStore | None,
+    conversations: ConversationRepository | None,
 ) -> CommandOutcome:
     """Send one ask and report one envelope.
 
@@ -266,9 +293,19 @@ async def _ask(
         )
     store = ports.receipts if ports is not None else None
     say = _say(ports)
-    convo_store = conversations or ConversationStore(Paths.from_environment())
     if request.conversation is None:
         return await _ask_once(request, factory, store, say, files, schema, None, None)
+    if conversations is None:
+        return _asked(
+            _failure(
+                AppError(
+                    ErrorKind.error,
+                    "named conversations are not wired in this runtime",
+                    submitted=Submitted.no,
+                )
+            ),
+            request,
+        )
 
     # Same-name invocations must not race to create or redirect a named
     # conversation. The global ChatGPT surface lock serializes turns, but the
@@ -277,24 +314,25 @@ async def _ask(
     # name race.
     name = request.conversation
     try:
-        with convo_store.locked(name) as convo:
-            record = convo.load()
+        lock = conversations.locked(name, timeout=float(request.channel.timeout))
+        with lock as convo:  # type: ignore[attr-defined]
+            record = convo.load()  # type: ignore[attr-defined]
             conversation_id = record.conversation_id if record is not None else None
             return await _ask_once(
                 request, factory, store, say, files, schema, convo, conversation_id
             )
-    except LockTimeoutError:
+    except TimeoutError as exc:
         return _asked(
             _failure_of(
                 AppError(
                     ErrorKind.busy,
-                    f"conversation {name!r} is busy; another ask with the same --conversation is running",
+                    str(exc) or f"conversation {name!r} is busy",
                     submitted=Submitted.no,
                 )
             ),
             request,
         )
-    except (OSError, ReceiptWriteError, ValueError) as exc:
+    except (AppError, OSError, ConversationStoreError, ValueError) as exc:
         return _asked(_failure_of(exc), request)
 
 

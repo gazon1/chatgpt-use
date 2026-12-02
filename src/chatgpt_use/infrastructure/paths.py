@@ -10,7 +10,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..domain.models import valid_request_id
+from ..domain.models import valid_request_id, validate_conversation_name
 
 __all__ = ["Paths"]
 
@@ -60,8 +60,7 @@ class Paths:
         rules as a request id: a name that could escape the directory, or that
         a platform cannot store, is refused before it touches the filesystem.
         """
-        if not valid_request_id(name):
-            raise ValueError(f"invalid conversation name: {name!r}")
+        validate_conversation_name(name)
         return self.conversations_dir / f"{name}.json"
 
     @property

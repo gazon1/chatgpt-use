@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from ...domain.errors import AppError, ErrorKind
+from ...domain.models import validate_conversation_id
 from ...domain.turn import Deadline, convo_drift
 from .chrome_use import ChromeUse, is_explicit_profile, profile_candidates
 from .page import ChromeUsePage, Page
@@ -88,6 +89,7 @@ class Conversation:
 
     def latch(self, convo_id: str) -> None:
         """Remember the conversation id."""
+        convo_id = validate_conversation_id(convo_id)
         first = self.convo_id is None
         self.convo_id = convo_id
         if first and self._on_latch is not None:
@@ -265,6 +267,7 @@ async def connect(
     page = ChromeUsePage(chrome)
     conversation = Conversation(page, project=project, on_latch=on_latch)
     deadline = Deadline.in_seconds(timeout)
+    convo_id = validate_conversation_id(conversation_id) if conversation_id else None
 
     # Reuse the tab this session already has, if it is a usable ChatGPT page.
     # Navigating instead costs about 45 backend-api requests to re-boot the
@@ -281,14 +284,14 @@ async def connect(
     # would let the connection outlive the timeout the caller gave it — and
     # return a browser the caller had already given up on.
     if not is_explicit_profile(profile):
-        if conversation_id:
+        if convo_id:
             if await _in_place(
                 page.open_convo_in_place(
-                    conversation_id, deadline.bounded(20.0, "reopening the conversation")
+                    convo_id, deadline.bounded(20.0, "reopening the conversation")
                 )
             ) and await conversation.wait_composer(deadline, 20):
-                say(f"reusing the open ChatGPT tab (conversation {conversation_id})")
-                conversation.latch(conversation_id)
+                say(f"reusing the open ChatGPT tab (conversation {convo_id})")
+                conversation.latch(convo_id)
                 return Connected(chrome=chrome, page=page, conversation=conversation)
         elif await _in_place(
             page.new_chat_in_place(deadline.bounded(15.0, "switching to a fresh chat"))
@@ -303,7 +306,7 @@ async def connect(
     for candidate in candidates:
         label = candidate or "current Chrome (relay)"
         say(f"opening ChatGPT via {label}")
-        opened = await _open_candidate(page, conversation, deadline, candidate, conversation_id)
+        opened = await _open_candidate(page, conversation, deadline, candidate, convo_id)
         if not opened.ready and not opened.login:
             # Observed twice: opening right after the previous run closed its
             # tab gave a page whose composer never appeared, and an unchanged
@@ -312,11 +315,11 @@ async def connect(
             say("the ChatGPT page never showed its composer; retrying once")
             await page.close(min(15.0, deadline.left()))
             await asyncio.sleep(min(RETRY_PAUSE, deadline.left()))
-            opened = await _open_candidate(page, conversation, deadline, candidate, conversation_id)
+            opened = await _open_candidate(page, conversation, deadline, candidate, convo_id)
         if opened.ready:
             say(f"using {label}")
-            if conversation_id:
-                conversation.latch(conversation_id)
+            if convo_id:
+                conversation.latch(convo_id)
             else:
                 await enter_project(conversation, page, project, deadline, say)
             return Connected(chrome=chrome, page=page, conversation=conversation)
@@ -347,7 +350,8 @@ async def _open_candidate(
     conversation_id: str | None = None,
 ) -> _Open:
     """Open ChatGPT through one profile candidate."""
-    target = WEB_CONVO_URL + conversation_id if conversation_id else WEB_NEW_CHAT_URL
+    convo_id = validate_conversation_id(conversation_id) if conversation_id else None
+    target = WEB_CONVO_URL + convo_id if convo_id else WEB_NEW_CHAT_URL
     try:
         await page.open(target, deadline.bounded(30.0, "opening ChatGPT"), profile=profile)
     except AppError as exc:

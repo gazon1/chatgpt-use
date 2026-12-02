@@ -346,3 +346,73 @@ def test_the_retry_cleanup_spends_the_callers_budget(
     assert all(given <= 5.0 for given in rig.close_timeouts()), (
         f"the close was given a budget of its own: {rig.close_timeouts()}"
     )
+
+
+def test_named_conversation_opens_pinned_url(rig: Rig) -> None:
+    seen: list[str] = []
+    asyncio.run(
+        connect(
+            binary="/nonexistent/chrome-use",
+            session="s",
+            profile="relay",
+            timeout=30.0,
+            conversation_id="123e4567-e89b-12d3-a456-426614174000",
+            on_latch=seen.append,
+        )
+    )
+    assert rig.opens() == [
+        ("open", "https://chatgpt.com/c/123e4567-e89b-12d3-a456-426614174000", None)
+    ]
+    assert seen == ["123e4567-e89b-12d3-a456-426614174000"]
+
+
+
+def test_named_conversation_rejects_unsafe_id(rig: Rig) -> None:
+    with pytest.raises(Exception):
+        asyncio.run(
+            connect(
+                binary="/nonexistent/chrome-use",
+                session="s",
+                profile="relay",
+                timeout=30.0,
+                conversation_id="bad/id",
+            )
+        )
+
+
+def test_named_conversation_in_place_reopen_skips_project(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[str | None] = []
+
+    class ConvoChrome(FakeChrome):
+        async def eval(self, js: str, *, timeout: float) -> Any:
+            self.calls.append(("eval", js))
+            self.timeouts.append((js, timeout))
+            if "__cguComposer" in js:
+                return {"composer": True, "limited": False}
+            if "123e4567-e89b-12d3-a456-426614174000" in js and "location" in js:
+                opened.append("in-place")
+                return {"ok": True}
+            return {"ok": False}
+
+    def factory(binary: Any, session: str, *, cancelled: Any = None) -> FakeChrome:
+        chrome = ConvoChrome(binary, session, cancelled=cancelled)
+        chrome.world = rig.world
+        rig.chromes.append(chrome)
+        return chrome
+
+    monkeypatch.setattr(conversation_module, "ChromeUse", factory)
+    seen: list[str] = []
+    asyncio.run(
+        connect(
+            binary="/nonexistent/chrome-use",
+            session="s",
+            profile="relay",
+            timeout=30.0,
+            project="MyProject",
+            conversation_id="123e4567-e89b-12d3-a456-426614174000",
+            on_latch=seen.append,
+        )
+    )
+    assert opened == ["in-place"]
+    assert seen == ["123e4567-e89b-12d3-a456-426614174000"]
+    assert not any("open" == c[0] for c in rig.chromes[0].calls)

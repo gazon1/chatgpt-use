@@ -19,7 +19,7 @@ from chatgpt_use.domain.models import CommandOutcome, ErrorInfo
 from chatgpt_use.domain.turn import Deadline
 from chatgpt_use.infrastructure.conversations import ConversationStore, validate_conversation_name
 from chatgpt_use.infrastructure.filelock import LockTimeoutError, file_lock
-from chatgpt_use.domain.models import ReceiptWriteError
+from chatgpt_use.domain.models import ConversationStoreError
 from chatgpt_use.infrastructure.paths import Paths
 
 
@@ -150,7 +150,7 @@ def test_corrupted_mapping_fails_closed(paths: Paths) -> None:
     path = store.path("review")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{not json", encoding="utf-8")
-    with pytest.raises(ReceiptWriteError):
+    with pytest.raises(ConversationStoreError):
         store.load("review")
 
 
@@ -175,13 +175,66 @@ def test_corrupted_mapping_is_not_overwritten_by_ask(paths: Paths) -> None:
     assert path.read_text(encoding="utf-8") == "{not json"
 
 
+def test_locked_does_not_mask_body_oserror(paths: Paths) -> None:
+    store = ConversationStore(paths)
+    with pytest.raises(OSError, match="browser failed"):
+        with store.locked("review"):
+            raise OSError("browser failed")
+
+
+def test_lock_uses_command_timeout(paths: Paths) -> None:
+    store = ConversationStore(paths)
+    seen: list[float | None] = []
+    real_locked = store.locked
+
+    @contextmanager
+    def capture(name, *, timeout=None):
+        seen.append(timeout)
+        with real_locked(name, timeout=timeout) as convo:
+            yield convo
+
+    store.locked = capture  # type: ignore[assignment]
+
+    def factory(options, *, conversation_id=None, on_latch=None):
+        prompt = FakePrompt("ok", conversation="c-first")
+        channel = Channel(surface=FakeSurface(), opener=FakeOpener(prompt), timeout=30.0)
+        channel.last_turn = prompt
+        if on_latch is not None:
+            on_latch("c-first")
+        return channel
+
+    outcome = asyncio.run(
+        execute_request(
+            AskRequest(prompt="hello", conversation="review", channel=ChannelOptions(timeout=7)),
+            channel=factory,
+            ports=type("P", (), {"receipts": None, "say": lambda *_a: None, "upgrade": None})(),
+            conversations=store,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert seen == [7.0]
+
+
+def test_corrupted_mapping_with_missing_name_fails_closed(paths: Paths) -> None:
+    store = ConversationStore(paths)
+    path = store.path("review")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"conversation_id":"c-1"}', encoding="utf-8")
+    with pytest.raises(ConversationStoreError):
+        store.load("review")
+
+
 @pytest.mark.parametrize(
     "payload",
     [
         "[]",
+        '{"conversation_id":"c-1"}',
         '{"name":"other","conversation_id":"c-1"}',
         '{"name":"review"}',
         '{"name":"review","conversation_id":""}',
+        '{"name":"review","conversation_id":"bad/id"}',
+        '{"name":"review","conversation_id":"bad?x"}',
+        '{"name":"review","conversation_id":"bad#x"}',
     ],
 )
 def test_invalid_mapping_shape_fails_closed(paths: Paths, payload: str) -> None:
@@ -189,7 +242,7 @@ def test_invalid_mapping_shape_fails_closed(paths: Paths, payload: str) -> None:
     path = store.path("review")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(payload, encoding="utf-8")
-    with pytest.raises(ReceiptWriteError):
+    with pytest.raises(ConversationStoreError):
         store.load("review")
 
 
@@ -366,7 +419,7 @@ def test_save_failure_after_submission_does_not_resend(paths: Paths) -> None:
 
                 def ensure(self, cid: str):
                     orig_ensure(cid)
-                    raise ReceiptWriteError("disk full")
+                    raise ConversationStoreError("disk full")
 
                 @property
                 def name(self):

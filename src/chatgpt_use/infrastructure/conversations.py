@@ -19,7 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..domain.models import ReceiptWriteError, valid_request_id
+from ..domain.models import (
+    ConversationBusyError,
+    ConversationStoreError,
+    validate_conversation_id,
+    validate_conversation_name,
+)
 from .atomic import write_atomic
 from .filelock import LockTimeoutError, file_lock
 from .paths import Paths
@@ -27,20 +32,14 @@ from .paths import Paths
 __all__ = [
     "ConversationRecord",
     "ConversationStore",
+    "ConversationStoreBusyError",
     "LockedConversation",
     "validate_conversation_name",
 ]
 
-_WINDOWS_RESERVED = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
+
+class ConversationStoreBusyError(ConversationBusyError, ConversationStoreError):
+    """Another invocation holds the name lock beyond the allowed wait."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,17 +49,6 @@ class ConversationRecord:
 
     def to_json(self) -> dict[str, Any]:
         return {"name": self.name, "conversation_id": self.conversation_id}
-
-
-def validate_conversation_name(name: str) -> None:
-    if not valid_request_id(name):
-        raise ValueError(
-            f"invalid conversation name {name!r}: use letters, digits, '.', '_' or '-' (up to 128)"
-        )
-    if name.upper() in _WINDOWS_RESERVED:
-        raise ValueError(
-            f"invalid conversation name {name!r}: reserved file name on Windows"
-        )
 
 
 class ConversationStore:
@@ -74,7 +62,7 @@ class ConversationStore:
 
     @contextmanager
     def locked(
-        self, name: str, *, timeout: float | None = 60.0
+        self, name: str, *, timeout: float | None = None
     ) -> Iterator["LockedConversation"]:
         """Hold the name lock for the whole named-request lifecycle.
 
@@ -85,22 +73,36 @@ class ConversationStore:
         validate_conversation_name(name)
         path = self.path(name)
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ConversationStoreError(
+                f"could not access the conversation {name}: {exc}"
+            ) from exc
+        try:
             with file_lock(path, timeout=timeout):
                 yield LockedConversation(name=name, path=path)
-        except LockTimeoutError:
-            raise
-        except OSError as exc:
-            raise ReceiptWriteError(f"could not access the conversation {name}: {exc}") from exc
+        except LockTimeoutError as exc:
+            raise ConversationStoreBusyError(
+                f"conversation {name!r} is busy; another ask with the same --conversation is running"
+            ) from exc
 
     def load(self, name: str) -> ConversationRecord | None:
         """Read a mapping outside a named-request lifecycle."""
         validate_conversation_name(name)
         path = self.path(name)
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ConversationStoreError(
+                f"could not read the conversation {name}: {exc}"
+            ) from exc
+        try:
             with file_lock(path):
                 return _load_locked(path, name)
-        except OSError as exc:
-            raise ReceiptWriteError(f"could not read the conversation {name}: {exc}") from exc
+        except LockTimeoutError as exc:
+            raise ConversationStoreBusyError(
+                f"conversation {name!r} is busy; another ask with the same --conversation is running"
+            ) from exc
 
 
 @dataclass(slots=True)
@@ -121,7 +123,9 @@ class LockedConversation:
         wins: a concurrent run that created a different chat must not redirect
         the name at another run mid-flight.
         """
-        record = ConversationRecord(name=self.name, conversation_id=_clean_id(conversation_id))
+        record = ConversationRecord(
+            name=self.name, conversation_id=validate_conversation_id(conversation_id)
+        )
         existing = self.load()
         if existing is not None:
             return existing
@@ -130,13 +134,9 @@ class LockedConversation:
             write_atomic(self.path, json.dumps(record.to_json(), indent=2, ensure_ascii=False))
             return record
         except OSError as exc:
-            raise ReceiptWriteError(f"could not save the conversation {self.name}: {exc}") from exc
-
-
-def _clean_id(conversation_id: str) -> str:
-    if not isinstance(conversation_id, str) or not conversation_id.strip():
-        raise ReceiptWriteError("conversation id must be a non-empty string")
-    return conversation_id.strip()
+            raise ConversationStoreError(
+                f"could not save the conversation {self.name}: {exc}"
+            ) from exc
 
 
 def _load_locked(path: Path, name: str) -> ConversationRecord | None:
@@ -145,7 +145,7 @@ def _load_locked(path: Path, name: str) -> ConversationRecord | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise ReceiptWriteError(f"could not read the conversation {name}: {exc}") from exc
+        raise ConversationStoreError(f"could not read the conversation {name}: {exc}") from exc
     return _parse(body, name)
 
 
@@ -153,17 +153,19 @@ def _parse(body: str, name: str) -> ConversationRecord | None:
     try:
         payload = json.loads(body)
     except (json.JSONDecodeError, ValueError) as exc:
-        raise ReceiptWriteError(f"conversation {name!r} mapping is corrupted: {exc}") from exc
+        raise ConversationStoreError(f"conversation {name!r} mapping is corrupted: {exc}") from exc
     if not isinstance(payload, dict):
-        raise ReceiptWriteError(f"conversation {name!r} mapping is corrupted: expected object")
+        raise ConversationStoreError(f"conversation {name!r} mapping is corrupted: expected object")
     named = payload.get("name")
-    if named is not None and str(named) != name:
-        raise ReceiptWriteError(
+    if not isinstance(named, str) or named != name:
+        raise ConversationStoreError(
             f"conversation {name!r} mapping is corrupted: name mismatch {named!r}"
         )
     convo_id = payload.get("conversation_id")
-    if not isinstance(convo_id, str) or not convo_id.strip():
-        raise ReceiptWriteError(
-            f"conversation {name!r} mapping is corrupted: missing conversation_id"
-        )
-    return ConversationRecord(name=name, conversation_id=convo_id.strip())
+    try:
+        cleaned = validate_conversation_id(convo_id)
+    except ConversationStoreError as exc:
+        raise ConversationStoreError(
+            f"conversation {name!r} mapping is corrupted: invalid conversation_id"
+        ) from exc
+    return ConversationRecord(name=name, conversation_id=cleaned)
