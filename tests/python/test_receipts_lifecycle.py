@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -264,6 +265,29 @@ def test_ask_claims_the_receipt_and_closes_it_with_the_reply(store: ReceiptStore
     assert receipt.submitted is Submitted.yes
     assert receipt.outcome == "completed"
     assert receipt.conversation_id == "c-1"
+
+
+def test_an_error_before_the_prompt_keeps_the_id_free(store: ReceiptStore) -> None:
+    """Nothing was sent, so the receipt says so and the id is free again.
+
+    The other half of the rule: an error AFTER the prompt keeps the id
+    taken, because the prompt may be in a conversation.
+    """
+    prompt = FakePrompt(
+        AppError(ErrorKind.not_submitted, "nothing was typed", submitted=Submitted.no)
+    )
+    outcome = asyncio.run(
+        run_ask(
+            AskInput(prompt="hello", request_id="pr-1"),
+            Ports(prompt=prompt, receipts=store),
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    receipt = store.load("pr-1")
+    assert receipt is not None
+    assert receipt.state is ReceiptState.failed
+    assert receipt.submitted is Submitted.no
+    assert store.claim("pr-1"), "an unsent request frees its id"
 
 
 def test_a_duplicate_request_never_reaches_the_page(store: ReceiptStore) -> None:
@@ -1178,8 +1202,11 @@ def test_ask_holds_the_surface_once_across_a_reduced_retry(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 #: A resumer: it claims the receipt and reports whether it won ownership.
+#: It stays alive until the parent says stop — a resumer that exits right away
+#: leaves a dead pid behind, and the next one may take the receipt, which is
+#: not the race this test is about.
 RESUMER = r"""
-import json, sys
+import json, sys, time
 from pathlib import Path
 from chatgpt_use.infrastructure.paths import Paths
 from chatgpt_use.infrastructure.receipts import ReceiptStore
@@ -1187,6 +1214,8 @@ from chatgpt_use.infrastructure.receipts import ReceiptStore
 store = ReceiptStore(Paths(home=Path(sys.argv[1])))
 taken = store.claim_resume(sys.argv[2])
 Path(sys.argv[3]).write_text(json.dumps({"won": taken is not None}))
+while not Path(sys.argv[4]).exists():
+    time.sleep(0.01)
 """
 
 
@@ -1213,14 +1242,19 @@ def test_two_resumes_cannot_both_take_one_request(tmp_path: Path) -> None:
     script = tmp_path / "resumer.py"
     script.write_text(RESUMER)
     results = [tmp_path / f"r-{index}" for index in range(2)]
+    stop = tmp_path / "stop"
     children = [
         subprocess.Popen(
-            [sys.executable, str(script), str(tmp_path), "pr-1", str(result)],
+            [sys.executable, str(script), str(tmp_path), "pr-1", str(result), str(stop)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
         for result in results
     ]
+    deadline = time.monotonic() + 60
+    while not all(result.exists() for result in results) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stop.write_text("", encoding="utf-8")  # both have reported: the winner may go
     for child in children:
         child.wait(timeout=60)
 
