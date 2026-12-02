@@ -745,10 +745,10 @@ def test_a_body_that_never_arrives_is_refused_before_the_turn_starts(
     So the read has a deadline of its own, and the request is refused when it
     expires: the turn never starts, and the slot is free again.
     """
-    from chatgpt_use.adapters.http import app as app_module
+    from chatgpt_use.adapters.http import transport as transport_module
 
     # The real deadline is generous on purpose; the test does not wait for it.
-    monkeypatch.setattr(app_module, "BODY_READ_TIMEOUT", 1.0)
+    monkeypatch.setattr(transport_module, "BODY_READ_TIMEOUT", 1.0)
 
     seen: list[str] = []
 

@@ -114,6 +114,11 @@ driven by a real client.
 - `src/chatgpt_use/adapters/http/app.py` is the Anthropic-compatible
   endpoint: a plain ASGI application with `GET /v1/models` and
   `POST /v1/messages`, the message and the error bodies, and the SSE stream.
+  The endpoint is four small modules: `app` (the routes and the assembly of
+  the Litestar application), `transport` (the HTTP itself — the body limit and
+  its deadline, the bearer check, the disconnect, the error bodies),
+  `anthropic` (the request and response mapping) and `tool_protocol` (the text
+  tool protocol). There is no middleware framework and no class per function.
   The body is validated with **Pydantic** (ADR 0001): a request whose model,
   messages or content do not fit the contract is a 400 with the contract's
   `invalid_request_error` body, and the turn is not started. The models are

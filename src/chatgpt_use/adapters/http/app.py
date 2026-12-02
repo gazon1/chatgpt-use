@@ -4,8 +4,17 @@
 request shape, the message and the error bodies, and the order of the SSE
 events. Litestar owns the server lifecycle, the routing, the request parsing
 and the response lifecycle; this module owns only what is specific to the
-endpoint — the request schemas, the translation of a request into one prompt,
-and the mapping of an answer back into Anthropic's shapes.
+endpoint — the routes, the translation of a request into one prompt, the one
+turn it answers with, and the mapping of an answer back into Anthropic's
+shapes.
+
+The endpoint is four small modules, and each owns one thing:
+
+- `app` — the routes and the assembly of the Litestar application;
+- `transport` — the HTTP: the body limit and its deadline, the bearer check,
+  the disconnect, the error bodies;
+- `anthropic` — the request and response mapping;
+- `tool_protocol` — the text tool protocol.
 
 The shapes on the wire are deliberately the *supported subset*, not the API:
 
@@ -22,7 +31,6 @@ The Rust reference is `src/cmd/serve.rs`. The protocol-level tests in
 
 from __future__ import annotations
 
-import hmac
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
@@ -33,11 +41,15 @@ from litestar.response import Stream
 from pydantic import ValidationError
 
 from ...domain.errors import AppError, ErrorKind
-from . import anthropic, tool_protocol
+from . import anthropic, tool_protocol, transport
 
 # The translation lives in `anthropic`; these names are re-exported because they
 # are part of the endpoint's identity and are read from here.
 from .anthropic import MESSAGE_ID, MODEL_ID, sse_body
+
+# The limits live in `transport` — the body limit and its deadline are HTTP
+# facts — and are re-exported because they are part of the endpoint's identity.
+from .transport import BODY_READ_TIMEOUT, MAX_BODY_BYTES
 
 __all__ = [
     "BODY_READ_TIMEOUT",
@@ -51,25 +63,6 @@ __all__ = [
     "create_app",
     "sse_body",
 ]
-
-#: How big a request body the endpoint accepts. A body above it is refused
-#: instead of buffered: one client must not be able to exhaust the process.
-MAX_BODY_BYTES = 1_000_000
-
-#: How long the whole body may take to arrive, in seconds.
-#:
-#: The size limit bounds what ONE body costs; it says nothing about how long a
-#: client may take to send it. A client that opens a connection and dribbles
-#: its body out forever holds its slot for just as long — and the slots are
-#: few, so a few such clients keep every other caller out of the endpoint
-#: without any of them ever reaching the browser.
-#:
-#: So the body has a deadline of its own. It is generous on purpose: the
-#: limit is here for a client that never finishes, not for a slow link.
-BODY_READ_TIMEOUT = 30.0
-
-#: The ASGI event that says the caller is gone.
-_DISCONNECT = "http.disconnect"
 
 #: The `/v1/models` entry — the endpoint is the model.
 MODEL_ENTRY = {
@@ -117,104 +110,12 @@ STREAMING_NOTE = (
 WhatAnswers = Callable[[str], Awaitable[str | Sequence[Mapping[str, Any]]]]
 
 
-# -- the transport -----------------------------------------------------------
+# -- the routes --------------------------------------------------------------
 #
-# Everything below is HTTP: the socket's body limit, the bearer check, the
-# routes and the response lifecycle. The translation itself is `anthropic.py`,
-# so it can be read and tested without Litestar in the way.
-
-
-def _authorised(request: Request, token: str) -> bool:
-    """Is the caller allowed in?
-
-    The same convention the `mcp` command uses: a shared secret as an
-    `Authorization: Bearer <token>`. Compared with `compare_digest`, so a
-    wrong token cannot be narrowed down by timing.
-
-    An Anthropic client sends `ANTHROPIC_AUTH_TOKEN` the same way, so pointing
-    Claude Code at a protected endpoint needs no extra flag on its side.
-    """
-    header = request.headers.get("authorization", "")
-    scheme, _, value = header.partition(" ")
-    if scheme.lower() != "bearer":
-        return False
-    return hmac.compare_digest(value.strip().encode("utf-8"), token.encode("utf-8"))
-
-
-class _BodyTooLarge(Exception):
-    """The request body is bigger than the endpoint accepts."""
-
-
-class _BodyTimeout(Exception):
-    """The request body did not arrive in time."""
-
-
-async def _read_body(request: Request) -> bytes:
-    """The body of the request, read up to `MAX_BODY_BYTES` and no further.
-
-    Litestar can hand over the parsed body, but only after buffering whatever
-    arrived. The contract refuses a bigger body instead of keeping it, so the
-    limit is applied to the stream as it comes in: one client cannot exhaust
-    the process with a body it never finishes sending.
-
-    The read also has a DEADLINE, for the same reason in the other
-    dimension: a client that keeps a body open without finishing it would
-    hold its slot for as long as it likes, and the slots are few. The
-    deadline is the whole read, not the gap between two chunks — a client
-    that dribbles one byte at a time is bounded by it too.
-    """
-    chunks: list[bytes] = []
-    size = 0
-    try:
-        with anyio.fail_after(BODY_READ_TIMEOUT):
-            async for chunk in request.stream():
-                size += len(chunk)
-                if size > MAX_BODY_BYTES:
-                    raise _BodyTooLarge
-                chunks.append(chunk)
-    except TimeoutError:
-        raise _BodyTimeout from None
-    return b"".join(chunks)
-
-
-def _denied(request: Request, token: str) -> Response[dict[str, Any]] | None:
-    """The 401 for a caller that may not come in, or `None` when it may.
-
-    One gate for every route: a protected endpoint where only part of the
-    surface checks the secret is a protected endpoint with a hole in it.
-    """
-    if not token or _authorised(request, token):
-        return None
-    return Response(
-        anthropic.error_body("missing or invalid bearer token", "authentication_error"),
-        status_code=401,
-        headers={"www-authenticate": "Bearer"},
-    )
-
-
-def _bad_request(message: str) -> Response[dict[str, Any]]:
-    """The contract's 400: the error envelope, `invalid_request_error`."""
-    return Response(
-        anthropic.error_body(f"Failed to parse request body: {message}", "invalid_request_error"),
-        status_code=400,
-    )
-
-
-def _body_timeout() -> Response[dict[str, Any]]:
-    """The 408: the body did not arrive in time.
-
-    The same error envelope as every other refusal — the caller reads it the
-    same way — but a status that says what happened: the request was not
-    wrong, it was late. The turn never starts, so nothing is spent on it.
-    """
-    return Response(
-        anthropic.error_body(
-            f"the request body was not received within {BODY_READ_TIMEOUT:.0f}s, "
-            "so the request was refused before the turn started",
-            "invalid_request_error",
-        ),
-        status_code=408,
-    )
+# Everything below is the endpoint: the routes, the one turn a request
+# answers with, and the response. The transport is `transport.py` and the
+# translation is `anthropic.py`, so both can be read and tested without the
+# routes in the way.
 
 
 async def _answer_the_turn(
@@ -251,12 +152,9 @@ async def _answer_the_turn(
 
         async def watch() -> None:
             nonlocal disconnected
-            while True:
-                message = await request.receive()
-                if message["type"] == _DISCONNECT:
-                    disconnected = True
-                    group.cancel_scope.cancel()
-                    return
+            await transport.wait_for_disconnect(request)
+            disconnected = True
+            group.cancel_scope.cancel()
 
         group.start_soon(run)
         group.start_soon(watch)
@@ -294,7 +192,7 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
         its surface without credentials hides a misconfigured client instead of
         failing it.
         """
-        denied = _denied(request, token)
+        denied = transport.denied(request, token)
         if denied is not None:
             return denied
         return Response({"object": "list", "data": [MODEL_ENTRY]})
@@ -302,15 +200,15 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
     @post("/v1/messages", status_code=200)
     async def messages(request: Request) -> Response[Any]:
         """Translate, answer, translate back — or say why not."""
-        denied = _denied(request, token)
+        denied = transport.denied(request, token)
         if denied is not None:
             return denied
         try:
-            raw = await _read_body(request)
-        except _BodyTooLarge:
-            return _bad_request("the body is too large")
-        except _BodyTimeout:
-            return _body_timeout()
+            raw = await transport.read_body(request)
+        except transport.BodyTooLarge:
+            return transport.bad_request("the body is too large")
+        except transport.BodyTimeout:
+            return transport.body_timeout()
         try:
             # Decode first: `json.loads` on bytes raises `UnicodeDecodeError`
             # for a body that is not UTF-8 — a decode error, not a JSON error —
@@ -318,19 +216,19 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
             # contract's 400.
             payload = tool_protocol.strict_json(raw.decode("utf-8") or "")
         except UnicodeDecodeError as error:
-            return _bad_request(f"the body is not UTF-8 ({error.reason})")
+            return transport.bad_request(f"the body is not UTF-8 ({error.reason})")
         except json.JSONDecodeError as error:
-            return _bad_request(str(error))
+            return transport.bad_request(str(error))
         except ValueError as error:
             # `parse_constant` refuses a non-JSON constant by raising, and that
             # is a malformed body like any other.
-            return _bad_request(str(error))
+            return transport.bad_request(str(error))
         if not isinstance(payload, Mapping):
-            return _bad_request("not an object")
+            return transport.bad_request("not an object")
         try:
             body = anthropic.MessagesRequest.model_validate(payload)
         except ValidationError as error:
-            return _bad_request(anthropic.invalid(error))
+            return transport.bad_request(anthropic.invalid(error))
 
         # The catalog is compiled ONCE, here, before the browser is touched: a
         # request whose tools cannot be used is refused without spending a
@@ -340,7 +238,7 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
         try:
             tools = tool_protocol.catalog(body.tools or ())
         except tool_protocol.CatalogError as error:
-            return _bad_request(str(error))
+            return transport.bad_request(str(error))
 
         try:
             answer = await _answer_the_turn(request, turn, anthropic.prompt(body, tools=tools))
