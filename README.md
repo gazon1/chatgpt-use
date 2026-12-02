@@ -294,7 +294,11 @@ image or document block is a **400**, not a silent drop — a block that vanishe
 would have the model answer a different question, and you could not tell. A block must also fit its
 role (`assistant`: `text`, `tool_use`; `user`: `text`, `tool_result`) and carry its identity — a
 `tool_use` needs an `id` and a `name`, a `tool_result` needs a `tool_use_id` — because an answer
-without them cannot be matched to the call it belongs to. The transcript itself is checked as a
+without them cannot be matched to the call it belongs to. The payload is required too: a
+`tool_use` carries its `input` and a `tool_result` its `content`, so a call that names no
+arguments is sent as `input: {}` and a result with no output as `content: ""` — but a field that
+is **missing** is refused, because the model cannot tell "the tool printed nothing" from "the
+caller never sent a result". The transcript itself is checked as a
 sequence: every `tool_result` must answer a call that was made **before** it, and only once, and a
 call id may not be used for two calls. All of these are **400**s, and all of them are refused before
 the browser is touched.
@@ -304,7 +308,10 @@ caller sent, so a client can match a response to the model it asked for. Every r
 message id (`msg_<16 hex>`); two requests are never one message. One ChatGPT
 turn runs at a time, globally: a second request queues for the same cross-process lock `ask` uses,
 so two prompts never interleave into one chat. A client that hangs up cancels its turn — the
-answer nobody waits for is not paid for, and the shared window is free for the next request.
+answer nobody waits for is not paid for, and the shared window is free for the next request. A
+client that opens a connection and never finishes sending its body is refused with a **408** after
+`BODY_READ_TIMEOUT` seconds, and the turn never starts: the request slots are few, and a client
+that never finishes its body must not keep the others out.
 
 **`stream: true` is buffered SSE, not incremental streaming.** The browser channel returns a
 *finished* reply, so the endpoint emits the correct event sequence in the correct order, all at once,

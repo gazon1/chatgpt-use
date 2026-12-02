@@ -40,6 +40,7 @@ from . import anthropic, tool_protocol
 from .anthropic import MESSAGE_ID, MODEL_ID, sse_body
 
 __all__ = [
+    "BODY_READ_TIMEOUT",
     "MAX_BODY_BYTES",
     "MESSAGE_ID",
     "MODEL_ENTRY",
@@ -54,6 +55,18 @@ __all__ = [
 #: How big a request body the endpoint accepts. A body above it is refused
 #: instead of buffered: one client must not be able to exhaust the process.
 MAX_BODY_BYTES = 1_000_000
+
+#: How long the whole body may take to arrive, in seconds.
+#:
+#: The size limit bounds what ONE body costs; it says nothing about how long a
+#: client may take to send it. A client that opens a connection and dribbles
+#: its body out forever holds its slot for just as long — and the slots are
+#: few, so a few such clients keep every other caller out of the endpoint
+#: without any of them ever reaching the browser.
+#:
+#: So the body has a deadline of its own. It is generous on purpose: the
+#: limit is here for a client that never finishes, not for a slow link.
+BODY_READ_TIMEOUT = 30.0
 
 #: The ASGI event that says the caller is gone.
 _DISCONNECT = "http.disconnect"
@@ -132,6 +145,10 @@ class _BodyTooLarge(Exception):
     """The request body is bigger than the endpoint accepts."""
 
 
+class _BodyTimeout(Exception):
+    """The request body did not arrive in time."""
+
+
 async def _read_body(request: Request) -> bytes:
     """The body of the request, read up to `MAX_BODY_BYTES` and no further.
 
@@ -139,14 +156,24 @@ async def _read_body(request: Request) -> bytes:
     arrived. The contract refuses a bigger body instead of keeping it, so the
     limit is applied to the stream as it comes in: one client cannot exhaust
     the process with a body it never finishes sending.
+
+    The read also has a DEADLINE, for the same reason in the other
+    dimension: a client that keeps a body open without finishing it would
+    hold its slot for as long as it likes, and the slots are few. The
+    deadline is the whole read, not the gap between two chunks — a client
+    that dribbles one byte at a time is bounded by it too.
     """
     chunks: list[bytes] = []
     size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > MAX_BODY_BYTES:
-            raise _BodyTooLarge
-        chunks.append(chunk)
+    try:
+        with anyio.fail_after(BODY_READ_TIMEOUT):
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_BODY_BYTES:
+                    raise _BodyTooLarge
+                chunks.append(chunk)
+    except TimeoutError:
+        raise _BodyTimeout from None
     return b"".join(chunks)
 
 
@@ -170,6 +197,23 @@ def _bad_request(message: str) -> Response[dict[str, Any]]:
     return Response(
         anthropic.error_body(f"Failed to parse request body: {message}", "invalid_request_error"),
         status_code=400,
+    )
+
+
+def _body_timeout() -> Response[dict[str, Any]]:
+    """The 408: the body did not arrive in time.
+
+    The same error envelope as every other refusal — the caller reads it the
+    same way — but a status that says what happened: the request was not
+    wrong, it was late. The turn never starts, so nothing is spent on it.
+    """
+    return Response(
+        anthropic.error_body(
+            f"the request body was not received within {BODY_READ_TIMEOUT:.0f}s, "
+            "so the request was refused before the turn started",
+            "invalid_request_error",
+        ),
+        status_code=408,
     )
 
 
@@ -265,6 +309,8 @@ def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
             raw = await _read_body(request)
         except _BodyTooLarge:
             return _bad_request("the body is too large")
+        except _BodyTimeout:
+            return _body_timeout()
         try:
             # Decode first: `json.loads` on bytes raises `UnicodeDecodeError`
             # for a body that is not UTF-8 — a decode error, not a JSON error —

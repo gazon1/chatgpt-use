@@ -269,7 +269,10 @@ class ToolUseBlock(BaseModel):
     #: a tool result that points at it could never be matched.
     id: str = Field(min_length=1)
     name: str = Field(min_length=1)
-    input: dict[str, Any] = Field(default_factory=dict)
+    #: The arguments of the call. REQUIRED, like the API says: a call without
+    #: them is not a call with empty arguments, it is a call the caller did not
+    #: say. `{}` is a call with no arguments, and it is accepted.
+    input: dict[str, Any]
 
 
 class ToolResultBlock(BaseModel):
@@ -280,7 +283,11 @@ class ToolResultBlock(BaseModel):
     type: Literal["tool_result"]
     #: The call this result answers. An empty one answers nothing.
     tool_use_id: str = Field(min_length=1)
-    content: str | list[TextBlock] = ""
+    #: What the tool returned. REQUIRED, like the API says: a result with no
+    #: content is not a result the tool printed nothing, it is a result the
+    #: caller did not send — and the model cannot tell the two apart. `""` is a
+    #: result with no output, and it is accepted.
+    content: str | list[TextBlock]
     is_error: bool = False
 
 

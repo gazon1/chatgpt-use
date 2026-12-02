@@ -126,7 +126,14 @@ driven by a real client.
   stays a transcript: the answer of the assistant and the next instruction
   of the user are not the same kind of text. A body above
   `MAX_BODY_BYTES` is a 400 instead of a buffer that grows: the endpoint
-  reads what it accepts and refuses the rest.
+  reads what it accepts and refuses the rest. The read also has a **deadline**
+  (`BODY_READ_TIMEOUT`): a client that opens a connection and never finishes
+  its body is refused with a **408** and the turn never starts, so it cannot
+  hold one of the few concurrency slots for as long as it likes. The two
+  halves of the endpoint's traffic are checked apart: the protocol tests
+  (`test_http_protocol.py`) cover the bodies, and the socket tests
+  (`test_serve.py`) cover a body that never arrives and a caller that hangs
+  up.
   A request with tools carries the **text tool protocol** — the catalog with
   the input schema of every tool and the rules of the call
   (`src/chatgpt_use/adapters/http/tool_protocol.py`, the port of

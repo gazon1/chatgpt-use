@@ -1440,3 +1440,94 @@ def test_a_transcript_that_does_not_fit_itself_is_a_bad_request(
     assert response.json()["error"]["type"] == "invalid_request_error", label
     assert seen == [], "the browser turn never ran"
     assert call_id in response.json()["error"]["message"], "the refusal names the id"
+
+
+# -- a block carries the fields the API says it carries ----------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "messages"),
+    [
+        (
+            "a tool_use without its input",
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_1", "name": "Read"}],
+                }
+            ],
+        ),
+        (
+            "a tool_result without its content",
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "call_1"}],
+                },
+            ],
+        ),
+    ],
+)
+def test_a_block_without_a_required_field_is_a_bad_request(
+    label: str, messages: list[dict[str, Any]]
+) -> None:
+    """The API says these fields are required, and a missing one is not an
+    empty one.
+
+    `input` and `content` used to have defaults, so a call that named no
+    arguments became a call with `{}` and a result that carried nothing became
+    a result with an empty string. The model cannot tell that from a tool that
+    really printed nothing — it is told the tool ran and said nothing, which
+    is a different thing from "the caller never sent a result".
+    """
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(lambda: _call({**REQUEST, "messages": messages}, turn=turn))
+
+    assert response.status_code == 400, label
+    assert response.json()["error"]["type"] == "invalid_request_error", label
+    assert seen == [], "the browser turn never ran"
+
+
+def test_an_explicitly_empty_input_and_content_are_accepted() -> None:
+    """The empty values are values: a call with no arguments and a result with
+    no output are both real, and both are said out loud."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(
+        lambda: _call(
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "call_1", "content": ""}
+                        ],
+                    },
+                ],
+            },
+            turn=turn,
+        )
+    )
+
+    assert response.status_code == 200
+    assert "[tool result for id=call_1]" in seen[0]

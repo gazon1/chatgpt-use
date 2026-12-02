@@ -731,6 +731,93 @@ def test_a_client_that_disconnects_cancels_the_turn_over_a_real_socket() -> None
     asyncio.run(body())
 
 
+def test_a_body_that_never_arrives_is_refused_before_the_turn_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that opens a connection and never finishes its body must not
+    hold the endpoint's slot for as long as it likes.
+
+    The size limit bounds what ONE body costs, but it says nothing about how
+    long a client may take to send it. The slots are few, so a few such
+    clients keep every other caller out — without any of them ever reaching
+    the browser.
+
+    So the read has a deadline of its own, and the request is refused when it
+    expires: the turn never starts, and the slot is free again.
+    """
+    from chatgpt_use.adapters.http import app as app_module
+
+    # The real deadline is generous on purpose; the test does not wait for it.
+    monkeypatch.setattr(app_module, "BODY_READ_TIMEOUT", 1.0)
+
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    async def body() -> None:
+        import uvicorn
+
+        config = uvicorn.Config(
+            create_app(turn),
+            host="127.0.0.1",
+            port=0,
+            log_level="warning",
+            access_log=False,
+        )
+        server = uvicorn.Server(config)
+        serving = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.05)
+            port = server.servers[0].sockets[0].getsockname()[1]
+
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            # A body that is declared and never finished: the headers promise
+            # 200 bytes, only a few of them arrive, and then nothing.
+            writer.write(
+                b"POST /v1/messages HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: 200\r\n"
+                b"\r\n"
+                b'{"model": "chatgpt-use-web", "mess'
+            )
+            await writer.drain()
+
+            raw = b""
+            try:
+                while True:
+                    chunk = await asyncio.wait_for(reader.read(4096), timeout=15.0)
+                    if not chunk:
+                        break
+                    raw += chunk
+                    if b"\r\n\r\n" in raw and b"}" in raw.split(b"\r\n\r\n", 1)[1]:
+                        break
+            except TimeoutError:
+                pass
+            writer.close()
+
+            assert b" 408 " in raw.split(b"\r\n", 1)[0], raw
+            assert b"invalid_request_error" in raw, raw
+            assert seen == [], "the browser turn never ran"
+
+            # And the slot is free: the next caller is served normally.
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                response = await client.post(
+                    "/v1/messages",
+                    json={"model": MODEL_ID, "messages": [{"role": "user", "content": "hi"}]},
+                )
+            assert response.status_code == 200, response.text
+            assert len(seen) == 1, "exactly one turn ran, the second request's"
+        finally:
+            server.should_exit = True
+            await serving
+
+    asyncio.run(body())
+
+
 def test_a_serve_process_stops_on_sigint_and_frees_its_port(tmp_path: Path) -> None:
     """The real lifecycle, not a mock: the CLI runs uvicorn inside its own event
     loop, and a SIGINT has to end it cleanly — port released, no child left.
