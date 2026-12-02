@@ -31,7 +31,7 @@ version cost more time than it found.
 | Unit | The parsers, the schema validation, the request defaults, the error taxonomy, the path rules, the receipt lifecycle rules. | `test_domain.py`, `test_request_defaults.py`, `test_paths.py` |
 | Property | The invariants that must hold for every value: a request id is a file name, a kind is a status and an exit code, a receipt keeps its own fields, a protocol payload survives the JSON round trip and a malformed one is refused, and no submitted request is ever sent again. | `test_property_domain.py` |
 | Adapter | The `chrome-use` subprocess against a fake executable, the temporary profiles and receipt directories. | `test_process_lifecycle.py`, `test_dom_probes.py` |
-| DOM fixtures | The page probes really run against the DOM fixtures of each known renderer (54 assertions, node + jsdom, in CI as its own job). | `scripts/check-dom.sh` (`mise run test-dom`) |
+| DOM fixtures | The page probes really run against the DOM fixtures of each known renderer (68 assertions, node + jsdom, in CI as its own job). | `scripts/check-dom.sh` (`mise run test-dom`) |
 | Process integration | Real child processes, a real cross-process lock, the timeout, the cancellation and the reaping. | `test_process_lifecycle.py`, `test_surface_lock.py` |
 | Protocol | The wire itself: the MCP server is driven by the official SDK client over stdio, the Anthropic-compatible endpoint by a real HTTP client. The shapes, the codes, the tool results, the message and the SSE event order are the contract's. | `test_mcp_protocol.py`, `test_http_protocol.py`, `test_protocol_contract.py`, `test_protocol_gate.py` |
 | Failure corpus | Every case of the corpus says who decides it, and the name is real. | `test_failure_corpus.py` |
@@ -114,6 +114,11 @@ driven by a real client.
 - `src/chatgpt_use/adapters/http/app.py` is the Anthropic-compatible
   endpoint: a plain ASGI application with `GET /v1/models` and
   `POST /v1/messages`, the message and the error bodies, and the SSE stream.
+  The endpoint is four small modules: `app` (the routes and the assembly of
+  the Litestar application), `transport` (the HTTP itself — the body limit and
+  its deadline, the bearer check, the disconnect, the error bodies),
+  `anthropic` (the request and response mapping) and `tool_protocol` (the text
+  tool protocol). There is no middleware framework and no class per function.
   The body is validated with **Pydantic** (ADR 0001): a request whose model,
   messages or content do not fit the contract is a 400 with the contract's
   `invalid_request_error` body, and the turn is not started. The models are
@@ -126,7 +131,14 @@ driven by a real client.
   stays a transcript: the answer of the assistant and the next instruction
   of the user are not the same kind of text. A body above
   `MAX_BODY_BYTES` is a 400 instead of a buffer that grows: the endpoint
-  reads what it accepts and refuses the rest.
+  reads what it accepts and refuses the rest. The read also has a **deadline**
+  (`BODY_READ_TIMEOUT`): a client that opens a connection and never finishes
+  its body is refused with a **408** and the turn never starts, so it cannot
+  hold one of the few concurrency slots for as long as it likes. The two
+  halves of the endpoint's traffic are checked apart: the protocol tests
+  (`test_http_protocol.py`) cover the bodies, and the socket tests
+  (`test_serve.py`) cover a body that never arrives and a caller that hangs
+  up.
   A request with tools carries the **text tool protocol** — the catalog with
   the input schema of every tool and the rules of the call
   (`src/chatgpt_use/adapters/http/tool_protocol.py`, the port of
@@ -198,7 +210,7 @@ mise run test-dom
 
 The harness is **not** part of `mise run check` — it needs node, and the
 Python gate must stay runnable without it. It is a CI job of its own
-(`dom-fixtures`), so the 54 fixture assertions protect the merge: a probe
+(`dom-fixtures`), so the 68 fixture assertions protect the merge: a probe
 that breaks its behavior fails CI, not just a local run.
 
 The dependencies are pinned: `scripts/dom/package.json` and
@@ -263,14 +275,36 @@ equivalent mutant, not a hole in the tests.
 - The browser-facing behavior is proven against fixtures and the pure
   decision functions only. If something can only be confirmed live, it stays
   marked unverified — nobody runs it against the user's account.
-- The recovery policies of #32 and #33 are specified, not implemented: their
-  corpus cases are owned, not decided, until the policies land.
+- The chat-loading panel's own **Retry** is proven against jsdom fixtures
+  only. The real panel's markup — where the message sits, and which control
+  belongs to it — has no permitted snapshot in the tree, so the selector is
+  **not** production-verified. The fixtures cover what a user would call
+  invisible (collapsed, `opacity: 0`, off-screen, disabled, ambiguous, and a
+  control the page hides behind a transparent, hidden or clipped ancestor), but
+  a panel that is shaped differently on the live page is not covered by them.
+- Whether a click would land on the Retry is now the browser's own answer:
+  the probe asks `document.elementFromPoint` at the control's centre and
+  refuses anything else. The fixtures emulate that answer (jsdom has no hit
+  testing), so what is proven is the *rule* — a covered, half-clipped or
+  untestable control is not pressed — and not the live page's layout.
+- The number of page reads is asserted, not assumed: the recovery tests count
+  the `state()` and `chat_loading()` calls of the fake page, so a decision
+  that costs one read, a recovery that worked and reads the page no more
+  than it has to, and a Retry that is checked again right before it is
+  pressed (a panel that changed in between is not pressed) are all proven by
+  the counts.
+- The oversized-prompt recovery of #33 is specified, not implemented: its
+  corpus cases are owned, not decided, until the policy lands.
 - The DOM harness proves the probes against the fixtures of the renderers it
   knows. A renderer that is not in the fixtures is not proven.
 - The endpoint is driven through `httpx` against the ASGI application, so
-  what a socket adds (a real server, timeouts, a client that reconnects) is
-  not proven. `respx` is not a dependency: there is no second HTTP client to
-  disagree with `httpx`.
+  most of what a socket adds (timeouts, a client that reconnects) is not
+  proven. The one exception is the disconnect: a real `uvicorn` on a real
+  socket is used to prove that a client that hangs up cancels the turn and
+  frees the surface for the next request — and that the request watcher is
+  gone once the answer was sent, so nothing is left waiting for the next
+  ASGI event. `respx` is not a dependency: there is
+  no second HTTP client to disagree with `httpx`.
 
 ## Related
 

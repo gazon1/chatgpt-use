@@ -191,6 +191,7 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_http_protocol.py::test_a_body_that_is_too_large_is_a_bad_request",
         "test_http_protocol.py::test_the_prompt_carries_the_whole_tool_protocol",
         "test_http_protocol.py::test_the_protocol_prompt_names_the_task_of_the_request",
+        "test_http_protocol.py::test_every_field_the_contract_calls_ignored_is_ignored_rather_than_refused",
     ),
 }
 

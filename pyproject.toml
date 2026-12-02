@@ -17,11 +17,24 @@ dependencies = [
     # the server imports it at runtime, so it is a runtime dependency.
     "mcp>=2.3.0",
     # `ask --output-schema` validates the reply against the caller's JSON
-    # Schema. It is imported at runtime, so it is declared here rather than
-    # borrowed from a transitive dependency (#16).
-    "jsonschema>=4.21,<5",
+    # Schema, and a tool call's arguments are checked against the
+    # `input_schema` the caller advertised (ADR 0001: already the shape
+    # `ask --output-schema` validates with), so the endpoint never hands a
+    # client a call its own tool refuses. It is imported at runtime, so it is
+    # declared here rather than borrowed from a transitive dependency (#16).
+    "jsonschema>=4.22,<5",
     "pydantic>=2.7,<3",
     "typer>=0.12",
+    # The HTTP adapter: Litestar is the application and uvicorn gives it a
+    # socket (ADR 0001, issue #19). The composition root imports uvicorn
+    # directly, so it is a direct dependency rather than a transitive one.
+    "litestar>=2,<3",
+    "uvicorn>=0.30,<1",
+    # A receipt names the pid that owns it, and a cancel signals it: the
+    # process table has to be read to tell our own process from a stranger
+    # that inherited the pid. psutil reads it on every platform, so the
+    # project does not hand-roll `/proc` and `tasklist` (PR #48 review).
+    "psutil>=5.9,<8",
 ]
 # The matrix CI proves: Linux, macOS (arm64 and x86_64) and Windows, on the
 # Python versions the test job runs.

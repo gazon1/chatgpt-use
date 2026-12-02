@@ -24,6 +24,7 @@ from ..domain.models import (
     CommandOutcome,
     ConversationStoreError,
     ErrorInfo,
+    OwnerState,
     Receipt,
 )
 from ..domain.models import validate_conversation_name
@@ -38,9 +39,12 @@ from .requests import (
     CommandRequest,
     RefreshRequest,
     ResumeRequest,
+    ServeRequest,
     StatusRequest,
     UpgradeRequest,
 )
+from .serve import ServePorts
+from .serve import run as run_serve
 from .upgrade import UpgradePorts
 from .upgrade import run as run_upgrade
 
@@ -102,7 +106,7 @@ class ReceiptStore(Protocol):
 
     def load(self, request_id: str) -> Receipt | None: ...
 
-    def alive(self, pid: int) -> bool: ...
+    def owner(self, receipt: Receipt) -> OwnerState: ...
 
     def cancel_marker(self, request_id: str, token: str) -> object: ...
 
@@ -132,6 +136,11 @@ class Ports:
     """
 
     upgrade: UpgradePorts
+    #: The HTTP server the `serve` endpoint runs on. It arrives as a port so
+    #: the application layer never imports the adapter that owns Litestar.
+    #: `None` means the server was not wired: a command that does not need
+    #: it may still run.
+    serve: ServePorts | None = None
     receipts: ReceiptStore | None = None
     say: Callable[[str], None] = field(default=print)
 
@@ -158,11 +167,21 @@ async def execute(
     ports: Ports | None = None,
     conversations: ConversationRepository | None = None,
 ) -> CommandOutcome:
-    """Run one command request."""
+    """Run one command request.
+
+    Async because the caller already owns an event loop — the CLI takes the
+    lifecycle hold inside `asyncio.run`, and a signal has to be able to stop
+    the child a turn started (#36, #38). A command that looped its own on top
+    of that one (`asyncio.run` inside `asyncio.run`) could not run at all.
+    """
     if isinstance(request, UpgradeRequest):
         if ports is None:
             raise PendingPortError("upgrade is not wired to its ports yet")
         return run_upgrade(request, ports.upgrade)
+    if isinstance(request, ServeRequest):
+        if ports is None or ports.serve is None:
+            raise PendingPortError("serve is not wired to its ports yet")
+        return await run_serve(request, ports.serve)
     if isinstance(request, RefreshRequest):
         return await _refresh(request, channel)
     if isinstance(request, AskRequest):

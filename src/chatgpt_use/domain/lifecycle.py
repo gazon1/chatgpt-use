@@ -18,9 +18,11 @@ from .errors import ErrorKind, RequestStatus, Submitted
 from .models import (
     CommandOutcome,
     ErrorInfo,
+    OwnerState,
     Receipt,
     ReceiptState,
     has_reply,
+    owner_holds,
     recoverable,
     reported_state,
 )
@@ -57,15 +59,15 @@ class CancelRoute(StrEnum):
     attach = "attach"
 
 
-def status_json(receipt: Receipt, owner_alive: bool) -> dict[str, object]:
+def status_json(receipt: Receipt, owner: OwnerState) -> dict[str, object]:
     """`contract.json` → `envelopes.status`: the receipt's fields, resolved.
 
-    A receipt still marked in-flight is resolved by whether its owner lives.
-    An owner that died before recording anything may still have pressed Enter,
-    so `submitted` becomes `unknown` there — never `no`, which would free an
-    id whose prompt may be in a conversation.
+    A receipt still marked in-flight is resolved by whether its owner holds
+    it. An owner that died before recording anything may still have pressed
+    Enter, so `submitted` becomes `unknown` there — never `no`, which would
+    free an id whose prompt may be in a conversation.
     """
-    state = reported_state(receipt, owner_alive)
+    state = reported_state(receipt, owner_holds(owner))
     submitted = Submitted.unknown if state == "submission_unknown" else receipt.submitted
     return {
         "request_id": receipt.request_id,
@@ -91,7 +93,7 @@ def _refusal(
     )
 
 
-def resume_plan(receipt: Receipt, owner_alive: bool) -> str | CommandOutcome:
+def resume_plan(receipt: Receipt, owner: OwnerState) -> str | CommandOutcome:
     """What a receipt allows: the conversation to attach to, or why not.
 
     Never "send it again". A request that is still running belongs to its
@@ -104,7 +106,7 @@ def resume_plan(receipt: Receipt, owner_alive: bool) -> str | CommandOutcome:
     review, finding 3).
     """
     request_id = receipt.request_id
-    state = reported_state(receipt, owner_alive)
+    state = reported_state(receipt, owner_holds(owner))
     if state == "running":
         return _refusal(
             RequestStatus.busy,
@@ -157,18 +159,23 @@ def busy(receipt: Receipt) -> CommandOutcome:
     )
 
 
-def cancel_route(receipt: Receipt, owner_alive: bool) -> CancelRoute:
+def cancel_route(receipt: Receipt, owner: OwnerState) -> CancelRoute:
     """How a cancel reaches this request.
 
     A settled request is reported, not touched. A live `agent-mcp` owner holds
     other requests too, so a signal would end all of them and it is asked
     through its marker instead; a live CLI owner takes SIGTERM as its cancel;
     and a dead owner means the conversation is stopped from here.
+
+    Only a process that is provably ours is signalled. An owner that could
+    not be identified is not ours to signal, so the conversation is stopped
+    from here instead — the pid existing is not a reason to send it a signal
+    (PR #48 review, round eleven).
     """
     settled = receipt.state in (ReceiptState.completed, ReceiptState.failed)
-    if settled or (not owner_alive and has_reply(receipt)):
+    if settled or (not owner_holds(owner) and has_reply(receipt)):
         return CancelRoute.settled
-    if not owner_alive:
+    if owner is not OwnerState.alive:
         return CancelRoute.attach
     if receipt.extra.get("owner") == "mcp":
         return CancelRoute.marker

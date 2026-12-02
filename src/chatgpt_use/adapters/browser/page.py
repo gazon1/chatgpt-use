@@ -48,6 +48,7 @@ __all__ = [
     "JS_BLOCKING_DIALOG",
     "JS_CHAT_LOADING",
     "JS_CLEAR_COMPOSER",
+    "JS_CLICK_RETRY",
     "JS_CLICK_STOP",
     "JS_COMPOSER",
     "JS_COMPOSER_FINGERPRINT",
@@ -135,8 +136,11 @@ JS_REJECTION = render("rejection.js")
 JS_TAG_UPLOAD = render("tag_upload.js")
 
 #: Is this chat refusing to load? The chat-specific temporary limit — not the
-#: account-wide throttle.
+#: account-wide throttle. Also says whether its Retry control is usable.
 JS_CHAT_LOADING = render("chat_loading.js")
+
+#: Press the Retry control of the chat-loading limit, and only that one.
+JS_CLICK_RETRY = render("click_retry.js")
 
 #: Composer presence + rate-limit dialog.
 JS_COMPOSER = render("composer.js", __CGU_RATE_LIMIT__=RATE_LIMIT_RE)
@@ -271,6 +275,10 @@ class Page(Protocol):
 
     async def chat_loading(self, timeout: float) -> ChatLoading:
         """Is this chat refusing to load with the temporary limit?"""
+        ...
+
+    async def click_retry(self, timeout: float) -> ChatLoading:
+        """Press the limit panel's Retry, if it has a usable one."""
         ...
 
     async def user_turns(self, timeout: float) -> UserTurns:
@@ -445,6 +453,22 @@ class ChromeUsePage:
         return ChatLoading(
             loading=_bool(data.get("loading")),
             message=_text(data.get("message")),
+            retry=_bool(data.get("retry")),
+        )
+
+    async def click_retry(self, timeout: float) -> ChatLoading:
+        """Press the limit panel's Retry, and say whether it was pressed.
+
+        `loading` is what the panel showed, `retry` whether the click
+        happened: a caller that sees `retry: False` knows the panel had no
+        usable control, and does not spend its attempt on it.
+        """
+        value = await self.chrome.eval(JS_CLICK_RETRY, timeout=timeout)
+        data = _mapping(value) or {}
+        return ChatLoading(
+            loading=bool(_text(data.get("message"))),
+            message=_text(data.get("message")),
+            retry=_bool(data.get("clicked")),
         )
 
     async def user_turns(self, timeout: float) -> UserTurns:
