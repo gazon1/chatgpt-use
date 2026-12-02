@@ -972,7 +972,7 @@ def test_status_prints_its_object_and_a_failure_on_stderr(tmp_path: Path) -> Non
 
         return await execute(
             request,  # type: ignore[arg-type]
-            channel=lambda _options: pytest.fail("status must not open the browser"),  # type: ignore[arg-type,return-value]
+            channel=lambda _options, **_kw: pytest.fail("status must not open the browser"),  # type: ignore[arg-type,return-value]
             ports=Ports(upgrade=SystemUpgrade(), receipts=store),
         )
 
@@ -1513,14 +1513,14 @@ def test_ask_and_resume_report_a_bad_schema_the_same_way(tmp_path: Path) -> None
     asked = asyncio.run(
         execute(
             AskRequest(prompt="hi", output_schema=schema, json_output=True),
-            channel=lambda _options: pytest.fail("no browser"),  # type: ignore[arg-type,return-value]
+            channel=lambda _options, **_kw: pytest.fail("no browser"),  # type: ignore[arg-type,return-value]
             ports=Ports(upgrade=SystemUpgrade(), receipts=store),
         )
     )
     resumed = asyncio.run(
         execute(
             ResumeRequest(request_id="pr-1", output_schema=schema),
-            channel=lambda _options: pytest.fail("no browser"),  # type: ignore[arg-type,return-value]
+            channel=lambda _options, **_kw: pytest.fail("no browser"),  # type: ignore[arg-type,return-value]
             ports=Ports(upgrade=SystemUpgrade(), receipts=store),
         )
     )

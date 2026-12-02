@@ -10,7 +10,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..domain.models import valid_request_id
+from ..domain.models import valid_request_id, validate_conversation_name
 
 __all__ = ["Paths"]
 
@@ -48,6 +48,20 @@ class Paths:
         if not valid_request_id(request_id):
             raise ValueError(f"invalid request id: {request_id!r}")
         return self.requests_dir / f"{request_id}.json"
+
+    @property
+    def conversations_dir(self) -> Path:
+        return self.state_dir / "conversations"
+
+    def conversation(self, name: str) -> Path:
+        """The persisted mapping of one named conversation.
+
+        The name becomes a file name, so it has to obey the same conservative
+        rules as a request id: a name that could escape the directory, or that
+        a platform cannot store, is refused before it touches the filesystem.
+        """
+        validate_conversation_name(name)
+        return self.conversations_dir / f"{name}.json"
 
     @property
     def auth_file(self) -> Path:

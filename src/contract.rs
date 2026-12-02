@@ -522,6 +522,7 @@ fn paths() -> Value {
         "throttle": "~/.chatgpt-use/throttle.json",
         "auth": "~/.chatgpt-use/auth.json",
         "projects": "~/.chatgpt-use/projects.json",
+        "conversations": "~/.chatgpt-use/conversations/<name>.json",
         "surface_lock": "~/.chatgpt-web.lock",
         "update_check_cache": "${XDG_CACHE_HOME:-~/.cache}/chatgpt-use/update-check.json",
         "note": "the surface lock deliberately lives outside the state directory: it guards the \

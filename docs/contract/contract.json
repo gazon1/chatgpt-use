@@ -134,6 +134,18 @@
           },
           {
             "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "Name of a persistent ChatGPT conversation. On first use a new conversation is created and its id is stored under ~/.chatgpt-use/conversations/; later uses with the same name reopen that conversation, including after CLI restarts. Different names are independent. Omit it to keep the current one-shot behavior",
+            "id": "conversation",
+            "long": "conversation",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "NAME"
+          },
+          {
+            "action": "Set",
             "default": "auto",
             "effective_default": null,
             "help": "Which Chrome profile to drive: auto (default) | relay | \"Profile 3\"",
@@ -2478,7 +2490,8 @@
     "state_dir": "~/.chatgpt-use",
     "surface_lock": "~/.chatgpt-web.lock",
     "throttle": "~/.chatgpt-use/throttle.json",
-    "update_check_cache": "${XDG_CACHE_HOME:-~/.cache}/chatgpt-use/update-check.json"
+    "update_check_cache": "${XDG_CACHE_HOME:-~/.cache}/chatgpt-use/update-check.json",
+    "conversations": "~/.chatgpt-use/conversations/<name>.json"
   },
   "receipts": {
     "fields": {

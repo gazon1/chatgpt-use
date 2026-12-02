@@ -20,11 +20,15 @@ from pathlib import Path
 from .surface_lock import _try_lock as try_lock
 from .surface_lock import _unlock as unlock
 
-__all__ = ["LOCK_PAUSE", "file_lock", "lock_path"]
+__all__ = ["LOCK_PAUSE", "LockTimeoutError", "file_lock", "lock_path"]
 
 #: How often a writer retries. The critical section is one small file's
 #: read-modify-write, so a short pause is a short wait.
 LOCK_PAUSE = 0.01
+
+
+class LockTimeoutError(TimeoutError):
+    """The lock could not be acquired before the deadline."""
 
 
 def lock_path(target: Path) -> Path:
@@ -39,13 +43,21 @@ def lock_path(target: Path) -> Path:
 
 
 @contextmanager
-def file_lock(target: Path) -> Iterator[None]:
-    """Hold an exclusive cross-process lock on `target`."""
+def file_lock(target: Path, *, timeout: float | None = None) -> Iterator[None]:
+    """Hold an exclusive cross-process lock on `target`.
+
+    `timeout=None` waits forever (the historic behavior). A finite timeout
+    raises `LockTimeoutError` so callers can report a controlled busy/error
+    instead of blocking indefinitely.
+    """
     path = lock_path(target)
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(path, "a+b")  # noqa: SIM115 - the context manager closes it
+    deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
     try:
         while not try_lock(handle.fileno()):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise LockTimeoutError(f"timed out waiting for lock: {path}")
             time.sleep(LOCK_PAUSE)
         yield
     finally:

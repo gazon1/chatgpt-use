@@ -111,6 +111,7 @@ class AskRequest(CommandRequest):
     no_stdin: bool = False
     output_schema: Path | None = None
     request_id: str | None = None
+    conversation: str | None = None
     channel: ChannelOptions = field(default_factory=ChannelOptions)
 
 

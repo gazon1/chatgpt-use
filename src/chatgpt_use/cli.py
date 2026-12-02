@@ -208,6 +208,24 @@ def _request_id(value: str | None) -> str | None:
     return None if value is None else _check_request_id(value)
 
 
+def _conversation_name(value: str | None) -> str | None:
+    """Validate `--conversation` the same way request ids are validated.
+
+    The name becomes a file name under ~/.chatgpt-use/conversations/, so it has
+    to stay conservative.
+    """
+    if value is None:
+        return None
+    try:
+        from .domain.models import validate_conversation_name as validate
+
+        validate(value)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1)
+    return value
+
+
 @app.command("ask")
 def ask(
     prompt: str = typer.Argument(..., help="The question / instruction to send to ChatGPT"),
@@ -283,6 +301,17 @@ def ask(
         ),
         metavar="ID",
     ),
+    conversation: str | None = typer.Option(
+        None,
+        "--conversation",
+        help=(
+            "Name of a persistent ChatGPT conversation. On first use a new conversation is "
+            "created and its id is stored under ~/.chatgpt-use/conversations/; later uses with "
+            "the same name reopen that conversation, including after CLI restarts. Different "
+            "names are independent. Omit it to keep the current one-shot behavior"
+        ),
+        metavar="NAME",
+    ),
     profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
     project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
@@ -303,6 +332,7 @@ def ask(
             no_stdin=no_stdin,
             output_schema=output_schema,
             request_id=_request_id(request_id),
+            conversation=_conversation_name(conversation),
             channel=_channel(profile, session, project, timeout, model, busy),
         ),
     )
