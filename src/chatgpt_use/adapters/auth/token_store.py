@@ -40,9 +40,9 @@ class FileTokenStore:
         return self.path.exists()
 
     def read(self) -> str | None:
-        try:
-            body = self.path.read_text(encoding="utf-8")
-        except OSError:
+        """The token, refusing to follow a link planted at the path."""
+        body = _read_no_follow(self.path)
+        if body is None:
             return None
         try:
             value = json.loads(body)
@@ -72,8 +72,38 @@ class FileTokenStore:
 
 
 def _private_directory(directory: Path) -> None:
-    """Owner-only directory, so the file name and the file agree."""
+    """Owner-only directory, so the file name and the file agree.
+
+    A failure here is an error, not a warning: writing a token into a
+    world-readable directory does not provide the storage this promises, and
+    continuing would make the promise false.
+    """
     if os.name == "nt":
         return
-    with contextlib.suppress(OSError):
+    try:
         directory.chmod(stat.S_IRWXU)
+    except OSError as exc:
+        raise OSError(
+            f"cannot make {directory} owner-only ({exc}); refusing to store the token"
+        ) from exc
+
+
+def _read_no_follow(path: Path) -> str | None:
+    """Read the token file without following a symlink at its path.
+
+    `O_NOFOLLOW` is the POSIX answer; where it is unavailable, a pre-read
+    `lstat` check refuses a link instead of reading through it.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        handle = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        # `ELOOP` from O_NOFOLLOW means the path is a link: refuse it.
+        return None
+    try:
+        with os.fdopen(handle, "rb") as stream:
+            return stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from chatgpt_use.adapters.tools import catalog, executor, policy
+from chatgpt_use.adapters.tools import catalog, executor, policy, search
 from chatgpt_use.adapters.tools.executor import (
     SkillRoots,
     ToolExecutor,
@@ -200,7 +200,9 @@ def test_one_oversized_line_is_still_returned() -> None:
 def test_the_limit_is_capped_at_two_thousand_lines(tmp_path: Path) -> None:
     (tmp_path / "a.txt").write_text("".join(f"{n}\n" for n in range(1, 2101)), encoding="utf-8")
     result = _executor(tmp_path).execute("read_file", {"path": "a.txt", "limit": 99_999})
-    assert "lines 1-2000 of 2100" in result.content
+    assert "lines 1-2000" in result.content
+    assert "read on with offset=2001" in result.content
+    assert "2100" not in result.content, "a streamed window does not claim a total it did not read"
 
 
 # -- the other tools ---------------------------------------------------------
@@ -494,21 +496,32 @@ def test_grep_stops_at_its_match_budget(tmp_path: Path) -> None:
     assert f"stopped at {executor.GREP_MAX_MATCHES}" in result.content
 
 
-def test_grep_stops_at_its_file_budget(tmp_path: Path) -> None:
-    for n in range(executor.GREP_MAX_FILES + 10):
-        (tmp_path / f"f{n}.txt").write_text("nothing here\n", encoding="utf-8")
-    result = _executor(tmp_path).execute("grep", {"pattern": "zzz", "path": "."})
-    assert result.ok is True
-    assert "PARTIAL" in result.content
-    assert "files not read" in result.content
+@pytest.mark.skipif(not search.rg_available(), reason="ripgrep is the default backend")
+def test_grep_finds_a_match_past_a_megabyte_with_ripgrep(tmp_path: Path) -> None:
+    """ripgrep streams the file, so a large one is searched to the end.
 
-
-def test_grep_reads_at_most_the_file_cap(tmp_path: Path) -> None:
-    """A huge file is not loaded whole: only the first budget is searched."""
-    body = "x" * executor.GREP_MAX_FILE_BYTES + "\nNEEDLE\n"
+    The previous reader capped a file at a few megabytes and silently missed
+    anything past the cap; a streaming search does not have that blind spot.
+    """
+    body = "x" * 2_000_000 + "\nNEEDLE\n"
     (tmp_path / "huge.txt").write_text(body, encoding="utf-8")
     result = _executor(tmp_path).execute("grep", {"pattern": "NEEDLE", "path": "."})
-    assert "no matches" in result.content
+    assert "huge.txt:2: NEEDLE" in result.content
+
+
+@pytest.mark.skipif(not search.rg_available(), reason="ripgrep is the default backend")
+def test_grep_matches_the_reference_on_ignored_hidden_and_binary_files(tmp_path: Path) -> None:
+    """`rg` skips these by default; the reference walks everything."""
+    (tmp_path / ".gitignore").write_text("ignored.log\n", encoding="utf-8")
+    (tmp_path / "ignored.log").write_text("alpha\n", encoding="utf-8")
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / ".hidden" / "h.txt").write_text("alpha\n", encoding="utf-8")
+    (tmp_path / "bin.dat").write_bytes(b"bin\x00alpha\n")
+
+    content = _executor(tmp_path).execute("grep", {"pattern": "alpha", "path": "."}).content
+    assert "ignored.log:1: alpha" in content
+    assert ".hidden/h.txt:1: alpha" in content
+    assert "bin.dat:1: bin alpha" in content
 
 
 def test_a_skill_directory_link_out_of_the_root_is_refused(tmp_path: Path) -> None:
@@ -550,3 +563,100 @@ def test_a_huge_skill_file_is_capped(tmp_path: Path) -> None:
         "read_skill", {"name": "big"}
     )
     assert len(result.content) < 25_000
+
+
+# -- the workspace boundary (second review of PR #52) ------------------------
+
+
+def test_grep_does_not_read_through_a_symlink_out_of_the_workspace(tmp_path: Path) -> None:
+    """`rglob()`/`is_file()` follow links; the walk must not."""
+    outside = tmp_path.parent / f"{tmp_path.name}-token.txt"
+    outside.write_text("UNIQUE-LEAK-STRING\n", encoding="utf-8")
+    (tmp_path / "credentials").symlink_to(outside)
+
+    result = _executor(tmp_path).execute("grep", {"pattern": "UNIQUE-LEAK", "path": "."})
+    assert result.ok is True
+    assert "UNIQUE-LEAK-STRING" not in result.content
+
+
+def test_grep_does_not_descend_into_a_symlinked_directory(tmp_path: Path) -> None:
+    outside = tmp_path.parent / f"{tmp_path.name}-dir"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("DIR-LEAK-VALUE\n", encoding="utf-8")
+    (tmp_path / "linkdir").symlink_to(outside, target_is_directory=True)
+
+    result = _executor(tmp_path).execute("grep", {"pattern": "DIR-LEAK", "path": "."})
+    assert "DIR-LEAK-VALUE" not in result.content
+
+
+def test_grep_skips_a_symlinked_file_inside_the_workspace_too(tmp_path: Path) -> None:
+    """Even an inward link is skipped: the walk is link-free, not link-checked."""
+    (tmp_path / "real.txt").write_text("INNER-VALUE\n", encoding="utf-8")
+    (tmp_path / "alias.txt").symlink_to(tmp_path / "real.txt")
+
+    content = _executor(tmp_path).execute("grep", {"pattern": "INNER-VALUE", "path": "."}).content
+    assert "real.txt:1" in content
+    assert "alias.txt" not in content
+
+
+def test_list_dir_names_a_symlink_but_does_not_enter_it(tmp_path: Path) -> None:
+    outside = tmp_path.parent / f"{tmp_path.name}-ld"
+    outside.mkdir()
+    (outside / "hidden.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "linkdir").symlink_to(outside, target_is_directory=True)
+
+    content = _executor(tmp_path).execute("list_dir", {}).content
+    assert "linkdir@" in content
+    assert "hidden.txt" not in content
+
+
+def test_a_cancelled_shell_command_dies_at_once(tmp_path: Path) -> None:
+    """Cancellation must stop the command, not merely stop waiting for it."""
+    import threading
+    import time as _time
+
+    cancel = threading.Event()
+    ex = ToolExecutor(
+        cwd=tmp_path,
+        permission_mode=PermissionMode.trusted,
+        auto_approve=True,
+        cancelled=cancel,
+        shell_timeout=60,
+    )
+    threading.Timer(0.4, cancel.set).start()
+    started = _time.monotonic()
+    content = ex.execute("bash", {"command": "sleep 30"}).content
+    assert _time.monotonic() - started < 10, "the command was not stopped"
+    assert "cancelled" in content
+
+
+def test_every_shell_mode_has_a_deadline(tmp_path: Path) -> None:
+    """The one-shot shell used to have no timeout at all."""
+    import time as _time
+
+    ex = ToolExecutor(
+        cwd=tmp_path,
+        permission_mode=PermissionMode.trusted,
+        auto_approve=True,
+        shell_timeout=1,
+    )
+    started = _time.monotonic()
+    content = ex.execute("bash", {"command": "sleep 30"}).content
+    assert _time.monotonic() - started < 10
+    assert "timed out after 1s" in content
+
+
+def test_a_shell_command_output_is_capped(tmp_path: Path) -> None:
+    """Two caps apply: the shell keeps 1 MB, the tool result keeps 20k.
+
+    The result cap fires first here, which is the honest observable limit; what
+    matters is that the shell's own buffer is bounded too, rather than the
+    process holding everything in memory.
+    """
+    sentinel = executor.SHELL_OUTPUT_CAP + 1_500_000
+    ex = ToolExecutor(
+        cwd=tmp_path, permission_mode=PermissionMode.trusted, auto_approve=True, shell_timeout=60
+    )
+    content = ex.execute("bash", {"command": f"yes x | head -c {sentinel}"}).content
+    assert len(content) < 25_000
+    assert "output truncated" in content

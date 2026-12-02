@@ -24,12 +24,12 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
-import subprocess
-import time
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from ...application.ports import ReviewWorkspace
+from ..git.command import GitFacade
 
 __all__ = ["GitWorktree", "ReviewWorkspace"]
 
@@ -45,44 +45,36 @@ class _Located(ReviewWorkspace):
     repo: Path = Path()
 
 
-def _git(dir: Path, *args: str, check: bool = True) -> str:
-    # A fixed argv: the caller passes git's own arguments, never a shell string.
-    proc = subprocess.run(  # noqa: S603
-        ["git", "-C", str(dir), *args],  # noqa: S607 - git from PATH
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if check and proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
-        raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
-    return proc.stdout
-
-
 def prepare_workspace(cwd: Path, base: str) -> ReviewWorkspace:
-    """A detached worktree of HEAD with the working tree's changes applied."""
-    repo = Path(_git(cwd, "rev-parse", "--show-toplevel").strip())
-    merge_base = _git(repo, "merge-base", base, "HEAD").strip()
+    """A detached worktree of HEAD with the working tree's changes applied.
+
+    Discovery and the merge-base come from GitPython (`adapters/git`); the
+    worktree commands and the binary patch go through its bounded wrapper. No
+    `Repo` object leaves that module.
+    """
+    git = GitFacade.discover(cwd)
+    repo = git.root
+    merge_base = git.merge_base(base)
     worktree = _fresh_directory(repo)
     # Drop registrations of worktrees whose directories are gone (a run that a
     # SIGKILL ended before it could clean up), so `add` is never refused for one.
-    _git(repo, "worktree", "prune", check=False)
+    git.run("worktree", "prune", check=False)
     try:
-        _git(repo, "worktree", "add", "--detach", str(worktree), "HEAD")
-        _copy_changes(repo, worktree)
-        changed = _git(worktree, "diff", merge_base, "--name-only").splitlines()
+        git.run("worktree", "add", "--detach", str(worktree), "HEAD")
+        _copy_changes(git, worktree)
+        # `-z` and a NUL split: a git path may contain a newline, so
+        # `splitlines()` would undercount a file whose name has one.
+        changed = git.run("diff", merge_base, "--name-only", "-z", cwd=worktree).stdout
         return _Located(
             repo=repo,
             dir=worktree,
             merge_base=merge_base,
-            changed_files=len([name for name in changed if name]),
+            changed_files=len([name for name in changed.split("\0") if name]),
         )
     except BaseException:
         # Cleanup runs for cancellation too: `git worktree add` has already
         # registered the path by the time anything here can fail.
-        cleanup_workspace(_Located(repo=repo, dir=worktree, merge_base=merge_base, changed_files=0))
+        _cleanup_located(git, worktree)
         raise
 
 
@@ -93,44 +85,31 @@ def _fresh_directory(repo: Path) -> Path:
     accepts an existing empty directory, so nothing here removes anything: a
     collision simply cannot name a path that already had contents.
     """
-    import tempfile
 
     return Path(tempfile.mkdtemp(prefix=f"chatgpt-use-review-{os.getpid()}-"))
 
 
-def _copy_changes(repo: Path, worktree: Path) -> None:
+def _copy_changes(git: GitFacade, worktree: Path) -> None:
     """Apply the tracked diff, then materialise the untracked files.
 
     Untracked entries are recreated as what they are: a symlink stays a symlink
     (`os.symlink`), so its target is never dereferenced into the worktree. A
     broken link is recreated broken rather than failing the review.
     """
-    patch = _git(repo, "diff", "HEAD", "--binary")
+    patch = git.run("diff", "HEAD", "--binary").stdout
     if patch:
-        patch_file = worktree.parent / f"{worktree.name}-{time.time_ns()}.patch"
-        patch_file.write_text(patch, encoding="utf-8", errors="replace")
-        try:
-            proc = subprocess.run(  # noqa: S603
-                ["git", "-C", str(worktree), "apply", "--whitespace=nowarn", str(patch_file)],  # noqa: S607
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout).strip()
-                raise RuntimeError(f"git apply failed: {detail}")
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                patch_file.unlink()
+        # The patch goes in on stdin, so there is no temp file to leak or cap.
+        git.run("apply", "--whitespace=nowarn", "-", stdin=patch, cwd=worktree)
 
-    untracked = _git(repo, "ls-files", "--others", "--exclude-standard", "-z")
+    untracked = git.run("ls-files", "--others", "--exclude-standard", "-z").stdout
+    repo = git.root
     for rel in untracked.split("\0"):
         if not rel:
             continue
         if _materialise(repo, repo / rel, worktree / rel):
-            _git(worktree, "add", "--intent-to-add", "--", rel)
+            # `--intent-to-add` is what makes `git diff` in the worktree show a
+            # file that was never committed; `IndexFile.add()` is not the same.
+            git.run("add", "--intent-to-add", "--", rel, cwd=worktree)
 
 
 def _materialise(repo: Path, src: Path, dst: Path) -> bool:
@@ -143,9 +122,9 @@ def _materialise(repo: Path, src: Path, dst: Path) -> bool:
     """
     dst.parent.mkdir(parents=True, exist_ok=True)
     if os.path.islink(src):
-        if not _inside(repo.resolve(), src):
-            return False
         target = os.readlink(src)
+        if not _link_stays_inside(repo.resolve(), src, target):
+            return False
         with contextlib.suppress(FileExistsError):
             os.symlink(target, dst)
         return True
@@ -159,24 +138,49 @@ def _materialise(repo: Path, src: Path, dst: Path) -> bool:
     return True
 
 
-def _inside(repo: Path, link: Path) -> bool:
-    """Does `link` resolve to a path inside `repo`? A broken link does not."""
+def _link_stays_inside(repo: Path, link: Path, target: str) -> bool:
+    """Would `link` stay inside `repo`, if it resolved at all?
+
+    A BROKEN link is kept: it points at nothing to leak, and a reviewer should
+    see the tree as it really is. A link whose target resolves outside the
+    repository is skipped — copying it would let the reviewer read the external
+    file through it, and copying what it points at would copy the secret
+    outright.
+
+    The target is checked lexically first, so a link that does not resolve is
+    still judged by where its text points.
+    """
+    candidate = Path(target)
+    if not candidate.is_absolute():
+        candidate = link.parent / candidate
     try:
-        return link.resolve(strict=True).is_relative_to(repo)
+        resolved = candidate.resolve(strict=True)
     except (OSError, RuntimeError):
-        return False
+        # Nothing to resolve: broken or a link loop. Judge the written path.
+        resolved = candidate.resolve(strict=False)
+    return resolved.is_relative_to(repo)
 
 
 def cleanup_workspace(ws: ReviewWorkspace) -> None:
     """Remove the worktree and its registration. Never raises."""
     repo = getattr(ws, "repo", None)
-    if repo is not None:
-        with contextlib.suppress(Exception):
-            _git(repo, "worktree", "remove", "--force", str(ws.dir), check=False)
-    shutil.rmtree(ws.dir, ignore_errors=True)
-    if repo is not None:
-        with contextlib.suppress(Exception):
-            _git(repo, "worktree", "prune", check=False)
+    if repo is None:
+        shutil.rmtree(ws.dir, ignore_errors=True)
+        return
+    try:
+        _cleanup_located(GitFacade.discover(repo), ws.dir)
+    except Exception:
+        # Discovery itself can fail (the repository went away); the directory
+        # we reserved is still ours to remove.
+        shutil.rmtree(ws.dir, ignore_errors=True)
+
+
+def _cleanup_located(git: GitFacade, worktree: Path) -> None:
+    with contextlib.suppress(Exception):
+        git.run("worktree", "remove", "--force", str(worktree), check=False)
+    shutil.rmtree(worktree, ignore_errors=True)
+    with contextlib.suppress(Exception):
+        git.run("worktree", "prune", check=False)
 
 
 class GitWorktree:

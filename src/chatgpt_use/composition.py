@@ -44,7 +44,10 @@ from .infrastructure.surface_lock import SurfaceLock
 from .infrastructure.throttle import Throttle
 from .infrastructure.upgrade import SystemUpgrade
 
-__all__ = ["Runtime", "build_channel", "build_runtime"]
+__all__ = ["EXECUTOR_TIMEOUT", "Runtime", "build_channel", "build_runtime"]
+
+#: How long a `handoff --execute` run may take before it is killed.
+EXECUTOR_TIMEOUT = 7200.0
 
 #: What the user is told when there is no `chrome-use` to drive.
 MISSING_BINARY = (
@@ -106,7 +109,9 @@ def build_runtime() -> Runtime:
         tool_specs=_specs_for_profile,
         tool_executor=_tool_executor,
         workspace=GitWorktree(),
-        runner=SubprocessRunner(),
+        # Not `None`: a hung `codex exec` or `claude -p` must not hold the
+        # command forever. Two hours is generous for a real coding run.
+        runner=SubprocessRunner(default_timeout=EXECUTOR_TIMEOUT),
         init=lambda request: init.run(
             FileTokenStore(paths.auth_file), force=request.force, say=_diagnostic
         ),

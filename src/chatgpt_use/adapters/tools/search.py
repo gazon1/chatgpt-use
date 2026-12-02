@@ -1,0 +1,166 @@
+"""The `grep` tool, on ripgrep.
+
+The walk, the regex engine and the decoding are ripgrep's. That is the point:
+the hand-written version used Python's `re`, which has no bound on a
+pathological pattern, and its budget logic had to re-implement what a search
+tool already does well.
+
+What this module owns is the part ripgrep cannot decide for us:
+
+- **Parity flags.** ripgrep by default respects `.gitignore`, skips hidden paths
+  and skips binary files. The Rust reference (`src/tools.rs` → `tool_grep`) does
+  none of those, so `--no-ignore --hidden --text` restore its behaviour. A port
+  that silently stopped searching `.venv` or `build/` would be a different tool.
+- **A global match cap.** `-m` is per-file, so it cannot express "stop after
+  1000 matches in total". The JSON stream is consumed and cut at the cap, which
+  also stops reading the output rather than filtering a finished result.
+- **The contract's line shape**, `path:line: text`, and the partial footer.
+
+`--json` is used instead of the default text output because the text format
+would have to be parsed back apart — and a path may contain a colon.
+
+Without `rg` on the machine, `search_python.py` is the fallback: a bounded,
+symlink-free `scandir` walk. It is slower and its regex has no time limit, which
+is exactly why ripgrep is the default.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from .search_base import GREP_MAX_LINE_CHARS, GREP_MAX_MATCHES, GrepResult
+
+__all__ = [
+    "GREP_MAX_LINE_CHARS",
+    "GREP_MAX_MATCHES",
+    "GREP_TIMEOUT",
+    "RG_ENV",
+    "GrepResult",
+    "grep",
+    "rg_available",
+]
+
+#: How long one search may run. This is the bound Python's `re` could not give.
+GREP_TIMEOUT = 30.0
+
+#: Names a non-default `rg`, for a machine where it is not on `PATH`.
+RG_ENV = "CHATGPT_USE_RG"
+
+#: The flags that make ripgrep behave like the reference implementation.
+#:
+#: `--no-ignore --hidden` because the reference walks everything (`WalkDir`
+#: with no filters); `--text` so a file with a NUL byte is still searched, as
+#: `read_to_string` would have searched it; `--no-messages` so a permission
+#: error on one file does not become output.
+_PARITY_FLAGS = ("--no-ignore", "--hidden", "--text", "--no-messages")
+
+
+def rg_available() -> str | None:
+    """The ripgrep executable, or `None` when it is not installed."""
+    configured = os.environ.get(RG_ENV)
+    if configured:
+        return configured if Path(configured).is_file() else None
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = Path(directory) / ("rg.exe" if os.name == "nt" else "rg")
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def grep(pattern: str, search: Path, workspace: Path) -> GrepResult:
+    """Search `search` for `pattern`, confined to `workspace`, within budget."""
+    rg = rg_available()
+    if rg is None:
+        from . import search_python
+
+        return search_python.grep(pattern, search, workspace)
+    return _grep_with_rg(rg, pattern, search, workspace)
+
+
+def _grep_with_rg(rg: str, pattern: str, search: Path, workspace: Path) -> GrepResult:
+    argv = [rg, *_PARITY_FLAGS, "--json", "-n", "--", pattern, str(search)]
+    try:
+        proc = subprocess.run(  # noqa: S603 - a fixed argv, never a shell
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GREP_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return GrepResult(matches=[], stopped=f"the search ran out of its {GREP_TIMEOUT:g}s budget")
+    except OSError as exc:
+        raise ValueError(f"grep: could not run ripgrep: {exc}") from None
+
+    # Exit 1 is "no matches". Exit 2 is an error, but `rg` still prints the
+    # matches it found before it; only a failure with no output is fatal.
+    if proc.returncode not in (0, 1) and not proc.stdout:
+        detail = (proc.stderr or "").strip()
+        if "regex parse error" in detail or "regex error" in detail:
+            # The reference's wording for a bad pattern, so a caller that
+            # matched on it keeps working.
+            raise ValueError(f"grep: invalid regex {pattern!r}: {detail}")
+        raise ValueError(f"grep: ripgrep failed: {detail or f'exit {proc.returncode}'}")
+
+    matches: list[str] = []
+    stopped: str | None = None
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") != "match":
+            continue
+        if len(matches) >= GREP_MAX_MATCHES:
+            stopped = f"stopped at {GREP_MAX_MATCHES} matches"
+            break
+        rendered = _render(event, workspace)
+        if rendered is not None:
+            matches.append(rendered)
+    return GrepResult(matches=matches, stopped=stopped)
+
+
+def _render(event: dict[str, Any], workspace: Path) -> str | None:
+    """One match in the contract's shape: `path:line: text`."""
+    data = event.get("data") or {}
+    path = _text_of(data.get("path"))
+    line_no = data.get("line_number")
+    body = _text_of(data.get("lines"))
+    if path is None or line_no is None or body is None:
+        return None
+    display = _relative(Path(path), workspace)
+    # `--text` searches a binary file as bytes; a NUL has no line to show, so
+    # it is replaced rather than written into the reply.
+    text = body.replace("\x00", " ").rstrip("\n")
+    if len(text) > GREP_MAX_LINE_CHARS:
+        text = text[:GREP_MAX_LINE_CHARS] + "…[line truncated]"
+    return f"{display}:{line_no}: {text}"
+
+
+def _text_of(value: Any) -> str | None:
+    """The `text` member of a ripgrep path/lines object, if it has one."""
+    if isinstance(value, dict):
+        text = value.get("text")
+        return text if isinstance(text, str) else None
+    return None
+
+
+def _relative(path: Path, workspace: Path) -> str:
+    """The path as the reference prints it: relative to the workspace."""
+    try:
+        return path.resolve().relative_to(workspace.resolve()).as_posix()
+    except (ValueError, OSError):
+        try:
+            return path.relative_to(workspace).as_posix()
+        except ValueError:
+            return path.as_posix()

@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from chatgpt_use.application.agent_loop import AgentPorts, run_agent_loop
-from chatgpt_use.domain.errors import AppError, RequestStatus
+from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus
 from chatgpt_use.domain.packets import ToolResult
 
 
@@ -276,3 +276,42 @@ def test_a_raising_tool_becomes_an_error_result() -> None:
     )
     assert "the disk caught fire" in channel.sent[1]
     assert outcome.text == "done"
+
+
+def test_a_model_that_never_produces_valid_json_gives_up() -> None:
+    """A rejected block costs no step, so it needs its own bound."""
+    from chatgpt_use.application.agent_loop import MAX_INVALID_REPLIES
+
+    bad = '```json\n{"tool_calls":[{"id":"c1","name":"read_file","input":"nope"}]}\n```'
+    channel = ScriptedChannel([bad] * (MAX_INVALID_REPLIES + 5))
+    with pytest.raises(AppError) as caught:
+        asyncio.run(run_agent_loop("task", SPECS, _ports(channel, RecordingExecutor())))
+    assert caught.value.kind is ErrorKind.unparseable
+    assert str(MAX_INVALID_REPLIES) in caught.value.message
+    assert len(channel.sent) <= MAX_INVALID_REPLIES + 2
+
+
+def test_alternating_valid_and_invalid_replies_still_terminates() -> None:
+    """A mix must not reset the invalid budget."""
+    from chatgpt_use.application.agent_loop import MAX_INVALID_REPLIES
+
+    bad = '```json\n{"tool_calls":[{"id":"c1","name":"read_file","input":"nope"}]}\n```'
+    good = _calls(("c1", "read_file", {"path": "a"}))
+    replies = []
+    for _ in range(MAX_INVALID_REPLIES + 3):
+        replies += [good, bad]
+    replies.append("done")
+    channel = ScriptedChannel(replies)
+    with pytest.raises(AppError):
+        asyncio.run(
+            run_agent_loop("task", SPECS, _ports(channel, RecordingExecutor(), max_steps=50))
+        )
+
+
+def test_a_few_bad_replies_then_a_good_one_still_succeeds() -> None:
+    bad = '```json\n{"tool_calls":[{"id":"c1","name":"read_file","input":"nope"}]}\n```'
+    channel = ScriptedChannel([bad, bad, _calls(("c1", "read_file", {"path": "a"})), "done"])
+    executor = RecordingExecutor()
+    outcome = asyncio.run(run_agent_loop("task", SPECS, _ports(channel, executor)))
+    assert outcome.text == "done"
+    assert len(executor.seen) == 1

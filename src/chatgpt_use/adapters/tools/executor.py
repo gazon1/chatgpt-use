@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,10 +25,17 @@ import jsonschema
 
 from ...domain.enums import PermissionMode
 from ...domain.packets import ToolResult
+from . import filesystem
+from . import search as search_tool
+from . import shell as shell_tool
 from .catalog import RESULT_MAX_CHARS, TRUNCATION_NOTE, tool_spec
 from .policy import filtered_env, gate_command
 
+#: Re-exported so a caller can size a command against the real cap.
+SHELL_OUTPUT_CAP = shell_tool.BASH_OUTPUT_CAP
+
 __all__ = [
+    "SHELL_OUTPUT_CAP",
     "ApprovalDenied",
     "SkillRoots",
     "ToolExecutor",
@@ -36,19 +44,15 @@ __all__ = [
     "resolve_path",
 ]
 
-READ_WINDOW_LINES = 600
-READ_MAX_LINES = 2000
-READ_MAX_CHARS = 30_000
+#: Re-exported limits that live with the module that enforces them, so a
+#: caller (and the tests) can read one name instead of guessing a module.
+READ_WINDOW_LINES = filesystem.READ_WINDOW_LINES
+READ_MAX_LINES = filesystem.READ_MAX_LINES
+READ_MAX_CHARS = filesystem.READ_MAX_CHARS
+LIST_MAX_ENTRIES = filesystem.LIST_MAX_ENTRIES
+GREP_MAX_MATCHES = search_tool.GREP_MAX_MATCHES
 GIT_OUTPUT_CAP = 20_000
 
-#: How many directory entries `list_dir` will enumerate before it stops.
-LIST_MAX_ENTRIES = 5_000
-#: How many files `grep` will open before it stops looking.
-GREP_MAX_FILES = 2_000
-#: How many bytes of one file `grep` will read (it does not stream the rest).
-GREP_MAX_FILE_BYTES = 4_000_000
-#: How many matching lines `grep` will collect.
-GREP_MAX_MATCHES = 1_000
 #: How much of one SKILL.md is returned; instructions are prose, not a payload.
 SKILL_MD_MAX_CHARS = 100_000
 #: How many files one skill listing names.
@@ -92,6 +96,11 @@ class ToolExecutor:
     auto_approve: bool = True
     skills: SkillRoots = field(default_factory=SkillRoots)
     shell: _ShellSession | None = None
+    #: A cancel flag shared with the caller. Set it and a running shell
+    #: command is killed, not merely stopped being awaited.
+    cancelled: threading.Event | None = None
+    #: How long one shell command may run.
+    shell_timeout: int = shell_tool.DEFAULT_BASH_TIMEOUT
     _approval: Any = field(default=None, repr=False)
 
     @classmethod
@@ -111,6 +120,7 @@ class ToolExecutor:
             auto_approve=auto_approve,
             skills=skills or SkillRoots(),
             shell=_ShellSession(state_dir=state_dir, timeout_secs=bash_timeout),
+            shell_timeout=bash_timeout,
         )
 
     def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult:
@@ -177,11 +187,14 @@ class ToolExecutor:
 
     def _read_file(self, args: dict[str, Any]) -> str:
         path = self._resolve(self._require_string(args, "path"), must_exist=True)
-        text = path.read_text(encoding="utf-8")
         offset = _int_arg(args.get("offset"), default=1, minimum=1)
-        limit = _int_arg(args.get("limit"), default=READ_WINDOW_LINES, minimum=1)
-        limit = min(limit, READ_MAX_LINES)
-        return read_window(text, offset=offset, limit=limit, max_chars=READ_MAX_CHARS)
+        limit = _int_arg(args.get("limit"), default=filesystem.READ_WINDOW_LINES, minimum=1)
+        limit = min(limit, filesystem.READ_MAX_LINES)
+        # Streamed: only the requested window is read, so a huge file costs the
+        # window and not the file.
+        return filesystem.read_window_streaming(
+            path, offset=offset, limit=limit, max_chars=filesystem.READ_MAX_CHARS
+        )
 
     def _write_file(self, args: dict[str, Any]) -> str:
         raw_path = self._require_string(args, "path")
@@ -216,58 +229,23 @@ class ToolExecutor:
         path = self._resolve(raw if isinstance(raw, str) and raw else ".", must_exist=True)
         if not path.is_dir():
             raise ValueError(f"list_dir: not a directory: {path}")
-        lines: list[str] = []
-        for child in sorted(path.rglob("*"), key=lambda p: p.relative_to(path).as_posix()):
-            rel = child.relative_to(path).as_posix()
-            if not rel or rel == ".":
-                continue
-            lines.append(f"{rel}/" if child.is_dir() else rel)
-            if len(lines) >= LIST_MAX_ENTRIES:
-                break
+        # The budget bounds the WALK, not only the printed lines: the old
+        # shape sorted the whole tree and then sliced it.
+        lines, stopped = filesystem.walk_entries(path)
         body = "\n".join(lines) if lines else "(empty directory)"
-        if len(lines) >= LIST_MAX_ENTRIES:
-            body += _budget_note("list_dir", len(lines), LIST_MAX_ENTRIES)
+        if stopped:
+            body += _budget_note(
+                "list_dir", len(lines), filesystem.LIST_MAX_ENTRIES, "Symlinks are shown with @. "
+            )
         return body
 
     def _grep(self, args: dict[str, Any]) -> str:
         pattern = self._require_string(args, "pattern")
-        try:
-            regex = re.compile(pattern)
-        except re.error as exc:
-            raise ValueError(f"grep: invalid regex {pattern!r}: {exc}") from exc
         raw = args.get("path")
         search = self._resolve(raw if isinstance(raw, str) and raw else ".", must_exist=True)
-        found = (
-            [search] if search.is_file() else sorted(p for p in search.rglob("*") if p.is_file())
-        )
-        files = found[:GREP_MAX_FILES]
-        matches: list[str] = []
-        for file_path in files:
-            try:
-                with file_path.open("rb") as handle:
-                    data = handle.read(GREP_MAX_FILE_BYTES)
-            except OSError:
-                continue
-            try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            rel = file_path.relative_to(self.cwd).as_posix()
-            for line_no, line in enumerate(text.splitlines(), start=1):
-                if regex.search(line):
-                    matches.append(f"{rel}:{line_no}: {line}")
-                    if len(matches) >= GREP_MAX_MATCHES:
-                        break
-            if len(matches) >= GREP_MAX_MATCHES:
-                break
-        body = "\n".join(matches) if matches else f"(no matches for {pattern!r})"
-        if len(matches) >= GREP_MAX_MATCHES:
-            body += _budget_note("grep", len(matches), GREP_MAX_MATCHES)
-        elif len(found) > GREP_MAX_FILES:
-            body += _budget_note(
-                "grep", len(files), GREP_MAX_FILES, f"{len(found) - len(files)} files not read. "
-            )
-        return body
+        # `search.grep` walks with `scandir` and skips every symlink, so a link
+        # to a file outside the workspace is never opened or searched.
+        return search_tool.grep(pattern, search, self.cwd).render(pattern)
 
     def _bash(self, args: dict[str, Any]) -> str:
         command = self._require_string(args, "command")
@@ -278,9 +256,25 @@ class ToolExecutor:
                 "--permission-mode trusted or dangerous to allow."
             )
         self._approve(f"bash: run command: {command}")
+        timeout = self.shell_timeout
         if self.shell is None:
-            return run_oneshot(command, cwd=self.cwd, mode=self.permission_mode)
-        return run_persistent(command, cwd=self.cwd, mode=self.permission_mode, session=self.shell)
+            result = shell_tool.run_oneshot(
+                command,
+                cwd=self.cwd,
+                mode=self.permission_mode,
+                timeout=timeout,
+                cancelled=self.cancelled,
+            )
+        else:
+            result = shell_tool.persistent_shell(
+                command,
+                cwd=self.cwd,
+                mode=self.permission_mode,
+                state_dir=self.shell.state_dir,
+                timeout=timeout,
+                cancelled=self.cancelled,
+            )
+        return result.render()
 
     # -- git -----------------------------------------------------------------
 
@@ -358,7 +352,11 @@ class ToolExecutor:
         skills: list[tuple[str, str]] = []
         for entry in entries:
             skill_md = entry / "SKILL.md"
-            if not skill_md.is_file():
+            # `is_file()` follows a link; a `SKILL.md` that is one could point
+            # anywhere. Only a real file inside the skill root is a skill.
+            if not skill_md.is_file() or skill_md.is_symlink():
+                continue
+            if not _within(root.resolve(), skill_md):
                 continue
             try:
                 head = skill_md.read_text(encoding="utf-8", errors="replace")[:4096]
@@ -395,6 +393,10 @@ class ToolExecutor:
         # reader. Checked after existence, so a missing skill still says so.
         if not _within(root.resolve(), skill_root):
             raise ValueError(f"read_skill: {name!r} resolves outside the skills directory")
+        # And the file we are about to read, not only its directory: a
+        # `SKILL.md` that is itself a link would slip past the check above.
+        if skill_md.is_symlink() or not _within(skill_root.resolve(), skill_md):
+            raise ValueError(f"read_skill: {name!r} has a SKILL.md that leaves the skill root")
         content = skill_md.read_text(encoding="utf-8", errors="replace")[:SKILL_MD_MAX_CHARS]
         files: list[str] = []
         if skill_root.is_dir():

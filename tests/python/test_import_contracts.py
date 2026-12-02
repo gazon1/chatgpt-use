@@ -48,9 +48,14 @@ EDGES: list[tuple[str, str, str]] = [
         "from chatgpt_use import cli",
     ),
     (
-        "the tool adapter depends on the domain and the ports only",
+        "the tool adapter depends on the domain, the ports and the git facade only",
         "adapters/tools/__init__.py",
         "from chatgpt_use import infrastructure",
+    ),
+    (
+        "the git adapter depends on the domain only",
+        "adapters/git/__init__.py",
+        "from chatgpt_use import application",
     ),
     (
         "the process and auth adapters depend on the domain and the ports only",

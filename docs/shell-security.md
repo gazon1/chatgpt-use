@@ -59,6 +59,23 @@ So:
 The server prints its effective profile at startup so the operator can see what
 it is actually offering.
 
+## `grep` runs ripgrep
+
+The `grep` tool shells out to `ripgrep` when it is installed, because it is
+faster, streams instead of loading files whole, and bounds a pathological
+regex with a deadline where Python's `re` would not.
+
+It is invoked with `--no-ignore --hidden --text` so it matches what the Rust
+reference does: `rg` by default skips `.gitignore`d paths, hidden files and
+binaries, and a port that quietly stopped searching `.venv` or `build/` would be
+a different tool. Without `rg` on the machine, a bounded Python walk is used
+instead — correct, link-free, but with an unbounded regex, which is why it is
+the fallback.
+
+This does not change the isolation story: the search is still confined to the
+workspace, and a symlink out of it is not followed by either backend. `grep` is
+a read-only tool and never a way to execute anything.
+
 ## What would make it a sandbox
 
 Real isolation is an OS concern, not a string-matching one: `bubblewrap` on

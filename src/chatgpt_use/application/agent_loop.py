@@ -51,6 +51,13 @@ MAX_CALLS_PER_RESPONSE = 25
 #: a model can stay under the per-response cap for many rounds.
 MAX_CALLS_PER_RUN = 200
 
+#: How many malformed envelopes one run may produce before it gives up.
+#:
+#: A rejected envelope does not advance `max_steps` (it ran no tools), so
+#: without a separate bound a model that always answers with bad JSON would be
+#: asked to retry forever. A rejected reply is not a free turn.
+MAX_INVALID_REPLIES = 5
+
 #: `contract.json` → `tools.result.max_chars` is enforced by the executor; the
 #: loop only decides what a call to an unoffered tool answers.
 _UNAVAILABLE = "tool '{}' is not available here"
@@ -105,13 +112,25 @@ async def run_agent_loop(
 
     step = 0
     spent = 0
+    invalid = 0
     while True:
         reply = parse_reply(reply_text)
         if reply.is_error:
-            # Nothing from that envelope ran. Tell the model exactly what was
-            # wrong and let it re-emit; a bad block is not a failed workflow,
-            # and it must not consume a step it never used.
-            ports.say(f"[step {step + 1}] rejected tool_calls: {reply.error}")
+            # Nothing from that envelope ran, and it did not do any work — but
+            # it did cost a model turn, so it is counted. `max_steps` alone
+            # would let a model that never produces valid JSON loop forever,
+            # because a rejected block never advances a step.
+            invalid += 1
+            if invalid > MAX_INVALID_REPLIES:
+                raise AppError(
+                    ErrorKind.unparseable,
+                    f"the model produced {invalid} unusable tool_calls blocks in a row "
+                    f"(last: {reply.error}); the limit is {MAX_INVALID_REPLIES}. Giving up.",
+                )
+            ports.say(
+                f"[step {step + 1}] rejected tool_calls ({invalid}/{MAX_INVALID_REPLIES}): "
+                f"{reply.error}"
+            )
             reply_text = await ports.send(_BAD_ENVELOPE.format(reason=reply.error))
             continue
         if reply.is_text:

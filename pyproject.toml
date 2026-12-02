@@ -25,6 +25,10 @@ dependencies = [
     # The remote MCP server (`chatgpt-use mcp`) serves the SDK's Streamable
     # HTTP app on a real socket; `uvicorn` is imported at runtime (#18).
     "uvicorn>=0.30,<1",
+    # The Git facade for the review worktree and the read-only git tools
+    # (#53). GitPython is in maintenance mode; that trade-off is recorded in
+    # docs/adr/0002-gitpython-facade.md. It still needs the `git` executable.
+    "gitpython>=3.1,<4",
 ]
 # The matrix CI proves: Linux, macOS (arm64 and x86_64) and Windows, on the
 # Python versions the test job runs.
@@ -182,6 +186,8 @@ type = "forbidden"
 source_modules = ["chatgpt_use.adapters.browser"]
 forbidden_modules = [
     "chatgpt_use.adapters.auth",
+    "chatgpt_use.adapters.git",
+    "chatgpt_use.adapters.git",
     "chatgpt_use.adapters.http",
     "chatgpt_use.adapters.mcp",
     "chatgpt_use.adapters.process",
@@ -193,10 +199,11 @@ forbidden_modules = [
 
 # The tools are driven by the use cases and talk to the domain; the durable
 # state belongs to the infrastructure, and the browser is its own thing. They
-# may import `application.ports`, which is the interface they implement — that
-# is the direction the port exists for — but never an application use case.
+# may import `application.ports` (the interface they implement) and
+# `adapters.git` (the one place git runs) — that is the direction those
+# dependencies exist for — but never an application use case.
 [[tool.importlinter.contracts]]
-name = "the tool adapter depends on the domain and the ports only"
+name = "the tool adapter depends on the domain, the ports and the git facade only"
 type = "forbidden"
 source_modules = ["chatgpt_use.adapters.tools"]
 forbidden_modules = [
@@ -216,6 +223,26 @@ forbidden_modules = [
     "chatgpt_use.infrastructure",
 ]
 
+# The git facade is the one place git runs: GitPython plus its bounded command
+# wrapper. It is an outside thing with no project logic, so it imports nothing
+# but the domain — the tools adapter depends on IT, not the other way round.
+[[tool.importlinter.contracts]]
+name = "the git adapter depends on the domain only"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters.git"]
+forbidden_modules = [
+    "chatgpt_use.adapters.auth",
+    "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.http",
+    "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.process",
+    "chatgpt_use.adapters.tools",
+    "chatgpt_use.application",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.infrastructure",
+]
+
 # The process runner and the token store implement application ports, so they
 # read `application.ports` and nothing else of the project's logic.
 [[tool.importlinter.contracts]]
@@ -224,6 +251,7 @@ type = "forbidden"
 source_modules = ["chatgpt_use.adapters.process", "chatgpt_use.adapters.auth"]
 forbidden_modules = [
     "chatgpt_use.adapters.auth",
+    "chatgpt_use.adapters.git",
     "chatgpt_use.adapters.browser",
     "chatgpt_use.adapters.process",
     "chatgpt_use.adapters.http",
@@ -247,6 +275,7 @@ source_modules = ["chatgpt_use.adapters.http", "chatgpt_use.adapters.mcp"]
 forbidden_modules = [
     "chatgpt_use.adapters.auth",
     "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.git",
     "chatgpt_use.adapters.http",
     "chatgpt_use.adapters.mcp",
     "chatgpt_use.adapters.process",
