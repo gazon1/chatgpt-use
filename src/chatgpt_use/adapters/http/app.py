@@ -1,12 +1,16 @@
 """The Anthropic-compatible endpoint: Litestar owns the HTTP (issue #19).
 
-`docs/contract/contract.json` → `serve` is the arbiter: the routes, the
-request shape, the message and the error bodies, and the order of the SSE
-events. Litestar owns the server lifecycle, the routing, the request parsing
-and the response lifecycle; this module owns only what is specific to the
-endpoint — the routes, the translation of a request into one prompt, the one
-turn it answers with, and the mapping of an answer back into Anthropic's
-shapes.
+`docs/contract/contract.json` → `serve.endpoint` is the arbiter: the routes,
+the request shape (and the fields the endpoint ignores), the message and the
+error bodies, and the order of the SSE events. This file does not restate
+them — the code follows the contract, `tests/python/test_http_protocol.py`
+checks it against it, and what the Python port adds to the Rust reference is
+in `docs/contract/BASELINE.md`.
+
+Litestar owns the server lifecycle, the routing, the request parsing and the
+response lifecycle; this module owns only what is specific to the endpoint —
+the routes, the translation of a request into one prompt, the one turn it
+answers with, and the mapping of an answer back into Anthropic's shapes.
 
 The endpoint is four small modules, and each owns one thing:
 
@@ -16,16 +20,7 @@ The endpoint is four small modules, and each owns one thing:
 - `anthropic` — the request and response mapping;
 - `tool_protocol` — the text tool protocol.
 
-The shapes on the wire are the contract's, not this file's:
-`docs/contract/contract.json` → `serve.endpoint` says what the endpoint
-serves, what it refuses and what it answers — the routes, the request fields,
-the ignored ones, the message and error bodies, the SSE events. They are not
-restated here: the code follows the contract, and
-`tests/python/test_http_protocol.py` checks it against it. What the Python
-port adds to the Rust reference is in `docs/contract/BASELINE.md`.
-
-The Rust reference is `src/cmd/serve.rs`. The protocol-level tests in
-`tests/python/test_http_protocol.py` drive this app with a real HTTP client.
+The Rust reference is `src/cmd/serve.rs`.
 """
 
 from __future__ import annotations
