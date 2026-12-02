@@ -1141,6 +1141,17 @@ def test_a_successful_tool_result_keeps_the_plain_label() -> None:
                 "model": MODEL_ID,
                 "messages": [
                     {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "call_1",
+                                "name": "Read",
+                                "input": {},
+                            }
+                        ],
+                    },
+                    {
                         "role": "user",
                         "content": [
                             {
@@ -1150,7 +1161,7 @@ def test_a_successful_tool_result_keeps_the_plain_label() -> None:
                                 "is_error": False,
                             }
                         ],
-                    }
+                    },
                 ],
             },
             turn=turn,
@@ -1202,29 +1213,39 @@ def test_a_block_from_the_other_role_is_a_bad_request(label: str, message: dict[
 
 
 @pytest.mark.parametrize(
-    ("label", "message"),
+    ("label", "messages"),
     [
         (
             "a tool_use from the assistant",
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": "reading"},
-                    {"type": "tool_use", "id": "call_1", "name": "Read", "input": {}},
-                ],
-            },
+            [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "reading"},
+                        {"type": "tool_use", "id": "call_1", "name": "Read", "input": {}},
+                    ],
+                }
+            ],
         ),
         (
             "a tool_result from the user",
-            {
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}],
-            },
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}],
+                },
+            ],
         ),
     ],
 )
-def test_the_blocks_a_role_does_carry_are_accepted(label: str, message: dict[str, Any]) -> None:
-    response = _run(lambda: _call({**REQUEST, "messages": [message]}))
+def test_the_blocks_a_role_does_carry_are_accepted(
+    label: str, messages: list[dict[str, Any]]
+) -> None:
+    response = _run(lambda: _call({**REQUEST, "messages": messages}))
 
     assert response.status_code == 200, label
 
@@ -1288,3 +1309,134 @@ def test_a_block_without_an_identity_is_a_bad_request(label: str, message: dict[
     assert response.status_code == 400, label
     assert response.json()["error"]["type"] == "invalid_request_error"
     assert seen == [], "the browser turn never ran"
+
+
+# -- the transcript has to fit itself ----------------------------------------
+
+
+def test_a_tool_call_and_its_result_are_accepted() -> None:
+    """The ordinary cycle: the assistant calls a tool, the user reports what it
+    did, and the endpoint turns the whole exchange into the prompt."""
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(
+        lambda: _call(
+            {
+                "model": MODEL_ID,
+                "messages": [
+                    {"role": "user", "content": "read the file"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "call_1", "content": "the file"}
+                        ],
+                    },
+                ],
+            },
+            turn=turn,
+        )
+    )
+
+    assert response.status_code == 200
+    assert "id=call_1" in seen[0], "the call and its result are part of the transcript"
+
+
+@pytest.mark.parametrize(
+    ("label", "call_id", "messages"),
+    [
+        (
+            "a result that answers no call",
+            "nonexistent_call",
+            [
+                {"role": "user", "content": "Continue"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "nonexistent_call", "content": "ok"}
+                    ],
+                },
+            ],
+        ),
+        (
+            "a result that answers the same call twice",
+            "call_1",
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call_1", "content": "ok again"}
+                    ],
+                },
+            ],
+        ),
+        (
+            "a result that comes before the call it answers",
+            "call_1",
+            [
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}],
+                },
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}],
+                },
+            ],
+        ),
+        (
+            "one call id used for two calls",
+            "call_1",
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}],
+                },
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}],
+                },
+            ],
+        ),
+    ],
+)
+def test_a_transcript_that_does_not_fit_itself_is_a_bad_request(
+    label: str, call_id: str, messages: list[dict[str, Any]]
+) -> None:
+    """A result that answers nothing is not a transcript, it is a list of blocks
+    that happens to be well-formed.
+
+    The endpoint would turn it into plain text and hand it to the model, so the
+    model would read an exchange that never happened — and the caller would
+    find out only from the reply. Refused before the turn, so the browser is
+    never touched for it.
+    """
+    seen: list[str] = []
+
+    async def turn(prompt: str) -> str:
+        seen.append(prompt)
+        return "the answer"
+
+    response = _run(lambda: _call({**REQUEST, "messages": messages}, turn=turn))
+
+    assert response.status_code == 400, label
+    assert response.json()["error"]["type"] == "invalid_request_error", label
+    assert seen == [], "the browser turn never ran"
+    assert call_id in response.json()["error"]["message"], "the refusal names the id"

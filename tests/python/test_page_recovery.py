@@ -425,5 +425,65 @@ def test_the_navigation_budget_is_owned_by_the_recovery_not_the_episodes() -> No
 
     # And a LATER episode — the shape a future ladder change could reintroduce —
     # still cannot navigate: the budget is on the recovery, not on the count.
-    assert asyncio.run(recovery._reattach(Deadline.in_seconds(20.0))) is False
+    assert asyncio.run(recovery._reattach(Deadline.in_seconds(20.0))) is None
     assert len(opened) == 1, f"a later episode navigated again: {opened}"
+
+
+def test_a_recovery_that_worked_does_not_read_the_page_again() -> None:
+    """The recovery already read the page to know it worked — it must not read
+    it a second time to find out.
+
+    Every probe is a `chrome-use` process against a surface that throttles on
+    requests, so the extra read at the end of a successful recovery is a
+    request for an answer the recovery already holds.
+    """
+    page = FakePage()
+    page.limit = ChatLoading(loading=True, message=LIMIT, retry=True)
+    recovery, _ = _recovery(page)
+
+    observation = asyncio.run(recovery.ensure_ready(Deadline.in_seconds(10.0)))
+
+    assert observation is Observation.ready
+    # One read to decide, one to confirm that the page came back — and no
+    # third read to learn what the second one already said.
+    assert page.states == 2, f"the page was read {page.states} times"
+    assert page.limit_probes == 2, f"the panel was probed {page.limit_probes} times"
+
+
+def test_a_reattach_that_worked_does_not_read_the_page_again() -> None:
+    """The same for the other rung of the ladder: the reattach reads the page
+    to see whether it came back, and that reading is the answer."""
+    page = FakePage()
+    page.limit = ChatLoading(loading=True, message=LIMIT, retry=False)
+    recovery, conversation = _recovery(page)
+    conversation.latch("chat-1")
+
+    observation = asyncio.run(recovery.ensure_ready(Deadline.in_seconds(10.0)))
+
+    assert observation is Observation.ready
+    assert page.states == 2, f"the page was read {page.states} times"
+    assert page.limit_probes == 2, f"the panel was probed {page.limit_probes} times"
+
+
+def test_the_retry_is_checked_again_right_before_it_is_pressed() -> None:
+    """The panel may have changed since the reading that offered the Retry.
+
+    The reading decides whether a press is worth attempting; the click probe
+    itself looks for the panel again and clicks only a visible, enabled,
+    reachable Retry. A panel that is no longer there is not pressed — that is
+    what protects the user from a stale DOM.
+    """
+    page = FakePage()
+    page.limit = ChatLoading(loading=True, message=LIMIT, retry=True)
+    recovery, _ = _recovery(page)
+
+    async def body() -> Observation:
+        view = await recovery.observe(Deadline.in_seconds(10.0))
+        # The panel changed between the reading and the press.
+        page.limit = ChatLoading(loading=True, message=LIMIT, retry=False)
+        return await recovery.ensure_ready(Deadline.in_seconds(10.0), first=view)
+
+    observation = asyncio.run(body())
+
+    assert page.retries == 0, "a Retry that was no longer there was pressed"
+    assert observation is Observation.chat_loading

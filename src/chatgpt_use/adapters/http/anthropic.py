@@ -338,6 +338,47 @@ class Message(BaseModel):
         return self
 
 
+def _transcript_fits(messages: Sequence[Message]) -> None:
+    """Refuse a transcript whose tool results answer no real call.
+
+    Every block of a message can be well-formed and the transcript still be
+    nonsense: a result that answers nothing, a result that answers the same
+    call twice, one call id used for two calls, a result that comes before
+    the call it answers. The endpoint would turn all of them into plain text
+    and hand it to the model — so the model would read an exchange that never
+    happened, and the caller would find out only from the reply.
+
+    The walk is over the messages in their ORIGINAL order, and the calls seen
+    so far are the only ones a result may point at: that is what makes "the
+    result came before the call" the same failure as "the result answers
+    nothing".
+    """
+    calls: set[str] = set()
+    answered: set[str] = set()
+    for message in messages:
+        if isinstance(message.content, str):
+            continue
+        for block in message.content:
+            if isinstance(block, ToolUseBlock):
+                if block.id in calls:
+                    raise ValueError(
+                        f"the tool call id {block.id!r} is used twice: every call needs its own id"
+                    )
+                calls.add(block.id)
+            elif isinstance(block, ToolResultBlock):
+                if block.tool_use_id not in calls:
+                    raise ValueError(
+                        f"the tool result {block.tool_use_id!r} answers a tool call that "
+                        "was not made before it: a result must follow the call it answers"
+                    )
+                if block.tool_use_id in answered:
+                    raise ValueError(
+                        f"the tool call {block.tool_use_id!r} is answered twice: "
+                        "one result answers one call"
+                    )
+                answered.add(block.tool_use_id)
+
+
 def _object_schema(value: dict[str, Any]) -> dict[str, Any]:
     """Require a JSON Schema that describes an object, and return it unchanged.
 
@@ -379,9 +420,10 @@ class MessagesRequest(BaseModel):
     rather than only the outer shape: a role is `user` or `assistant` (not any
     string that happens to serialize), at least one message is required, a
     block is one of the three kinds that survive the trip to the prompt, and a
-    tool carries the `input_schema` its calls are checked against. Everything
-    else is the contract's 400 — an accepted request is a promise that nothing
-    was quietly dropped.
+    tool carries the `input_schema` its calls are checked against. The
+    transcript itself is checked too: a `tool_result` has to answer a call
+    that was made before it, and only once. Everything else is the contract's
+    400 — an accepted request is a promise that nothing was quietly dropped.
 
     Unknown fields are still ignored: a client may send the sampling controls
     of `UNSUPPORTED` without being refused, because they do not change what the
@@ -395,6 +437,17 @@ class MessagesRequest(BaseModel):
     stream: bool = False
     system: str | list[TextBlock] | None = None
     tools: list[Tool] | None = None
+
+    @model_validator(mode="after")
+    def _the_transcript_fits(self) -> MessagesRequest:
+        """Refuse a transcript whose tool results do not answer real calls.
+
+        The blocks are checked one by one; this is the check that needs the
+        WHOLE history: which calls were made, in which order, and which of
+        them have already been answered.
+        """
+        _transcript_fits(self.messages)
+        return self
 
 
 def invalid(error: ValidationError) -> str:

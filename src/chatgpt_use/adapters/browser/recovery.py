@@ -148,6 +148,8 @@ class ChatLoadRecovery:
         `first` is a reading the caller already took: every probe is a
         `chrome-use` process, and the page surface is throttled on requests, so
         a caller that just observed the page does not make it observe again.
+        The same goes for the end of the recovery: a ladder that worked hands
+        back the observation it ended on, and the page is not read again.
         """
         # One read always happens, on the caller's budget: it is the answer the
         # caller needs whatever happens next, and it costs one probe.
@@ -168,8 +170,14 @@ class ChatLoadRecovery:
         if is_transient(observation):
             if self._cancel_requested():
                 raise self.cancelled_error()
-            if not capped.expired() and await self._episode(capped, view):
-                observation = (await self.observe(capped)).observation
+            if not capped.expired():
+                # The episode hands back the observation it ended on: the
+                # recovery already READ the page to know it worked, so reading
+                # it again would be another `chrome-use` process against a
+                # surface that throttles on requests.
+                recovered = await self._episode(capped, view)
+                if recovered is not None:
+                    observation = recovered
         return observation
 
     async def observe(self, deadline: Deadline) -> PageView:
@@ -194,13 +202,20 @@ class ChatLoadRecovery:
 
     # -- the ladder ---------------------------------------------------------
 
-    async def _episode(self, deadline: Deadline, view: PageView) -> bool:
-        """One pass down the ladder. True when the page became usable."""
-        if view.observation is Observation.chat_loading and await self._retry_once(deadline, view):
-            return True
+    async def _episode(self, deadline: Deadline, view: PageView) -> Observation | None:
+        """One pass down the ladder.
+
+        The observation the page ended on when it became usable, `None` when
+        the ladder did not save it. The observation is the one the recovery
+        already read — it is not read again afterwards.
+        """
+        if view.observation is Observation.chat_loading:
+            settled = await self._retry_once(deadline, view)
+            if settled is not None:
+                return settled
         return await self._reattach(deadline)
 
-    async def _retry_once(self, deadline: Deadline, view: PageView) -> bool:
+    async def _retry_once(self, deadline: Deadline, view: PageView) -> Observation | None:
         """Press the limit panel's own Retry, at most once, and verify it worked.
 
         The press happens only when the panel that shows the limit holds a
@@ -208,32 +223,38 @@ class ChatLoadRecovery:
         together, so the decision cannot be made on a stale read of either.
         That probe is the one the caller already paid for — it is carried in
         the view, and it is not repeated here.
+
+        The CHECK right before the press is the click probe itself: it looks
+        for the panel again and clicks only a visible, enabled, reachable
+        Retry, so a panel that changed since the reading above is not
+        pressed. The reading decides whether a press is worth attempting; the
+        click probe decides whether it happened.
         """
         if self.retried:
             self.progress("the load limit's Retry was already pressed once; not pressing it again")
-            return False
+            return None
         probe = view.loading
         if probe is None or not probe.loading or not probe.retry:
-            return False
+            return None
         # The settle window has to fit in what the turn has left, or the press
         # cannot be judged — and an unjudged press is what corpus 7.3 exists
         # to avoid.
         if deadline.left() <= self.retry_settle + self.settle_poll:
-            return False
+            return None
         self.retried = True
         pressed = await self.page.click_retry(deadline.bounded(PROBE_WINDOW, "pressing Retry"))
         if not pressed.retry:
             self.progress(
                 "the load limit panel offered no usable Retry control; reattaching instead"
             )
-            return False
+            return None
         self.progress(
             "the chat hit its own temporary load limit; pressed its Retry, and am "
             f"waiting up to {self.retry_settle:.0f}s for the chat to load"
         )
         return await self._settled(deadline, self.retry_settle)
 
-    async def _reattach(self, deadline: Deadline) -> bool:
+    async def _reattach(self, deadline: Deadline) -> Observation | None:
         """Go back to the pinned conversation once, and check it came back.
 
         `reopen_pinned()` is already self-sufficient: it tries the app's own
@@ -243,22 +264,26 @@ class ChatLoadRecovery:
         rate-limits on them, for a page that had just proved it would not load.
 
         So: one pause, one reattach, then the truth about what happened.
+
+        The observation of the reattached page is returned when it came back,
+        so the caller does not have to read the page a second time to learn
+        what the recovery already read.
         """
         if self.conversation.convo_id is None:
             # Nothing to go back to — the id only exists once a turn has been
             # persisted — and a pinned request is never recovered into another
             # chat. The caller reports what it saw.
-            return False
+            return None
         if self.navigated:
             # The budget is spent. This is checked HERE and not only by the
             # episode count, so no future change to the ladder can quietly buy
             # a second navigation.
             self.progress("the pinned conversation was already reopened once; not navigating again")
-            return False
+            return None
         self.navigated = True
         pause = self.backoff
         if deadline.left() <= pause:
-            return False
+            return None
         self.progress("recovering the page: reattaching to the pinned conversation")
         await self._nap(pause)
         if self._cancel_requested():
@@ -271,25 +296,29 @@ class ChatLoadRecovery:
             if exc.kind is ErrorKind.timeout:
                 # The recovery's own window closed while the navigation ran:
                 # the ladder is over, and the caller reports the outcome.
-                return False
+                return None
             self.progress(f"reattaching did not work: {exc.message}")
-            return False
+            return None
         try:
-            return (await self.observe(deadline)).observation is Observation.ready
+            observation = (await self.observe(deadline)).observation
         except AppError as exc:
             if exc.kind is ErrorKind.cancelled:
                 raise self.cancelled_error() from None
             if exc.kind is ErrorKind.timeout:
-                return False
+                return None
             raise
+        return observation if observation is Observation.ready else None
 
-    async def _settled(self, deadline: Deadline, seconds: float) -> bool:
+    async def _settled(self, deadline: Deadline, seconds: float) -> Observation | None:
         """Wait up to `seconds` for the page to stop showing the limit.
 
         The wait gets its own deadline, bounded by the caller's: a probe handed
         the turn's whole remaining budget can outlive the window it was meant to
         spend on settling, and the turn is left with less than it agreed to.
         Every probe and every nap below spends this one.
+
+        The observation that ended the wait is returned, so the caller learns
+        what the page showed without reading it again.
         """
         settle = Deadline(
             at=min(deadline.at, time.monotonic() + seconds),
@@ -305,12 +334,12 @@ class ChatLoadRecovery:
                     raise self.cancelled_error() from None
                 if exc.kind is ErrorKind.timeout:
                     # The window closed while the probe ran: the wait is over.
-                    return False
+                    return None
                 raise
             if observation is Observation.ready:
-                return True
+                return observation
             await self._nap(min(self.settle_poll, settle.left()))
-        return False
+        return None
 
     async def _nap(self, seconds: float) -> None:
         """Sleep, in slices, so a cancel during a recovery is noticed."""

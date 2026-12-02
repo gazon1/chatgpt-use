@@ -275,6 +275,12 @@ equivalent mutant, not a hole in the tests.
   refuses anything else. The fixtures emulate that answer (jsdom has no hit
   testing), so what is proven is the *rule* — a covered, half-clipped or
   untestable control is not pressed — and not the live page's layout.
+- The number of page reads is asserted, not assumed: the recovery tests count
+  the `state()` and `chat_loading()` calls of the fake page, so a decision
+  that costs one read, a recovery that worked and reads the page no more
+  than it has to, and a Retry that is checked again right before it is
+  pressed (a panel that changed in between is not pressed) are all proven by
+  the counts.
 - The oversized-prompt recovery of #33 is specified, not implemented: its
   corpus cases are owned, not decided, until the policy lands.
 - The DOM harness proves the probes against the fixtures of the renderers it

@@ -294,8 +294,10 @@ image or document block is a **400**, not a silent drop — a block that vanishe
 would have the model answer a different question, and you could not tell. A block must also fit its
 role (`assistant`: `text`, `tool_use`; `user`: `text`, `tool_result`) and carry its identity — a
 `tool_use` needs an `id` and a `name`, a `tool_result` needs a `tool_use_id` — because an answer
-without them cannot be matched to the call it belongs to. Both are **400**s, and both are refused
-before the browser is touched.
+without them cannot be matched to the call it belongs to. The transcript itself is checked as a
+sequence: every `tool_result` must answer a call that was made **before** it, and only once, and a
+call id may not be used for two calls. All of these are **400**s, and all of them are refused before
+the browser is touched.
 
 `/v1/models` advertises `chatgpt-use-web` — the endpoint itself — while a reply echoes the `model` the
 caller sent, so a client can match a response to the model it asked for. Every reply also gets its own
