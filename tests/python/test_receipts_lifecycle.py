@@ -135,6 +135,10 @@ def alive_nobody(_pid: int) -> bool:
     return False
 
 
+#: The creation time the fake process table reports.
+OWNER_STARTED = 1_700_000_000.5
+
+
 class RunningProcess:
     """A process table entry that is one of ours."""
 
@@ -146,6 +150,9 @@ class RunningProcess:
 
     def name(self) -> str:
         return "chatgpt-use"
+
+    def create_time(self) -> float:
+        return OWNER_STARTED
 
 
 def ours(monkeypatch: pytest.MonkeyPatch, pid: int) -> None:
@@ -164,6 +171,23 @@ def ours(monkeypatch: pytest.MonkeyPatch, pid: int) -> None:
         return RunningProcess()
 
     monkeypatch.setattr(process_module, "_lookup", lookup)
+
+
+def started_at(pid: int) -> float:
+    """When that process started, as a receipt records it.
+
+    A pid is not an identity: the receipt carries the creation time next to
+    it, so that a later run can tell this process from another one that
+    inherited the pid (PR #48 review, round twelve).
+    """
+    import psutil
+
+    return psutil.Process(pid).create_time()
+
+
+def owner_extra(pid: int = os.getpid(), **extra: object) -> dict[str, object]:
+    """The extra fields of a receipt owned by the process `pid`."""
+    return {**extra, "owner_create_time": started_at(pid)}
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +487,7 @@ def test_resume_of_a_running_request_is_busy_and_attaches_to_nothing(
             submitted=Submitted.yes,
             conversation_id="c-1",
             pid=os.getpid(),
+            extra=owner_extra(),
         )
     )
     channel = FakeChannel()
@@ -729,14 +754,14 @@ def test_an_mcp_owner_is_asked_through_its_marker_not_signalled(
             submitted=Submitted.yes,
             conversation_id="c-1",
             pid=os.getpid(),
-            extra={"owner": "mcp", "owner_token": "run-7"},
+            extra={"owner": "mcp", "owner_token": "run-7", "owner_create_time": OWNER_STARTED},
         )
     )
     from chatgpt_use.domain.lifecycle import CancelRoute, cancel_route
 
     receipt = store.load("pr-1")
     assert receipt is not None
-    assert cancel_route(receipt, store.owner(receipt.pid)) is CancelRoute.marker
+    assert cancel_route(receipt, store.owner(receipt)) is CancelRoute.marker
     assert store.cancel_marker("pr-1", "run-7").name == "pr-1.run-7.cancel"
 
 
@@ -753,6 +778,7 @@ def test_a_cli_owner_takes_the_signal_and_a_dead_one_is_attached(
         submitted=Submitted.yes,
         conversation_id="c-1",
         pid=os.getpid(),
+        extra={"owner_create_time": OWNER_STARTED},
     )
     dead = Receipt(
         request_id="pr-1",
@@ -761,8 +787,8 @@ def test_a_cli_owner_takes_the_signal_and_a_dead_one_is_attached(
         conversation_id="c-1",
         pid=999_999,
     )
-    assert cancel_route(live, store.owner(live.pid)) is CancelRoute.signal
-    assert cancel_route(dead, store.owner(dead.pid)) is CancelRoute.attach
+    assert cancel_route(live, store.owner(live)) is CancelRoute.signal
+    assert cancel_route(dead, store.owner(dead)) is CancelRoute.attach
 
 
 def test_one_cancel_does_not_stop_another_request(store: ReceiptStore) -> None:
@@ -1313,6 +1339,7 @@ def test_a_live_owner_cannot_be_taken_by_a_resume(store: ReceiptStore) -> None:
             submitted=Submitted.yes,
             conversation_id="c-1",
             pid=os.getpid(),  # a live process, not us
+            extra=owner_extra(),
         )
     )
     claim = store.claim_resume("pr-1")
@@ -1328,6 +1355,7 @@ def test_a_resume_of_a_taken_request_reports_busy(store: ReceiptStore) -> None:
             submitted=Submitted.yes,
             conversation_id="c-1",
             pid=os.getpid(),
+            extra=owner_extra(),
         )
     )
     channel = FakeChannel()
@@ -1709,7 +1737,7 @@ def test_a_string_wins_over_a_number_that_comes_first() -> None:
     """The quoted value is the answer, even when a number precedes it."""
     from chatgpt_use.domain.structured import extract_value
 
-    assert extract_value('the answer is "42"') == "42"
+    assert extract_value('The count is 7. Result: "42"') == "42"
 
 
 @pytest.mark.parametrize(

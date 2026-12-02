@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
@@ -45,9 +45,10 @@ from ..domain.models import (
 from .atomic import fsync_dir, write_atomic
 from .filelock import file_lock, lock_path
 from .paths import Paths
-from .process import owner_state
+from .process import owner_state, self_create_time
 
 __all__ = [
+    "OWNER_CREATE_TIME",
     "OWNER_MCP",
     "ReceiptStore",
     "now_secs",
@@ -58,6 +59,14 @@ __all__ = [
 #: pid is the whole server, so a signal would end every request it holds, and
 #: it is cancelled through its marker file instead.
 OWNER_MCP = "mcp"
+
+#: When the process that owns the request started, next to its pid.
+#:
+#: A pid is not an identity: the operating system reuses it, and the next run
+#: of the same program may get the pid of the run before it. The creation
+#: time is what tells the two apart, so a receipt that records it can be
+#: checked against the process table (PR #48 review, round twelve, finding 2).
+OWNER_CREATE_TIME = "owner_create_time"
 
 
 def receipt_lock_path(receipt: Path) -> Path:
@@ -122,7 +131,7 @@ class ReceiptStore:
             pid=os.getpid(),
             created_at=now_secs(),
             updated_at=now_secs(),
-            extra={"owner": owner, "owner_token": token} if owner else {},
+            extra=_owned_extra({"owner": owner, "owner_token": token} if owner else {}),
         )
         path = self.path(request_id)
         try:
@@ -173,9 +182,9 @@ class ReceiptStore:
 
     # -- the lifecycle ---------------------------------------------------
 
-    def owner(self, pid: int) -> OwnerState:
-        """What is known about the process `pid` names: ours, gone, unknown."""
-        return owner_state(pid)
+    def owner(self, receipt: Receipt) -> OwnerState:
+        """What is known about the process that owns the receipt."""
+        return owner_state(receipt.pid, _owner_create_time(receipt))
 
     def claim_resume(self, request_id: str) -> ResumeClaim:
         """Take ownership of a request to wait for its reply, atomically.
@@ -198,7 +207,7 @@ class ReceiptStore:
                 current, unreadable = self.load_unreadable(request_id)
                 if unreadable or current is None:
                     return ResumeClaim(status=ResumeStatus.refused)
-                owner = owner_state(current.pid)
+                owner = owner_state(current.pid, _owner_create_time(current))
                 decision = resume_plan(current, owner)
                 if isinstance(decision, CommandOutcome):
                     # The request is over, or cannot be resumed: nothing is
@@ -224,6 +233,7 @@ class ReceiptStore:
                         "state": _claimed_state(current.state),
                         "pid": os.getpid(),
                         "updated_at": now_secs(),
+                        "extra": _owned_extra(current.extra),
                     }
                 )
                 self._save(taken)
@@ -260,7 +270,14 @@ class ReceiptStore:
                 return None  # the receipt changed since our claim: it is not ours to undo
             if receipt.pid != os.getpid():
                 return None  # somebody else owns it now
-            return Receipt(**{**_fields(receipt), "pid": previous.pid, "state": previous.state})
+            return Receipt(
+                **{
+                    **_fields(receipt),
+                    "pid": previous.pid,
+                    "state": previous.state,
+                    "extra": _released_extra(receipt.extra, previous.extra),
+                }
+            )
 
         return self._apply(request_id, change)
 
@@ -412,6 +429,42 @@ def _claim_status(outcome: CommandOutcome) -> ResumeStatus:
     if outcome.status is RequestStatus.already_finished:
         return ResumeStatus.finished
     return ResumeStatus.refused
+
+
+def _owned_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
+    """The extra fields of a receipt this process owns.
+
+    The creation time of this process goes next to its pid, so that a later
+    run can tell it from another process that inherited the pid.
+    """
+    started = self_create_time()
+    if started is None:
+        return dict(extra)
+    return {**extra, OWNER_CREATE_TIME: started}
+
+
+def _released_extra(current: Mapping[str, Any], previous: Mapping[str, Any]) -> dict[str, Any]:
+    """The extra fields of a receipt that is given back.
+
+    The creation time goes back to the owner it belonged to: a rollback that
+    left our own time there would describe a process that never owned the
+    request.
+    """
+    extra = dict(current)
+    started = previous.get(OWNER_CREATE_TIME)
+    if started is None:
+        extra.pop(OWNER_CREATE_TIME, None)
+    else:
+        extra[OWNER_CREATE_TIME] = started
+    return extra
+
+
+def _owner_create_time(receipt: Receipt) -> float | None:
+    """When the process that owns the receipt started, if it was recorded."""
+    value = receipt.extra.get(OWNER_CREATE_TIME)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
 
 
 def _claimed_state(state: ReceiptState) -> ReceiptState:

@@ -18,7 +18,7 @@ lives in the use case.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -337,11 +337,15 @@ def _scalar(text: str) -> str | None:
     A number or literal embedded in a sentence is prose, not an answer, so a
     candidate sitting inside words is skipped: only a scalar that stands on
     its own — after a colon, on its own line, after punctuation — counts.
+
+    A quoted region is prose when the string in it was refused, so the
+    number inside it is prose too: `The count is "42".` offers no value at
+    all (PR #48 review, round twelve, finding 1).
     """
     quoted = _first_string(text)
     if quoted is not None:
         return quoted
-    return _first_number(text)
+    return _first_number(text, _quoted_spans(text))
 
 
 def _first_string(text: str) -> str | None:
@@ -352,10 +356,12 @@ def _first_string(text: str) -> str | None:
     not be satisfied by it (PR #48 review, round eleven, finding 1).
 
     A string is an answer when it stands on its own, when a marker
-    introduces it (`Answer:`, `Result:`), when a label introduces it
-    (`name: "x"`) or when it ends the reply. Of several candidates the
-    strongest context wins, and among equals the later one: the answer is
-    usually the last thing the reply says.
+    introduces it (`Answer:`, `Result:`) or when a label introduces it
+    (`name: "x"`). Ending the reply is not a reason on its own: `The word
+    "status".` ends with a quote and answers nothing (PR #48 review, round
+    twelve, finding 1). Of several candidates the strongest context wins,
+    and among equals the later one: the answer is usually the last thing
+    the reply says.
 
     The string is read with the standard decoder, so an escaped quote or a
     doubled backslash ends the string where it really ends — not where the
@@ -389,8 +395,11 @@ def _string_score(text: str, start: int, end: int) -> int:
     4 — a marker introduces it (`Result: "ok"`);
     3 — it stands alone on its line;
     2 — a label introduces it (`name: "ok"`);
-    1 — it ends the reply;
     0 — it is quoted inside a sentence, which is prose.
+
+    The end of the reply is not a context of its own: a quote that ends a
+    sentence (`The word "status".`) is prose, and the sentence it ends says
+    nothing about the answer (PR #48 review, round twelve, finding 1).
     """
     line_start = text.rfind("\n", 0, start) + 1
     line_end = text.find("\n", end)
@@ -400,14 +409,9 @@ def _string_score(text: str, start: int, end: int) -> int:
     after = text[end:line_end]
     if after.lstrip()[:1].isalpha():
         return 0  # a word follows the quote: it is quoted inside a sentence
-    if not before.strip() and not after.strip():
+    if not before.strip() and not after.strip(" \t\r\n.,;:!?"):
         return 3  # the quote stands alone on its line
-    introduced = _introduced(before)
-    if introduced:
-        return introduced
-    if not text[end:].strip(" \t\r\n.,;:!?"):
-        return 1  # it ends the reply
-    return 0
+    return _introduced(before)
 
 
 def _introduced(before: str) -> int:
@@ -423,10 +427,17 @@ def _introduced(before: str) -> int:
     return 0
 
 
-def _first_number(text: str) -> str | None:
-    """The first number or literal in `text` that stands on its own."""
+def _first_number(text: str, spans: Sequence[tuple[int, int]] = ()) -> str | None:
+    """The first number or literal in `text` that stands on its own.
+
+    A number inside a quoted string is part of that quote, and a quote that
+    was refused as an answer is prose: `The count is "42".` offers no
+    number (PR #48 review, round twelve, finding 1).
+    """
     for index, char in enumerate(text):
         if char not in "-0123456789tfn":
+            continue
+        if any(start < index < end for start, end in spans):
             continue
         try:
             _value, end = _DECODER.raw_decode(text, index)
@@ -436,6 +447,24 @@ def _first_number(text: str) -> str | None:
             continue
         return text[index:end]
     return None
+
+
+def _quoted_spans(text: str) -> list[tuple[int, int]]:
+    """The spans of the quoted strings in `text`, in source order."""
+    spans: list[tuple[int, int]] = []
+    at = text.find('"')
+    while at >= 0:
+        try:
+            value, end = _DECODER.raw_decode(text, at)
+        except json.JSONDecodeError:
+            at = text.find('"', at + 1)
+            continue
+        if isinstance(value, str):
+            spans.append((at, end))
+            at = end
+            continue
+        at = text.find('"', at + 1)
+    return spans
 
 
 def _inside_prose(text: str, start: int, end: int) -> bool:
