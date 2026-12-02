@@ -20,10 +20,11 @@ from typing import Protocol
 
 from ..domain.defaults import CONNECTORS_SETTINGS_URL
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
-from ..domain.models import CommandOutcome, ErrorInfo, Receipt
+from ..domain.models import CommandOutcome, ErrorInfo, Receipt, ReceiptWriteError
 from ..domain.structured import Schema, load_schema
 from ..domain.turn import RefreshOutcome
 from ..infrastructure.conversations import ConversationStore, validate_conversation_name
+from ..infrastructure.filelock import LockTimeoutError
 from ..infrastructure.paths import Paths
 from . import ask, lifecycle
 from .channel import Channel
@@ -47,10 +48,21 @@ class PendingPortError(RuntimeError):
     """The command's behaviour has not been ported to Python yet."""
 
 
-#: What builds the channel a command drives. The application layer asks for
-#: one; the composition root is what knows how to build it. Keyword arguments
-#: are for optional browser-session wiring such as a named conversation pin.
-ChannelFactory = Callable[..., Channel]
+class ChannelFactory(Protocol):
+    """Builds the channel a command drives.
+
+    The keyword arguments are optional browser-session wiring for a named
+    conversation pin. They are keyword-only so existing single-argument test
+    doubles still type-check via structural subtyping.
+    """
+
+    def __call__(
+        self,
+        options: ChannelOptions,
+        *,
+        conversation_id: str | None = None,
+        on_latch: Callable[[str], None] | None = None,
+    ) -> Channel: ...
 
 
 class ReceiptStore(Protocol):
@@ -256,33 +268,34 @@ async def _ask(
     say = _say(ports)
     convo_store = conversations or ConversationStore(Paths.from_environment())
     if request.conversation is None:
-        return await _ask_once(request, factory, store, say, files, schema, convo_store, None)
+        return await _ask_once(request, factory, store, say, files, schema, None, None)
 
     # Same-name invocations must not race to create or redirect a named
     # conversation. The global ChatGPT surface lock serializes turns, but the
     # mapping must be resolved and persisted under a name-specific lock so a
     # concurrent process cannot send into a freshly-created chat that loses the
     # name race.
-    from ..infrastructure.filelock import file_lock
-
     name = request.conversation
-    path = convo_store.path(name)
     try:
-        with file_lock(path):
-            record = convo_store.load(name)
+        with convo_store.locked(name) as convo:
+            record = convo.load()
             conversation_id = record.conversation_id if record is not None else None
-            return await _ask_once(request, factory, store, say, files, schema, convo_store, conversation_id)
-    except OSError as exc:
+            return await _ask_once(
+                request, factory, store, say, files, schema, convo, conversation_id
+            )
+    except LockTimeoutError:
         return _asked(
             _failure_of(
                 AppError(
-                    ErrorKind.error,
-                    f"could not lock conversation {name!r}: {exc}",
+                    ErrorKind.busy,
+                    f"conversation {name!r} is busy; another ask with the same --conversation is running",
                     submitted=Submitted.no,
                 )
             ),
             request,
         )
+    except (OSError, ReceiptWriteError, ValueError) as exc:
+        return _asked(_failure_of(exc), request)
 
 
 def _asked(outcome: CommandOutcome, request: AskRequest) -> CommandOutcome:
@@ -361,18 +374,25 @@ async def _ask_once(
     say: Callable[[str], None],
     files: tuple[ask.ContextFile, ...],
     schema: Schema | None,
-    convo_store: ConversationStore,
+    convo: object | None,
     conversation_id: str | None,
 ) -> CommandOutcome:
+    save_error: list[Exception] = []
+
+    def on_latch(cid: str) -> None:
+        if convo is None or request.conversation is None:
+            return
+        try:
+            convo.ensure(cid)  # type: ignore[attr-defined]
+        except Exception as exc:  # pragma: no cover - exercised through ask flow
+            save_error.append(exc)
+            say(f"warning: the conversation name could not be saved: {exc}")
+
     try:
         channel = factory(
             request.channel,
             conversation_id=conversation_id,
-            on_latch=(
-                (lambda cid: convo_store.ensure(request.conversation, cid))  # type: ignore[arg-type]
-                if request.conversation is not None
-                else None
-            ),
+            on_latch=on_latch if request.conversation is not None else None,
         )
     except AppError as exc:
         return _asked(_failure_of(exc), request)
@@ -390,9 +410,21 @@ async def _ask_once(
             say=say,
         ),
     )
-    if request.conversation is not None and channel.conversation_id:
+    if request.conversation is not None and convo is not None and channel.conversation_id:
         try:
-            convo_store.ensure(request.conversation, channel.conversation_id)
-        except OSError as exc:
-            say(f"warning: the conversation name could not be saved: {exc}")
+            convo.ensure(channel.conversation_id)  # type: ignore[attr-defined]
+        except Exception as exc:
+            if not save_error:
+                say(f"warning: the conversation name could not be saved: {exc}")
+            if outcome.status is RequestStatus.completed:
+                return CommandOutcome(
+                    status=RequestStatus.failed,
+                    error=ErrorInfo(
+                        kind=ErrorKind.error,
+                        message=f"the reply was received but the conversation name could not be saved: {exc}",
+                        submitted=Submitted.yes,
+                    ),
+                    conversation_id=outcome.conversation_id or channel.conversation_id,
+                    request_id=outcome.request_id or request.request_id,
+                )
     return _asked(outcome, request)

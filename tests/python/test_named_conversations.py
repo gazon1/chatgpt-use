@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,9 @@ from chatgpt_use.application.use_cases import execute as execute_request
 from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from chatgpt_use.domain.models import CommandOutcome, ErrorInfo
 from chatgpt_use.domain.turn import Deadline
-from chatgpt_use.infrastructure.conversations import ConversationStore
+from chatgpt_use.infrastructure.conversations import ConversationStore, validate_conversation_name
+from chatgpt_use.infrastructure.filelock import LockTimeoutError, file_lock
+from chatgpt_use.domain.models import ReceiptWriteError
 from chatgpt_use.infrastructure.paths import Paths
 
 
@@ -25,6 +28,7 @@ class FakePrompt:
         self.script = list(replies) or ["the answer"]
         self.sent: list[str] = []
         self._conversation = conversation
+        self.submitted = Submitted.no
 
     @property
     def timeout(self) -> float:
@@ -34,6 +38,11 @@ class FakePrompt:
     def conversation_id(self) -> str | None:
         return self._conversation
 
+    async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
+        self.sent.append(message)
+        self.submitted = Submitted.yes
+        return self.script[min(len(self.sent) - 1, len(self.script) - 1)]
+
     async def send_attempts(
         self,
         messages: AsyncIterator[str],
@@ -42,8 +51,7 @@ class FakePrompt:
         images: Sequence[str] = (),
     ) -> str:
         payload = await messages.__anext__()
-        self.sent.append(payload)
-        return self.script[min(len(self.sent) - 1, len(self.script) - 1)]
+        return await self.run(payload, budget=30.0, images=images)
 
 
 class FakeSurface:
@@ -104,9 +112,10 @@ def paths(tmp_path: Path) -> Paths:
 
 def test_conversation_store_persists_and_reuses(paths: Paths) -> None:
     store = ConversationStore(paths)
-    assert store.load("code-review") is None
-    first = store.ensure("code-review", "c-1")
-    second = store.ensure("code-review", "c-2")
+    with store.locked("code-review") as convo:
+        assert convo.load() is None
+        first = convo.ensure("c-1")
+        second = convo.ensure("c-2")
     assert first.conversation_id == "c-1"
     assert second.conversation_id == "c-1"
     on_disk = json.loads(store.path("code-review").read_text(encoding="utf-8"))
@@ -119,10 +128,69 @@ def test_conversation_store_rejects_unsafe_name(paths: Paths) -> None:
         store.load("../escape")
 
 
+@pytest.mark.parametrize("name", ["CON", "nul", "COM1", "LPT9"])
+def test_conversation_store_rejects_windows_reserved_name(paths: Paths, name: str) -> None:
+    with pytest.raises(ValueError):
+        validate_conversation_name(name)
+    store = ConversationStore(paths)
+    with pytest.raises(ValueError):
+        store.load(name)
+
+
 def test_conversation_store_survives_restart(paths: Paths) -> None:
-    ConversationStore(paths).ensure("review", "c-42")
+    store = ConversationStore(paths)
+    with store.locked("review") as convo:
+        convo.ensure("c-42")
     again = ConversationStore(Paths(home=paths.home))
     assert again.load("review").conversation_id == "c-42"  # type: ignore[union-attr]
+
+
+def test_corrupted_mapping_fails_closed(paths: Paths) -> None:
+    store = ConversationStore(paths)
+    path = store.path("review")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ReceiptWriteError):
+        store.load("review")
+
+
+def test_corrupted_mapping_is_not_overwritten_by_ask(paths: Paths) -> None:
+    store = ConversationStore(paths)
+    path = store.path("review")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+
+    def factory(*_a, **_k):
+        raise AssertionError("channel must not open when mapping is corrupted")
+
+    outcome = asyncio.run(
+        execute_request(
+            AskRequest(prompt="hello", conversation="review"),
+            channel=factory,
+            ports=type("P", (), {"receipts": None, "say": lambda *_a: None, "upgrade": None})(),
+            conversations=store,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert path.read_text(encoding="utf-8") == "{not json"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "[]",
+        '{"name":"other","conversation_id":"c-1"}',
+        '{"name":"review"}',
+        '{"name":"review","conversation_id":""}',
+    ],
+)
+def test_invalid_mapping_shape_fails_closed(paths: Paths, payload: str) -> None:
+    store = ConversationStore(paths)
+    path = store.path("review")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload, encoding="utf-8")
+    with pytest.raises(ReceiptWriteError):
+        store.load("review")
 
 
 def test_execute_reuses_named_conversation_after_restart(paths: Paths) -> None:
@@ -217,25 +285,111 @@ def test_omitting_conversation_preserves_default_behavior(paths: Paths) -> None:
     assert list(paths.conversations_dir.glob("*.json")) == []
 
 
-def test_named_conversation_waits_for_same_name_lock(paths: Paths) -> None:
-    """Two invocations targeting the same name must not send in parallel.
+def test_named_ask_latches_id_without_nested_lock_deadlock(paths: Paths) -> None:
+    """The on_latch callback runs while the name lock is held.
 
-    The shared surface lock still serializes all ChatGPT turns globally; the
-    conversation lock additionally prevents two processes from racing to create
-    the same named conversation before either persists its id.
+    Saving the mapping must reuse the same critical section, not take the
+    same lock again (POSIX flock deadlocks on a second fd in one process).
     """
     store = ConversationStore(paths)
-    events: list[str] = []
 
-    # Simulate a lock held by writing a lockfile and taking flock in-process is
-    # awkward across tasks; instead, check the store refuses invalid names and
-    # that ensure keeps first id under concurrent calls.
-    async def race(name: str, cid: str) -> str:
-        await asyncio.sleep(0)
-        return store.ensure(name, cid).conversation_id
+    def factory(options, *, conversation_id=None, on_latch=None):
+        prompt = FakePrompt("ok", conversation="c-first")
+        channel = Channel(surface=FakeSurface(), opener=FakeOpener(prompt), timeout=30.0)
+        channel.last_turn = prompt
+        if on_latch is not None and conversation_id is None:
+            on_latch("c-first")
+        return channel
 
-    async def run() -> tuple[str, str]:
-        return await asyncio.gather(race("same", "c-1"), race("same", "c-2"))
+    outcome = asyncio.run(
+        execute_request(
+            AskRequest(prompt="hello", conversation="review"),
+            channel=factory,
+            ports=type("P", (), {"receipts": None, "say": lambda _s: None, "upgrade": None})(),
+            conversations=store,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert store.load("review").conversation_id == "c-first"  # type: ignore[union-attr]
 
-    a, b = asyncio.run(run())
-    assert a == b == "c-1"
+
+def test_busy_name_lock_returns_controlled_error(paths: Paths, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ConversationStore(paths)
+
+    @contextmanager
+    def busy(_target, *, timeout=None):
+        raise LockTimeoutError("busy")
+        yield
+
+    monkeypatch.setattr("chatgpt_use.infrastructure.conversations.file_lock", busy)
+    outcome = asyncio.run(
+        execute_request(
+            AskRequest(prompt="hello", conversation="review"),
+            channel=lambda *a, **k: pytest.fail("channel must not open when lock is busy"),
+            ports=type("P", (), {"receipts": None, "say": lambda _s: None, "upgrade": None})(),
+            conversations=store,
+        )
+    )
+    assert outcome.status is RequestStatus.busy
+    assert "busy" in (outcome.error.message if outcome.error else "").lower()
+
+
+def test_save_failure_after_submission_does_not_resend(paths: Paths) -> None:
+    store = ConversationStore(paths)
+    sent: list[str] = []
+
+    def factory(options, *, conversation_id=None, on_latch=None):
+        prompt = FakePrompt("ok", conversation="c-first")
+
+        async def counting(message: str, *, budget: float, images=()):
+            sent.append(message)
+            prompt.submitted = Submitted.yes
+            return "ok"
+
+        prompt.run = counting  # type: ignore[assignment]
+        channel = Channel(surface=FakeSurface(), opener=FakeOpener(prompt), timeout=30.0)
+        channel.last_turn = prompt
+        if on_latch is not None:
+            on_latch("c-first")
+        return channel
+
+    real_locked = store.locked
+
+    @contextmanager
+    def locked_broken(name, *, timeout=None):
+        with real_locked(name, timeout=timeout) as convo:
+            orig_ensure = convo.ensure
+
+            class Broken:
+                def load(self):
+                    return convo.load()
+
+                def ensure(self, cid: str):
+                    orig_ensure(cid)
+                    raise ReceiptWriteError("disk full")
+
+                @property
+                def name(self):
+                    return convo.name
+
+                @property
+                def path(self):
+                    return convo.path
+
+            yield Broken()
+
+    store.locked = locked_broken  # type: ignore[assignment]
+    outcome = asyncio.run(
+        execute_request(
+            AskRequest(prompt="hello", conversation="review"),
+            channel=factory,
+            ports=type("P", (), {"receipts": None, "say": lambda *_a: None, "upgrade": None})(),
+            conversations=store,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert outcome.error.submitted is Submitted.yes
+    assert "conversation name could not be saved" in outcome.error.message
+    assert len(sent) == 1
+    assert store.load("review").conversation_id == "c-first"  # type: ignore[union-attr]

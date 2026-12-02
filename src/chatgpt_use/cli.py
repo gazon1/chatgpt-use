@@ -217,6 +217,18 @@ def _conversation_name(value: str | None) -> str | None:
     if value is None:
         return None
     if valid_request_id(value):
+        upper = value.upper()
+        reserved = {
+            "CON", "PRN", "AUX", "NUL",
+            *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10)),
+        }
+        if upper in reserved:
+            typer.echo(
+                f"error: invalid conversation name {value!r}: reserved file name on Windows",
+                err=True,
+            )
+            raise typer.Exit(code=1)
         return value
     typer.echo(
         f"error: invalid conversation name {value!r}: use letters, digits, '.', '_' or '-' (up to 128)",
