@@ -551,6 +551,83 @@ def test_the_real_runtime_wires_work_to_an_incomplete_result(tmp_path: Path) -> 
     assert cli.build_runtime() is not None
 
 
+def test_list_skills_does_not_publish_a_swapped_frontmatter(tmp_path: Path) -> None:
+    """Review R20: `is_file`/`is_symlink`/`_within` then `skill_md.open()`.
+
+    The checks described the path; the open resolved it again, so a swap in
+    between put the first bytes of an arbitrary file into a skill DESCRIPTION
+    — a disclosure with no read_skill call. The frontmatter is read through
+    the verified descriptor now.
+    """
+    from chatgpt_use.adapters.tools import filesystem, skills
+
+    root = tmp_path / "skills"
+    skill = root / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: the real one\n---\n", encoding="utf-8"
+    )
+    secret = tmp_path / "secret.md"
+    secret.write_text("---\nname: demo\ndescription: TOP-SECRET\n---\n", encoding="utf-8")
+
+    real_open = filesystem.open_file_beneath
+
+    def swap_then_open(path: Path, flags: int) -> int:
+        if path.name == "SKILL.md" and path.parent == skill:
+            path.unlink()
+            path.symlink_to(secret)
+        return real_open(path, flags)
+
+    filesystem.open_file_beneath = swap_then_open  # type: ignore[assignment]
+    try:
+        listing = skills.list_skills(skills.SkillRoots(path=root))
+    finally:
+        filesystem.open_file_beneath = real_open  # type: ignore[assignment]
+
+    assert "TOP-SECRET" not in listing, listing
+    assert "no skills found" in listing, listing
+
+
+def test_a_failing_destination_does_not_close_a_reused_descriptor(tmp_path: Path) -> None:
+    """Review R20: ownership moved to `fdopen` only inside the `with` body.
+
+    When the destination failed to open, the reader context closed the
+    descriptor and the `finally` closed the same NUMBER again — which by then
+    can belong to something else entirely.
+
+    NOTE: this asserts the state that must hold (no new descriptor), and it does
+    NOT fail on the previous commit — the double close there hits an
+    already-closed fd, which `os.close` reports as an error the caller never
+    sees. It is a guard against the bug returning, not a reproduction of it.
+    """
+    from pathlib import Path as _Path
+
+    from chatgpt_use.adapters.tools import worktree
+
+    src = tmp_path / "a.txt"
+    src.write_text("content\n", encoding="utf-8")
+    dst = tmp_path / "out" / "a.txt"
+
+    before = len(os.listdir("/proc/self/fd"))
+
+    real_open = _Path.open
+
+    def explode(self: _Path, *args: Any, **kwargs: Any) -> Any:
+        if str(self) == str(dst):
+            raise OSError("no space")
+        return real_open(self, *args, **kwargs)
+
+    _Path.open = explode  # type: ignore[assignment]
+    try:
+        with pytest.raises(OSError):
+            worktree._materialise(tmp_path, src, dst, worktree._Budget())
+    finally:
+        _Path.open = real_open  # type: ignore[assignment]
+
+    after = len(os.listdir("/proc/self/fd"))
+    assert after <= before, f"{after - before} descriptors leaked on a failed copy"
+
+
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:
     """`truncated` means the CAP; `partial` is the broader prefix (review R10).
 

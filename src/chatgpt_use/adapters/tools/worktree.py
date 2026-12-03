@@ -255,11 +255,16 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget) -> bool:
     except (OSError, ValueError):
         # Not a regular file (or no longer reachable): not reviewable content.
         return False
+    # Ownership moves to `fdopen` the moment it is CONSTRUCTED (review R20). It
+    # used to move inside the `with` body, so a failure in `dst.open("wb")`
+    # closed the descriptor via the reader and then closed the same number again
+    # in the `finally` — and by then that number can belong to something else.
+    reader = os.fdopen(handle, "rb")
+    handle = -1
     try:
-        info = os.fstat(handle)
+        info = os.fstat(reader.fileno())
         budget.add(info.st_size, src)
-        with os.fdopen(handle, "rb") as reader, dst.open("wb") as writer:
-            handle = -1  # `fdopen` owns it now
+        with reader, dst.open("wb") as writer:
             shutil.copyfileobj(reader, writer, 1 << 20)
     finally:
         if handle >= 0:

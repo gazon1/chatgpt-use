@@ -124,21 +124,23 @@ def list_skills(roots: SkillRoots) -> str:
     except OSError as exc:
         raise ValueError(f"list_skills: cannot read skills dir {root}: {exc}") from exc
 
-    resolved_root = _resolved(root)
     found: list[tuple[str, str]] = []
     for entry in entries:
         skill_md = entry / "SKILL.md"
-        # `is_file()` follows a link; a `SKILL.md` that is one could point
-        # anywhere. Only a real file inside the skill root is a skill.
-        if not skill_md.is_file() or skill_md.is_symlink():
-            continue
-        if not _within(resolved_root, skill_md):
-            continue
+        # READ THROUGH A VERIFIED DESCRIPTOR, not by re-opening the path (review
+        # R20): `is_file`, `is_symlink` and `_within` described what the path
+        # meant a moment ago, and `skill_md.open()` resolved it again — so a
+        # directory or file swapped for an external symlink in between put the
+        # first bytes of an arbitrary file into a skill DESCRIPTION. The checks
+        # above are gone with it: `open_file_beneath` refuses a symlinked
+        # component AND a symlinked file, so there is nothing left to check
+        # separately.
         try:
-            with skill_md.open("rb") as handle:
-                head = handle.read(_FRONTMATTER_BYTES).decode("utf-8", errors="replace")
-        except OSError:
+            handle = filesystem.open_file_beneath(skill_md, os.O_RDONLY)
+        except (OSError, ValueError):
             continue
+        with os.fdopen(handle, "rb") as opened:
+            head = opened.read(_FRONTMATTER_BYTES).decode("utf-8", errors="replace")
         found.append(parse_skill_frontmatter(head, entry.name))
 
     if not found:
