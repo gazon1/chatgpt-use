@@ -547,8 +547,15 @@ def test_the_concurrent_calls_are_capped_and_queue_rather_than_fail(tmp_path: Pa
     peak = [0]
 
     class _Counting:
-        def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> Any:
-            del arguments
+        def execute(
+            self,
+            name: str,
+            arguments: dict[str, Any],
+            *,
+            call_id: str = "",
+            cancelled: Any = None,
+        ) -> Any:
+            del arguments, cancelled
             running[0] += 1
             peak[0] = max(peak[0], running[0])
             try:

@@ -814,12 +814,14 @@ def test_a_write_is_atomic_so_a_failure_leaves_the_old_file(tmp_path: Path) -> N
     def explode(*_args: Any, **_kwargs: Any) -> None:
         raise OSError("disk full")
 
-    original = executor_module.os.replace
-    executor_module.os.replace = explode  # type: ignore[assignment]
+    # The rename is dirfd-relative now (review P2.3), so the fault is injected
+    # at `os.rename` — the call the write actually makes.
+    original = executor_module.os.rename
+    executor_module.os.rename = explode  # type: ignore[assignment]
     try:
         result = executor.execute("write_file", {"path": "keep.txt", "content": "new\n"})
     finally:
-        executor_module.os.replace = original  # type: ignore[assignment]
+        executor_module.os.rename = original  # type: ignore[assignment]
 
     assert result.ok is False
     assert target.read_text(encoding="utf-8") == "original\n"

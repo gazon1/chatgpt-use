@@ -241,7 +241,10 @@ def test_work_carries_its_arguments_into_the_request(monkeypatch: pytest.MonkeyP
     )
     assert isinstance(request, WorkRequest)
     assert request.task == "Ship it"
-    assert request.retries == 2
+    # The flag is DEPRECATED and ignored (review P2.1): accepted so existing
+    # commands still parse, and it no longer reaches the request at all. An
+    # accepted-but-inert flag is only honest if the API cannot carry it.
+    assert not hasattr(request, "retries")
     assert request.loop is True
     assert request.max_turns == 3
     assert request.connector == "other"

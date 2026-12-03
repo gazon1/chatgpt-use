@@ -27,7 +27,6 @@ from ..domain.defaults import (
     SERVE_PORT,
     WORK_MAX_TURNS,
     WORK_MODEL,
-    WORK_RETRIES,
     WORK_TIMEOUT_FLOOR,
 )
 from ..domain.enums import (
@@ -194,7 +193,6 @@ class WorkRequest(CommandRequest):
     command: ClassVar[str] = "work"
 
     task: str
-    retries: int = WORK_RETRIES
     loop: bool = False
     max_turns: int = WORK_MAX_TURNS
     connector: str = DEFAULT_CONNECTOR

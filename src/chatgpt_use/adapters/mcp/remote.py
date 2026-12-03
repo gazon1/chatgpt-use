@@ -32,6 +32,7 @@ from __future__ import annotations
 import hmac
 import json
 import sys
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -127,9 +128,26 @@ class ListToolsParams(RequestParams):
 
 
 class ToolExecutorPort(Protocol):
-    """What runs a tool: the local tools, injected by the composition root."""
+    """What runs a tool: the local tools, injected by the composition root.
 
-    def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult: ...
+    `cancelled()` is the CANCELLATION CONTRACT, and it is not optional. A remote
+    call can run `bash` for minutes; when the client cancels, the server has to
+    be able to say so to the thing that owns the child process. A thread cannot
+    be killed from outside, so the executor polls this and kills its own process
+    group — which is exactly what the local agent loop already does with
+    `abandon_on_cancel` plus a `threading.Event`.
+    """
+
+    def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        call_id: str = "",
+        cancelled: threading.Event | None = None,
+    ) -> ToolResult:
+        """Run one tool. `cancelled` is set when the caller stops waiting."""
+        ...
 
 
 #: What this module keeps, and why the declarative server does not replace it.
@@ -220,12 +238,33 @@ def create_server(
                 return _result(READ_ONLY_REFUSAL.format(name=name), is_error=True)
             return _result(f"tools/call: unknown tool '{name}'", is_error=True)
         arguments = params.arguments or {}
-        # The limiter waits instead of raising: a call over the cap is queued,
-        # and the caller reads a result a little later rather than an error it
-        # cannot act on.
-        result = await anyio.to_thread.run_sync(
-            lambda: catalog.executor.execute(name, dict(arguments)), limiter=calls
-        )
+        # The flag this call hands to the executor. A client that cancels a
+        # long `bash` must stop the child, not merely stop the server waiting
+        # for it (review P1.3): the thread cannot be killed, so the executor
+        # polls this and kills its own process group.
+        cancelled = threading.Event()
+        try:
+            # The limiter waits instead of raising: a call over the cap is
+            # queued, and the caller reads a result a little later rather than
+            # an error it cannot act on.
+            #
+            # `abandon_on_cancel=True` is what makes the cancellation reach
+            # THIS frame at once, so the flag below is set while the child is
+            # still running. With the wait held (the default), the flag would
+            # be set only after the tool had already finished — the defect the
+            # local agent loop had, in the same shape.
+            result = await anyio.to_thread.run_sync(
+                lambda: catalog.executor.execute(name, dict(arguments), cancelled=cancelled),
+                limiter=calls,
+                abandon_on_cancel=True,
+            )
+        except BaseException:
+            # Cancelled, or the executor raised. Setting the flag turns "stop
+            # waiting" into "stop the child": the shell, git and grep poll it
+            # and kill their process groups. The client gets no result, which
+            # is what a cancelled request is.
+            cancelled.set()
+            raise
         return _result(result.content, is_error=not result.ok)
 
     server: Server[Any] = Server(name, version=version)

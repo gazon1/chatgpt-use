@@ -93,12 +93,25 @@ def list_skills(roots: SkillRoots) -> str:
         raise _disabled_message()
     entries: list[Path] = []
     state = Traversal.complete()
+    visited = 0
     try:
         # `scandir` streams AND the budget is applied inside the loop: slicing
         # a materialised list bounded the ANSWER while the list itself had
         # already cost every entry in the directory.
+        #
+        # TWO budgets, because one did not bound the walk at all (review
+        # P2.2): a root holding a million ordinary FILES and no directories
+        # costs every one of them to scan, since `SKILL_MAX_FILES` counts what
+        # was FOUND. `SKILL_MAX_VISITED` counts what was LOOKED AT, which is
+        # the cost.
         with os.scandir(root) as scanned:
             for entry in scanned:
+                visited += 1
+                if visited >= SKILL_MAX_VISITED:
+                    state = Traversal.partial(
+                        f"the listing stopped after visiting {SKILL_MAX_VISITED} entries"
+                    )
+                    break
                 if not entry.is_dir():
                     continue
                 if len(entries) >= SKILL_MAX_FILES:
@@ -128,7 +141,11 @@ def list_skills(roots: SkillRoots) -> str:
         found.append(parse_skill_frontmatter(head, entry.name))
 
     if not found:
-        return f"(no skills found under {root})"
+        # An empty answer is only honest when the walk FINISHED. If the budget
+        # stopped it, "no skills found" claims something the walk cannot know
+        # — that there are none — so the partial note is the whole answer.
+        body = f"(no skills found under {root})"
+        return body + state.note("list_skills")
     found.sort(key=lambda item: item[0])
     lines = [
         f"{len(found)} skills available (call read_skill <name> to learn how to use one):",

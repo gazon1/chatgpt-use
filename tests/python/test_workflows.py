@@ -505,7 +505,7 @@ def test_work_loop_stops_at_max_turns() -> None:
     turn = FakeTurn([reply] * 20)
     asyncio.run(
         workflows.run_work(
-            WorkRequest(task="t", loop=True, max_turns=3, retries=0),
+            WorkRequest(task="t", loop=True, max_turns=3),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
         )
@@ -525,7 +525,7 @@ def test_a_thin_report_is_never_re_sent() -> None:
     turn = FakeTurn(["I can do that, just point me at the file"])
     outcome = asyncio.run(
         workflows.run_work(
-            WorkRequest(task="t", retries=3),
+            WorkRequest(task="t"),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
         )
@@ -539,7 +539,7 @@ def test_a_report_with_evidence_is_complete() -> None:
     turn = FakeTurn(["real: $ ls\n" + "y" * 40])
     outcome = asyncio.run(
         workflows.run_work(
-            WorkRequest(task="t", retries=1),
+            WorkRequest(task="t"),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
         )
@@ -553,7 +553,7 @@ def test_no_retries_still_reports_an_unknown_state() -> None:
     turn = FakeTurn(["I can do that"])
     outcome = asyncio.run(
         workflows.run_work(
-            WorkRequest(task="t", retries=0),
+            WorkRequest(task="t"),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
         )
@@ -818,7 +818,7 @@ def test_work_reports_incomplete_when_max_turns_is_hit() -> None:
     turn = FakeTurn([reply] * 20)
     outcome = asyncio.run(
         workflows.run_work(
-            WorkRequest(task="t", loop=True, max_turns=2, retries=0),
+            WorkRequest(task="t", loop=True, max_turns=2),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
         )
@@ -831,7 +831,7 @@ def test_work_reports_completed_when_the_model_says_done() -> None:
     turn = FakeTurn(["$ make\nall tests passed\nSTATUS: DONE"])
     outcome = asyncio.run(
         workflows.run_work(
-            WorkRequest(task="t", loop=True, max_turns=3, retries=0),
+            WorkRequest(task="t", loop=True, max_turns=3),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
         )
@@ -851,7 +851,7 @@ def test_done_on_the_only_permitted_turn_is_completed() -> None:
     turn = FakeTurn(["$ make\nall tests passed\nSTATUS: DONE"])
     outcome = asyncio.run(
         workflows.run_work(
-            WorkRequest(task="t", loop=True, max_turns=1, retries=1),
+            WorkRequest(task="t", loop=True, max_turns=1),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
         )
@@ -865,7 +865,7 @@ def test_a_bare_status_marker_is_not_completion() -> None:
     turn = FakeTurn(["STATUS: DONE"])
     outcome = asyncio.run(
         workflows.run_work(
-            WorkRequest(task="t", loop=True, max_turns=3, retries=1),
+            WorkRequest(task="t", loop=True, max_turns=3),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
         )

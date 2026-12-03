@@ -603,10 +603,10 @@ def work(
         WORK_RETRIES,
         "--retries",
         help=(
-            "Judge the report: if ChatGPT replies without evidence it ran the tools (a thin "
-            "or hedging report), the run is reported as incomplete instead of completed. The "
-            "task is NEVER re-sent automatically, because a thin summary does not prove the "
-            "tools did not run. Kept for compatibility: 0 changes nothing"
+            "DEPRECATED and ignored: the flag no longer changes anything. It used to re-nudge "
+            "ChatGPT when its report looked thin, which was removed because a thin summary "
+            "does not prove the tools did not run — re-sending could repeat work that had "
+            "already happened. Kept so existing commands still parse"
         ),
         metavar="RETRIES",
     ),
@@ -649,7 +649,6 @@ def work(
         build_runtime(),
         WorkRequest(
             task=task,
-            retries=retries,
             loop=loop,
             max_turns=max_turns,
             connector=connector,

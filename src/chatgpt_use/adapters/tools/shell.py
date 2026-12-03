@@ -18,13 +18,12 @@ from __future__ import annotations
 
 import subprocess
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ...domain.enums import PermissionMode
-from ..process.output import drain, kill_tree
+from ..process.output import End, wait_bounded
 from .policy import filtered_env
 
 __all__ = [
@@ -174,45 +173,27 @@ def _collect(
     timeout: int,
     cancelled: threading.Event | None,
 ) -> ShellResult:
-    """Wait for `proc`, killing its group on a deadline or a cancel.
+    """Wait for `proc` through the SHARED wait loop, and map it to the shell result.
 
-    The draining, the cap, the process-group kill and the wait were a second
-    implementation of `adapters/process/output.py` — different timeout rules,
-    a different cap constant and its own copy of `kill_tree`. Review R2-11
-    named that: one mechanism, not three. The child is already started here
-    (the shell needs `start_new_session` for its own reasons), so this waits on
-    it with the same pieces the runner uses rather than re-deriving them.
+    This function used to be a second implementation of
+    `adapters/process/output.py`: its own drain, its own cap, its own copy of
+    `kill_tree` — and, fatally, an unbounded `out.join()`. A grandchild that
+    inherited the pipe kept it open after the shell exited, so the join waited
+    for an EOF that never came and `bash` hung for ever with the deadline
+    already passed (review P1.2). The child is still started here, because the
+    shell owns its argv and its filtered environment, but the waiting is not
+    shell-specific: `wait_bounded` bounds the drain, kills the tree and closes
+    the read ends, exactly as it does for git and ripgrep.
     """
-    out = drain(proc.stdout, BASH_OUTPUT_CAP)
-    err = drain(proc.stderr, BASH_OUTPUT_CAP)
-    out.start()
-    err.start()
-    deadline = None if timeout is None or timeout <= 0 else time.monotonic() + timeout
-    timed_out = False
-    was_cancelled = False
-    while True:
-        code = proc.poll()
-        if code is not None:
-            break
-        if cancelled is not None and cancelled.is_set():
-            was_cancelled = True
-            kill_tree(proc)
-            code = proc.wait()
-            break
-        if deadline is not None and time.monotonic() >= deadline:
-            timed_out = True
-            kill_tree(proc)
-            code = proc.wait()
-            break
-        time.sleep(_POLL)
-    out.join()
-    err.join()
+    waited = wait_bounded(
+        proc, timeout=timeout, cancelled=cancelled, cap=BASH_OUTPUT_CAP, poll=_POLL
+    )
     return ShellResult(
-        stdout=out.text(),
-        stderr=err.text(),
-        exit_code=code,
-        timed_out=timed_out,
-        cancelled=was_cancelled,
-        truncated=out.truncated or err.truncated,
+        stdout=waited.stdout,
+        stderr=waited.stderr,
+        exit_code=waited.returncode,
+        timed_out=waited.end is End.timed_out,
+        cancelled=waited.end is End.cancelled,
+        truncated=waited.end is End.capped,
         timeout=timeout or 0,
     )

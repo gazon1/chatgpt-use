@@ -404,7 +404,6 @@ async def run_work(
                 session,
                 request.task,
                 request.loop,
-                request.retries,
                 request.max_turns,
                 say,
             )
@@ -423,7 +422,6 @@ async def _drive_work(
     session: Any,
     task: str,
     loop: bool,
-    retries: int,
     max_turns: int,
     say: Callable[[str], None],
 ) -> tuple[str, bool]:
@@ -442,7 +440,7 @@ async def _drive_work(
     if loop:
         prompt += "\n\n" + STATUS_LINE
 
-    reply, thin = await _send_until_substantive(session, prompt, retries, say)
+    reply, thin = await _send_until_substantive(session, prompt, say)
     transcript = reply
     if not loop:
         # A thin report is NOT a reason to send the task again — but it IS a
@@ -469,6 +467,20 @@ async def _drive_work(
         if finished(reply, thin):
             say(f"loop: ChatGPT reported STATUS: DONE after {turn} turn(s)")
             return transcript, False
+        if thin:
+            # A THIN reply is an UNKNOWN state, and an unknown state is not a
+            # reason to continue either. Continuing here sent `Continue the
+            # TASK` while it was unknown whether the previous turn had
+            # already written files — the same duplicate-side-effect risk as
+            # re-sending the task, one step removed (review P1.1, #62).
+            # A continuation is only safe when the previous turn is known to
+            # have been working, and a thin report is exactly the case where
+            # that is NOT known.
+            say(
+                "loop: the last reply is ambiguous (no evidence of a tool call); "
+                "stopping rather than sending a continuation that may redo work"
+            )
+            return transcript, True
         if turn >= limit:
             break
         turn += 1
@@ -478,7 +490,7 @@ async def _drive_work(
             "do not repeat already-finished steps, and report what you did this turn. "
             f"{STATUS_LINE}"
         )
-        reply, thin = await _send_until_substantive(session, cont, retries, say)
+        reply, thin = await _send_until_substantive(session, cont, say)
         transcript += "\n\n---\n\n" + reply
         if thin:
             say("the last turn's report shows no evidence of a real tool call")
@@ -490,7 +502,7 @@ async def _drive_work(
 
 
 async def _send_until_substantive(
-    session: Any, message: str, retries: int, say: Callable[[str], None]
+    session: Any, message: str, say: Callable[[str], None]
 ) -> tuple[str, bool]:
     """Send ONE task, and report whether its report was thin.
 
@@ -500,19 +512,16 @@ async def _send_until_substantive(
     a "finish the refactor" turns into a second refactor — see #62 and the note
     above `HEDGE_MARKERS`.
 
+    There is no retry count here any more, and none in the application API: the
+    number controlled nothing, and a parameter that a caller can set but that
+    changes no behaviour is worse than no parameter at all (review P2.1). The
+    CLI still ACCEPTS `--retries` so existing scripts keep working; it says it
+    is deprecated and ignores it.
+
     Returns the reply and whether it was judged thin, so the caller can report
-    `incomplete` instead of `completed`. `retries` is still accepted because
-    the flag is part of the CLI's surface: it now needs to be non-zero for the
-    thinness judgement to be made at all, so `--retries 0` means "trust any
-    reply" and a caller that asked for no retries still gets the old
-    behaviour of not caring.
+    `incomplete` instead of `completed`.
     """
     reply = await session.turn.run(message, budget=None)
-    # `--retries 0` means "do not re-send" — which is ALREADY the only
-    # behaviour — and it must NOT be read as "then the reply is fine". Opting
-    # out of retries is not evidence that anything executed: #62 requires an
-    # unknown execution state to be reported as incomplete, whatever the flag
-    # says. The flag no longer has a second meaning to disable.
     thin = _is_thin_report(reply)
     if thin:
         say(

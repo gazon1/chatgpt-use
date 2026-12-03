@@ -43,7 +43,13 @@ RENAMED = {"ask": {"json": "json_output"}, "upgrade": {"json": "json_output"}}
 
 
 #: The options a request cannot default: the contract has no default for them.
-SKIPPED = ("files", "images", "skills_dir")
+#: Contract options with no field in a request, and why.
+#:
+#: `retries` is DEPRECATED and ignored (review P2.1): the CLI accepts it so
+#: existing commands still parse, and the application API deliberately cannot
+#: carry it — a value nothing reads is worse than no value. `files`, `images`
+#: and `skills_dir` are context the request holds elsewhere.
+SKIPPED = ("files", "images", "skills_dir", "retries")
 
 #: The values a request needs to be built.
 REQUIRED: dict[str, dict[str, Any]] = {

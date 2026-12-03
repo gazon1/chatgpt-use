@@ -15,6 +15,7 @@ permission policy. Results are capped at the contract's limit.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import os
 import re
 import stat
@@ -67,6 +68,18 @@ GIT_OUTPUT_CAP = 20_000
 
 #: The largest file `edit_file` will read and rewrite.
 EDIT_MAX_BYTES = 8_000_000
+
+
+#: The cancel flag of the CURRENT call, when the caller supplies one.
+#:
+#: A remote MCP call arrives on a worker thread while the executor is shared,
+#: so the flag cannot be a field of the executor: two concurrent calls would
+#: overwrite each other's. `anyio.to_thread` copies the context into the worker,
+#: so a `ContextVar` set inside `execute` is visible to every handler of THAT
+#: call and to no other.
+_CALL_CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "chatgpt_use_call_cancel", default=None
+)
 
 
 class ApprovalDenied(RuntimeError):
@@ -136,7 +149,32 @@ class ToolExecutor:
             cancelled=cancelled,
         )
 
-    def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult:
+    @property
+    def _cancel(self) -> threading.Event | None:
+        """The flag the handlers poll: this CALL's, else the executor's own.
+
+        `cancelled` is the instance-level flag the local agent loop sets; a
+        remote MCP call supplies its own for the duration of one call, so two
+        concurrent calls cannot cancel each other.
+        """
+        return _CALL_CANCEL.get() or self.cancelled
+
+    def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        call_id: str = "",
+        cancelled: threading.Event | None = None,
+    ) -> ToolResult:
+        """Run one tool call.
+
+        `cancelled` is the caller's flag for THIS call. It reaches the shell,
+        git and grep, which poll it and kill their process groups — a remote
+        client that cancels a long `bash` must stop the child, not just the
+        wait (review P1.3).
+        """
+        token = _CALL_CANCEL.set(cancelled) if cancelled is not None else None
         try:
             content = self._dispatch(name, arguments)
             return ToolResult(id=call_id, ok=True, content=_cap(content))
@@ -144,6 +182,9 @@ class ToolExecutor:
             return ToolResult(id=call_id, ok=False, content=str(exc))
         except Exception as exc:  # tool errors become tool results
             return ToolResult(id=call_id, ok=False, content=str(exc))
+        finally:
+            if token is not None:
+                _CALL_CANCEL.reset(token)
 
     # -- dispatch ------------------------------------------------------------
 
@@ -265,7 +306,7 @@ class ToolExecutor:
         search = self._resolve(raw if isinstance(raw, str) and raw else ".", must_exist=True)
         # `search.grep` walks with `scandir` and skips every symlink, so a link
         # to a file outside the workspace is never opened or searched.
-        return search_tool.grep(pattern, search, self.cwd, cancelled=self.cancelled).render(pattern)
+        return search_tool.grep(pattern, search, self.cwd, cancelled=self._cancel).render(pattern)
 
     def _bash(self, args: dict[str, Any]) -> str:
         command = self._require_string(args, "command")
@@ -283,7 +324,7 @@ class ToolExecutor:
                 cwd=self.cwd,
                 mode=self.permission_mode,
                 timeout=timeout,
-                cancelled=self.cancelled,
+                cancelled=self._cancel,
             )
         else:
             # Serialized: `cwd` and `env` are shared files, and two concurrent
@@ -295,7 +336,7 @@ class ToolExecutor:
                     mode=self.permission_mode,
                     state_dir=self.shell.state_dir,
                     timeout=timeout,
-                    cancelled=self.cancelled,
+                    cancelled=self._cancel,
                 )
         return result.render()
 
@@ -311,7 +352,7 @@ class ToolExecutor:
             # The cancel flag goes in here: a review that is stopped must stop
             # the `git` it started before it removes the worktree that command
             # is still using.
-            self._facade = _GitFacade.discover(self.cwd, cancelled=self.cancelled)
+            self._facade = _GitFacade.discover(self.cwd, cancelled=self._cancel)
         return self._facade
 
     def _git_status(self, _args: dict[str, Any]) -> str:
@@ -353,7 +394,8 @@ class ToolExecutor:
         and ran the user's hooks — none of the guarantees the facade makes.
         There is one way to run git now, and it is not here.
         """
-        if self.cancelled is not None and self.cancelled.is_set():
+        cancel = self._cancel
+        if cancel is not None and cancel.is_set():
             # Don't START work that is already cancelled. The runner would kill
             # the child on its first poll, but a fast command can finish before
             # that poll — so a cancelled call could hand back a perfectly good
@@ -456,25 +498,65 @@ def _atomic_write(path: Path, data: bytes) -> None:
     the next run of it failed with "permission denied" for no visible reason.
     A new file keeps `mkstemp`'s 0600 and is then relaxed to what `umask`
     would have given it, so a plain `write_file` still behaves like `open()`.
+
+    Every step is DIRFD-RELATIVE (review P2.3). `resolve_path` checks a path
+    and returns a `Path`; a process that can write to the workspace can then
+    swap a component for a symlink between the check and the write, and a
+    path-based `replace` would follow it. Here the PARENT DIRECTORY is
+    opened once, no-follow, and the temp file, the mode and the rename are
+    all named relative to that descriptor — so the rename cannot land
+    anywhere except inside the directory that was checked.
     """
+    # `Path("a/.").name` is empty, and both `mkstemp` and the rename need a
+    # real name, so the path is normalised first. This is a NAME fix, not a
+    # check: the same directory, spelled so the relative operations work.
+    path = Path(os.path.normpath(path))
+    parent = path.parent
     mode: int | None = None
-    with contextlib.suppress(OSError):
-        mode = stat.S_IMODE(path.stat().st_mode)
-    handle, temp_name = tempfile.mkstemp(prefix=".cgu-write-", dir=str(path.parent))
     try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if mode is not None:
-            os.chmod(temp_name, mode)
-        else:
-            os.chmod(temp_name, 0o666 & ~_UMASK)
-        os.replace(temp_name, path)
-    except BaseException:
+        # `O_DIRECTORY` so a swapped-in non-directory is refused outright;
+        # `O_NOFOLLOW` so a symlinked parent is not traversed.
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        # A parent that cannot be opened this way (a platform without
+        # `O_DIRECTORY`, or a genuinely unusual directory) still gets the
+        # atomic write; only the race hardening is lost, and the caller is
+        # told nothing it cannot act on.
+        dir_fd = -1
+    try:
         with contextlib.suppress(OSError):
-            os.unlink(temp_name)
-        raise
+            # Relative to the directory just opened, so the mode that is
+            # preserved is the file the rename will actually replace. The
+            # conditional picks the STAT RESULT; `S_IMODE` then reads it.
+            info = os.stat(path.name, dir_fd=dir_fd) if dir_fd >= 0 else path.stat()
+            mode = stat.S_IMODE(info.st_mode)
+        handle, temp_name = tempfile.mkstemp(prefix=".cgu-write-", dir=str(parent))
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # `chmod` has no descriptor form, so it names the temp file the same
+            # way `mkstemp` created it — inside the directory just opened.
+            os.chmod(temp_name, mode if mode is not None else 0o666 & ~_UMASK)
+            if dir_fd >= 0:
+                # Both names are relative to the SAME descriptor, so the
+                # rename cannot be redirected by a changed path component.
+                os.rename(
+                    os.path.basename(temp_name),
+                    path.name,
+                    src_dir_fd=dir_fd,
+                    dst_dir_fd=dir_fd,
+                )
+            else:
+                os.replace(temp_name, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_name)
+            raise
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
 
 
 def _current_umask() -> int:
