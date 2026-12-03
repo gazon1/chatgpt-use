@@ -398,6 +398,48 @@ def test_grep_searches_a_verified_root_not_a_path(tmp_path: Path) -> None:
     assert result.matches == ["root/keep.txt:1: needle"], result.matches
 
 
+def test_the_rollback_restores_the_swapped_out_file(tmp_path: Path) -> None:
+    """A refused exchange is undone, so the other file is byte-for-byte back."""
+    from chatgpt_use.adapters.tools import executor as executor_module
+
+    target = tmp_path / "target.txt"
+    target.write_text("THEIRS\n", encoding="utf-8")
+    ours = tmp_path / ".cgu-write-test"
+    ours.write_text("MINE\n", encoding="utf-8")
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # `expect` names a file this call never saw, which is the conflict.
+        with pytest.raises(ValueError, match="changed"):
+            executor_module._replace_if_same(ours.name, target.name, fd, (12345, 67890), target)
+    finally:
+        os.close(fd)
+
+    assert target.read_text(encoding="utf-8") == "THEIRS\n"
+    assert ours.read_text(encoding="utf-8") == "MINE\n"
+
+
+def test_cleanup_does_not_unlink_a_file_it_does_not_own(tmp_path: Path) -> None:
+    """Review R16: the temp NAME can hold somebody else's file after a swap.
+
+    Cleanup used to unlink the temp name unconditionally, which deleted the
+    concurrent writer's file on exactly the path where that file had just been
+    put back. The inode decides now.
+    """
+    from chatgpt_use.adapters.tools import executor as executor_module
+
+    foreign = tmp_path / ".cgu-write-somebody-else"
+    foreign.write_text("THEIRS\n", encoding="utf-8")
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        executor_module._unlink_if_ours(foreign.name, fd, (12345, 67890))
+        assert foreign.exists(), "cleanup deleted a file this call did not create"
+        mine = os.stat(foreign, follow_symlinks=False)
+        executor_module._unlink_if_ours(foreign.name, fd, (mine.st_dev, mine.st_ino))
+        assert not foreign.exists(), "cleanup left its OWN temp file behind"
+    finally:
+        os.close(fd)
+
+
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:
     """`truncated` means the CAP; `partial` is the broader prefix (review R10).
 

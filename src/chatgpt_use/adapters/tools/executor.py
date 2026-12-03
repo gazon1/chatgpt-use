@@ -574,6 +574,11 @@ def _atomic_write(path: Path, data: bytes, *, expect: tuple[int, int] | None = N
         # file by PATH, which is the one thing this function may not do.
         temp_name = f".cgu-write-{os.urandom(12).hex()}"
         handle = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+        # The inode THIS call created. Cleanup removes the temp file only while
+        # that is still what the name holds: after an exchange the name can hold
+        # somebody else's file, and unlinking it would be the data loss this
+        # whole path exists to prevent (review R16).
+        owned = os.fstat(handle)
         try:
             with os.fdopen(handle, "wb") as stream:
                 stream.write(data)
@@ -591,8 +596,7 @@ def _atomic_write(path: Path, data: bytes, *, expect: tuple[int, int] | None = N
             else:
                 _replace_if_same(temp_name, path.name, dir_fd, expect, path)
         except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(temp_name, dir_fd=dir_fd)
+            _unlink_if_ours(temp_name, dir_fd, (owned.st_dev, owned.st_ino))
             raise
     finally:
         os.close(dir_fd)
@@ -618,24 +622,65 @@ def _replace_if_same(
     the other file would take the name, and the rename would destroy it. The
     check cannot be made safe by moving it closer.
 
-    So there is no gap: `renameat2(RENAME_EXCHANGE)` swaps the two names in ONE
-    atomic operation, and what got swapped out is then inspected at `temp_name`.
-    If it is not the file that was read, the swap is undone — restoring the
-    other writer's file byte for byte — and the write is refused. Nothing is
-    ever destroyed, so the worst outcome is a wasted temp file.
+    So there is no gap for the SWAP: `renameat2(RENAME_EXCHANGE)` trades the two
+    names in ONE atomic operation, and what got swapped out is then inspected at
+    `temp_name`.
+
+    Rolling back is a SECOND exchange, and the reviewer was right that it is not
+    automatically safe (review R16): a writer that lands between the inspect and
+    the undo would have its file swapped into `temp_name` and then unlinked by
+    the caller's cleanup. So the undo is CONDITIONAL — it happens only if both
+    names still hold the inodes this function just observed. When they do not,
+    the exchange is left in place and reported: a conflict the caller must
+    resolve beats an undo that destroys somebody else's work.
+
+    ```text
+    first exchange   temp_name ↔ name      atomic
+    inspect          temp_name  ino == expect ?
+    second exchange  temp_name ↔ name      only if BOTH sides are unchanged
+    ```
     """
     _exchange(temp_name, name, dir_fd)
     swapped_out = os.stat(temp_name, dir_fd=dir_fd, follow_symlinks=False)
+    swapped_in = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    ours = (swapped_in.st_dev, swapped_in.st_ino)
     if (swapped_out.st_dev, swapped_out.st_ino) == expect:
         # Ours, as read: the temp file now holds the old content and is removed
         # by the caller's cleanup.
         return
-    # Somebody else's file. Put it back exactly where it was, then refuse.
+    # Somebody else's file came out. Put it back — but only if nobody has
+    # touched either name since the swap above.
+    now_temp = os.stat(temp_name, dir_fd=dir_fd, follow_symlinks=False)
+    now_target = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if (now_temp.st_dev, now_temp.st_ino) != (
+        swapped_out.st_dev,
+        swapped_out.st_ino,
+    ) or (now_target.st_dev, now_target.st_ino) != ours:
+        # The undo would itself destroy something. Leave both names as they are
+        # and say so: this needs a human, not a clever guess.
+        raise ValueError(
+            f"{path} changed while it was being written, and the rollback is no "
+            "longer safe: the concurrent writer's file is at the temporary name "
+            f"{temp_name!r} in {path.parent}. Nothing was deleted."
+        )
     _exchange(temp_name, name, dir_fd)
     raise ValueError(
         f"{path} changed while it was being written; refusing to replace a file "
         "this edit did not see"
     )
+
+
+def _unlink_if_ours(name: str, dir_fd: int, mine: tuple[int, int]) -> None:
+    """Remove `name` only while it still holds the inode this call made.
+
+    A failure after an exchange leaves somebody else's file at the temp name.
+    Unlinking it "because it is the temp file" would delete their work, so the
+    inode is checked first and a name that changed is left alone.
+    """
+    with contextlib.suppress(OSError):
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if (info.st_dev, info.st_ino) == mine:
+            os.unlink(name, dir_fd=dir_fd)
 
 
 def _exchange(first: str, second: str, dir_fd: int) -> None:
