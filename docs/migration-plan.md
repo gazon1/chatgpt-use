@@ -1,14 +1,26 @@
 # The Python migration plan — COMPLETED
 
-> **Status: finished.** The migration is over: the Python tree is the only
-> implementation, the Rust reference and its `cargo` job were removed (#20),
-> and every parity gate below passes in the Python tree. This document is kept
-> as the RECORD of how that was done and why — the rules and gates are a
-> history, not instructions to follow. Where it says "the Rust source stays",
-> read that as what the rule was while both implementations existed. What is
-> authoritative NOW is `docs/contract/contract.json` and the tests named in
-> the gates; what describes the present state is
-> [`architecture.md`](architecture.md) and [`testing.md`](testing.md).
+> **Status: the migration and the Rust removal are complete.** The Python tree
+> is the only implementation and the Rust reference and its `cargo` job were
+> removed (#20). This document is kept as the RECORD of how that was done and
+> why — the rules and gates are a history, not instructions to follow. Where it
+> says "the Rust source stays", read that as what the rule was while both
+> implementations existed. What is authoritative NOW is
+> `docs/contract/contract.json` and the tests named in the gates; what describes
+> the present state is [`architecture.md`](architecture.md) and
+> [`testing.md`](testing.md).
+>
+> **What that does NOT mean: full contract parity.** Two gates below are still
+> open, and the Rust removal did not close them:
+>
+> - **P11 (OAuth)** is not implemented — the remote MCP server is token-only
+>   (see [`mcp-http.md`](mcp-http.md)). #18 remains open for it.
+> - **#61 (orchestration)** is still an undecided gate: whether `run`/`review`
+>   keep the explicit loop or move to LangGraph is open, and the explicit loop
+>   is the default until an ADR says otherwise.
+>
+> "Migration complete" means the port replaced the reference; it does not mean
+> every feature the reference had is finished.
 
 How `chatgpt-use` became a Python implementation without losing behavior, and
 without a period where the two disagreed about what the tool does.
@@ -191,7 +203,7 @@ A gate is a check, not a feeling. Each one is executable and offline.
 | P8 | The tools | The catalog, the input schemas, the permission policy and the result shape match `contract.json` → `tools`. |
 | P9 | The MCP servers | The routes, the JSON-RPC codes, the notifications, the progress and the cancellation match `contract.json` → `mcp`. |
 | P10 | The Anthropic endpoint | The routes, the status codes, the payloads and the SSE event order match `contract.json` → `serve`. |
-| P11 | OAuth | The discovery, registration, authorization, token and bearer behavior match `contract.json` → `oauth`. |
+| P11 | OAuth | The discovery, registration, authorization, token and bearer behavior match `contract.json` → `oauth`. **Not passed: not implemented.** The remote server is token-only; this stays open under #18. |
 | P12 | The paths and the environment | The state directory, the receipt paths, the lock path, the update-check cache and the environment variables match `contract.json` → `paths` and `environment`. |
 | P13 | The process and lock behavior | The offline OS integration tests from #5 pass (Linux, the one supported platform). Interoperability with the Rust lock was superseded by #20. |
 | P14 | Install and upgrade | A clean install and an upgrade work on every declared platform, with the same user-visible contract. |
