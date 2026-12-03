@@ -41,7 +41,12 @@ from chatgpt_use.domain.models import CommandOutcome
 runner = CliRunner()
 
 
-def run_command(command: str, *args: str, monkeypatch: pytest.MonkeyPatch) -> CommandRequest:
+def run_command(
+    command: str,
+    *args: str,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str] | None = None,
+) -> CommandRequest:
     """Run `chatgpt-use <command>` and return the request it built."""
     captured: list[CommandRequest] = []
 
@@ -51,7 +56,7 @@ def run_command(command: str, *args: str, monkeypatch: pytest.MonkeyPatch) -> Co
 
     runtime = Runtime(execute=record)
     monkeypatch.setattr(cli, "build_runtime", lambda: runtime)
-    result = runner.invoke(cli.app, [command, *args])
+    result = runner.invoke(cli.app, [command, *args], env=env)
     assert result.exit_code == 0, result.output
     assert len(captured) == 1
     return captured[0]
@@ -183,6 +188,42 @@ def test_serve_carries_its_arguments_into_the_request(monkeypatch: pytest.Monkey
     assert isinstance(request, ServeRequest)
     assert request.port == 9000
     assert request.host == "0.0.0.0"
+
+
+def test_the_serve_token_comes_from_the_environment_when_the_flag_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The secret does not have to sit in the process list, where every process reads it."""
+    request = run_command(
+        "serve",
+        monkeypatch=monkeypatch,
+        env={"CHATGPT_USE_SERVE_TOKEN": "from-the-environment"},
+    )
+    assert isinstance(request, ServeRequest)
+    assert request.token == "from-the-environment"
+
+
+def test_the_token_flag_wins_over_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    request = run_command(
+        "serve",
+        "--token",
+        "from-the-flag",
+        monkeypatch=monkeypatch,
+        env={"CHATGPT_USE_SERVE_TOKEN": "from-the-environment"},
+    )
+    assert isinstance(request, ServeRequest)
+    assert request.token == "from-the-flag"
+
+
+def test_an_empty_environment_token_is_no_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty secret would let anyone in, so it must not count as one."""
+    request = run_command(
+        "serve",
+        monkeypatch=monkeypatch,
+        env={"CHATGPT_USE_SERVE_TOKEN": ""},
+    )
+    assert isinstance(request, ServeRequest)
+    assert request.token is None
 
 
 def test_work_carries_its_arguments_into_the_request(monkeypatch: pytest.MonkeyPatch) -> None:

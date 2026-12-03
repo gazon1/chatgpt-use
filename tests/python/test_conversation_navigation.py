@@ -35,6 +35,10 @@ class FakePage:
         self.navigations: list[str] = []
         #: Whether the page has a composer.
         self.has_composer = True
+        #: What the navigation itself fails with, if anything.
+        self.open_error: AppError | None = None
+        #: How often the browser session was closed.
+        self.closed = 0
 
     async def convo_id(self, timeout: float) -> str:
         return "chat-1"
@@ -53,9 +57,11 @@ class FakePage:
 
     async def open(self, url: str, timeout: float) -> None:
         self.navigations.append(url)
+        if self.open_error is not None:
+            raise self.open_error
 
     async def close(self, timeout: float) -> None:
-        return None
+        self.closed += 1
 
     async def composer(self, timeout: float) -> ComposerState:
         return ComposerState(composer=self.has_composer)
@@ -112,3 +118,24 @@ def test_an_ordinary_failure_still_falls_back_to_a_navigation() -> None:
     asyncio.run(conversation.reopen_pinned(Deadline.in_seconds(30.0)))
 
     assert page.navigations == ["https://chatgpt.com/c/chat-A"]
+
+
+def test_a_lost_browser_binding_is_retried_once_and_never_again() -> None:
+    """The one case where the URL is opened twice: the browser lost the tab, so
+    the first open never loaded a page. The session is closed and the URL is
+    opened once more — and there is no third attempt, because the recovery's
+    budget is ONE navigation."""
+    page = FakePage()
+    page.open_error = AppError(ErrorKind.error, "the session is gone: driving is gone")
+    conversation = _conversation(page)
+    conversation.latch("chat-A")
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(conversation.reopen_pinned(Deadline.in_seconds(30.0)))
+
+    assert caught.value.kind is ErrorKind.error
+    assert page.closed == 1, "the dead binding was dropped"
+    assert page.navigations == [
+        "https://chatgpt.com/c/chat-A",
+        "https://chatgpt.com/c/chat-A",
+    ], "the lost binding is retried once, not in a loop"

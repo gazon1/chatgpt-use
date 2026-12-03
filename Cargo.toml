@@ -14,7 +14,9 @@ name = "chatgpt-use"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+# "env" lets a flag fall back to an environment variable (the serve token), so
+# a secret does not have to sit in the process list.
+clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -18,7 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from chatgpt_use.adapters.browser.page import (
     JS_ASSISTANT_COUNT,
+    JS_CHAT_LOADING,
     JS_CLEAR_COMPOSER,
+    JS_CLICK_RETRY,
     JS_CLICK_STOP,
     JS_COMPOSER,
     JS_COMPOSER_FINGERPRINT,
@@ -45,6 +47,9 @@ PROBES: dict[str, str] = {
     "clear_composer": JS_CLEAR_COMPOSER,
     "composer_fingerprint": JS_COMPOSER_FINGERPRINT,
     "insert_hello": js_insert_text("hello"),
+    # Not in the Rust reference: the probes the page recovery of #32 reads.
+    "chat_loading": JS_CHAT_LOADING,
+    "click_retry": JS_CLICK_RETRY,
     "tag_upload": JS_TAG_UPLOAD,
     "upload_state": js_upload_state(["login-failed.png"]),
     "rejection": JS_REJECTION,

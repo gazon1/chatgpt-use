@@ -1,22 +1,26 @@
-"""The Anthropic-compatible endpoint (issue #12).
+"""The Anthropic-compatible endpoint: Litestar owns the HTTP (issue #19).
 
-`docs/contract/contract.json` → `serve` is the arbiter: the routes, the
-request shape, the message and the error bodies, and the order of the SSE
-events.
+`docs/contract/contract.json` → `serve.endpoint` is the arbiter: the routes,
+the request shape (and the fields the endpoint ignores), the message and the
+error bodies, and the order of the SSE events. This file does not restate
+them — the code follows the contract, `tests/python/test_http_protocol.py`
+checks it against it, and what the Python port adds to the Rust reference is
+in `docs/contract/BASELINE.md`.
 
-This module is the **protocol layer** of the adapter. It knows the wire; it
-does not know how a turn is executed. What answers a request is injected
-(`Turn`), because the browser channel lands with #15 — the protocol does not
-wait for it.
+Litestar owns the server lifecycle, the routing, the request parsing and the
+response lifecycle; this module owns only what is specific to the endpoint —
+the routes, the translation of a request into one prompt, the one turn it
+answers with, and the mapping of an answer back into Anthropic's shapes.
 
-The Rust reference is `src/cmd/serve.rs`; this is its port, and the
-protocol-level tests in `tests/python/test_http_protocol.py` drive it with a
-real HTTP client.
+The endpoint is four small modules, and each owns one thing:
 
-The endpoint is a plain ASGI application: the contract fixes the bodies byte
-for byte (the message, the error bodies, the SSE stream), and the channel
-behind it lands with #15. ADR 0001 wants Litestar for the full endpoint — #19
-builds it on the framework, with the same contract and the same tests.
+- `app` — the routes and the assembly of the Litestar application;
+- `transport` — the HTTP: the body limit and its deadline, the bearer check,
+  the disconnect, the error bodies;
+- `anthropic` — the request and response mapping;
+- `tool_protocol` — the text tool protocol.
+
+The Rust reference is `src/cmd/serve.rs`.
 """
 
 from __future__ import annotations
@@ -25,20 +29,32 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+import anyio
+from litestar import Litestar, Request, Response, get, post
+from litestar.response import Stream
+from pydantic import ValidationError
 
-from ...domain.errors import AppError
-from . import tool_protocol
+from ...domain.errors import AppError, ErrorKind
+from . import anthropic, tool_protocol, transport
 
-__all__ = ["MAX_BODY_BYTES", "MESSAGE_ID", "MODEL_ID", "Turn", "create_app", "sse_body"]
+# The translation lives in `anthropic`; these names are re-exported because they
+# are part of the endpoint's identity and are read from here.
+from .anthropic import MESSAGE_ID, MODEL_ID, sse_body
 
-#: The model the endpoint answers with, and the message id it hands out.
-MODEL_ID = "claude-sonnet-4-5"
-MESSAGE_ID = "msg_0000000000000001"
+# The limits live in `transport` — the body limit and its deadline are HTTP
+# facts — and are re-exported because they are part of the endpoint's identity.
+from .transport import BODY_READ_TIMEOUT, MAX_BODY_BYTES
 
-#: How big a request body the endpoint accepts. A body above it is refused
-#: instead of buffered: one client must not be able to exhaust the process.
-MAX_BODY_BYTES = 1_000_000
+__all__ = [
+    "BODY_READ_TIMEOUT",
+    "MAX_BODY_BYTES",
+    "MESSAGE_ID",
+    "MODEL_ENTRY",
+    "MODEL_ID",
+    "WhatAnswers",
+    "create_app",
+    "sse_body",
+]
 
 #: The `/v1/models` entry — the endpoint is the model.
 MODEL_ENTRY = {
@@ -52,380 +68,183 @@ MODEL_ENTRY = {
 #:
 #: The answer is the text of the reply, or the content blocks of an Anthropic
 #: message (a tool use among them).
-Turn = Callable[[str], Awaitable[str | Sequence[Mapping[str, Any]]]]
+WhatAnswers = Callable[[str], Awaitable[str | Sequence[Mapping[str, Any]]]]
 
 
-def _blocks(answer: str | Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The content blocks of an answer: a text answer is one text block."""
-    if isinstance(answer, str):
-        return [{"type": "text", "text": answer}]
-    return [dict(block) for block in answer]
+# -- the routes --------------------------------------------------------------
+#
+# Everything below is the endpoint: the routes, the one turn a request
+# answers with, and the response. The transport is `transport.py` and the
+# translation is `anthropic.py`, so both can be read and tested without the
+# routes in the way.
 
 
-def _message(blocks: list[dict[str, Any]]) -> dict[str, Any]:
-    """The Anthropic message the endpoint answers with."""
-    tool_use = any(block.get("type") == "tool_use" for block in blocks)
-    return {
-        "id": MESSAGE_ID,
-        "type": "message",
-        "role": "assistant",
-        "model": MODEL_ID,
-        "content": blocks,
-        "stop_reason": "tool_use" if tool_use else "end_turn",
-        "stop_sequence": None,
-        "usage": {"input_tokens": 0, "output_tokens": 0},
-    }
+async def _answer_the_turn(
+    request: Request, turn: WhatAnswers, prompt: str
+) -> str | Sequence[Mapping[str, Any]]:
+    """The turn, with the caller watched: a client that goes away cancels it.
 
+    A turn spends the shared ChatGPT surface for minutes. A caller that hangs
+    up in the meantime must not leave it running: the turn would keep the
+    browser busy for a reply nobody will read, and the next request would
+    queue behind it.
 
-def _error(message: str, kind: str) -> dict[str, Any]:
-    """The Anthropic error body."""
-    return {"type": "error", "error": {"type": kind, "message": message}}
-
-
-def sse_body(blocks: str | Sequence[Mapping[str, Any]]) -> str:
-    """The SSE stream of a message, in the order the contract fixes.
-
-    The whole reply is computed first, then every event is written at once.
+    So the ASGI channel is watched for the disconnect, and the turn is
+    cancelled when it comes. The cancellation reaches the channel, whose
+    `finally` gives the surface lock back — so the next request may run.
     """
-    content = _blocks(blocks)
-    stop_reason = "tool_use" if any(b.get("type") == "tool_use" for b in content) else "end_turn"
-    events: list[tuple[str, dict[str, Any]]] = [
-        (
-            "message_start",
-            {
-                "type": "message_start",
-                "message": {
-                    "type": "message",
-                    "id": MESSAGE_ID,
-                    "role": "assistant",
-                    "model": MODEL_ID,
-                    "content": [],
-                    "stop_reason": None,
-                    "stop_sequence": None,
-                    "usage": {"input_tokens": 0, "output_tokens": 0},
-                },
-            },
-        ),
-    ]
-    for index, block in enumerate(content):
-        # The payload of a block arrives in the delta, not in the start: the
-        # text of a text block, the input of a tool use.
-        kind = block.get("type")
-        if kind == "text":
-            start = {"type": "text", "text": ""}
-        elif kind == "tool_use":
-            start = {
-                "type": "tool_use",
-                "id": block.get("id", ""),
-                "name": block.get("name", ""),
-                "input": {},
-            }
-        else:
-            start = block
-        events.append(
-            (
-                "content_block_start",
-                {"type": "content_block_start", "index": index, "content_block": start},
-            )
-        )
-    events.append(("ping", {"type": "ping"}))
-    for index, block in enumerate(content):
-        kind = block.get("type")
-        if kind == "text":
-            delta = {"type": "text_delta", "text": block.get("text", "")}
-        elif kind == "tool_use":
-            # The Anthropic stream carries the tool input as JSON pieces.
-            delta = {
-                "type": "input_json_delta",
-                "partial_json": json.dumps(block.get("input", {}), separators=(",", ":")),
-            }
-        else:
-            continue
-        events.append(
-            (
-                "content_block_delta",
-                {"type": "content_block_delta", "index": index, "delta": delta},
-            )
-        )
-    for index, _ in enumerate(content):
-        events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
-    events.append(
-        (
-            "message_delta",
-            {
-                "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-                "usage": {"output_tokens": 0},
-            },
-        )
-    )
-    events.append(("message_stop", {"type": "message_stop"}))
-    return "".join(
-        f"event: {name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
-        for name, data in events
-    )
+    answer: str | Sequence[Mapping[str, Any]] | None = None
+    failure: BaseException | None = None
+    disconnected = False
 
+    async with anyio.create_task_group() as group:
 
-class _Message(BaseModel):
-    """One message of a request."""
-
-    model_config = ConfigDict(extra="ignore", strict=True)
-
-    role: str
-    content: str | list[dict[str, Any]]
-
-
-class _Request(BaseModel):
-    """The body of a `/v1/messages` request.
-
-    `contract.json` → `serve.endpoint.request`: the model and the messages are
-    required, the content of a message is a string or an array of blocks, and
-    the unknown fields are ignored.
-
-    The models are strict: the wire says what the fields are, so a value of
-    another type is a bad request instead of a silent coercion. The unknown
-    fields are still ignored — the contract says so.
-    """
-
-    model_config = ConfigDict(extra="ignore", strict=True)
-
-    model: str
-    messages: list[_Message]
-    stream: bool = False
-    system: str | list[dict[str, Any]] | None = None
-    tools: list[dict[str, Any]] | None = None
-
-
-def _invalid(error: ValidationError) -> str:
-    """The first problem of a request body, in one line."""
-    first = error.errors()[0]
-    where = ".".join(str(part) for part in first["loc"])
-    return f"{where}: {first['msg']}" if where else str(first["msg"])
-
-
-def _task(request: _Request) -> str:
-    """The task of a request: the last message of the user.
-
-    The Rust reference takes the last user message as the task the tool
-    protocol is built around (`src/cmd/serve.rs`).
-    """
-    for message in reversed(request.messages):
-        if message.role == "user":
-            text = _message_text(message)
-            if text:
-                return text
-    return "Respond to the conversation."
-
-
-def _prompt(request: _Request) -> str:
-    """The prompt of a request: the tool protocol, the system text, the messages.
-
-    The transcript keeps the roles: a request that alternates a user and an
-    assistant message reaches the channel as distinct parts, so a reply of
-    the assistant is never read as an instruction of the user. The Rust
-    reference prefixes a message with its role (`src/cmd/serve.rs`).
-
-    A request with tools carries the **tool protocol** — the catalog with the
-    input schema of every tool and the rules of the call — not the names of
-    the tools: the model cannot call a tool whose arguments it cannot see.
-    """
-    parts: list[str] = []
-    if request.tools:
-        parts.append(tool_protocol.system_prompt(request.tools, _task(request)))
-    system = request.system
-    if isinstance(system, str):
-        parts.append(system)
-    elif isinstance(system, list):
-        parts.extend(str(block.get("text", "")) for block in system if isinstance(block, Mapping))
-    for message in request.messages:
-        body = _message_text(message)
-        if body:
-            parts.append(f"[{message.role.upper()}]\n{body}")
-    return "\n\n".join(part for part in parts if part)
-
-
-def _message_text(message: _Message) -> str:
-    """The text of a message: the string itself, or its blocks.
-
-    A block that is not a text block is still rendered as text, the way the
-    Rust reference does it (`src/cmd/serve.rs`): a tool call and a tool
-    result are part of the transcript and must not disappear from it.
-    """
-    content = message.content
-    if isinstance(content, str):
-        return content
-    parts: list[str] = []
-    for block in content:
-        if not isinstance(block, Mapping):
-            continue
-        kind = block.get("type")
-        if kind == "text":
-            parts.append(str(block.get("text", "")))
-        elif kind == "tool_use":
-            parts.append(
-                f"[assistant called tool {block.get('name', '')} (id={block.get('id', '')})]\n"
-                f"Input: {json.dumps(block.get('input', {}), sort_keys=True)}"
-            )
-        elif kind == "tool_result":
-            parts.append(
-                f"[tool result for id={block.get('tool_use_id', '')}]\n"
-                f"{_tool_result_text(block.get('content', ''))}"
-            )
-    return "\n\n".join(part for part in parts if part)
-
-
-def _tool_result_text(content: Any) -> str:
-    """The text of a tool result: a string, or the text of its blocks."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(
-            str(block.get("text", ""))
-            for block in content
-            if isinstance(block, Mapping) and block.get("type") == "text"
-        )
-    return ""
-
-
-class _BodyTooLarge(Exception):
-    """The request body is bigger than the endpoint accepts."""
-
-
-async def _read_body(receive: Callable[[], Awaitable[Mapping[str, Any]]]) -> bytes:
-    """The body of the request.
-
-    The body is read up to `MAX_BODY_BYTES` and no further: an endpoint that
-    buffers whatever arrives can be exhausted by one client, so a bigger body
-    is refused before it is kept in memory.
-    """
-    chunks: list[bytes] = []
-    size = 0
-    while True:
-        message = await receive()
-        if message["type"] == "http.disconnect":
-            break
-        chunk = message.get("body", b"")
-        size += len(chunk)
-        if size > MAX_BODY_BYTES:
-            raise _BodyTooLarge
-        chunks.append(chunk)
-        if not message.get("more_body", False):
-            break
-    return b"".join(chunks)
-
-
-async def _send_json(send: Callable[..., Awaitable[None]], status: int, body: Any) -> None:
-    payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    await send(
-        {
-            "type": "http.response.start",
-            "status": status,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(payload)).encode("ascii")),
-            ],
-        }
-    )
-    await send({"type": "http.response.body", "body": payload})
-
-
-async def _send_text(
-    send: Callable[..., Awaitable[None]], status: int, body: str, content_type: bytes
-) -> None:
-    payload = body.encode("utf-8")
-    await send(
-        {
-            "type": "http.response.start",
-            "status": status,
-            "headers": [
-                (b"content-type", content_type),
-                (b"content-length", str(len(payload)).encode("ascii")),
-            ],
-        }
-    )
-    await send({"type": "http.response.body", "body": payload})
-
-
-def create_app(turn: Turn) -> Callable[..., Awaitable[None]]:
-    """The ASGI application of the Anthropic-compatible endpoint.
-
-    `turn` answers a prompt with the text of the reply. It is injected: the
-    endpoint is a protocol, and the channel behind it is #15's business.
-    """
-
-    async def app(
-        scope: Mapping[str, Any],
-        receive: Callable[[], Awaitable[Mapping[str, Any]]],
-        send: Callable[..., Awaitable[None]],
-    ) -> None:
-        method = scope.get("method", "GET")
-        path = scope.get("path", "/")
-
-        if method == "GET" and path == "/v1/models":
-            await _send_json(send, 200, {"object": "list", "data": [MODEL_ENTRY]})
-            return
-
-        if method == "POST" and path == "/v1/messages":
+        async def run() -> None:
+            nonlocal answer, failure
             try:
-                raw = await _read_body(receive)
-            except _BodyTooLarge:
-                # The contract's bad request: a body the endpoint cannot take
-                # is a 400 with the error shape, not a buffer that grows.
-                await _send_json(
-                    send,
-                    400,
-                    _error(
-                        "Failed to parse request body: the body is too large",
-                        "invalid_request_error",
-                    ),
-                )
-                return
-            try:
-                body = json.loads(raw or b"")
-            except json.JSONDecodeError as error:
-                await _send_json(
-                    send,
-                    400,
-                    _error(f"Failed to parse request body: {error}", "invalid_request_error"),
-                )
-                return
-            if not isinstance(body, Mapping):
-                await _send_json(
-                    send,
-                    400,
-                    _error("Failed to parse request body: not an object", "invalid_request_error"),
-                )
-                return
-            try:
-                request = _Request.model_validate(body)
-            except ValidationError as error:
-                await _send_json(
-                    send,
-                    400,
-                    _error(
-                        f"Failed to parse request body: {_invalid(error)}", "invalid_request_error"
-                    ),
-                )
-                return
+                answer = await turn(prompt)
+            except AppError as exc:
+                failure = exc
+            except Exception as exc:
+                failure = exc
+            finally:
+                # The turn is over, so there is nothing left to watch for.
+                group.cancel_scope.cancel()
 
-            try:
-                answer = await turn(_prompt(request))
-            except AppError as error:
-                # A channel failure is a 200 with an explanatory text block:
-                # the caller sees it in the conversation instead of crashing.
-                answer = f"[chatgpt-use serve error] {error.message}"
+        async def watch() -> None:
+            nonlocal disconnected
+            await transport.wait_for_disconnect(request)
+            disconnected = True
+            group.cancel_scope.cancel()
 
-            blocks = _blocks(answer)
-            if request.stream:
-                await _send_text(send, 200, sse_body(blocks), b"text/event-stream")
-                return
-            await _send_json(send, 200, _message(blocks))
-            return
+        group.start_soon(run)
+        group.start_soon(watch)
 
-        await _send_json(
-            send,
-            404,
-            _error(f"Unknown endpoint: {method} {path}", "not_found_error"),
+    if disconnected:
+        # Nobody is left to answer, but the turn was cancelled and the surface
+        # is free again — which is what the next caller needs to know.
+        raise AppError(
+            ErrorKind.cancelled,
+            "the caller disconnected before the reply was ready, so the turn was "
+            "cancelled and the ChatGPT surface is free again",
+        )
+    if failure is not None:
+        raise failure
+    return answer if answer is not None else ""
+
+
+def create_app(turn: WhatAnswers, *, token: str = "") -> Litestar:
+    """The Litestar application of the Anthropic-compatible endpoint.
+
+    `turn` answers a prompt with the reply — text, or content blocks. It is
+    injected: the endpoint is a protocol, and the browser channel behind it
+    is the composition root's business.
+
+    `token` is the shared secret a caller must present as a Bearer token. An
+    empty token means no check, which is only ever right on loopback — the
+    composition root is what enforces that, and says so when it cannot.
+    """
+
+    @get("/v1/models")
+    async def models(request: Request) -> Response[Any]:
+        """The one model this endpoint is.
+
+        The same gate as `messages`: a protected endpoint that answers part of
+        its surface without credentials hides a misconfigured client instead of
+        failing it.
+        """
+        denied = transport.denied(request, token)
+        if denied is not None:
+            return denied
+        return Response({"object": "list", "data": [MODEL_ENTRY]})
+
+    @post("/v1/messages", status_code=200)
+    async def messages(request: Request) -> Response[Any]:
+        """Translate, answer, translate back — or say why not."""
+        denied = transport.denied(request, token)
+        if denied is not None:
+            return denied
+        try:
+            raw = await transport.read_body(request)
+        except transport.BodyTooLarge:
+            return transport.bad_request("the body is too large")
+        except transport.BodyTimeout:
+            return transport.body_timeout()
+        try:
+            # Decode first: `json.loads` on bytes raises `UnicodeDecodeError`
+            # for a body that is not UTF-8 — a decode error, not a JSON error —
+            # and that would otherwise escape as a 500 instead of the
+            # contract's 400.
+            payload = tool_protocol.strict_json(raw.decode("utf-8") or "")
+        except UnicodeDecodeError as error:
+            return transport.bad_request(f"the body is not UTF-8 ({error.reason})")
+        except json.JSONDecodeError as error:
+            return transport.bad_request(str(error))
+        except ValueError as error:
+            # `parse_constant` refuses a non-JSON constant by raising, and that
+            # is a malformed body like any other.
+            return transport.bad_request(str(error))
+        if not isinstance(payload, Mapping):
+            return transport.bad_request("not an object")
+        try:
+            body = anthropic.MessagesRequest.model_validate(payload)
+        except ValidationError as error:
+            return transport.bad_request(anthropic.invalid(error))
+
+        # The catalog is compiled ONCE, here, before the browser is touched: a
+        # request whose tools cannot be used is refused without spending a
+        # ChatGPT turn, and the same object feeds the prompt and the reply
+        # check — so the tools the model is shown are the tools a call is
+        # validated against.
+        try:
+            tools = tool_protocol.catalog(body.tools or ())
+        except tool_protocol.CatalogError as error:
+            return transport.bad_request(str(error))
+
+        try:
+            answer = await _answer_the_turn(request, turn, anthropic.prompt(body, tools=tools))
+        except AppError as error:
+            # A channel failure is a 200 with an explanatory text block: the
+            # caller sees it in the conversation instead of crashing.
+            answer = f"[chatgpt-use serve error] {error.message}"
+
+        blocks = anthropic.blocks(answer, tools=tools)
+        # One id per response, and the caller's own model echoed back.
+        message_id = anthropic.next_message_id()
+        if body.stream:
+            # Buffered on purpose: `answer` is already complete, because the
+            # channel returns a finished reply. The events are handed over as a
+            # stream so Litestar owns the response lifecycle, but nothing is
+            # incremental here — the contract's `serve.endpoint.sse.note` says
+            # the same.
+            events = [
+                chunk
+                for chunk in anthropic.sse_body(
+                    blocks, message_id=message_id, model=body.model
+                ).split("\n\n")
+                if chunk
+            ]
+            return Stream(
+                (f"{event}\n\n" for event in events),
+                media_type="text/event-stream",
+                headers={"content-type": "text/event-stream"},
+            )
+        return Response(anthropic.message(blocks, message_id=message_id, model=body.model))
+
+    def not_found(request: Request, _exc: Exception) -> Response[dict[str, Any]]:
+        """The contract's 404: the body names the method and the path."""
+        return Response(
+            anthropic.error_body(
+                f"Unknown endpoint: {request.method} {request.url.path}", "not_found_error"
+            ),
+            status_code=404,
         )
 
-    return app
+    return Litestar(
+        route_handlers=[models, messages],
+        exception_handlers={404: not_found},
+        # The endpoint is a local adapter, not a service: no OpenAPI document
+        # is served for it, and no request logging is set up here — the CLI
+        # owns what the user sees.
+        openapi_config=None,
+    )

@@ -18,6 +18,21 @@ markdown**, never hand-written. That is the whole point: a change to the public
 surface has to be a deliberate change to the contract, and the test suite says
 so.
 
+### One rule, three places
+
+The same fact is written down once, and the other places point at it:
+
+| Place | What it is |
+|---|---|
+| `contract.json` | **The source of truth.** The wire contract is fixed here: the routes, the request fields (and the ones that are ignored), the bodies, the events. |
+| The README, the docstrings, the code comments | The **explanation**. They say why the endpoint behaves this way and where the rule lives; they do not restate the rule. |
+| The tests | The **verification**. A rule the contract states is checked against the implementation — `tests/python/test_contract_coverage.py` is the map of what decides what. |
+
+A rule that is nowhere in the contract does not exist: change the contract
+first, then the code. Where the Python port differs from the Rust reference,
+the difference is not a second contract — it is a row in
+[`BASELINE.md`](BASELINE.md).
+
 Each arg in `contract.json` carries two defaults: `default` (what clap
 declares) and `effective_default` (`{value, meaning}` — the value that applies
 when the flag is omitted, and why). They differ for `--session`, `--model`,

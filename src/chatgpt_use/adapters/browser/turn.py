@@ -30,7 +30,9 @@ from typing import Any
 from ...domain.errors import AppError, ErrorKind, Submitted
 from ...domain.reduction import PromptRejectedTooLong, classify_rejection
 from ...domain.turn import (
+    ComposerState,
     Deadline,
+    Observation,
     PageReading,
     PageState,
     ReadingKind,
@@ -41,6 +43,7 @@ from ...domain.turn import (
     SubmitFailureKind,
     UserTurns,
     composer_fingerprint,
+    is_transient,
     judge_record,
     reattach_after,
     strip_private_markers,
@@ -50,12 +53,27 @@ from ...domain.turn import (
 from .conversation import RATE_LIMIT_MSG, Conversation
 from .page import SEND_BUTTON_SELECTOR, Page, upload_step
 
+# The recovery owns its policy, including these bounds: the turn asks for them,
+# it does not declare a second copy.
+from .recovery import (
+    RETRY_BACKOFF,
+    ChatLoadRecovery,
+)
+from .recovery import (
+    RETRY_SETTLE as RECOVERY_RETRY_SETTLE,
+)
+from .recovery import (
+    SETTLE_POLL as RECOVERY_SETTLE_POLL,
+)
+
 __all__ = [
     "EXPIRED_DIALOG_WINDOW",
     "EXPIRED_RECOVERY_GRACE",
     "EXPIRED_VERDICT_WINDOW",
     "INSERT_CHUNK_CHARS",
     "POLL_INTERVAL",
+    "RECOVERY_RETRY_SETTLE",
+    "RECOVERY_SETTLE_POLL",
     "SERVER_CHECK_EVERY",
     "SUBMIT_WINDOWS",
     "TurnRunner",
@@ -183,6 +201,9 @@ class TurnRunner:
         expired_verdict_window: float = EXPIRED_VERDICT_WINDOW,
         expired_dialog_window: float = EXPIRED_DIALOG_WINDOW,
         connector: str | None = None,
+        recovery_retry_settle: float = RECOVERY_RETRY_SETTLE,
+        recovery_settle_poll: float = RECOVERY_SETTLE_POLL,
+        recovery_backoff: float = RETRY_BACKOFF,
     ) -> None:
         self.page = page
         self.conversation = conversation
@@ -204,6 +225,19 @@ class TurnRunner:
         #: Whether the prompt reached ChatGPT. Set the moment the submit is
         #: accepted; every later failure is "incomplete", never "not sent".
         self.submitted = False
+        #: The page-load recovery. It shares this runner's progress sink and
+        #: its bounds, so a recovery is a bounded side step of the turn and
+        #: never a turn of its own (corpus section 7). The bounds are the
+        #: recovery's own; the turn only forwards them, so there is one policy.
+        self.recovery = ChatLoadRecovery(
+            page,
+            conversation,
+            progress=self.progress,
+            cancelled=self.cancelled,
+            backoff=recovery_backoff,
+            retry_settle=recovery_retry_settle,
+            settle_poll=recovery_settle_poll,
+        )
         #: What the page said back before this turn typed anything. One
         #: snapshot, so the baseline and the next reading are the same kind of
         #: thing — comparing a truncated text against full keys would invent a
@@ -427,6 +461,12 @@ class TurnRunner:
                 )
         state = await self.page.composer(deadline.remaining("reading the composer"))
         if not state.composer:
+            # No composer, and the idle wait did not explain it: the page may
+            # be refusing to load this chat, which is recoverable (corpus 7.1
+            # through 7.3). The recovery is bounded and never opens a fresh
+            # chat; if it fails, the page really is unusable for this turn.
+            state = await self._recover_before_typing(deadline) or state
+        if not state.composer:
             raise AppError(
                 ErrorKind.error,
                 "no single visible ChatGPT composer to type into",
@@ -503,6 +543,67 @@ class TurnRunner:
                 f"chose {name!r} in the mention menu but no pill for it appeared ({pill})",
             )
         self.progress(f"attached the ChatGPT app {name!r} to this message")
+
+    def _cancelled_before_sending(self) -> AppError:
+        """The cancel of a turn that had not sent anything yet.
+
+        Typed `cancelled` with `submitted: no` — the user's own decision, and
+        nothing is on the server. Reporting it as a page failure would tell
+        them something false about their browser.
+        """
+        return AppError(
+            ErrorKind.cancelled,
+            "cancelled before the prompt was sent, while the page was being recovered",
+            submitted=Submitted.no,
+        )
+
+    async def _recover_before_typing(self, deadline: Deadline) -> ComposerState | None:
+        """Get the page back before anything is typed into it.
+
+        Nothing has been sent at this point, so this is the one place a page
+        failure is cheap: the recovery may press the limit's Retry, and it may
+        reattach to the pinned conversation. It never opens a fresh chat — a
+        pinned request belongs to its conversation, and the turn fails instead
+        (corpus 1.3, 7.2, 7.3).
+        """
+        try:
+            view = await self.recovery.observe(deadline)
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                raise self._cancelled_before_sending() from None
+            raise
+        before = view.observation
+        if before is Observation.rate_limited:
+            # The account is cooling down. That is the caller's path, and one
+            # Retry here would only dig deeper (corpus 7.4).
+            raise AppError(ErrorKind.rate_limited, RATE_LIMIT_MSG)
+        if before is Observation.login_required:
+            raise AppError(
+                ErrorKind.login_required,
+                "the ChatGPT page is signed out, so the conversation cannot be loaded; "
+                "sign in to chatgpt.com in Chrome",
+            )
+        if not is_transient(before):
+            return None
+        self.progress(f"the page is showing {before.value}; trying to recover it before typing")
+        try:
+            after = await self.recovery.ensure_ready(deadline, first=view)
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                raise self._cancelled_before_sending() from None
+            raise
+        if after is not Observation.ready:
+            # The ladder is spent and the page still will not load. This is the
+            # one thing the caller has to hear — a bare timeout would hide it,
+            # and nothing was sent, so it is safe to report as such.
+            raise _FatalPreparationError(
+                ErrorKind.page_blocked,
+                f"the ChatGPT page is still showing {after.value.replace('_', ' ')} "
+                "after a bounded recovery (the load limit's own Retry, then a reattach to "
+                "the pinned conversation), so the message was not sent. The conversation "
+                "is unchanged on the server; rerun the command in a few minutes.",
+            )
+        return await self.page.composer(deadline.remaining("reading the recovered composer"))
 
     async def _wait_idle(self, deadline: Deadline) -> _Idle:
         """Wait until the page is not generating anything.
@@ -784,7 +885,7 @@ class TurnRunner:
                     )
                 lost_polls += 1
                 if reattach_after(lost_polls):
-                    await self.conversation.reopen_pinned(deadline)
+                    await self._reattach(deadline)
                     lost_polls = 0
                 continue
             state = _state_of(read)
@@ -805,7 +906,7 @@ class TurnRunner:
                 # it was lost.
                 lost_polls += 1
                 if reattach_after(lost_polls):
-                    await self.conversation.reopen_pinned(deadline)
+                    await self._reattach(deadline)
                     lost_polls = 0
                 continue
 
@@ -886,7 +987,10 @@ class TurnRunner:
                 last_atext = atext
 
             if state.stop or state.tool_active:
-                # Streaming, or a connector tool call is mid-flight.
+                # Streaming, or a connector tool call is mid-flight. The server
+                # check above is what recovers a tab left stuck on a turn that
+                # finished server-side (corpus 7.5): the reply comes from the
+                # record, and the tab is not reloaded on a hunch (7.6).
                 idle_count = 0
                 stable_polls = 0
                 continue
@@ -918,6 +1022,46 @@ class TurnRunner:
         except AppError:
             scraped = ""
         return await self._finish(scraped or last_atext, deadline)
+
+    async def _reattach(self, deadline: Deadline) -> None:
+        """Get the pinned conversation back into view mid-turn.
+
+        The page lost its view of a generation that is still running
+        server-side, so the view is what is recovered — never the prompt
+        (corpus 2.1, 5.3, 7.7). The load limit gets its Retry first, because a
+        page refusing to render this chat needs no navigation at all if that
+        works; the reattach is the fallback, and it is the pinned one
+        (corpus 7.1 through 7.3).
+        """
+        try:
+            view = await self.recovery.observe(deadline)
+            if view.observation is Observation.chat_loading:
+                # A cancel during this recovery is the user's own; the turn reports
+                # it, so it is not swallowed into "the page would not load".
+                # The reading just taken is handed on: the ladder decides from
+                # it, so the page is not observed twice for one decision.
+                await self.recovery.ensure_ready(deadline, first=view)
+                return
+            await self.conversation.reopen_pinned(deadline)
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                raise self._cancelled_after_sending() from None
+            raise
+
+    def _cancelled_after_sending(self) -> AppError:
+        """The cancel of a turn whose prompt had already been sent.
+
+        The flag follows the turn's own evidence and nothing else: a prompt
+        that reached ChatGPT stays sent, whatever the recovery was doing when
+        the user cancelled. Reporting that as "not sent" is exactly what would
+        let a caller send the same prompt a second time.
+        """
+        return AppError(
+            ErrorKind.cancelled,
+            "cancelled while the ChatGPT page was being recovered; the prompt had "
+            "already been sent",
+            submitted=Submitted.yes if self.submitted else Submitted.no,
+        )
 
     async def _expired_turn(self, deadline: Deadline) -> str:
         """The turn ran out of time: ask the server, then say what is in the way.

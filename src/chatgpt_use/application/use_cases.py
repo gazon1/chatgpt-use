@@ -20,7 +20,14 @@ from typing import Any, Protocol
 
 from ..domain.defaults import CONNECTORS_SETTINGS_URL
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
-from ..domain.models import CommandOutcome, ErrorInfo, Receipt
+from ..domain.models import (
+    CommandOutcome,
+    ConversationStoreError,
+    ErrorInfo,
+    OwnerState,
+    Receipt,
+    validate_conversation_name,
+)
 from ..domain.structured import Schema, load_schema
 from ..domain.turn import RefreshOutcome
 from . import ask, lifecycle, workflows
@@ -39,23 +46,62 @@ from .requests import (
     ResumeRequest,
     ReviewRequest,
     RunRequest,
+    ServeRequest,
     StatusRequest,
     UpgradeRequest,
     WorkRequest,
 )
+from .serve import ServePorts
+from .serve import run as run_serve
 from .upgrade import UpgradePorts
 from .upgrade import run as run_upgrade
 
-__all__ = ["ChannelFactory", "PendingPortError", "Ports", "execute"]
+__all__ = [
+    "ChannelFactory",
+    "ConversationRepository",
+    "PendingPortError",
+    "Ports",
+    "execute",
+]
 
 
 class PendingPortError(RuntimeError):
     """The command's behaviour has not been ported to Python yet."""
 
 
-#: What builds the channel a command drives. The application layer asks for
-#: one; the composition root is what knows how to build it.
-ChannelFactory = Callable[[ChannelOptions], Channel]
+class ChannelFactory(Protocol):
+    """Builds the channel a command drives.
+
+    The keyword arguments are optional browser-session wiring for a named
+    conversation pin. They are keyword-only so existing single-argument test
+    doubles still type-check via structural subtyping.
+    """
+
+    def __call__(
+        self,
+        options: ChannelOptions,
+        *,
+        conversation_id: str | None = None,
+        on_latch: Callable[[str], None] | None = None,
+    ) -> Channel: ...
+
+
+class ConversationRecord(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def conversation_id(self) -> str: ...
+
+
+class LockedConversation(Protocol):
+    def load(self) -> ConversationRecord | None: ...
+
+    def ensure(self, conversation_id: str) -> ConversationRecord: ...
+
+
+class ConversationRepository(Protocol):
+    def locked(self, name: str, *, timeout: float | None = None) -> object: ...
 
 
 class ReceiptStore(Protocol):
@@ -68,7 +114,7 @@ class ReceiptStore(Protocol):
 
     def load(self, request_id: str) -> Receipt | None: ...
 
-    def alive(self, pid: int) -> bool: ...
+    def owner(self, receipt: Receipt) -> OwnerState: ...
 
     def cancel_marker(self, request_id: str, token: str) -> object: ...
 
@@ -98,6 +144,11 @@ class Ports:
     """
 
     upgrade: UpgradePorts
+    #: The HTTP server the `serve` endpoint runs on. It arrives as a port so
+    #: the application layer never imports the adapter that owns Litestar.
+    #: `None` means the server was not wired: a command that does not need
+    #: it may still run.
+    serve: ServePorts | None = None
     receipts: ReceiptStore | None = None
     say: Callable[[str], None] = field(default=print)
     #: The local tool catalog and executor, injected so this layer stays free
@@ -130,17 +181,31 @@ _OWNER_ISSUES = {
 
 
 async def execute(
-    request: CommandRequest, *, channel: ChannelFactory, ports: Ports | None = None
+    request: CommandRequest,
+    *,
+    channel: ChannelFactory,
+    ports: Ports | None = None,
+    conversations: ConversationRepository | None = None,
 ) -> CommandOutcome:
-    """Run one command request."""
+    """Run one command request.
+
+    Async because the caller already owns an event loop — the CLI takes the
+    lifecycle hold inside `asyncio.run`, and a signal has to be able to stop
+    the child a turn started (#36, #38). A command that looped its own on top
+    of that one (`asyncio.run` inside `asyncio.run`) could not run at all.
+    """
     if isinstance(request, UpgradeRequest):
         if ports is None:
             raise PendingPortError("upgrade is not wired to its ports yet")
         return run_upgrade(request, ports.upgrade)
+    if isinstance(request, ServeRequest):
+        if ports is None or ports.serve is None:
+            raise PendingPortError("serve is not wired to its ports yet")
+        return await run_serve(request, ports.serve)
     if isinstance(request, RefreshRequest):
         return await _refresh(request, channel)
     if isinstance(request, AskRequest):
-        return await _ask(request, channel, ports)
+        return await _ask(request, channel, ports, conversations)
     if isinstance(request, StatusRequest):
         return lifecycle.status(request.request_id, receipts=_receipts(ports))
     if isinstance(request, ResumeRequest):
@@ -289,7 +354,12 @@ def _plain(options: ChannelOptions) -> ChannelOptions:
     return replace(options, project="", model=None)
 
 
-async def _ask(request: AskRequest, factory: ChannelFactory, ports: Ports | None) -> CommandOutcome:
+async def _ask(
+    request: AskRequest,
+    factory: ChannelFactory,
+    ports: Ports | None,
+    conversations: ConversationRepository | None,
+) -> CommandOutcome:
     """Send one ask and report one envelope.
 
     The stdin is read by the CLI (it owns the terminal); the files are read
@@ -299,6 +369,8 @@ async def _ask(request: AskRequest, factory: ChannelFactory, ports: Ports | None
     try:
         files = ask.read_context(request.files)
         schema = _schema(request.output_schema)
+        if request.conversation is not None:
+            validate_conversation_name(request.conversation)
     except (AppError, OSError, ValueError) as exc:
         return _asked(_failure_of(exc), request)
     if request.mode is not request.mode.__class__.ask:
@@ -314,24 +386,49 @@ async def _ask(request: AskRequest, factory: ChannelFactory, ports: Ports | None
             channel_factory=factory,
             say=_say(ports),
         )
-    channel = factory(request.channel)
     store = ports.receipts if ports is not None else None
     say = _say(ports)
-    outcome = await ask.execute(
-        ask.AskInput(
-            prompt=request.prompt,
-            files=files,
-            images=request.images,
-            schema=schema,
-            request_id=request.request_id,
-        ),
-        ask.Ports(
-            prompt=channel,
-            receipts=store,  # type: ignore[arg-type]
-            say=say,
-        ),
-    )
-    return _asked(outcome, request)
+    if request.conversation is None:
+        return await _ask_once(request, factory, store, say, files, schema, None, None)
+    if conversations is None:
+        return _asked(
+            _failure(
+                AppError(
+                    ErrorKind.error,
+                    "named conversations are not wired in this runtime",
+                    submitted=Submitted.no,
+                )
+            ),
+            request,
+        )
+
+    # Same-name invocations must not race to create or redirect a named
+    # conversation. The global ChatGPT surface lock serializes turns, but the
+    # mapping must be resolved and persisted under a name-specific lock so a
+    # concurrent process cannot send into a freshly-created chat that loses the
+    # name race.
+    name = request.conversation
+    try:
+        lock = conversations.locked(name, timeout=float(request.channel.timeout))
+        with lock as convo:  # type: ignore[attr-defined]
+            record = convo.load()  # type: ignore[attr-defined]
+            conversation_id = record.conversation_id if record is not None else None
+            return await _ask_once(
+                request, factory, store, say, files, schema, convo, conversation_id
+            )
+    except TimeoutError as exc:
+        return _asked(
+            _failure_of(
+                AppError(
+                    ErrorKind.busy,
+                    str(exc) or f"conversation {name!r} is busy",
+                    submitted=Submitted.no,
+                )
+            ),
+            request,
+        )
+    except (AppError, OSError, ConversationStoreError, ValueError) as exc:
+        return _asked(_failure_of(exc), request)
 
 
 def _asked(outcome: CommandOutcome, request: AskRequest) -> CommandOutcome:
@@ -401,3 +498,69 @@ def _refresh_failed(connector: str, outcome: RefreshOutcome) -> str:
         f"Finish manually: ChatGPT → Settings → Apps → {connector} → Refresh.\n"
         f"Controls I saw: {seen}"
     )
+
+
+async def _ask_once(
+    request: AskRequest,
+    factory: ChannelFactory,
+    store: object,
+    say: Callable[[str], None],
+    files: tuple[ask.ContextFile, ...],
+    schema: Schema | None,
+    convo: object | None,
+    conversation_id: str | None,
+) -> CommandOutcome:
+    save_error: list[Exception] = []
+
+    def on_latch(cid: str) -> None:
+        if convo is None or request.conversation is None:
+            return
+        try:
+            convo.ensure(cid)  # type: ignore[attr-defined]
+        except Exception as exc:  # pragma: no cover - exercised through ask flow
+            save_error.append(exc)
+            say(f"warning: the conversation name could not be saved: {exc}")
+
+    try:
+        channel = factory(
+            request.channel,
+            conversation_id=conversation_id,
+            on_latch=on_latch if request.conversation is not None else None,
+        )
+    except AppError as exc:
+        return _asked(_failure_of(exc), request)
+    outcome = await ask.execute(
+        ask.AskInput(
+            prompt=request.prompt,
+            files=files,
+            images=request.images,
+            schema=schema,
+            request_id=request.request_id,
+        ),
+        ask.Ports(
+            prompt=channel,
+            receipts=store,  # type: ignore[arg-type]
+            say=say,
+        ),
+    )
+    if request.conversation is not None and convo is not None and channel.conversation_id:
+        try:
+            convo.ensure(channel.conversation_id)  # type: ignore[attr-defined]
+        except Exception as exc:
+            if not save_error:
+                say(f"warning: the conversation name could not be saved: {exc}")
+            if outcome.status is RequestStatus.completed:
+                return CommandOutcome(
+                    status=RequestStatus.failed,
+                    error=ErrorInfo(
+                        kind=ErrorKind.error,
+                        message=(
+                            "the reply was received but the conversation name could not be "
+                            f"saved: {exc}"
+                        ),
+                        submitted=Submitted.yes,
+                    ),
+                    conversation_id=outcome.conversation_id or channel.conversation_id,
+                    request_id=outcome.request_id or request.request_id,
+                )
+    return _asked(outcome, request)

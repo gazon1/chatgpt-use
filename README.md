@@ -109,10 +109,33 @@ A reply that was stopped or cut off at the length limit is `incomplete`, never `
 conversation record marks such a turn as closed, just like a finished one, and only
 `finish_details` tells them apart. Failures carry `error: {kind, message, submitted}`. `submitted` is `no`, `yes` or `unknown`.
 `unknown` means Enter was pressed but no receipt appeared, so a retry could post the prompt
-twice. No failure is ever reported as `completed` with an empty result. A reply that fails
+twice. A cancelled turn says what is known: `no` when the prompt never went out, `yes` when the
+submit was confirmed, `unknown` when it cannot be told — a cancel never turns a known state into
+an unknown one. No failure is ever reported as `completed` with an empty result. A reply that fails
 validation is **not** repaired with a follow-up turn: that would be another paid turn you did not
 ask for, so the decision to retry stays with the caller. Schemas must be self-contained, because
 a remote `$ref` is not fetched.
+
+#### Named conversations — `--conversation`
+
+Use `--conversation <NAME>` to keep several `ask` invocations on the same ChatGPT
+conversation:
+
+```bash
+chatgpt-use ask --conversation code-review "Review the architecture"
+chatgpt-use ask --conversation code-review "Now inspect the error handling"
+chatgpt-use ask --conversation code-review "Suggest the smallest fix"
+```
+
+The name is a local alias stored under `~/.chatgpt-use/conversations/<NAME>.json`; the file
+contains the ChatGPT `conversation_id`. On first use chatgpt-use creates a new conversation and
+persists its id as soon as it becomes available. Later invocations reopen that conversation,
+including after CLI restarts. Different names map to independent conversations. Omit
+`--conversation` to keep the current one-shot behavior.
+
+`--conversation` names the ChatGPT conversation. It is distinct from `--session`, which selects a
+Chrome/chrome-use session (tab). Named conversations still follow the same global ChatGPT surface
+lock: they do not permit parallel ChatGPT turns.
 
 #### Request receipts — `--request-id`, `status`, `--busy`
 
@@ -263,6 +286,44 @@ working). Claude Code never knows its brain was swapped.
   which runs its own tools.
 - The most ambitious and most fragile mode (see caveats): Claude Code's prompts are large, tool-call
   fidelity over a text protocol is imperfect, and the web surface rate-limits. **Experimental².**
+
+**What the endpoint serves is a subset of the Anthropic API, not the API.** It is an adapter over a
+browser chat: the sampling controls Anthropic defines (`max_tokens`, `temperature`, `top_p`, `top_k`,
+`stop_sequences`, `metadata`, `thinking`, `tool_choice`) are accepted and ignored — nothing behind a
+browser chat can honour them, and the contract says why, field by field. What it *does* serve is
+`POST /v1/messages` (streaming or not), text and `tool_use` blocks, `tool_result` inputs, and
+`GET /v1/models`; the `usage` fields are always zero, because the browser channel does not meter
+tokens.
+
+Two things are worth knowing before you point a client at it:
+
+- **`stream: true` is buffered SSE, not incremental streaming.** The browser channel returns a
+  *finished* reply, so the endpoint emits the correct event sequence in the correct order, all at
+  once, once the reply exists. A client that waits for `message_start` before showing anything will
+  see no progress until the whole turn is done.
+- **One ChatGPT turn runs at a time, globally.** A second request queues for the same cross-process
+  lock `ask` uses, so two prompts never interleave into one chat.
+
+The wire contract itself — every field, every refusal, every event — is
+[`docs/contract/contract.json`](docs/contract/contract.json) → `serve.endpoint`. It is the source of
+truth, and `tests/python/test_http_protocol.py` checks the endpoint against it; where the Python
+port is stricter than the Rust reference, `docs/contract/BASELINE.md` says so.
+
+**The endpoint binds to loopback by default, and refuses to leave it without a token.** Anything that
+can reach the port can spend your ChatGPT account, so binding beyond this machine needs `--token`, and
+the endpoint will not start otherwise:
+
+```bash
+# the secret goes in the environment, not in argv — every process on the machine can read argv
+export CHATGPT_USE_SERVE_TOKEN="$(head -c 32 /dev/urandom | base64)"
+chatgpt-use serve --host 0.0.0.0
+# callers then send:  Authorization: Bearer $CHATGPT_USE_SERVE_TOKEN
+# --token still works and wins over the environment:
+#   chatgpt-use serve --host 0.0.0.0 --token "$CHATGPT_USE_SERVE_TOKEN"
+```
+
+Anthropic clients already send `ANTHROPIC_AUTH_TOKEN` as a Bearer token, so Claude Code needs no
+extra flag. On loopback no token is required.
 
 All three modes share one engine: **Mode 1** is Mode 2 with tools off; **Mode 3** is Mode 2's tool
 protocol re-dressed as an Anthropic API so an *existing* harness can wear ChatGPT as its model.

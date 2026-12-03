@@ -522,6 +522,7 @@ fn paths() -> Value {
         "throttle": "~/.chatgpt-use/throttle.json",
         "auth": "~/.chatgpt-use/auth.json",
         "projects": "~/.chatgpt-use/projects.json",
+        "conversations": "~/.chatgpt-use/conversations/<name>.json",
         "surface_lock": "~/.chatgpt-web.lock",
         "update_check_cache": "${XDG_CACHE_HOME:-~/.cache}/chatgpt-use/update-check.json",
         "note": "the surface lock deliberately lives outside the state directory: it guards the \
@@ -677,6 +678,13 @@ fn environment() -> Value {
                 "default": "40",
             },
         ],
+        "read_for_serve": [
+            {
+                "name": "CHATGPT_USE_SERVE_TOKEN",
+                "meaning": "the shared secret `serve` asks callers for; an explicit --token \
+                            wins over it",
+            },
+        ],
         "install_script": [
             {"name": "CHATGPT_USE_INSTALL_DIR", "meaning": "where install.sh puts the binary; defaults to ~/.local/bin"},
             {"name": "CHATGPT_USE_VERSION", "meaning": "the release tag install.sh installs; without it the tag is resolved from the API"},
@@ -685,8 +693,10 @@ fn environment() -> Value {
         "test_only": [
             {"name": "CGU_TEST_LOCK_DIR", "meaning": "points the lock tests at a temp directory"},
         ],
-        "note": "Nothing else is read from the environment. The `bash` tool rebuilds the child's \
-                 environment without secret-looking names.",
+        "note": "Nothing else is read from the environment. The `serve` token is the one secret \
+                 a caller may put in the environment instead of in argv, where every process on \
+                 the machine can read it. The `bash` tool rebuilds the child's environment \
+                 without secret-looking names.",
     })
 }
 

@@ -18,7 +18,10 @@ __all__ = [
     "RECEIPT_TRANSITIONS",
     "TERMINAL_OUTCOMES",
     "CommandOutcome",
+    "ConversationBusyError",
+    "ConversationStoreError",
     "ErrorInfo",
+    "OwnerState",
     "Receipt",
     "ReceiptState",
     "ReceiptWriteError",
@@ -29,8 +32,12 @@ __all__ = [
     "has_reply",
     "may_send",
     "merge_submitted",
+    "owner_holds",
     "recoverable",
     "reported_state",
+    "validate_conversation_id",
+    "validate_conversation_name",
+    "valid_conversation_name",
     "valid_request_id",
 ]
 
@@ -47,6 +54,54 @@ def valid_request_id(request_id: str) -> bool:
         and not request_id.startswith(".")
         and all(char.isascii() and (char.isalnum() or char in "._-") for char in request_id)
     )
+
+
+_WINDOWS_RESERVED = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def valid_conversation_name(name: str) -> bool:
+    """The safe file-name alphabet for a named conversation mapping."""
+    return valid_request_id(name) and name.upper() not in _WINDOWS_RESERVED
+
+
+def validate_conversation_name(name: str) -> None:
+    if not valid_request_id(name):
+        raise ValueError(
+            f"invalid conversation name {name!r}: use letters, digits, '.', '_' or '-' (up to 128)"
+        )
+    if name.upper() in _WINDOWS_RESERVED:
+        raise ValueError(
+            f"invalid conversation name {name!r}: reserved file name on Windows"
+        )
+
+
+def validate_conversation_id(conversation_id: str) -> str:
+    """Validate a persisted ChatGPT conversation id before using it in a URL.
+
+    The id comes from local state (and the browser) and is interpolated into a
+    `/c/<id>` path. It must be a conservative single path segment.
+    """
+    if not isinstance(conversation_id, str):
+        raise ConversationStoreError("conversation id must be a non-empty string")
+    cleaned = conversation_id.strip()
+    if not cleaned or len(cleaned) > 128:
+        raise ConversationStoreError("conversation id must be a non-empty string")
+    if any(ch in cleaned for ch in "/?#\\") or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ConversationStoreError("conversation id contains unsafe URL characters")
+    # ChatGPT ids are UUID-like today, but accept the conservative path-segment
+    # alphabet to avoid coupling persistence to one opaque format.
+    if not all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in cleaned):
+        raise ConversationStoreError("conversation id contains unsafe characters")
+    return cleaned
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +128,14 @@ class ReceiptWriteError(RuntimeError):
     because both sides of the write need it — the store raises it, the use
     cases catch it (PR #48 review, issue 3).
     """
+
+
+class ConversationStoreError(RuntimeError):
+    """A named-conversation mapping could not be read or written safely."""
+
+
+class ConversationBusyError(TimeoutError):
+    """A named-conversation lock could not be acquired in time."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +225,36 @@ class Receipt:
             "updated_at": self.updated_at,
         }
         return payload
+
+
+class OwnerState(StrEnum):
+    """What is known about the process a receipt names.
+
+    "Does the pid exist?" and "may this pid be signalled?" are two
+    questions, and one answer for both is how a cancel ends up signalling a
+    stranger: the pid is there, so the process "lives", but it may be
+    somebody else's — the pid of a finished owner, reused.
+
+    - `alive`: our own process is running and holds the request;
+    - `finished`: it is gone, a zombie, or the pid belongs to another
+      program — the owner does not hold the request any more;
+    - `unknown`: something runs under that pid and it could not be
+      identified, so it is neither ours to signal nor proven gone.
+    """
+
+    alive = "alive"
+    finished = "finished"
+    unknown = "unknown"
+
+
+def owner_holds(owner: OwnerState) -> bool:
+    """Does the owner still hold the request?
+
+    An unknown owner does: nobody may take a request that somebody else may
+    still be working on, so `unknown` is treated like `alive` everywhere
+    except where a signal is sent (PR #48 review, round eleven).
+    """
+    return owner is not OwnerState.finished
 
 
 class ResumeStatus(StrEnum):

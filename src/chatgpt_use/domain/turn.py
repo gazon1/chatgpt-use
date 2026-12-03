@@ -35,8 +35,10 @@ __all__ = [
     "Deadline",
     "Fingerprint",
     "LoginProbe",
+    "Observation",
     "PageReading",
     "PageState",
+    "PageView",
     "ReadingKind",
     "RefreshOutcome",
     "RejectionReading",
@@ -48,7 +50,9 @@ __all__ = [
     "classify",
     "composer_fingerprint",
     "convo_drift",
+    "is_transient",
     "judge_record",
+    "observe",
     "reattach_after",
     "strip_private_markers",
     "unpinned_page_lost",
@@ -495,10 +499,80 @@ class ChatLoading:
     the account may serve other chats perfectly well. Issue #32 recovers
     from it, and it needs the message as it is shown — so the observation
     carries it rather than a bare flag.
+
+    `retry` is whether the same panel offered a visible, enabled Retry: the
+    only control the recovery is allowed to press, and the answer to "is
+    there anything to press at all" (corpus 7.1 vs 7.2).
     """
 
     loading: bool = False
     message: str = ""
+    retry: bool = False
+
+
+class Observation(StrEnum):
+    """What the page is showing, as one of the states #32 recovers between.
+
+    The page adapter observes; the turn decides. This is the vocabulary the
+    decision is written in, so the recovery policy is a mapping from an
+    observation to an action and not a pile of selectors:
+
+    - `ready` — a composer to type into.
+    - `generating` — the assistant is streaming, or a tool is running.
+    - `chat_loading` — the chat-specific temporary limit: this one chat will
+      not load, and the account is fine.
+    - `rate_limited` — the account-wide "Too many requests" throttle.
+    - `login_required` — the signed-out page.
+    - `blocked` — a visible dialog that is neither of the two limits.
+    - `detached` — the tab this run was driving is gone.
+    - `unreadable` — the page answered, with nothing usable.
+
+    `detached` and `unreadable` are kept apart because they want different
+    answers: a lost tab is reopened, while an unreadable page is only worth
+    re-reading — reloading it is how a running reply gets interrupted.
+
+    `blocked` and `detached` are the two the adapter proves positively. A
+    quiet page is `ready`, never `generating`: silence is not evidence that a
+    reply is still arriving (corpus 7.6), and it is not evidence that it
+    stopped either — so what to do about silence is the record's business.
+    """
+
+    ready = "ready"
+    generating = "generating"
+    chat_loading = "chat_loading"
+    rate_limited = "rate_limited"
+    login_required = "login_required"
+    blocked = "blocked"
+    detached = "detached"
+    unreadable = "unreadable"
+
+
+@dataclass(frozen=True, slots=True)
+class PageView:
+    """One reading of the page: what it shows, and what the limit panel said.
+
+    The observation alone is not the whole reading. A page that refuses to load
+    also said whether it offered a Retry, and that answer belongs to the same
+    probe: keeping it here is what lets the recovery decide from ONE reading
+    instead of paying for another `chrome-use` process to ask the same question
+    again (the page surface throttles on requests).
+    """
+
+    observation: Observation
+    loading: ChatLoading | None = None
+
+
+def is_transient(observation: Observation) -> bool:
+    """Is this a page state that recovers by itself, with time or a reattach?
+
+    The chat-loading limit and a lost tab are transient: the conversation is
+    on the server and the same chat is worth going back to. A throttle is
+    NOT — it is the account cooling down, and a recovery loop would only dig
+    deeper (corpus 7.4). A visible dialog is not transient either: retrying it
+    changes nothing, and neither is an unreadable page — it is re-read, and a
+    reload is what would interrupt a reply that is still running.
+    """
+    return observation in (Observation.chat_loading, Observation.detached)
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,3 +624,51 @@ class RefreshOutcome:
     refresh: str = ""
     step: str = ""
     controls: tuple[str, ...] = ()
+
+
+def observe(
+    reading: PageReading,
+    *,
+    loading: ChatLoading | None = None,
+    composer: ComposerState | None = None,
+    login: LoginProbe | None = None,
+    dialog: str = "",
+) -> tuple[Observation, str]:
+    """What the page is showing, and the text in the way when there is one.
+
+    A pure mapping, so the precedence is decided once and tested without a
+    browser. The order is the issue's, and it is not arbitrary:
+
+    1. a lost tab outranks everything — nothing else can be read there;
+    2. the chat-specific limit outranks the account throttle: they want
+       opposite answers (recover vs. cool down), and the limit is the more
+       specific claim — it is about *this* chat, and the account may be fine;
+    3. the throttle outranks `ready`: a page showing "Too many requests" is
+       not a page to type into, composer or no composer;
+    4. a visible dialog outranks `ready`, for the same reason — it is the one
+       thing a caller can act on;
+    5. then the signed-out page, then generation, then the composer.
+    """
+    if reading.kind is ReadingKind.detached:
+        return Observation.detached, reading.detail
+    if loading is not None and loading.loading:
+        return Observation.chat_loading, loading.message
+    state = reading.state
+    if (state is not None and state.limited) or (composer is not None and composer.limited):
+        return Observation.rate_limited, ""
+    if login is not None and login.readable and login.login:
+        return Observation.login_required, login.describe()
+    if dialog:
+        return Observation.blocked, dialog
+    if state is not None and state.stop:
+        return Observation.generating, ""
+    if reading.kind is ReadingKind.unreadable and composer is None:
+        # Nothing usable was read, and nothing else was asked: an unreadable
+        # page is not a ready one.
+        return Observation.unreadable, ""
+    if composer is not None and not composer.composer:
+        # A composer probe is positive evidence: it looked, and there is no
+        # composer. With no limit and no dialog, that is a page that did not
+        # render — which a reattach fixes, and pressing keys does not.
+        return Observation.detached, "the page shows no composer"
+    return Observation.ready, ""

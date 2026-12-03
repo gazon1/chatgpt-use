@@ -238,6 +238,13 @@ pub struct AskArgs {
     /// An id whose request may have reached ChatGPT is never sent again.
     #[arg(long = "request-id", value_name = "ID")]
     pub request_id: Option<String>,
+    /// Name of a persistent ChatGPT conversation. On first use a new conversation
+    /// is created and its id is stored under ~/.chatgpt-use/conversations/; later
+    /// uses with the same name reopen that conversation, including after CLI
+    /// restarts. Different names are independent. Omit it to keep the current
+    /// one-shot behavior.
+    #[arg(long = "conversation", value_name = "NAME")]
+    pub conversation: Option<String>,
     #[command(flatten)]
     pub channel: ChannelArgs,
 }
@@ -290,6 +297,12 @@ pub struct ServeArgs {
     /// Bind host.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
+    /// Shared secret callers must present as a Bearer token. Required when
+    /// --host is not loopback; without it the endpoint refuses to bind beyond
+    /// this machine. Also read from CHATGPT_USE_SERVE_TOKEN, so the secret does
+    /// not have to sit in the process list.
+    #[arg(long, env = "CHATGPT_USE_SERVE_TOKEN")]
+    pub token: Option<String>,
     #[command(flatten)]
     pub channel: ChannelArgs,
 }

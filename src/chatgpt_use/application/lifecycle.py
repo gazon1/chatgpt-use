@@ -22,7 +22,8 @@ import json
 import os
 import signal
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Protocol
 
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
@@ -37,6 +38,7 @@ from ..domain.lifecycle import (
 from ..domain.models import (
     CommandOutcome,
     ErrorInfo,
+    OwnerState,
     Receipt,
     ReceiptState,
     ReceiptWriteError,
@@ -88,7 +90,9 @@ class Receipts(Protocol):
 
     def load(self, request_id: str) -> Receipt | None: ...
 
-    def alive(self, pid: int) -> bool: ...
+    def owner(self, receipt: Receipt) -> OwnerState:
+        """What is known about the process that owns `receipt`."""
+        ...
 
     def cancel_marker(self, request_id: str, token: str) -> os.PathLike[str]: ...
 
@@ -137,7 +141,7 @@ def status(request_id: str, *, receipts: Receipts) -> CommandOutcome:
     receipt = receipts.load(request_id)
     if receipt is None:
         return _refused(f'no receipt for request "{request_id}"')
-    fields = status_json(receipt, receipts.alive(receipt.pid))
+    fields = status_json(receipt, receipts.owner(receipt))
     return CommandOutcome(
         status=RequestStatus.completed,
         text=json.dumps(fields, ensure_ascii=False),
@@ -168,9 +172,8 @@ async def resume(
     wait lasts, so `status` and `cancel` treat the wait as live and reach THIS
     process. The claim decides under the receipt's lock, so a request that
     ended between the first read and the claim is reported instead of waited
-    for, and the conversation to attach to is the one the claim read. A re-read
-    that fails puts the receipt back as it was: a throttled or cancelled
-    re-read does not undo a request that had completed.
+    for, and the conversation to attach to is the one the claim read. The
+    claim is a lease: it is given back when the wait ends, however it ends.
     """
     if not valid_request_id(request_id):
         return _failure(ErrorKind.error, f'invalid request id "{request_id}"', Submitted.no)
@@ -197,42 +200,32 @@ async def resume(
         return _tagged(refused, request_id)
     conversation = claim.conversation_id or ""
     prior = claim.receipt or receipt
-    try:
-        reply = await channel.await_reply(conversation, budget=channel.timeout)
-        outcome = envelope_for(reply, schema)
-    except AppError as exc:
-        outcome = _failure(exc.kind, exc.message, exc.submitted or Submitted.yes)
-    else:
-        # Resume never sends, so a failure here says nothing about submission;
-        # what the caller needs is whether the ORIGINAL request reached ChatGPT.
-        outcome = _with_prior_submission(outcome, prior)
-    if _replied(outcome):
-        # One write closes the request: the store reads it, decides that the
-        # reply proves the submission and saves the end state.
+    with _lease(receipts, request_id, claim, say=say):
         try:
-            receipts.finish(
-                request_id,
-                status=str(outcome.status),
-                submitted=None,
-                error=outcome.error,
-                conversation_id=conversation,
-            )
-        except ReceiptWriteError as exc:
-            # The reply arrived; the record of it did not. The answer is still
-            # returned, and the state is reported as unreliable (PR #48 review,
-            # issue 3).
-            _persistence_warning(say, exc)
-    else:
-        # This process is done waiting, so it must stop looking like the
-        # request's owner: the receipt goes back to the pid it had, or to no
-        # owner at all. Otherwise a later `cancel` sees a live owner (us), and
-        # a later `status` reports `running` for work nobody is doing. The
-        # rollback matches the claim it undoes, so a request that ended
-        # meanwhile keeps the outcome it recorded.
-        try:
-            receipts.release_resume(request_id, claimed=claim.claimed or prior, previous=prior)
-        except ReceiptWriteError as exc:
-            _persistence_warning(say, exc)
+            reply = await channel.await_reply(conversation, budget=channel.timeout)
+            outcome = envelope_for(reply, schema)
+        except AppError as exc:
+            outcome = _failure(exc.kind, exc.message, exc.submitted or Submitted.yes)
+        else:
+            # Resume never sends, so a failure here says nothing about submission;
+            # what the caller needs is whether the ORIGINAL request reached ChatGPT.
+            outcome = _with_prior_submission(outcome, prior)
+        if _replied(outcome):
+            # One write closes the request: the store reads it, decides that the
+            # reply proves the submission and saves the end state.
+            try:
+                receipts.finish(
+                    request_id,
+                    status=str(outcome.status),
+                    submitted=None,
+                    error=outcome.error,
+                    conversation_id=conversation,
+                )
+            except ReceiptWriteError as exc:
+                # The reply arrived; the record of it did not. The answer is still
+                # returned, and the state is reported as unreliable (PR #48 review,
+                # issue 3).
+                _persistence_warning(say, exc)
     # A timeout, a throttle or a lost transport during the re-read says
     # nothing about the generation: it may still be running server-side, so
     # the receipt is left exactly as it is (PR #48 review, round two). That is
@@ -243,6 +236,40 @@ async def resume(
         _with_conversation(outcome, conversation, text=text if isinstance(text, str) else None),
         request_id,
     )
+
+
+@contextmanager
+def _lease(
+    receipts: Receipts,
+    request_id: str,
+    claim: ResumeClaim,
+    *,
+    say: Callable[[str], None] = _silent,
+) -> Iterator[None]:
+    """The claim a resume holds, given back when the wait ends — however it ends.
+
+    The claim is a resource, not a step: a cancelled task, an exception
+    nobody planned for, or a plain failure all have to give it back. A
+    receipt left owned by a process that is no longer waiting for it makes
+    the next `resume` report `busy` forever (PR #48 review, round eleven,
+    finding 5).
+
+    The rollback matches the claim it undoes: a request that ended
+    meanwhile keeps the outcome it recorded, and a receipt that another run
+    owns now is not touched.
+    """
+    try:
+        yield
+    finally:
+        claimed = claim.claimed
+        previous = claim.receipt
+        if claimed is not None and previous is not None:
+            try:
+                receipts.release_resume(request_id, claimed=claimed, previous=previous)
+            except ReceiptWriteError as exc:
+                # The rollback failed. Whatever went wrong first still wins:
+                # the original exception is not replaced by this one.
+                _persistence_warning(say, exc)
 
 
 def _replied(outcome: CommandOutcome) -> bool:
@@ -290,6 +317,9 @@ async def cancel(
     conversation and stops that one. Either way `cancelled` is reported only
     when the record confirms it, and a stop that never confirms is
     `cancel_requested`, not a claim.
+
+    Only a process that is provably ours is signalled: a pid that exists is
+    not enough, because the pid may belong to a stranger that inherited it.
     """
     if not valid_request_id(request_id):
         return _tagged(
@@ -301,7 +331,7 @@ async def cancel(
             _failure(ErrorKind.error, f'no receipt for request "{request_id}"', None), request_id
         )
 
-    route = cancel_route(receipt, receipts.alive(receipt.pid))
+    route = cancel_route(receipt, receipts.owner(receipt))
     if route is CancelRoute.settled:
         return _tagged(finished(receipt), request_id)
     if route is CancelRoute.marker:

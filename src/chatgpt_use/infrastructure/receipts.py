@@ -18,9 +18,8 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
@@ -30,6 +29,7 @@ from ..domain.lifecycle import busy, resume_plan
 from ..domain.models import (
     CommandOutcome,
     ErrorInfo,
+    OwnerState,
     Receipt,
     ReceiptState,
     ReceiptWriteError,
@@ -38,18 +38,20 @@ from ..domain.models import (
     can_close,
     may_send,
     merge_submitted,
+    owner_holds,
     recoverable,
     valid_request_id,
 )
 from .atomic import fsync_dir, write_atomic
 from .filelock import file_lock, lock_path
 from .paths import Paths
+from .process import owner_state, self_create_time
 
 __all__ = [
+    "OWNER_CREATE_TIME",
     "OWNER_MCP",
     "ReceiptStore",
     "now_secs",
-    "owner_alive",
     "receipt_lock_path",
 ]
 
@@ -57,6 +59,14 @@ __all__ = [
 #: pid is the whole server, so a signal would end every request it holds, and
 #: it is cancelled through its marker file instead.
 OWNER_MCP = "mcp"
+
+#: When the process that owns the request started, next to its pid.
+#:
+#: A pid is not an identity: the operating system reuses it, and the next run
+#: of the same program may get the pid of the run before it. The creation
+#: time is what tells the two apart, so a receipt that records it can be
+#: checked against the process table (PR #48 review, round twelve, finding 2).
+OWNER_CREATE_TIME = "owner_create_time"
 
 
 def receipt_lock_path(receipt: Path) -> Path:
@@ -121,7 +131,7 @@ class ReceiptStore:
             pid=os.getpid(),
             created_at=now_secs(),
             updated_at=now_secs(),
-            extra={"owner": owner, "owner_token": token} if owner else {},
+            extra=_owned_extra({"owner": owner, "owner_token": token} if owner else {}),
         )
         path = self.path(request_id)
         try:
@@ -172,9 +182,9 @@ class ReceiptStore:
 
     # -- the lifecycle ---------------------------------------------------
 
-    def alive(self, pid: int) -> bool:
-        """Is `pid` still a chatgpt-use process? The store's owner check."""
-        return owner_alive(pid)
+    def owner(self, receipt: Receipt) -> OwnerState:
+        """What is known about the process that owns the receipt."""
+        return owner_state(receipt.pid, _owner_create_time(receipt))
 
     def claim_resume(self, request_id: str) -> ResumeClaim:
         """Take ownership of a request to wait for its reply, atomically.
@@ -197,7 +207,8 @@ class ReceiptStore:
                 current, unreadable = self.load_unreadable(request_id)
                 if unreadable or current is None:
                     return ResumeClaim(status=ResumeStatus.refused)
-                decision = resume_plan(current, owner_alive(current.pid))
+                owner = owner_state(current.pid, _owner_create_time(current))
+                decision = resume_plan(current, owner)
                 if isinstance(decision, CommandOutcome):
                     # The request is over, or cannot be resumed: nothing is
                     # written, so the receipt keeps its owner and its stamp.
@@ -206,9 +217,11 @@ class ReceiptStore:
                         receipt=current,
                         outcome=decision,
                     )
-                if current.pid and owner_alive(current.pid):
+                if current.pid and owner_holds(owner):
                     # A live owner holds it, whatever the plan says: two waits
-                    # on one conversation would both look like its owner.
+                    # on one conversation would both look like its owner. An
+                    # owner that could not be identified holds it too: nobody
+                    # may take a request somebody else may still be working on.
                     return ResumeClaim(
                         status=ResumeStatus.busy,
                         receipt=current,
@@ -220,6 +233,7 @@ class ReceiptStore:
                         "state": _claimed_state(current.state),
                         "pid": os.getpid(),
                         "updated_at": now_secs(),
+                        "extra": _owned_extra(current.extra),
                     }
                 )
                 self._save(taken)
@@ -256,7 +270,14 @@ class ReceiptStore:
                 return None  # the receipt changed since our claim: it is not ours to undo
             if receipt.pid != os.getpid():
                 return None  # somebody else owns it now
-            return Receipt(**{**_fields(receipt), "pid": previous.pid, "state": previous.state})
+            return Receipt(
+                **{
+                    **_fields(receipt),
+                    "pid": previous.pid,
+                    "state": previous.state,
+                    "extra": _released_extra(receipt.extra, previous.extra),
+                }
+            )
 
         return self._apply(request_id, change)
 
@@ -410,6 +431,42 @@ def _claim_status(outcome: CommandOutcome) -> ResumeStatus:
     return ResumeStatus.refused
 
 
+def _owned_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
+    """The extra fields of a receipt this process owns.
+
+    The creation time of this process goes next to its pid, so that a later
+    run can tell it from another process that inherited the pid.
+    """
+    started = self_create_time()
+    if started is None:
+        return dict(extra)
+    return {**extra, OWNER_CREATE_TIME: started}
+
+
+def _released_extra(current: Mapping[str, Any], previous: Mapping[str, Any]) -> dict[str, Any]:
+    """The extra fields of a receipt that is given back.
+
+    The creation time goes back to the owner it belonged to: a rollback that
+    left our own time there would describe a process that never owned the
+    request.
+    """
+    extra = dict(current)
+    started = previous.get(OWNER_CREATE_TIME)
+    if started is None:
+        extra.pop(OWNER_CREATE_TIME, None)
+    else:
+        extra[OWNER_CREATE_TIME] = started
+    return extra
+
+
+def _owner_create_time(receipt: Receipt) -> float | None:
+    """When the process that owns the receipt started, if it was recorded."""
+    value = receipt.extra.get(OWNER_CREATE_TIME)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
+
+
 def _claimed_state(state: ReceiptState) -> ReceiptState:
     """The state a claimed receipt carries while the wait lasts.
 
@@ -522,56 +579,3 @@ def _error_from(value: Any) -> ErrorInfo | None:
 
 def _optional_str(value: Any) -> str | None:
     return None if value is None else str(value)
-
-
-def owner_alive(pid: int) -> bool:
-    """Is `pid` still a chatgpt-use process?
-
-    Pids are reused, and `cancel` signals this pid, so a live process that is
-    something else must not count. The Rust reference asks the OS for the
-    process name (`ps` / `tasklist`); this does the same, and additionally
-    reads `/proc` where it exists — cheaper, and it is the platform the
-    tests run on.
-    """
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        return _windows_alive(pid)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return _named_right(pid)
-
-
-def _named_right(pid: int) -> bool:
-    """Does `/proc` agree that this pid is a chatgpt-use process?
-
-    Without `/proc` the liveness check above is all there is: the pid exists,
-    which is what the caller needs to know before deciding a request is
-    running.
-    """
-    try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return True
-    return b"chatgpt-use" in cmdline or not cmdline
-
-
-def _windows_alive(pid: int) -> bool:
-    """`tasklist` says whether the pid lives, and whether it is ours."""
-    try:
-        out = subprocess.run(  # noqa: S603 - a fixed argument list
-            ["tasklist.exe", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],  # noqa: S607
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return out.returncode == 0 and "chatgpt-use" in out.stdout.lower()

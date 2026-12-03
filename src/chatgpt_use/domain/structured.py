@@ -18,7 +18,7 @@ lives in the use case.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -205,19 +205,19 @@ _DECODER = json.JSONDecoder()
 def _first_structure(text: str) -> str | None:
     """The first balanced `{...}` or `[...]` in `text`, in source order.
 
-    A structure that never closes ends the scan: everything after it is
-    inside it, and a value nested in a damaged structure is a fragment of it,
-    not an answer (PR #48 review, finding 5).
+    A structure that never closes ends the scan — unless it never was a
+    structure: a brace in prose that only looks like JSON (`{"key": some
+    words`) opens nothing, so the scan goes on to the next candidate
+    (PR #48 review, round three, finding 5, and round eleven, finding 2).
 
-    An opener that cannot begin a JSON value is prose — `{some explanatory
-    text` opens nothing — so the scan goes on to the next candidate instead of
-    stopping on a brace that was never a structure (PR #48 review, round
-    three, finding 5).
+    A candidate that IS a JSON document that lost its end still ends the
+    scan: everything after it is inside it, and a value nested in a damaged
+    structure is a fragment of it, not an answer.
 
-    shortcut: prose that opens a JSON-looking structure (`{"` inside a
-    sentence) still hides the JSON below it. Upgrade when a real reply shows
-    that shape — the fix is to tell prose braces from JSON ones, not to weaken
-    the nesting rule.
+    shortcut: prose that opens a JSON-looking structure with a real JSON
+    value in it (`{"key": 1` in a sentence) still hides the JSON below it.
+    The two shapes cannot be told apart without guessing, and guessing here
+    would bring the nested-fragment bug back.
     """
     at = 0
     while True:
@@ -229,7 +229,10 @@ def _first_structure(text: str) -> str | None:
             continue
         end = _balanced_end(text, start)
         if end < 0:
-            return None  # a damaged structure: no fragment is taken out of it
+            if _damaged_json(text, start):
+                return None  # a damaged document: no fragment is taken out of it
+            at = start + 1  # prose that only looks like JSON: keep looking
+            continue
         span = text[start:end]
         try:
             _DECODER.decode(span)
@@ -237,6 +240,30 @@ def _first_structure(text: str) -> str | None:
             at = end  # not JSON after all (`{false}` in a code block); keep looking
             continue
         return span
+
+
+def _damaged_json(text: str, start: int) -> bool:
+    """Is the fragment at `start` a JSON document that lost its end?
+
+    A member with a real JSON value (`"key": 1`, `"key": {"a": 2}`) means the
+    text was JSON and was cut: everything after it is inside that document.
+    Prose that merely looks like JSON (`{"key": some words`) has no such
+    member, and the answer below it is still the answer.
+    """
+    key = text.find('"', start)
+    if key < 0:
+        return False
+    colon = text.find(":", key)
+    if colon < 0:
+        return False
+    value = text[colon + 1 :].lstrip()
+    if not value:
+        return False
+    try:
+        _DECODER.raw_decode(value)
+    except json.JSONDecodeError:
+        return False
+    return True
 
 
 def _looks_like_json(text: str, start: int) -> bool:
@@ -310,20 +337,37 @@ def _scalar(text: str) -> str | None:
     A number or literal embedded in a sentence is prose, not an answer, so a
     candidate sitting inside words is skipped: only a scalar that stands on
     its own — after a colon, on its own line, after punctuation — counts.
+
+    A quoted region is prose when the string in it was refused, so the
+    number inside it is prose too: `The count is "42".` offers no value at
+    all (PR #48 review, round twelve, finding 1).
     """
     quoted = _first_string(text)
     if quoted is not None:
         return quoted
-    return _first_number(text)
+    return _first_number(text, _quoted_spans(text))
 
 
 def _first_string(text: str) -> str | None:
-    """The first JSON string in `text`, escapes and all.
+    """The JSON string in `text` that its surroundings offer as the answer.
+
+    A quote in a sentence is prose: `The word "status" appears above` names
+    a word, it does not answer, and a schema that says `type: string` must
+    not be satisfied by it (PR #48 review, round eleven, finding 1).
+
+    A string is an answer when it stands on its own, when a marker
+    introduces it (`Answer:`, `Result:`) or when a label introduces it
+    (`name: "x"`). Ending the reply is not a reason on its own: `The word
+    "status".` ends with a quote and answers nothing (PR #48 review, round
+    twelve, finding 1). Of several candidates the strongest context wins,
+    and among equals the later one: the answer is usually the last thing
+    the reply says.
 
     The string is read with the standard decoder, so an escaped quote or a
     doubled backslash ends the string where it really ends — not where the
     next quote happens to be.
     """
+    best: tuple[int, str] | None = None
     at = text.find('"')
     while at >= 0:
         try:
@@ -332,15 +376,68 @@ def _first_string(text: str) -> str | None:
             at = text.find('"', at + 1)
             continue
         if isinstance(value, str):
-            return text[at:end]
+            score = _string_score(text, at, end)
+            if best is None or score >= best[0]:
+                best = (score, text[at:end])
         at = text.find('"', at + 1)
-    return None
+    if best is None or best[0] <= 0:
+        return None
+    return best[1]
 
 
-def _first_number(text: str) -> str | None:
-    """The first number or literal in `text` that stands on its own."""
+#: The words that introduce an answer, and so outrank a plain label.
+_MARKERS = ("answer:", "result:", "output:", "json:")
+
+
+def _string_score(text: str, start: int, end: int) -> int:
+    """How strongly the surroundings say that this string is the answer.
+
+    4 — a marker introduces it (`Result: "ok"`);
+    3 — it stands alone on its line;
+    2 — a label introduces it (`name: "ok"`);
+    0 — it is quoted inside a sentence, which is prose.
+
+    The end of the reply is not a context of its own: a quote that ends a
+    sentence (`The word "status".`) is prose, and the sentence it ends says
+    nothing about the answer (PR #48 review, round twelve, finding 1).
+    """
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end < 0:
+        line_end = len(text)
+    before = text[line_start:start]
+    after = text[end:line_end]
+    if after.lstrip()[:1].isalpha():
+        return 0  # a word follows the quote: it is quoted inside a sentence
+    if not before.strip() and not after.strip(" \t\r\n.,;:!?"):
+        return 3  # the quote stands alone on its line
+    return _introduced(before)
+
+
+def _introduced(before: str) -> int:
+    """Does a marker or a label introduce the value? How strongly?"""
+    stripped = before.rstrip()
+    if not stripped:
+        return 0
+    lowered = stripped.lower()
+    if any(lowered.endswith(marker) for marker in _MARKERS):
+        return 4
+    if stripped.endswith(":"):
+        return 2
+    return 0
+
+
+def _first_number(text: str, spans: Sequence[tuple[int, int]] = ()) -> str | None:
+    """The first number or literal in `text` that stands on its own.
+
+    A number inside a quoted string is part of that quote, and a quote that
+    was refused as an answer is prose: `The count is "42".` offers no
+    number (PR #48 review, round twelve, finding 1).
+    """
     for index, char in enumerate(text):
         if char not in "-0123456789tfn":
+            continue
+        if any(start < index < end for start, end in spans):
             continue
         try:
             _value, end = _DECODER.raw_decode(text, index)
@@ -350,6 +447,24 @@ def _first_number(text: str) -> str | None:
             continue
         return text[index:end]
     return None
+
+
+def _quoted_spans(text: str) -> list[tuple[int, int]]:
+    """The spans of the quoted strings in `text`, in source order."""
+    spans: list[tuple[int, int]] = []
+    at = text.find('"')
+    while at >= 0:
+        try:
+            value, end = _DECODER.raw_decode(text, at)
+        except json.JSONDecodeError:
+            at = text.find('"', at + 1)
+            continue
+        if isinstance(value, str):
+            spans.append((at, end))
+            at = end
+            continue
+        at = text.find('"', at + 1)
+    return spans
 
 
 def _inside_prose(text: str, start: int, end: int) -> bool:
