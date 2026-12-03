@@ -56,7 +56,9 @@ class ReviewWorkspace:
 class ReviewWorkspacePort(Protocol):
     """Creates and destroys the isolated tree `review` reads."""
 
-    def prepare(self, cwd: Path, base: str) -> ReviewWorkspace: ...
+    def prepare(
+        self, cwd: Path, base: str, *, cancelled: threading.Event | None = None
+    ) -> ReviewWorkspace: ...
 
     def cleanup(self, workspace: ReviewWorkspace) -> None: ...
 

@@ -137,11 +137,29 @@ async def run_review(
     The user's working tree is never touched: the reviewer reads a detached
     worktree of HEAD with the uncommitted and untracked work copied in, and it
     is cleaned up on every exit unless `--keep`.
+
+    Preparing the worktree is OFF THE EVENT LOOP and it takes a cancel flag
+    (review R8). It copies the working tree, so on a large change it is the
+    longest part of a review; on the loop it froze every other task including
+    the cancellation itself, and no flag existed for `git` to poll, so a
+    cancelled review kept copying while `finally` waited to delete the
+    directory those commands were still using. Setting the flag in the
+    `BaseException` arm is what turns "stop waiting" into "stop `git`":
+    `prepare_workspace` removes its own worktree on any exception.
     """
+    cancel = threading.Event()
     try:
-        ws = workspace.prepare(Path.cwd(), request.base)
-    except Exception as exc:
-        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+        import anyio
+
+        ws = await anyio.to_thread.run_sync(
+            lambda: workspace.prepare(Path.cwd(), request.base, cancelled=cancel),
+            abandon_on_cancel=True,
+        )
+    except BaseException as exc:
+        cancel.set()
+        if isinstance(exc, Exception):
+            return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+        raise
     say(
         f"reviewing {ws.changed_files} change(s) since {request.base} "
         f"({ws.merge_base[:12]}) in {ws.dir}"

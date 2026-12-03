@@ -54,9 +54,59 @@ def test_a_held_pipe_is_reported_as_partial_output(tmp_path: Path) -> None:
         mode=PermissionMode.safe,
         timeout=10,
     )
-    assert result.truncated, "a held pipe was not reported as partial"
+    # A held pipe is NOT the byte cap: it has its own field, and `truncated`
+    # keeps meaning exactly one thing (review R8).
+    assert result.pipe_held, "a held pipe was not reported as partial"
+    assert not result.truncated, "a held pipe was reported as a byte-cap truncation"
     rendered = result.render()
     assert "PARTIAL" in rendered
+
+
+# -- R8: cancelling a review reaches the worktree preparation too ----------
+
+
+def test_a_cancelled_prepare_passes_the_flag_to_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`prepare_workspace` copied the tree with NO cancel flag (review R8).
+
+    It is the longest part of a review on a large change, and the cleanup in
+    `finally` was racing commands that could still be copying. The flag now
+    reaches discovery and every command, and cleanup deliberately does not
+    use it.
+    """
+    import subprocess
+
+    from chatgpt_use.adapters.tools import worktree
+
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
+    for key, value in (("user.email", "t@example.com"), ("user.name", "T")):
+        subprocess.run(["git", "config", key, value], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "a.txt").write_text("one\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "first"], cwd=tmp_path, check=True, capture_output=True)
+
+    from chatgpt_use.adapters.git import command as git_command
+
+    seen: list[object] = []
+    real = git_command.run_bounded
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("cancelled"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(git_command, "run_bounded", spy)
+    flag = threading.Event()
+    ws = worktree.prepare_workspace(tmp_path, "main", cancelled=flag)
+    try:
+        assert seen, "prepare ran no git command at all"
+        # Every `git` the preparation started — discovery, the merge-base,
+        # `worktree add`, the diff, the apply, `ls-files`, `add` — polled
+        # THIS call's flag.
+        missing = [entry for entry in seen if entry is not flag]
+        assert not missing, f"{len(missing)} of {len(seen)} git commands had no cancel flag"
+    finally:
+        worktree.cleanup_workspace(ws)
 
 
 def test_wait_bounded_reports_the_cap_and_not_a_full_result() -> None:

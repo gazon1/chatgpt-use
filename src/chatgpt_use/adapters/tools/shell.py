@@ -207,10 +207,12 @@ def _collect(
         # descendant kept stdout open, so what was captured is only what
         # arrived before the grace ran out. Reporting it without saying so
         # reads as the command's complete answer (review R7).
-        # BOTH are PARTIAL: `capped` hit the byte limit, `pipe_held` ended the
-        # read because a descendant kept stdout open. A caller that checks only
-        # `truncated` must see either one (review R7).
-        truncated=waited.end in (End.capped, End.pipe_held),
+        # `truncated` means ONE thing: the byte cap was hit. A held pipe ends
+        # the read for a different reason and has its own field, so folding the
+        # two together would leave a caller unable to tell "the output was cut
+        # at 1 MB" from "a descendant outlived the shell". `render` reports
+        # both, each in its own words.
+        truncated=waited.end is End.capped,
         pipe_held=waited.end is End.pipe_held,
         timeout=timeout or 0,
     )

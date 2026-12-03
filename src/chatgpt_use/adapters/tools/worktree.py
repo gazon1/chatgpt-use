@@ -25,6 +25,7 @@ import contextlib
 import os
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,26 +53,38 @@ class _Located(ReviewWorkspace):
     repo: Path = Path()
 
 
-def prepare_workspace(cwd: Path, base: str) -> ReviewWorkspace:
+def prepare_workspace(
+    cwd: Path, base: str, *, cancelled: threading.Event | None = None
+) -> ReviewWorkspace:
     """A detached worktree of HEAD with the working tree's changes applied.
 
     Discovery and the merge-base come from the git facade (`adapters/git`); the
     worktree commands and the binary patch go through its bounded wrapper. No
     `Repo` object leaves that module.
+
+    `cancelled` reaches EVERY git command here, discovery included (review R8).
+    Preparing a worktree copies the working tree, so on a large change it is the
+    longest part of a review; leaving it uncancelled meant a cancelled review
+    kept copying for up to a minute per command, racing the cleanup that was
+    trying to delete the directory those commands still used. Cleanup itself is
+    deliberately NOT cancelled: cancellation must not be able to prevent the
+    worktree from being removed.
     """
-    git = GitFacade.discover(cwd)
+    git = GitFacade.discover(cwd, cancelled=cancelled)
     repo = git.root
-    merge_base = git.merge_base(base)
+    merge_base = git.merge_base(base, cancelled=cancelled)
     worktree = _fresh_directory(repo)
     # Drop registrations of worktrees whose directories are gone (a run that a
     # SIGKILL ended before it could clean up), so `add` is never refused for one.
-    git.run("worktree", "prune", check=False)
+    git.run("worktree", "prune", check=False, cancelled=cancelled)
     try:
-        git.run("worktree", "add", "--detach", str(worktree), "HEAD")
-        excluded = _copy_changes(git, worktree)
+        git.run("worktree", "add", "--detach", str(worktree), "HEAD", cancelled=cancelled)
+        excluded = _copy_changes(git, worktree, cancelled=cancelled)
         # `-z` and a NUL split: a git path may contain a newline, so
         # `splitlines()` would undercount a file whose name has one.
-        changed = git.run("diff", merge_base, "--name-only", "-z", cwd=worktree).stdout
+        changed = git.run(
+            "diff", merge_base, "--name-only", "-z", cwd=worktree, cancelled=cancelled
+        ).stdout
         return _Located(
             repo=repo,
             dir=worktree,
@@ -97,7 +110,9 @@ def _fresh_directory(repo: Path) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"chatgpt-use-review-{os.getpid()}-"))
 
 
-def _copy_changes(git: GitFacade, worktree: Path) -> tuple[str, ...]:
+def _copy_changes(
+    git: GitFacade, worktree: Path, *, cancelled: threading.Event | None = None
+) -> tuple[str, ...]:
     """Apply the tracked diff, then materialise the untracked files.
 
     Returns the untracked entries that were NOT carried into the worktree, so
@@ -108,14 +123,14 @@ def _copy_changes(git: GitFacade, worktree: Path) -> tuple[str, ...]:
     broken link is recreated broken rather than failing the review.
     """
     excluded: list[str] = []
-    diff = git.run("diff", "HEAD", "--binary")
+    diff = git.run("diff", "HEAD", "--binary", cancelled=cancelled)
     _refuse_if_cut(diff, "the tracked diff")
     patch = diff.stdout
     if patch:
         # The patch goes in on stdin, so there is no temp file to leak or cap.
-        git.run("apply", "--whitespace=nowarn", "-", stdin=patch, cwd=worktree)
+        git.run("apply", "--whitespace=nowarn", "-", stdin=patch, cwd=worktree, cancelled=cancelled)
 
-    listing = git.run("ls-files", "--others", "--exclude-standard", "-z")
+    listing = git.run("ls-files", "--others", "--exclude-standard", "-z", cancelled=cancelled)
     # A cut listing is the dangerous one: `split("\0")` on a truncated stream
     # yields the files it got to, and the review would then look complete while
     # silently missing untracked work. A cut PATCH is caught by `git apply`
@@ -147,7 +162,7 @@ def _copy_changes(git: GitFacade, worktree: Path) -> tuple[str, ...]:
             continue
         # `--intent-to-add` is what makes `git diff` in the worktree show a
         # file that was never committed; `IndexFile.add()` is not the same.
-        git.run("add", "--intent-to-add", "--", rel, cwd=worktree)
+        git.run("add", "--intent-to-add", "--", rel, cwd=worktree, cancelled=cancelled)
     return tuple(excluded)
 
 
@@ -233,6 +248,12 @@ def cleanup_workspace(ws: ReviewWorkspace) -> None:
 
 
 def _cleanup_located(git: GitFacade, worktree: Path) -> None:
+    """Remove the worktree. Deliberately uncancelled (review R8).
+
+    Every `run` here leaves the flag unset: a cancellation is exactly when this
+    has to finish, so passing the caller's event would let the cancel stop the
+    removal and leave the directory registered on disk.
+    """
     with contextlib.suppress(Exception):
         git.run("worktree", "remove", "--force", str(worktree), check=False)
     shutil.rmtree(worktree, ignore_errors=True)
@@ -243,8 +264,10 @@ def _cleanup_located(git: GitFacade, worktree: Path) -> None:
 class GitWorktree:
     """`application.ports.ReviewWorkspacePort` over a real `git worktree`."""
 
-    def prepare(self, cwd: Path, base: str) -> ReviewWorkspace:
-        return prepare_workspace(cwd, base)
+    def prepare(
+        self, cwd: Path, base: str, *, cancelled: threading.Event | None = None
+    ) -> ReviewWorkspace:
+        return prepare_workspace(cwd, base, cancelled=cancelled)
 
     def cleanup(self, workspace: ReviewWorkspace) -> None:
         cleanup_workspace(workspace)

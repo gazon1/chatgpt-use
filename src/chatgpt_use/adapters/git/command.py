@@ -174,13 +174,15 @@ class GitFacade:
 
     # -- questions the facade answers ----------------------------------------
 
-    def merge_base(self, base: str) -> str:
+    def merge_base(self, base: str, *, cancelled: threading.Event | None = None) -> str:
         """The merge-base of `base` and HEAD, as a SHA.
 
         Through `run`, so it has the deadline, the cap, the cancel flag and the
-        isolation every other command gets.
+        isolation every other command gets. The flag is the CALL's, like every
+        other command's: preparing a worktree starts here, so a cancellation
+        has to reach this child too (review R8).
         """
-        out = self.run("merge-base", base, "HEAD", check=False)
+        out = self.run("merge-base", base, "HEAD", check=False, cancelled=cancelled)
         sha = out.stdout.strip()
         if out.returncode != 0 or not sha:
             raise GitError(f"no merge-base with {base!r}; pass --base <branch or commit>")
@@ -209,7 +211,7 @@ class GitFacade:
         """
         # The config options are global, so they come before the subcommand;
         # the diff flags belong to the subcommand, so they come after it.
-        argv = ["git", *self._config_for(args)]
+        argv = ["git", *self._config_for(args, cancelled)]
         if args:
             argv.extend((args[0], *self._flags_for(args), *args[1:]))
         result = self._execute(argv, stdin=stdin, cwd=cwd, cancelled=cancelled)
@@ -269,7 +271,9 @@ class GitFacade:
 
     # -- isolation -----------------------------------------------------------
 
-    def _config_for(self, args: Sequence[str]) -> list[str]:
+    def _config_for(
+        self, args: Sequence[str], cancelled: threading.Event | None = None
+    ) -> list[str]:
         """Per-command config: run no hooks, no helper, no filter driver.
 
         Every way `git` can be made to execute something the user configured:
@@ -306,7 +310,7 @@ class GitFacade:
             "core.fsmonitor=false",
             "--no-pager",
         ]
-        for name in self._filter_names():
+        for name in self._filter_names(cancelled):
             config.extend(
                 [
                     "-c",
@@ -321,11 +325,20 @@ class GitFacade:
             )
         return config
 
-    def _filter_names(self) -> tuple[str, ...]:
-        """The filter drivers this repository configures, cached per facade."""
+    def _filter_names(self, cancelled: threading.Event | None = None) -> tuple[str, ...]:
+        """The filter drivers this repository configures, cached per facade.
+
+        `cancelled` is THIS call's flag, like `run`'s: the ANSWER is cached
+        (it is a config read, the same for every command), but the flag that
+        stops the read is not. It is read on the first git command of a
+        conversation, which is exactly a point where a cancellation has to
+        still reach the child.
+        """
         with _FILTERS_LOCK:
             if self._filters is None:
-                self._filters = _configured_filters(self.root, self._environment_for(None))
+                self._filters = _configured_filters(
+                    self.root, self._environment_for(None), cancelled=cancelled
+                )
             return self._filters
 
     #: Subcommands that honour `--no-ext-diff`/`--no-textconv` — and would
@@ -441,7 +454,9 @@ def _remove_hooks_dir() -> None:
         shutil.rmtree(_HOOKS_DIR, ignore_errors=True)
 
 
-def _configured_filters(root: Path, env: Mapping[str, str]) -> tuple[str, ...]:
+def _configured_filters(
+    root: Path, env: Mapping[str, str], *, cancelled: threading.Event | None = None
+) -> tuple[str, ...]:
     """The filter driver names this repository configures.
 
     **This fails CLOSED.** An earlier version treated any non-zero exit as
@@ -462,7 +477,7 @@ def _configured_filters(root: Path, env: Mapping[str, str]) -> tuple[str, ...]:
         cwd=str(root),
         env=dict(env),
         timeout=GIT_TIMEOUT,
-        cancelled=None,
+        cancelled=cancelled,
         cap=DISCOVERY_CAP,
     )
     if result.stopped or result.truncated:
