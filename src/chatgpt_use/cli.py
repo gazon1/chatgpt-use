@@ -603,8 +603,10 @@ def work(
         WORK_RETRIES,
         "--retries",
         help=(
-            "If ChatGPT replies without evidence it actually ran the tools (a thin or hedging "
-            "report), re-nudge it this many extra times in the same conversation"
+            "Judge the report: if ChatGPT replies without evidence it ran the tools (a thin "
+            "or hedging report), the run is reported as incomplete instead of completed. The "
+            "task is NEVER re-sent automatically, because a thin summary does not prove the "
+            "tools did not run. 0 disables the judgement"
         ),
         metavar="RETRIES",
     ),
