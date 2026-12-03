@@ -128,7 +128,7 @@ Note: `mcp`'s `--profile` is the **tool profile**, not the Chrome profile.
 | Flag | Default | Meaning |
 |---|---|---|
 | `TASK` (positional, required) | — | The task ChatGPT carries out on the project through its connector tools. |
-| `--retries` | `1` | Judge the report: a thin or hedged reply makes the run `incomplete` instead of `completed`. The task is **never re-sent** — a thin summary does not prove the tools did not run (#62). `0` disables the judgement. |
+| `--retries` | `1` | Judge the report: a thin or hedged reply makes the run `incomplete` instead of `completed`. The task is **never re-sent** — a thin summary does not prove the tools did not run (#62). Kept for compatibility: `0` changes nothing. |
 | `--loop` | off | Keep going across turns until ChatGPT says `STATUS: DONE` or `--max-turns` is hit. |
 | `--max-turns` | `8` | Hard cap on turns when `--loop` is set. |
 | `--connector` | `chatgpt-use` | The ChatGPT app to @-mention. Empty mentions none. |

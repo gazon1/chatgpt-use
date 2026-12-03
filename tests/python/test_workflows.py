@@ -548,8 +548,8 @@ def test_a_report_with_evidence_is_complete() -> None:
     assert outcome.status is RequestStatus.completed
 
 
-def test_no_retries_trusts_any_reply() -> None:
-    """--retries 0 keeps its old meaning: do not judge the report."""
+def test_no_retries_still_reports_an_unknown_state() -> None:
+    """--retries 0 means "do not re-send", never "then it worked" (issue #62)."""
     turn = FakeTurn(["I can do that"])
     outcome = asyncio.run(
         workflows.run_work(
@@ -559,8 +559,9 @@ def test_no_retries_trusts_any_reply() -> None:
         )
     )
     assert len(turn.sent) == 1
-    # Not judged at all, so it is reported as complete rather than unfinished.
-    assert outcome.status is RequestStatus.completed
+    # Opting out of retries is not evidence that anything executed: the state is
+    # still unknown, so it is reported as incomplete, not completed.
+    assert outcome.status is RequestStatus.incomplete
 
 
 @pytest.mark.parametrize(
@@ -585,6 +586,29 @@ def test_a_hedging_report_is_thin(reply: str) -> None:
 )
 def test_a_report_with_evidence_is_not_thin(reply: str) -> None:
     assert workflows._is_thin_report(reply) is False
+
+
+# -- the STATUS marker: one unambiguous, final answer (review round four) ---
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "done. STATUS: DONE\nSTATUS: CONTINUE",
+        "STATUS: CONTINUE\nSTATUS: DONE",
+        "STATUS: DONE\nand then I also did more work after that",
+        "STATUS: maybe",
+        "no marker at all, just prose about the work",
+        "",
+    ],
+)
+def test_an_ambiguous_or_stale_status_marker_is_not_done(reply: str) -> None:
+    """A contradictory pair used to read as DONE, and the loop stopped early."""
+    assert workflows._status_is_done(reply) is False
+
+
+def test_a_final_done_marker_is_done() -> None:
+    assert workflows._status_is_done("work done\n\nSTATUS: DONE") is True
 
 
 # -- handoff -----------------------------------------------------------------

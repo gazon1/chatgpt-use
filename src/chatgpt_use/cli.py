@@ -606,7 +606,7 @@ def work(
             "Judge the report: if ChatGPT replies without evidence it ran the tools (a thin "
             "or hedging report), the run is reported as incomplete instead of completed. The "
             "task is NEVER re-sent automatically, because a thin summary does not prove the "
-            "tools did not run. 0 disables the judgement"
+            "tools did not run. Kept for compatibility: 0 changes nothing"
         ),
         metavar="RETRIES",
     ),

@@ -179,7 +179,7 @@ Arguments:
   <TASK>  The task for ChatGPT to carry out on the local project via its connector tools
 
 Options:
-      --retries <RETRIES>      Judge the report: if ChatGPT replies without evidence it ran the tools (a thin or hedging report), the run is reported as incomplete instead of completed. The task is NEVER re-sent automatically, because a thin summary does not prove the tools did not run. 0 disables the judgement [default: 1]
+      --retries <RETRIES>      Judge the report: if ChatGPT replies without evidence it ran the tools (a thin or hedging report), the run is reported as incomplete instead of completed. The task is NEVER re-sent automatically, because a thin summary does not prove the tools did not run. Kept for compatibility: 0 changes nothing [default: 1]
       --loop                   Keep the task going across turns: ChatGPT ends each report with `STATUS: DONE` or `STATUS: CONTINUE`, and we auto-send "continue" until it says DONE or `--max-turns` is hit. Lets one task span many tool steps
       --max-turns <MAX_TURNS>  Hard cap on turns when --loop is set (each turn is one model reply) [default: 8]
       --connector <CONNECTOR>  The ChatGPT app (MCP connector) to @-mention into each message so the turn can call its tools. Empty: mention none [default: chatgpt-use]

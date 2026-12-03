@@ -492,8 +492,11 @@ async def _send_until_substantive(
     behaviour of not caring.
     """
     reply = await session.turn.run(message, budget=None)
-    if retries <= 0:
-        return reply, False
+    # `--retries 0` means "do not re-send" — which is ALREADY the only
+    # behaviour — and it must NOT be read as "then the reply is fine". Opting
+    # out of retries is not evidence that anything executed: #62 requires an
+    # unknown execution state to be reported as incomplete, whatever the flag
+    # says. The flag no longer has a second meaning to disable.
     thin = _is_thin_report(reply)
     if thin:
         say(
@@ -516,7 +519,35 @@ def _is_thin_report(reply: str) -> bool:
 
 
 def _status_is_done(reply: str) -> bool:
-    return any(line.strip().lower() == "status: done" for line in reply.splitlines()[-4:])
+    """Does the reply END with exactly one, unambiguous `STATUS: DONE`?
+
+    The old check was `any(... for line in reply.splitlines()[-4:])`, which
+    said "done" to a reply that carried `STATUS: DONE` and then `STATUS:
+    CONTINUE` — the contradictory pair — because one of them matched. `--loop`
+    then stopped with work outstanding and reported it complete.
+
+    The rules now: every line that declares a status is collected (a malformed
+    `STATUS: maybe` counts as a declaration it cannot read); there must be
+    exactly one; and it must be the LAST non-empty line, so a stale marker
+    followed by more work is not an answer. Anything else is "not done", which
+    makes the loop continue or the run report `incomplete` — the safe side,
+    because a wrong "done" is a task the user believes finished.
+    """
+    declared: list[str] = []
+    for line in reply.splitlines():
+        text = line.strip()
+        if not text.lower().startswith("status:"):
+            continue
+        value = text.split(":", 1)[1].strip().lower()
+        declared.append(value)
+    if len(declared) != 1:
+        return False
+    if declared[0] != "done":
+        return False
+    # …and it has to be the last thing said: a marker followed by more prose is
+    # not a final status.
+    tail = [line for line in reply.splitlines() if line.strip()]
+    return bool(tail) and tail[-1].strip().lower().startswith("status:")
 
 
 # -- handoff ----------------------------------------------------------------
