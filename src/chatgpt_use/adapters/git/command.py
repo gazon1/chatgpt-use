@@ -377,7 +377,21 @@ def scrubbed_environment(base: Mapping[str, str] | None = None) -> dict[str, str
     microseconds, and correctness beats that.
     """
     source = dict(os.environ if base is None else base)
-    safe = {"GIT_EXEC_PATH", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT"}
+    # The redirectors that relocate a REPOSITORY or its INDEX are removed; these
+    # four are kept, because each names something the caller legitimately owns:
+    # where git's own executable lives, whether the machine-wide config applies,
+    # whether a credential prompt may block, and which config files to read.
+    # `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` relocate CONFIG, not the
+    # repository — and any filter driver they name is neutralised by
+    # `_config_for`, which reads the same files. Keeping them is also what lets
+    # a test isolate itself from the machine it happens to run on.
+    safe = {
+        "GIT_EXEC_PATH",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_TERMINAL_PROMPT",
+    }
     return {
         key: value for key, value in source.items() if not key.startswith("GIT_") or key in safe
     }

@@ -352,6 +352,13 @@ class ToolExecutor:
         and ran the user's hooks — none of the guarantees the facade makes.
         There is one way to run git now, and it is not here.
         """
+        if self.cancelled is not None and self.cancelled.is_set():
+            # Don't START work that is already cancelled. The runner would kill
+            # the child on its first poll, but a fast command can finish before
+            # that poll — so a cancelled call could hand back a perfectly good
+            # answer, which is a race, not a guarantee. Refusing up front is the
+            # guarantee: a cancelled tool does no work.
+            raise ValueError(f"git {' '.join(args)} was cancelled")
         try:
             result = self._git().run(*args)
         except GitError as exc:

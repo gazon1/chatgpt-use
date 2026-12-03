@@ -14,6 +14,25 @@ from chatgpt_use.adapters.tools import search_python, skills
 from chatgpt_use.adapters.tools.traversal import Traversal, TraversalState
 
 
+@pytest.fixture(autouse=True)
+def isolated_git_config(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the machine's own git config out of these tests.
+
+    The facade deliberately neutralises filters from EVERY config level — a
+    global `filter.lfs.*`, which any machine with git-lfs has, would run on a
+    checkout just like a repository's own. So the assertions have to know
+    exactly which config they are looking at. `GIT_CONFIG_GLOBAL` is in the
+    facade's kept set, so pointing it at an empty file isolates the test.
+    """
+    empty = tmp_path_factory.mktemp("gitconfig") / "config"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
