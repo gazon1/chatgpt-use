@@ -42,6 +42,7 @@ from .domain.errors import AppError, ErrorKind, RequestStatus
 from .domain.models import CommandOutcome
 from .domain.turn import SendOptions
 from .infrastructure.conversations import ConversationStore
+from .infrastructure.ledger import Ledger
 from .infrastructure.paths import Paths
 from .infrastructure.receipts import ReceiptStore
 from .infrastructure.surface_lock import SurfaceLock
@@ -242,6 +243,11 @@ async def _server(request: CommandRequest, paths: Paths) -> CommandOutcome:
             ),
             read_only=request.profile is McpProfile.read_only,
             all_tool_names=frozenset(spec.name for spec in catalog_for_profile("full")),
+            # The server records a line per tool call, and `work` reads it: this
+            # is the only evidence that a tool actually ran, because the model's
+            # reply is text the model wrote (review P1). Injected as a callable
+            # because `adapters.mcp` may not import `infrastructure`.
+            record=Ledger(paths.ledger_file).record,
         )
         await anyio.to_thread.run_sync(
             lambda: remote.run(

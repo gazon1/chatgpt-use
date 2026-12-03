@@ -58,6 +58,107 @@ LIST_MAX_ENTRIES = 5_000
 LIST_MAX_VISITED = 20_000
 
 
+def open_beneath(directory: Path) -> int:
+    """A descriptor for `directory`, opened one component at a time, no-follow.
+
+    `resolve_path` checks a PATH and returns a `Path`; another process can swap
+    a component for a symlink between that check and the syscall that uses it.
+    `O_NOFOLLOW` protects ONE component, so opening the whole path in one call
+    still traverses a symlinked ANCESTOR. Each component is therefore opened
+    relative to the descriptor of the component above it: a swap is refused,
+    and the descriptor that comes back names the directory actually checked.
+
+    This FAILS CLOSED. A caller gets an `OSError` rather than a path it can use
+    unsafely — the earlier shape in `_atomic_write` caught every error and
+    carried on with path-based operations, so a refused symlink swap was
+    exactly the input that re-enabled the unsafe path (reviews P2.3, R7).
+    """
+    raw = os.path.normpath(directory)
+    anchor = Path(raw).anchor or "."
+    rest = Path(raw).parts[1:] if os.path.isabs(raw) else Path(raw).parts
+    fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in rest:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                # Never walk upward: the caller's path was supposed to be
+                # resolved already, and an unresolved ".." here would leave the
+                # tree the check approved.
+                raise OSError(f"refusing to traverse '..' in {directory}")
+            deeper = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = deeper
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def ensure_directory(path: Path) -> None:
+    """Create `path` and any missing parents, one component at a time.
+
+    `mkdir(parents=True)` walks a PATH, so a component swapped for a symlink
+    between the workspace check and the call creates the directory OUTSIDE the
+    workspace — and a later refusal of the write does not undo that (review
+    P2). Here every component is created with `dir_fd`, and an existing one is
+    opened with `O_NOFOLLOW` instead of being trusted, so a swapped component
+    stops the call before anything is created through it.
+    """
+    raw = os.path.normpath(path)
+    anchor = Path(raw).anchor or "."
+    rest = Path(raw).parts[1:] if os.path.isabs(raw) else Path(raw).parts
+    fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in rest:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise OSError(f"refusing to traverse '..' in {path}")
+            try:
+                deeper = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                # Absent: create it relative to the descriptor we verified, so
+                # the new directory cannot land through a swapped component.
+                os.mkdir(part, dir_fd=fd)
+                deeper = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = deeper
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+
+
+def open_file_beneath(path: Path, flags: int) -> int:
+    """Open `path` relative to its verified parent, and insist it is a file.
+
+    The parent is reached by `open_beneath`, so no component of it can be a
+    symlink that appeared after the workspace check; the final name is opened
+    with `O_NOFOLLOW` too, because the FILE itself can be swapped as well. The
+    type is judged from the DESCRIPTOR (`fstat`), which is the only thing that
+    cannot change under us, and the descriptor is what the caller reads or
+    writes through — the path is never used again (review P3).
+    """
+    normalized = Path(os.path.normpath(path))
+    name = normalized.name
+    if not name:
+        raise ValueError(f"not a file path: {path}")
+    parent_fd = open_beneath(normalized.parent)
+    try:
+        handle = os.open(name, flags | os.O_NOFOLLOW, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+    info = os.fstat(handle)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(handle)
+        raise ValueError(
+            f"{name} is not a regular file ({_kind(info.st_mode)}); only files can be read"
+            + (" — use list_dir for a directory" if stat.S_ISDIR(info.st_mode) else "")
+        )
+    return handle
+
+
 def read_window_streaming(
     path: Path, *, offset: int, limit: int, max_chars: int = READ_MAX_CHARS
 ) -> str:
@@ -82,9 +183,15 @@ def read_window_streaming(
     # `O_NONBLOCK` makes the OPEN itself safe: without it, opening a FIFO waits
     # for a writer and the tool hangs before any check can run. With it the
     # open returns at once and the `fstat` below refuses what is not a file.
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    #
+    # `open_file_beneath`: the file is opened relative to a VERIFIED parent
+    # descriptor, with `O_NOFOLLOW` on both the parent components and the file
+    # itself, so a component swapped for a symlink after `resolve_path` is
+    # refused instead of followed (review P3). The descriptor is what the read
+    # uses; the path is not consulted again.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        handle_raw = os.open(path, flags)
+        handle_raw = open_file_beneath(path, flags)
     except OSError as exc:
         raise ValueError(f"read_file: cannot open {path.name}: {exc.strerror or exc}") from None
     # The type is decided from the DESCRIPTOR, and it has to be decided HERE:

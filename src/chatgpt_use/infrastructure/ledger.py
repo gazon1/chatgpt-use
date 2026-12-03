@@ -19,6 +19,12 @@ __all__ = ["LEDGER_VERSION", "Ledger", "count_recent"]
 #: `v` in every line: the line's own shape, not the contract's version.
 LEDGER_VERSION = 1
 
+#: How much of the ledger the evidence count reads. The count only needs the
+#: calls of the CURRENT run, and a run that made hundreds of calls still fits
+#: in a few megabytes — this bounds the read rather than the answer, and a
+#: mid-file start simply fails to parse one line, which is skipped.
+_EVIDENCE_TAIL = 8 * 1024 * 1024
+
 
 class Ledger:
     """The audit trail of one state directory."""
@@ -38,6 +44,29 @@ class Ledger:
                 handle.write(line + "\n")
         except OSError as exc:
             print(f"warning: ledger write failed: {exc}", file=sys.stderr)
+
+    def calls_total(self, tool: str | None = None) -> int:
+        """How many `tool_call` events the ledger holds, optionally for one tool.
+
+        This is the count `work` takes before a turn and compares after it: the
+        difference is the number of calls the TOOL SERVER actually served in
+        that turn. A model that writes "$ pytest — 120 passed" without calling
+        anything moves this number by zero (review P1).
+        """
+        total = 0
+        for line in self.tail(limit=_EVIDENCE_TAIL).splitlines():
+            try:
+                event = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(event, dict) or event.get("kind") != "tool_call":
+                continue
+            if tool is not None:
+                data = event.get("data")
+                if not isinstance(data, dict) or data.get("tool") != tool:
+                    continue
+            total += 1
+        return total
 
     def tail(self, limit: int = 512 * 1024) -> str:
         """The last `limit` bytes — enough for an hour of events.

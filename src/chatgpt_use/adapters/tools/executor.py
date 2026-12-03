@@ -259,7 +259,11 @@ class ToolExecutor:
                 f"write_file: {len(data)} bytes is over the {WRITE_MAX_BYTES} byte limit"
             )
         self._approve(f"write_file: overwrite/create {str(path)!r} ({len(data)} bytes)")
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # Component by component, relative to verified descriptors: a
+        # `mkdir(parents=True)` walks the PATH, so a component swapped for a
+        # symlink after `resolve_path` would create the directory OUTSIDE the
+        # workspace, and the write's later refusal would not undo it (review P2).
+        filesystem.ensure_directory(path.parent)
         _atomic_write(path, data)
         return f"written: {path}"
 
@@ -271,10 +275,11 @@ class ToolExecutor:
         # `catalog.ARG_LIMITS`, applied by `_validate` before this runs). The
         # FILE size is not a schema question, so it is checked here.
         path = self._resolve(plain_path, must_exist=True)
-        size = path.stat().st_size
-        if size > EDIT_MAX_BYTES:
-            raise ValueError(f"edit_file: {path} is {size} bytes, over the {EDIT_MAX_BYTES} limit")
-        text = path.read_text(encoding="utf-8")
+        # Read through a VERIFIED descriptor (review P3): a `path.stat()` and a
+        # `path.read_text()` are two separate path walks, so a component
+        # swapped between them made the size check describe one file and the
+        # read return another — possibly one outside the workspace.
+        text = _read_verified(path, limit=EDIT_MAX_BYTES, tool="edit_file")
         count = text.count(old)
         if count == 0:
             raise ValueError(f"edit_file: old_string not found in {path}")
@@ -530,7 +535,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
     write to the workspace can then swap a component for a symlink between the
     check and the write, and a path-based `replace` would follow it. So the
     parent is reached by opening every component RELATIVE to the one above it,
-    with `O_NOFOLLOW` (`_open_beneath`), and the temp file, its mode and the
+    with `O_NOFOLLOW` (`filesystem.open_beneath`), and the temp file, its mode and the
     rename are all named relative to that final descriptor.
 
     An earlier version caught the error from opening the parent and carried on
@@ -544,7 +549,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
     # path is normalised first. This is a NAME fix, not a check: the same
     # directory, spelled so the relative operations work.
     path = Path(os.path.normpath(path))
-    dir_fd = _open_beneath(path.parent)
+    dir_fd = filesystem.open_beneath(path.parent)
     try:
         mode: int | None = None
         with contextlib.suppress(OSError):
@@ -574,30 +579,30 @@ def _atomic_write(path: Path, data: bytes) -> None:
         os.close(dir_fd)
 
 
-def _open_beneath(directory: Path) -> int:
-    """A descriptor for `directory`, opened one component at a time, no-follow.
+def _read_verified(path: Path, *, limit: int, tool: str) -> str:
+    """Read a file through ONE verified descriptor, refusing what is too big.
 
-    `O_NOFOLLOW` protects a single component, so opening the whole path in one
-    call still traverses a symlinked ANCESTOR. Each component is therefore
-    opened relative to the descriptor of the component above it: a swap while
-    the walk is in progress is refused, and the descriptor that comes back
-    names the directory that was actually checked.
+    The size limit and the content come from the same descriptor, so a swap
+    between the check and the read cannot make them describe different files —
+    and the descriptor was opened relative to a verified parent, so no
+    component of the path can have been re-pointed (review P3).
     """
-    raw = os.path.normpath(directory)
-    anchor = Path(raw).anchor or "."
-    rest = Path(raw).parts[1:] if os.path.isabs(raw) else Path(raw).parts
-    fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in rest:
-            if part in ("", ".", ".."):
-                continue
-            deeper = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = deeper
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
+        handle = filesystem.open_file_beneath(path, os.O_RDONLY)
+    except OSError as exc:
+        raise ValueError(f"{tool}: cannot open {path.name}: {exc.strerror or exc}") from None
+    with os.fdopen(handle, "rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > limit:
+            raise ValueError(f"{tool}: {path} is {size} bytes, over the {limit} limit")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        # The file GREW between the fstat and the read; the limit still holds.
+        raise ValueError(f"{tool}: {path} grew past the {limit} byte limit while being read")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{tool}: {path} is not valid UTF-8 text") from exc
 
 
 def _current_umask() -> int:

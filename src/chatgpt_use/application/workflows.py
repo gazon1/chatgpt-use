@@ -70,6 +70,20 @@ class ToolExecutorFactory(Protocol):
     ) -> ToolRunner: ...
 
 
+class ToolCallEvidence(Protocol):
+    """Did the CONNECTOR's side actually run any tool since a point in time?
+
+    The question a workflow cannot answer by reading the model's reply: that
+    reply is text the model wrote, so "$ pytest — 120 passed" in it is a claim,
+    not a record. An implementation reads the tool server's own log, which is
+    written by the process that ran the calls (review P1).
+    """
+
+    def calls_total(self) -> int:
+        """Calls the server has recorded so far — a baseline, taken before a turn."""
+        ...
+
+
 class SpecsForProfile(Protocol):
     def __call__(self, profile: str) -> list[dict[str, Any]]: ...
 
@@ -394,8 +408,49 @@ HEDGE_MARKERS = (
     "无法完成",
 )
 
-#: Evidence that the model really called a tool, not that it described one.
-_STRONG = ("```", "$ ", "diff --git", "commit ", "modified:", "error[", "warning:")
+#: Every marker ABOVE is a claim, and a claim is not evidence (review P1).
+#:
+#: An earlier version treated these strings as proof a tool had run: a reply
+#: containing "```", "$ " or "diff --git" was called substantiated. It is not.
+#: The model writes its own reply, so it can print "$ pytest — 120 passed"
+#: without calling anything, and the workflow counted that as a real run and
+#: reported `completed`. The same text at the wrong moment also licensed a
+#: `Continue` while the files may already have been changed (#62).
+#:
+#: The heuristics are gone from the decision. What decides now is
+#: `ToolCallEvidence`, read from the TOOL SERVER's own record — written by the
+#: process that ran the calls, on this side of the connector, where the model
+#: cannot reach it. `HEDGE_MARKERS` is left in place only because the CLI's
+#: help still names the concept; nothing here reads it.
+
+
+def _unevidenced(
+    evidence: ToolCallEvidence | None,
+    started: int | None,
+    say: Callable[[str], None],
+) -> bool:
+    """Did this turn record NO tool call at all?
+
+    `True` means "unknown", not "did nothing": the record is the only source
+    that can say a call happened, and when there is no source at all the honest
+    answer is that the workflow cannot tell. Both cases are reported as
+    `incomplete` rather than completed, which is the safe side — a false
+    "done" is a task the user believes finished.
+    """
+    if evidence is None or started is None:
+        say(
+            "work: no tool-call record is available, so this run cannot confirm "
+            "that any tool ran; reporting the result as incomplete"
+        )
+        return True
+    calls = evidence.calls_total() - started
+    if calls > 0:
+        return False
+    say(
+        f"work: the tool server recorded NO call in {1} turn while the reply claims "
+        "results; a report is not proof, so this run is reported as incomplete"
+    )
+    return True
 
 
 async def run_work(
@@ -403,6 +458,7 @@ async def run_work(
     *,
     channel_factory: ChannelFactory,
     say: Callable[[str], None],
+    evidence: ToolCallEvidence | None = None,
 ) -> CommandOutcome:
     """The connector-driven closed loop.
 
@@ -424,6 +480,7 @@ async def run_work(
                 request.loop,
                 request.max_turns,
                 say,
+                evidence,
             )
     except Exception as exc:
         return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
@@ -442,8 +499,17 @@ async def _drive_work(
     loop: bool,
     max_turns: int,
     say: Callable[[str], None],
+    evidence: ToolCallEvidence | None = None,
 ) -> tuple[str, bool]:
-    """The transcript, and whether the turn budget ran out without `STATUS: DONE`."""
+    """The transcript, and whether the turn budget ran out without `STATUS: DONE`.
+
+    Every judgement about whether work HAPPENED goes through `evidence`, the
+    tool server's own record. The reply cannot answer it: see
+    `_is_thin_report` for the defect this replaces (review P1).
+    """
+    # The mark is taken BEFORE the first message: a call recorded after it
+    # happened in THIS run, which is the only thing this workflow may claim.
+    started = evidence.calls_total() if evidence is not None else None
     prompt = (
         f"TASK: {task}\n\n"
         "Carry out the TASK above RIGHT NOW on the local project using your connected "
@@ -458,11 +524,13 @@ async def _drive_work(
     if loop:
         prompt += "\n\n" + STATUS_LINE
 
-    reply, thin = await _send_until_substantive(session, prompt, say)
+    reply = await _send_once(session, prompt)
     transcript = reply
+    thin = _unevidenced(evidence, started, say)
     if not loop:
-        # A thin report is NOT a reason to send the task again — but it IS a
-        # reason not to call the run complete. The caller reports `incomplete`.
+        # An unevidenced turn is NOT a reason to send the task again — but it IS
+        # a reason not to call the run complete. The caller reports
+        # `incomplete`.
         return transcript, thin
 
     # ONE rule for every turn, the last one included: the work is done only
@@ -508,10 +576,9 @@ async def _drive_work(
             "do not repeat already-finished steps, and report what you did this turn. "
             f"{STATUS_LINE}"
         )
-        reply, thin = await _send_until_substantive(session, cont, say)
+        reply = await _send_once(session, cont)
         transcript += "\n\n---\n\n" + reply
-        if thin:
-            say("the last turn's report shows no evidence of a real tool call")
+        thin = _unevidenced(evidence, started, say)
     say(
         f"loop: hit --max-turns {max_turns} without a substantiated STATUS: DONE — "
         "returning progress so far"
@@ -519,51 +586,21 @@ async def _drive_work(
     return transcript, True
 
 
-async def _send_until_substantive(
-    session: Any, message: str, say: Callable[[str], None]
-) -> tuple[str, bool]:
-    """Send ONE task, and report whether its report was thin.
+async def _send_once(session: Any, message: str) -> str:
+    """Send ONE message and return the reply. No judging, no re-sending.
 
     It does not re-send, and that is the fix rather than an omission. The tool
-    calls run on the far side of the connector: a thin reply says the SUMMARY
-    was thin, not that the task did not happen. Re-sending on that guess is how
-    a "finish the refactor" turns into a second refactor — see #62 and the note
-    above `HEDGE_MARKERS`.
+    calls run on the far side of the connector, so a bad SUMMARY says nothing
+    about whether the task happened. Re-sending on that guess is how a "finish
+    the refactor" turns into a second refactor — see #62.
 
-    There is no retry count here any more, and none in the application API: the
-    number controlled nothing, and a parameter that a caller can set but that
+    There is no retry count here either, and none in the application API: the
+    number controlled nothing, and a parameter a caller can set but that
     changes no behaviour is worse than no parameter at all (review P2.1). The
     CLI still ACCEPTS `--retries` so existing scripts keep working; it says it
     is deprecated and ignores it.
-
-    Returns the reply and whether it was judged thin, so the caller can report
-    `incomplete` instead of `completed`.
     """
-    reply = await session.turn.run(message, budget=None)
-    thin = _is_thin_report(reply)
-    if thin:
-        say(
-            "the report shows no evidence of a real tool call; it is reported as "
-            "incomplete rather than re-sent, because a thin summary does not prove "
-            "the tools did not run (they may already have changed files)"
-        )
-    return reply, thin
-
-
-def _is_thin_report(reply: str) -> bool:
-    """Does the reply show no evidence of a real tool call?"""
-    text = reply.strip()
-    lower = text.lower()
-    # EVIDENCE FIRST, then length, then hedging. The order matters now that a
-    # thin report is reported as `incomplete` rather than re-sent: judging by
-    # length first called "$ make all tests passed" thin, so a short but
-    # genuinely evidenced report became an incomplete run. A tool marker is
-    # proof the tools were called; brevity is not proof they were not.
-    if any(marker in lower for marker in _STRONG):
-        return False
-    if len(text) < 40:
-        return True
-    return any(marker in lower for marker in HEDGE_MARKERS)
+    return await session.turn.run(message, budget=None)
 
 
 def _status_is_done(reply: str) -> bool:

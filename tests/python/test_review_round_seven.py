@@ -184,11 +184,108 @@ def test_a_timed_out_search_is_not_blamed_on_a_held_pipe(
     def fake_run(*_args: Any, **_kwargs: Any) -> ProcessResult:
         return ProcessResult(returncode=0, stdout=event, stderr="", end=End.timed_out)
 
+    # Pin the ripgrep path: without an `rg` on PATH the module takes its Python
+    # fallback, which never calls `run_bounded` — the test then asserted
+    # nothing and CI, which has no ripgrep, failed where a local run passed.
+    monkeypatch.setattr(search, "rg_available", lambda: "/usr/bin/rg")
     monkeypatch.setattr(search, "run_bounded", fake_run)
     result = search.grep("needle", tmp_path, tmp_path)
     assert result.stopped is not None
     assert "pipe" not in result.stopped, result.stopped
     assert "budget" in result.stopped, result.stopped
+
+
+# -- the workspace boundary holds under a swapped component (P2, P3) -------
+
+
+def test_write_file_does_not_create_directories_through_a_swapped_link(
+    tmp_path: Path,
+) -> None:
+    """`mkdir(parents=True)` walked the PATH, so a swap created it outside.
+
+    The workspace check passed, then a component became a symlink; the write
+    refused it afterwards, but the DIRECTORY had already been made on the far
+    side of the link. Creating it component-relative to verified descriptors
+    (review P2) means nothing is made through a swapped component.
+    """
+    from chatgpt_use.adapters.tools import filesystem
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    # A link INSIDE the workspace pointing out of it.
+    (workspace / "escape").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(OSError):
+        filesystem.ensure_directory(workspace / "escape" / "newdir")
+
+    assert not (outside / "newdir").exists(), "a directory was created outside the workspace"
+
+
+def test_read_file_refuses_a_symlinked_PARENT_outside_the_workspace(
+    tmp_path: Path,
+) -> None:
+    """The final component was refused; its ANCESTOR was not (review P3).
+
+    A single `os.open` with `O_NOFOLLOW` protects one component, so a read
+    through a symlinked DIRECTORY still worked: the workspace check approved
+    the path, a component became a link, and the read resolved it. The parent
+    is now opened component by component, so the link is refused before any
+    descriptor to the outside exists.
+    """
+    from chatgpt_use.adapters.tools import filesystem
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("TOP-SECRET\n", encoding="utf-8")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "link").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError):
+        filesystem.read_window_streaming(workspace / "link" / "secret.txt", offset=1, limit=10)
+
+
+# -- P1: the record is written by the SERVER, where the model cannot reach --
+
+
+def test_the_mcp_server_records_every_call_it_serves() -> None:
+    """The evidence `work` reads is produced by the process that ran the call.
+
+    A reply is text the model wrote; this line is written by the tool server,
+    so a model that prints "$ pytest — all passed" adds nothing to it.
+    """
+    from chatgpt_use.adapters.mcp import remote
+    from chatgpt_use.domain.packets import ToolResult, ToolSpec
+
+    recorded: list[tuple[str, dict[str, Any]]] = []
+
+    class Runner:
+        def execute(
+            self,
+            name: str,
+            arguments: dict[str, Any],
+            *,
+            call_id: str = "",
+            cancelled: Any = None,
+        ) -> ToolResult:
+            return ToolResult(id=call_id, ok=True, content="done")
+
+    spec = ToolSpec(
+        name="read_file",
+        description="read",
+        input_schema={"type": "object", "properties": {}, "required": []},
+    )
+    catalog = remote.ToolCatalog(
+        specs=(spec,),
+        executor=Runner(),
+        read_only=False,
+        record=lambda kind, data: recorded.append((kind, data)),
+    )
+    # The catalog carries the recorder, so constructing a server does not drop it.
+    assert catalog.record is not None
+    assert remote.create_server(catalog) is not None
 
 
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:

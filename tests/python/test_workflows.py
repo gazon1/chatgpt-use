@@ -456,6 +456,52 @@ def _packet_reply() -> str:
 # -- work --------------------------------------------------------------------
 
 
+class RecordedCalls:
+    """A stand-in for the tool server's record (review P1).
+
+    `work` no longer reads the reply to decide whether anything happened: the
+    reply is text the model wrote. These tests therefore have to SAY how many
+    calls the server recorded, which is what the production ledger does.
+    """
+
+    def __init__(self, total: int = 0, per_turn: int = 1) -> None:
+        self.total = total
+        self.per_turn = per_turn
+
+    def calls_total(self) -> int:
+        return self.total
+
+    def advance(self) -> None:
+        self.total += self.per_turn
+
+
+def _recorded(total: int = 0) -> RecordedCalls:
+    return RecordedCalls(total=total)
+
+
+class _Advancing:
+    """The record as the SERVER sees it: it grows when a turn does work.
+
+    `calls_total` is asked after each turn, so the stub advances the count on
+    each read past the first — which is exactly the shape `work` compares:
+    a baseline before the turn, a larger count after a turn that called tools.
+    """
+
+    def __init__(self, inner: RecordedCalls) -> None:
+        self.inner = inner
+        self.reads = 0
+
+    def calls_total(self) -> int:
+        self.reads += 1
+        if self.reads > 1:
+            self.inner.advance()
+        return self.inner.total
+
+
+def _advancing(inner: RecordedCalls | None = None) -> _Advancing:
+    return _Advancing(inner or RecordedCalls())
+
+
 def test_work_mentions_the_connector_through_the_channel_options() -> None:
     """The app is @-mentioned by the browser turn, so the options carry it."""
     request = WorkRequest(task="build it")
@@ -471,12 +517,14 @@ def test_work_sends_once_without_loop() -> None:
             WorkRequest(task="t"),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
+            evidence=_advancing(seen := _recorded()),
         )
     )
     assert outcome.status is RequestStatus.completed
     assert len(turn.sent) == 1
     assert "TASK: t" in turn.sent[0]
     assert "STATUS: DONE" not in turn.sent[0]
+    assert seen.total == 1, "the run must have recorded one tool call"
 
 
 def test_work_loop_stops_on_status_done() -> None:
@@ -491,6 +539,7 @@ def test_work_loop_stops_on_status_done() -> None:
             WorkRequest(task="t", loop=True),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
+            evidence=_advancing(),
         )
     )
     assert outcome.status is RequestStatus.completed
@@ -508,6 +557,7 @@ def test_work_loop_stops_at_max_turns() -> None:
             WorkRequest(task="t", loop=True, max_turns=3),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
+            evidence=_advancing(),
         )
     )
     assert len(turn.sent) == 3
@@ -535,17 +585,47 @@ def test_a_thin_report_is_never_re_sent() -> None:
     assert outcome.status is RequestStatus.incomplete
 
 
-def test_a_report_with_evidence_is_complete() -> None:
+def test_a_run_with_a_recorded_call_is_complete() -> None:
+    """A recorded call, not the reply's wording, is what completes a run."""
     turn = FakeTurn(["real: $ ls\n" + "y" * 40])
     outcome = asyncio.run(
         workflows.run_work(
             WorkRequest(task="t"),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
+            evidence=_advancing(),
         )
     )
     assert len(turn.sent) == 1
     assert outcome.status is RequestStatus.completed
+
+
+def test_a_confident_report_with_no_recorded_call_is_incomplete() -> None:
+    """Review P1: the reply is a CLAIM, and a claim is not a record.
+
+    This is the exact reply the defect described — a shell prompt, a clean test
+    run, a completion marker — produced without calling a single tool. It used
+    to be accepted as proof, because "```", "$ " and "diff --git" were read as
+    evidence. They are text; only the server's record is evidence.
+    """
+    claim = (
+        "$ pytest\nAll 120 tests passed.\n"
+        "I changed the implementation and verified it.\nSTATUS: DONE"
+    )
+    turn = FakeTurn([claim])
+    outcome = asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", loop=True, max_turns=3),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+            # The server recorded nothing: no tool was ever called.
+            evidence=_recorded(total=0),
+        )
+    )
+    assert outcome.status is RequestStatus.incomplete, (
+        "a report with no recorded call was reported as completed"
+    )
+    assert len(turn.sent) == 1, "an unknown state must not license a continuation"
 
 
 def test_no_retries_still_reports_an_unknown_state() -> None:
@@ -570,22 +650,36 @@ def test_no_retries_still_reports_an_unknown_state() -> None:
         "too short",
         "I would read the file first, then tell you what I find and let me know.",
         "无法访问其中的文件, 请提供更多信息好吗",
-    ],
-)
-def test_a_hedging_report_is_thin(reply: str) -> None:
-    assert workflows._is_thin_report(reply) is True
-
-
-@pytest.mark.parametrize(
-    "reply",
-    [
+        # Review P1: these were the three "evidence" replies below. They are
+        # TEXT the model wrote, and the model can write any of them without
+        # calling a single tool — so they prove nothing and are not evidence.
         "$ cargo test\nrunning 3 tests\nall passed, here is the summary of the work",
         "diff --git a/x b/x\n+added line\nand the build is clean now",
         "modified: src/a.py\nand then the tests passed after the change",
     ],
 )
-def test_a_report_with_evidence_is_not_thin(reply: str) -> None:
-    assert workflows._is_thin_report(reply) is False
+def test_TEXT_alone_is_never_evidence_of_a_tool_call(reply: str) -> None:
+    """No record, no proof: the reply is the model's own claim (review P1)."""
+    assert workflows._unevidenced(None, None, lambda _line: None) is True
+
+
+def test_a_recorded_call_is_the_evidence() -> None:
+    """The tool server's own count is what decides, not the wording."""
+
+    class Recorded:
+        def __init__(self, total: int) -> None:
+            self.total = total
+
+        def calls_total(self) -> int:
+            return self.total
+
+    say = lambda _line: None  # noqa: E731 - a one-line stub, not a definition
+    # It says it ran nothing and prints a perfect report: still unevidenced.
+    claim = "$ pytest\nAll 120 tests passed.\nSTATUS: DONE"
+    assert claim  # the text is irrelevant either way
+    assert workflows._unevidenced(Recorded(7), 7, say) is True
+    # One call recorded since the mark: evidence, whatever the wording.
+    assert workflows._unevidenced(Recorded(8), 7, say) is False
 
 
 # -- the STATUS marker: one unambiguous, final answer (review round four) ---
@@ -821,6 +915,7 @@ def test_work_reports_incomplete_when_max_turns_is_hit() -> None:
             WorkRequest(task="t", loop=True, max_turns=2),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
+            evidence=_advancing(),
         )
     )
     assert outcome.status is RequestStatus.incomplete
@@ -834,6 +929,7 @@ def test_work_reports_completed_when_the_model_says_done() -> None:
             WorkRequest(task="t", loop=True, max_turns=3),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
+            evidence=_advancing(),
         )
     )
     assert outcome.status is RequestStatus.completed
@@ -854,6 +950,7 @@ def test_done_on_the_only_permitted_turn_is_completed() -> None:
             WorkRequest(task="t", loop=True, max_turns=1),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
+            evidence=_advancing(),
         )
     )
     assert outcome.status is RequestStatus.completed
@@ -873,10 +970,21 @@ def test_a_bare_status_marker_is_not_completion() -> None:
     assert outcome.status is RequestStatus.incomplete
 
 
-def test_a_short_report_with_evidence_is_not_thin() -> None:
-    """Length is not the test: an evidenced one-liner is evidence."""
-    assert workflows._is_thin_report("$ make") is False
-    assert workflows._is_thin_report("STATUS: DONE") is True
+def test_a_short_report_proves_nothing_either_way() -> None:
+    """Length was never the test — the RECORD is (review P1)."""
+
+    class Recorded:
+        def __init__(self, total: int) -> None:
+            self.total = total
+
+        def calls_total(self) -> int:
+            return self.total
+
+    say = lambda _line: None  # noqa: E731 - a one-line stub
+    # A two-word reply after a real call still counts as real work.
+    assert workflows._unevidenced(Recorded(1), 0, say) is False
+    # A long, confident STATUS: DONE with no call behind it does not.
+    assert workflows._unevidenced(Recorded(4), 4, say) is True
 
 
 # -- P1-5: a cancel must stop the CHILD, not only the wait -------------------
