@@ -356,6 +356,48 @@ def test_the_listing_walk_does_not_re_enter_directories_by_path(tmp_path: Path) 
     assert traversal.complete
 
 
+def test_grep_searches_a_verified_root_not_a_path(tmp_path: Path) -> None:
+    """Ripgrep re-walked every component of the path it was given (review R15).
+
+    The search root is now opened once and handed to the tool as a descriptor,
+    so a directory swapped for an outward symlink after the workspace check
+    cannot move the search outside it.
+    """
+    from chatgpt_use.adapters.process.output import End, ProcessResult
+    from chatgpt_use.adapters.tools import search
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "keep.txt").write_text("needle\n", encoding="utf-8")
+
+    seen: list[dict[str, Any]] = []
+
+    def fake_run(argv: list[str], **kwargs: Any) -> ProcessResult:
+        seen.append({"argv": argv, "kwargs": kwargs})
+        event = (
+            '{"type":"match","data":{"path":{"text":"'
+            + argv[-1]
+            + '/keep.txt"},"line_number":1,"lines":{"text":"needle\\n"}}}'
+        )
+        return ProcessResult(returncode=0, stdout=event, stderr="", end=End.exited)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(search, "rg_available", lambda: "/usr/bin/rg")
+    monkeypatch.setattr(search, "run_bounded", fake_run)
+    try:
+        result = search.grep("needle", root, tmp_path)
+    finally:
+        monkeypatch.undo()
+
+    assert seen, "ripgrep was never asked to search"
+    argv = seen[0]["argv"]
+    # The ROOT handed to the tool is a descriptor, not a path it would re-walk.
+    assert argv[-1].startswith("/proc/self/fd/"), argv[-1]
+    assert seen[0]["kwargs"]["pass_fds"], "the descriptor was not passed to the child"
+    # And the anchor it echoes back is reported as a workspace-relative path.
+    assert result.matches == ["root/keep.txt:1: needle"], result.matches
+
+
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:
     """`truncated` means the CAP; `partial` is the broader prefix (review R10).
 

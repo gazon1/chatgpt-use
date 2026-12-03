@@ -204,11 +204,17 @@ def run_bounded(
     cancelled: threading.Event | None = None,
     cap: int = DEFAULT_CAP,
     merge_stderr: bool = False,
+    pass_fds: Sequence[int] = (),
 ) -> ProcessResult:
     """Run `argv`, keeping at most `cap` BYTES of each stream.
 
     `merge_stderr` sends stderr into stdout, for a child whose output is one
     interleaved log (a shell command's progress, say).
+
+    `pass_fds` keeps descriptors open in the child, which is how a caller hands
+    it an ALREADY-VERIFIED directory (`/proc/self/fd/N`) instead of a path it
+    would have to re-walk — the difference between a caller that checked the
+    tree and one that hopes it is the same tree (review R15).
     """
     kwargs: dict[str, Any] = {
         "stdin": subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
@@ -221,6 +227,8 @@ def run_bounded(
         kwargs["env"] = dict(env)
     # Its own session, so the whole tree dies with one signal.
     kwargs["start_new_session"] = True
+    if pass_fds:
+        kwargs["pass_fds"] = tuple(pass_fds)
     try:
         proc = subprocess.Popen(argv, **kwargs)  # noqa: S603 - an explicit argv
     except FileNotFoundError as exc:

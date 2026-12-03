@@ -26,6 +26,7 @@ is exactly why ripgrep is the default.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import threading
@@ -33,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from ..process.output import End, run_bounded
+from . import filesystem
 from .search_base import GREP_MAX_LINE_CHARS, GREP_MAX_MATCHES, GrepResult
 from .traversal import Traversal
 
@@ -108,7 +110,29 @@ def _grep_with_rg(
     *,
     cancelled: threading.Event | None = None,
 ) -> GrepResult:
-    argv = [rg, *_PARITY_FLAGS, "--json", "-n", "--", pattern, str(search)]
+    # The search root is opened ONCE, verified, and handed to ripgrep as a
+    # descriptor (review R15). Passing `str(search)` made the tool re-walk every
+    # component, so an ancestor swapped for a symlink after `resolve_path` moved
+    # the search outside the workspace — the tool's own no-symlink default never
+    # covered a replaced ANCESTOR. A descriptor cannot be re-pointed.
+    try:
+        if search.is_dir():
+            root_fd = filesystem.open_beneath(search)
+            root_path = search
+        else:
+            # A single FILE is searched in place: its parent is the verified
+            # directory, and the file itself is named relative to that.
+            root_fd = filesystem.open_beneath(search.parent)
+            root_path = search.parent
+    except OSError as exc:
+        raise ValueError(f"grep: cannot open {search.name}: {exc.strerror or exc}") from None
+    anchor = f"/proc/self/fd/{root_fd}"
+    if root_path is not search:
+        anchor = f"{anchor}/{search.name}"
+    argv = [rg, *_PARITY_FLAGS, "--json", "-n", "--", pattern, anchor]
+    # Recorded for the render: ripgrep echoes this anchor in every path it
+    # prints, and the contract's shape is a workspace-relative one.
+    _ANCHOR.set((root_fd, str(root_path)))
     try:
         # Bounded at the pipe: a search over a large tree produces far more JSON
         # than the answer needs, and `subprocess.run` would hold all of it in
@@ -118,9 +142,12 @@ def _grep_with_rg(
             timeout=GREP_TIMEOUT,
             cancelled=cancelled,
             cap=RG_OUTPUT_CAP,
+            pass_fds=[root_fd],
         )
     except OSError as exc:
         raise ValueError(f"grep: could not run ripgrep: {exc}") from None
+    finally:
+        os.close(root_fd)
     if cancelled is not None and cancelled.is_set():
         return GrepResult(matches=[], traversal=Traversal.partial("the search was cancelled"))
     if run.stopped and not run.stdout:
@@ -198,6 +225,33 @@ def _grep_with_rg(
     return GrepResult(matches=matches, traversal=traversal)
 
 
+#: The descriptor ripgrep was given as its root, for the current call, and the
+#: REAL root it stands for. A `ContextVar`, not a module global: two concurrent
+#: searches must not read each other's anchor, and the render happens on the
+#: same thread as the call.
+_ANCHOR: contextvars.ContextVar[tuple[int, str]] = contextvars.ContextVar(
+    "anchor", default=(-1, "")
+)
+
+
+def _unanchor(path: str) -> str:
+    """Replace the descriptor anchor ripgrep echoed with the real search root.
+
+    Ripgrep prints the root it was GIVEN, which is `/proc/self/fd/N` now that
+    the search is anchored to a verified descriptor (review R15). The contract's
+    shape is a workspace-relative path, so the anchor is swapped back first.
+    """
+    fd, root = _ANCHOR.get()
+    if fd < 0:
+        return path
+    prefix = f"/proc/self/fd/{fd}"
+    if path == prefix:
+        return root
+    if path.startswith(prefix + "/"):
+        return root + path[len(prefix) :]
+    return path
+
+
 def _render(event: dict[str, Any], workspace: Path) -> str | None:
     """One match in the contract's shape: `path:line: text`."""
     data = event.get("data") or {}
@@ -206,7 +260,11 @@ def _render(event: dict[str, Any], workspace: Path) -> str | None:
     body = _text_of(data.get("lines"))
     if path is None or line_no is None or body is None:
         return None
-    display = _relative(Path(path), workspace)
+    # Ripgrep echoes the root it was given, which is `/proc/self/fd/N` now that
+    # the search is anchored to a verified descriptor (review R15). The contract
+    # shape is a WORKSPACE-relative path, so the anchor is replaced by the real
+    # root before `_relative` sees it.
+    display = _relative(Path(_unanchor(path)), workspace)
     # `--text` searches a binary file as bytes; a NUL has no line to show, so
     # it is replaced rather than written into the reply.
     text = body.replace("\x00", " ").rstrip("\n")

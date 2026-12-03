@@ -351,7 +351,7 @@ def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[li
                             )
                             lines.sort()
                             return lines, state
-                        _record(entry, root, lines, stack, fd, directory)
+                        state = _record(entry, root, lines, stack, fd, directory, state)
             except OSError as exc:
                 # An unreadable directory is not a budget: the tree may hold
                 # anything, so the listing cannot be called complete.
@@ -374,12 +374,18 @@ def _record(
     stack: list[tuple[int, Path]],
     parent_fd: int,
     parent: Path,
-) -> None:
-    """Note one entry, and queue a directory to walk.
+    state: Traversal,
+) -> Traversal:
+    """Note one entry, queue a directory to walk, and report what was skipped.
 
     A directory is queued as a DESCRIPTOR opened from `parent_fd` with
     `O_NOFOLLOW`, not as a path to re-walk later: the entry could be replaced
     between the check and the walk, and a descriptor opened now cannot be.
+
+    A directory that could not be opened is REPORTED (review R15). It used to
+    be named and silently not entered, so the listing said "complete" while
+    omitting whatever the directory held — the one claim a listing must not
+    make falsely.
     """
     # `entry.path` is only the NAME when the directory was opened as a
     # descriptor, so the path is built from the directory we are walking.
@@ -388,20 +394,23 @@ def _record(
         # Named, but not entered: the caller sees it exists and is not asked
         # to follow it.
         lines.append(_relative(path, root) + "@")
-        return
+        return state
     if entry.is_dir():
         lines.append(_relative(path, root) + "/")
         try:
             deeper = os.open(
                 entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
             )
-        except OSError:
-            # Swapped for something we may not open, or gone. It was named; it
-            # is simply not entered, and the caller is not told a lie about it.
-            return
+        except OSError as exc:
+            # It was named, and it is NOT entered: say so, or the listing is a
+            # prefix that claims to be the whole tree.
+            return state.merge(
+                Traversal.partial(f"{_relative(path, root)} was not entered: {exc.strerror or exc}")
+            )
         stack.append((deeper, path))
-        return
+        return state
     lines.append(_relative(path, root))
+    return state
 
 
 def _relative(path: Path, root: Path) -> str:

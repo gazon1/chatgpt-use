@@ -582,25 +582,80 @@ def _atomic_write(path: Path, data: bytes, *, expect: tuple[int, int] | None = N
                 # that was just written, not on a name somebody may re-point.
                 os.fchmod(stream.fileno(), mode if mode is not None else 0o666 & ~_UMASK)
                 os.fsync(stream.fileno())
-            # Re-checked immediately before the rename: the stat above and this
-            # rename are two syscalls, so the identity is confirmed as late as
-            # it can be rather than only at the start of the write.
-            if expect is not None:
-                final = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
-                if (final.st_dev, final.st_ino) != expect:
-                    raise ValueError(
-                        f"{path} changed while it was being written; refusing to replace "
-                        "a file this edit did not see"
-                    )
-            # Both names are relative to the SAME descriptor, so the rename
-            # cannot be redirected by a changed path component.
-            os.rename(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            if expect is None:
+                # A plain create/overwrite: nothing was read first, so there is
+                # no identity to protect. Both names are relative to the SAME
+                # descriptor, so the rename cannot be redirected by a changed
+                # path component.
+                os.rename(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            else:
+                _replace_if_same(temp_name, path.name, dir_fd, expect, path)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(temp_name, dir_fd=dir_fd)
             raise
     finally:
         os.close(dir_fd)
+
+
+#: `renameat2`'s "swap the two names" flag. The exchange is ATOMIC: after it,
+#: the old target is at `src` and the new content is at `dst`, with no instant
+#: where either name is missing.
+_RENAME_EXCHANGE = 2
+
+
+def _replace_if_same(
+    temp_name: str,
+    name: str,
+    dir_fd: int,
+    expect: tuple[int, int],
+    path: Path,
+) -> None:
+    """Replace `name` with `temp_name` ONLY if it is still the file `expect` names.
+
+    A stat followed by a rename is two syscalls, and the reviewer was right that
+    a writer could win the gap between them (review R15): the check would pass,
+    the other file would take the name, and the rename would destroy it. The
+    check cannot be made safe by moving it closer.
+
+    So there is no gap: `renameat2(RENAME_EXCHANGE)` swaps the two names in ONE
+    atomic operation, and what got swapped out is then inspected at `temp_name`.
+    If it is not the file that was read, the swap is undone — restoring the
+    other writer's file byte for byte — and the write is refused. Nothing is
+    ever destroyed, so the worst outcome is a wasted temp file.
+    """
+    _exchange(temp_name, name, dir_fd)
+    swapped_out = os.stat(temp_name, dir_fd=dir_fd, follow_symlinks=False)
+    if (swapped_out.st_dev, swapped_out.st_ino) == expect:
+        # Ours, as read: the temp file now holds the old content and is removed
+        # by the caller's cleanup.
+        return
+    # Somebody else's file. Put it back exactly where it was, then refuse.
+    _exchange(temp_name, name, dir_fd)
+    raise ValueError(
+        f"{path} changed while it was being written; refusing to replace a file "
+        "this edit did not see"
+    )
+
+
+def _exchange(first: str, second: str, dir_fd: int) -> None:
+    """Atomically swap two names in one directory, via `renameat2`.
+
+    Reached through `ctypes` because `os` exposes neither the syscall nor the
+    flag. `AT_FDCWD` is not used: both names are resolved against `dir_fd`, the
+    directory that was opened and verified, so neither can be redirected.
+    """
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise ValueError("this platform cannot replace a file atomically (no renameat2)")
+    first_b, second_b = first.encode(), second.encode()
+    result = renameat2(dir_fd, first_b, dir_fd, second_b, _RENAME_EXCHANGE)
+    if result != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
 
 
 def _read_verified(path: Path, *, limit: int, tool: str) -> tuple[str, tuple[int, int]]:
