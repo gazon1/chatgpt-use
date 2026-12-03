@@ -461,6 +461,33 @@ def test_the_write_lock_is_held_across_verify_and_rename(tmp_path: Path) -> None
     assert target.read_text(encoding="utf-8") == "new\n"
 
 
+def test_a_refused_write_does_not_leak_a_directory_descriptor(tmp_path: Path) -> None:
+    """The descriptor is closed by the CALLER's finally, not the body's (R18).
+
+    A refusal during verification happened before the body's `try/finally`, so
+    every conflicting edit leaked a directory descriptor until the process ran
+    out of them.
+    """
+    from chatgpt_use.adapters.tools.executor import _atomic_write
+
+    target = tmp_path / "a.txt"
+    target.write_text("original\n", encoding="utf-8")
+
+    def open_fds() -> int:
+        return len(os.listdir("/proc/self/fd"))
+
+    # An identity that matches nothing: every call refuses during verification.
+    wrong = (12345, 67890)
+    before = open_fds()
+    for _ in range(24):
+        with pytest.raises(ValueError, match="changed"):
+            _atomic_write(target, b"new\n", expect=wrong)
+
+    after = open_fds()
+    assert after - before < 3, f"{after - before} descriptors leaked over 24 refusals"
+    assert target.read_text(encoding="utf-8") == "original\n"
+
+
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:
     """`truncated` means the CAP; `partial` is the broader prefix (review R10).
 

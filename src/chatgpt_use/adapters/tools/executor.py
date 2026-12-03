@@ -555,16 +555,25 @@ def _atomic_write(path: Path, data: bytes, *, expect: tuple[int, int] | None = N
     # directory, spelled so the relative operations work.
     path = Path(os.path.normpath(path))
     dir_fd = filesystem.open_beneath(path.parent)
-    # Held from the first stat to the rename (review R17): see `_WRITE_LOCK`.
-    with _WRITE_LOCK:
-        _write_locked(path, data, expect, dir_fd)
+    # The descriptor is closed HERE, not inside the body (review R18): a refusal
+    # during verification, or a failure before the temp file exists, would
+    # otherwise leave every failed call holding a directory descriptor until the
+    # process ran out of them.
+    try:
+        # Held from the first stat to the rename (review R17): see `_WRITE_LOCK`.
+        with _WRITE_LOCK:
+            _write_locked(path, data, expect, dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _write_locked(path: Path, data: bytes, expect: tuple[int, int] | None, dir_fd: int) -> None:
     """The body of `_atomic_write`, with the directory descriptor already open.
 
     Split out only so the lock has a clean scope: every exit from here, including
-    a refusal, releases it.
+    a refusal, releases it. The DESCRIPTOR is the caller's to close — it is
+    opened before this function and closed in a `finally` around it, so no early
+    return or raise here can leak it.
     """
     mode: int | None = None
     with contextlib.suppress(OSError):
@@ -610,8 +619,6 @@ def _write_locked(path: Path, data: bytes, expect: tuple[int, int] | None, dir_f
         with contextlib.suppress(OSError):
             os.unlink(temp_name, dir_fd=dir_fd)
         raise
-    finally:
-        os.close(dir_fd)
 
 
 #: The directory lock held across "verify the target, then rename onto it".
@@ -625,11 +632,22 @@ def _write_locked(path: Path, data: bytes, expect: tuple[int, int] | None, dir_f
 #: So there is a lock instead of a cleverer syscall sequence, and the exchange
 #: and rollback machinery is GONE rather than patched again. Every write in this
 #: process takes this lock for the whole verify-and-rename, so two of our own
-#: edits can no longer interleave. A writer OUTSIDE this process is out of scope
-#: for a lock we cannot share: the workspace check, the no-follow walk and the
-#: identity check still narrow that window, and the honest statement of the
-#: guarantee is "no interleaving among this process's writes, and a detectable
-#: conflict with anything else" — not "atomic against an arbitrary attacker".
+#: edits can no longer interleave.
+#:
+#: WHAT THIS DOES NOT DO (review R18): an external process can still replace the
+#: target between the check and the rename, and that rename would destroy its
+#: file. The lock is a `threading.Lock`, so it means nothing to another process,
+#: and no syscall sequence available here makes an inode-conditional rename
+#: atomic. The precise claim is therefore:
+#:
+#: - no interleaving among THIS process's writes;
+#: - a conflict is DETECTED only when the other file was already in place at
+#:   verification time — a write that lands in the check-to-rename window is not
+#:   detected, and its file is lost.
+#:
+#: That residual window is real and is stated rather than papered over. Closing
+#: it needs the other writer's cooperation (an `flock` both sides honour), which
+#: is not something this tool can require of an arbitrary editor.
 #:
 #: A `threading.Lock`, not a file lock: the tools run on threads of one server
 #: (the local agent loop and the remote MCP server both), and a file lock would
