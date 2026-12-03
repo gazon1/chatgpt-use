@@ -24,7 +24,8 @@ from .adapters.browser.chrome_use import find_binary
 from .adapters.browser.session import BrowserOpener
 from .adapters.process.runner import SubprocessRunner
 from .adapters.tools.catalog import catalog_for_profile
-from .adapters.tools.executor import SkillRoots, ToolExecutor
+from .adapters.tools.executor import ToolExecutor
+from .adapters.tools.skills import SkillRoots
 from .adapters.tools.worktree import GitWorktree
 from .application import init
 from .application.channel import Channel

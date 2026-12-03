@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from chatgpt_use.adapters.tools import catalog, executor, policy, search
+from chatgpt_use.adapters.tools import skills as skills_tool
 from chatgpt_use.adapters.tools.executor import (
     SkillRoots,
     ToolExecutor,
@@ -558,7 +559,7 @@ def test_a_file_link_inside_a_skill_that_leaves_it_is_not_listed(tmp_path: Path)
 def test_a_huge_skill_file_is_capped(tmp_path: Path) -> None:
     skills = tmp_path / "skills"
     (skills / "big").mkdir(parents=True)
-    (skills / "big" / "SKILL.md").write_text("x" * (executor.SKILL_MD_MAX_CHARS + 5_000))
+    (skills / "big" / "SKILL.md").write_text("x" * (skills_tool.SKILL_MD_MAX_CHARS + 5_000))
     result = _executor(tmp_path, skills=SkillRoots(path=skills)).execute(
         "read_skill", {"name": "big"}
     )

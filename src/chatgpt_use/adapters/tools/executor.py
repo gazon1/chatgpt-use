@@ -1,8 +1,12 @@
-"""Local tool execution: the hands of the agent loop and remote MCP.
+"""Local tool execution: the facade the agent loop and remote MCP call.
 
-This adapter owns filesystem, grep, git, shell, and skill tools. It knows the
-domain (ToolSpec/ToolResult shapes are domain packets) and nothing else from the
-project: no application, no CLI, no browser, no other adapters.
+This is the dispatcher, not the implementation. Each family lives in its own
+module — `filesystem` (read/write/edit/list), `search` (grep on ripgrep),
+`shell`, `skills`, and `adapters/git` for git — and this class wires them to one
+workspace, one permission mode and one approval decision.
+
+It knows the domain (ToolSpec/ToolResult shapes are domain packets) and nothing
+else from the project: no application, no CLI, no browser, no other adapters.
 
 Paths are confined to a workspace root. Shell commands are gated by the frozen
 permission policy. Results are capped at the contract's limit.
@@ -11,12 +15,10 @@ permission policy. Results are capped at the contract's limit.
 from __future__ import annotations
 
 import contextlib
-import os
 import re
 import subprocess
 import sys
 import threading
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,11 +27,12 @@ import jsonschema
 
 from ...domain.enums import PermissionMode
 from ...domain.packets import ToolResult
-from . import filesystem
+from . import filesystem, skills
 from . import search as search_tool
 from . import shell as shell_tool
 from .catalog import RESULT_MAX_CHARS, TRUNCATION_NOTE, tool_spec
-from .policy import filtered_env, gate_command
+from .policy import gate_command
+from .skills import SkillRoots, parse_skill_frontmatter
 
 #: Re-exported so a caller can size a command against the real cap.
 SHELL_OUTPUT_CAP = shell_tool.BASH_OUTPUT_CAP
@@ -53,26 +56,9 @@ LIST_MAX_ENTRIES = filesystem.LIST_MAX_ENTRIES
 GREP_MAX_MATCHES = search_tool.GREP_MAX_MATCHES
 GIT_OUTPUT_CAP = 20_000
 
-#: How much of one SKILL.md is returned; instructions are prose, not a payload.
-SKILL_MD_MAX_CHARS = 100_000
-#: How many files one skill listing names.
-SKILL_MAX_FILES = 500
-
 
 class ApprovalDenied(RuntimeError):
     pass
-
-
-@dataclass(frozen=True, slots=True)
-class SkillRoots:
-    """Where skill discovery looks.
-
-    `disabled` means `list_skills`/`read_skill` report discovery disabled.
-    `path=None` means the conventional `~/.claude/skills` root.
-    """
-
-    path: Path | None = None
-    disabled: bool = False
 
 
 @dataclass(slots=True)
@@ -333,103 +319,14 @@ class ToolExecutor:
 
     # -- skills --------------------------------------------------------------
 
-    def _skills_dir(self) -> Path | None:
-        if self.skills.disabled:
-            return None
-        if self.skills.path is not None:
-            return self.skills.path
-        home = Path(os.environ.get("HOME") or str(Path.home()))
-        return home / ".claude" / "skills"
-
     def _list_skills(self, _args: dict[str, Any]) -> str:
-        root = self._skills_dir()
-        if root is None:
-            raise ValueError('skill discovery is disabled on this server (--skills-dir "").')
-        try:
-            entries = list(root.iterdir())
-        except OSError as exc:
-            raise ValueError(f"list_skills: cannot read skills dir {root}: {exc}") from exc
-        skills: list[tuple[str, str]] = []
-        for entry in entries:
-            skill_md = entry / "SKILL.md"
-            # `is_file()` follows a link; a `SKILL.md` that is one could point
-            # anywhere. Only a real file inside the skill root is a skill.
-            if not skill_md.is_file() or skill_md.is_symlink():
-                continue
-            if not _within(root.resolve(), skill_md):
-                continue
-            try:
-                head = skill_md.read_text(encoding="utf-8", errors="replace")[:4096]
-            except OSError:
-                continue
-            name, desc = parse_skill_frontmatter(head, entry.name)
-            skills.append((name, desc))
-        if not skills:
-            return f"(no skills found under {root})"
-        skills.sort(key=lambda item: item[0])
-        lines = [
-            f"{len(skills)} skills available (call read_skill <name> to learn how to use one):",
-            "",
-        ]
-        lines.extend(f"- {name}: {desc}" for name, desc in skills)
-        return "\n".join(lines)
+        return skills.list_skills(self.skills)
 
     def _read_skill(self, args: dict[str, Any]) -> str:
-        root = self._skills_dir()
-        if root is None:
-            raise ValueError('skill discovery is disabled on this server (--skills-dir "").')
-        name = self._require_string(args, "name")
-        if "/" in name or "\\" in name or ".." in name:
-            raise ValueError(f"read_skill: invalid skill name {name!r}")
-        skill_root = root / name
-        skill_md = skill_root / "SKILL.md"
-        if not skill_md.is_file():
-            raise ValueError(
-                f"read_skill: no skill named {name!r} (no {skill_md}). "
-                "Use list_skills to see what's available."
-            )
-        # A skill directory that is a symlink could point anywhere; a read
-        # boundary that lets it would make the skill root an unrestricted
-        # reader. Checked after existence, so a missing skill still says so.
-        if not _within(root.resolve(), skill_root):
-            raise ValueError(f"read_skill: {name!r} resolves outside the skills directory")
-        # And the file we are about to read, not only its directory: a
-        # `SKILL.md` that is itself a link would slip past the check above.
-        if skill_md.is_symlink() or not _within(skill_root.resolve(), skill_md):
-            raise ValueError(f"read_skill: {name!r} has a SKILL.md that leaves the skill root")
-        content = skill_md.read_text(encoding="utf-8", errors="replace")[:SKILL_MD_MAX_CHARS]
-        files: list[str] = []
-        if skill_root.is_dir():
-            for file_path in sorted(skill_root.rglob("*")):
-                if len(files) >= SKILL_MAX_FILES:
-                    break
-                # A link inside the skill that leaves it is not a skill file.
-                if file_path.is_file() and _within(skill_root.resolve(), file_path):
-                    files.append(file_path.relative_to(skill_root).as_posix())
-        files_block = "\n".join(f"- {item}" for item in files)
-        return (
-            f"# skill: {name}\n"
-            f"# location: {skill_root}\n\n"
-            f"## SKILL.md\n{content}\n\n"
-            f"## files in this skill ({len(files)} total)\n{files_block}\n\n"
-            "To use this skill, run the relevant commands with the bash tool "
-            f"(paths above are relative to {skill_root})."
-        )
+        return skills.read_skill(self.skills, self._require_string(args, "name"))
 
 
 # -- pure helpers ------------------------------------------------------------
-
-
-def _within(root: Path, candidate: Path) -> bool:
-    """Does `candidate` resolve to somewhere under `root`?
-
-    A broken link, a link out of the tree and an unreadable path all answer
-    no: the safe direction for a read boundary.
-    """
-    try:
-        return candidate.resolve(strict=True).is_relative_to(root)
-    except (OSError, RuntimeError):
-        return False
 
 
 def _validate(name: str, args: dict[str, Any]) -> None:
@@ -532,23 +429,6 @@ def _validate_rev(rev: str, tool: str) -> None:
         raise ValueError(f"{tool}: invalid rev (allowed: alphanumerics and . _ - / ~ ^)")
 
 
-def parse_skill_frontmatter(text: str, fallback_name: str) -> tuple[str, str]:
-    name = fallback_name
-    desc = ""
-    stripped = text.lstrip()
-    if stripped.startswith("---"):
-        rest = stripped[3:]
-        end = rest.find("\n---")
-        if end != -1:
-            block = rest[:end]
-            for line in block.splitlines():
-                if line.startswith("name:"):
-                    name = line.split(":", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("description:"):
-                    desc = line.split(":", 1)[1].strip().strip('"').strip("'")
-    return name, desc
-
-
 def _prompt_approval(description: str) -> bool:
     print(f"[approval required] {description} — allow? [y/N] ", file=sys.stderr, end="", flush=True)
     try:
@@ -556,187 +436,3 @@ def _prompt_approval(description: str) -> bool:
     except Exception:
         return False
     return answer.strip() in {"y", "Y"}
-
-
-# -- shell -------------------------------------------------------------------
-
-
-def _format_output(stdout: str, stderr: str, exit_code: int, note: str | None = None) -> str:
-    out = ""
-    if note:
-        out += note + "\n"
-    if stdout:
-        out += stdout
-    if stderr:
-        if out and not out.endswith("\n"):
-            out += "\n"
-        out += "[stderr]\n" + stderr
-    if exit_code != 0:
-        out += f"\n[exit code: {exit_code}]"
-    return out or "(no output)"
-
-
-def run_oneshot(command: str, *, cwd: Path, mode: PermissionMode) -> str:
-    env = filtered_env(mode)
-    kwargs: dict[str, Any] = {
-        "cwd": str(cwd),
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
-    if env is not None:
-        kwargs["env"] = env
-    # The shell tool IS a shell, on purpose: `command` is the model's command,
-    # already gated by the permission policy, and never a path we build.
-    if os.name == "nt":
-        proc = subprocess.run(  # noqa: S603
-            [  # noqa: S607
-                "powershell.exe",
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                command,
-            ],
-            check=False,
-            **kwargs,
-        )
-    else:
-        proc = subprocess.run(["sh", "-c", command], check=False, **kwargs)  # noqa: S603, S607
-    return _format_output(proc.stdout, proc.stderr, proc.returncode)
-
-
-def run_persistent(command: str, *, cwd: Path, mode: PermissionMode, session: _ShellSession) -> str:
-    if os.name == "nt":
-        return _run_persistent_windows(command, cwd=cwd, mode=mode, session=session)
-    return _run_persistent_posix(command, cwd=cwd, mode=mode, session=session)
-
-
-def _run_persistent_posix(
-    command: str, *, cwd: Path, mode: PermissionMode, session: _ShellSession
-) -> str:
-    state = session.state_dir
-    cwd_file = state / "cwd"
-    env_file = state / "env"
-    out_file = state / "out"
-    err_file = state / "err"
-    for p in (out_file, err_file):
-        with contextlib.suppress(FileNotFoundError):
-            p.unlink()
-
-    def q(path: Path) -> str:
-        return "'" + str(path).replace("'", "'\\''") + "'"
-
-    script = (
-        f'__d="$(cat {q(cwd_file)} 2>/dev/null)"\n'
-        f'if [ -d "$__d" ]; then cd "$__d"; else cd {q(cwd)}; fi\n'
-        f"[ -f {q(env_file)} ] && . {q(env_file)} 2>/dev/null\n"
-        "{\n"
-        f"{command}\n"
-        f"}} > {q(out_file)} 2> {q(err_file)}\n"
-        "__rc=$?\n"
-        f"pwd > {q(cwd_file)} 2>/dev/null\n"
-        f"export -p > {q(env_file)} 2>/dev/null\n"
-        "exit $__rc\n"
-    )
-    env = filtered_env(mode)
-    kwargs: dict[str, Any] = {"cwd": str(cwd)}
-    if env is not None:
-        kwargs["env"] = env
-    proc = subprocess.Popen(["sh", "-c", script], **kwargs)  # noqa: S603, S607
-    timed_out = False
-    if session.timeout_secs <= 0:
-        exit_code = proc.wait()
-    else:
-        deadline = time.monotonic() + session.timeout_secs
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                exit_code = rc
-                break
-            if time.monotonic() >= deadline:
-                proc.kill()
-                proc.wait()
-                timed_out = True
-                exit_code = -1
-                break
-            time.sleep(0.1)
-    stdout = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
-    stderr = err_file.read_text(encoding="utf-8", errors="replace") if err_file.exists() else ""
-    note = (
-        f"[timed out after {session.timeout_secs}s — process killed; output is partial]"
-        if timed_out
-        else None
-    )
-    return _format_output(stdout, stderr, exit_code, note)
-
-
-def _ps_quote(path: Path) -> str:
-    return "'" + str(path).replace("'", "''") + "'"
-
-
-def _run_persistent_windows(
-    command: str, *, cwd: Path, mode: PermissionMode, session: _ShellSession
-) -> str:
-    state = session.state_dir
-    cwd_file = state / "cwd"
-    env_file = state / "env"
-    out_file = state / "out"
-    err_file = state / "err"
-    for p in (out_file, err_file):
-        with contextlib.suppress(FileNotFoundError):
-            p.unlink()
-    script = (
-        f"$cwdFile={_ps_quote(cwd_file)}; $envFile={_ps_quote(env_file)}; "
-        f"$outFile={_ps_quote(out_file)}; $errFile={_ps_quote(err_file)}; "
-        f"if (Test-Path $cwdFile) {{ $saved=Get-Content $cwdFile -Raw; "
-        f"if ($saved) {{ Set-Location $saved.Trim() }} }} "
-        f"else {{ Set-Location {_ps_quote(cwd)} }}; "
-        "if (Test-Path $envFile) { $savedEnv=Get-Content $envFile -Raw | ConvertFrom-Json; "
-        '$savedEnv | ForEach-Object { Set-Item "Env:$($_.Name)" $_.Value } }; '
-        f"& {{\n{command}\n}} 2> $errFile | Out-File -FilePath $outFile -Encoding utf8; "
-        "$rc=if ($LASTEXITCODE -ne $null) { $LASTEXITCODE } else { 0 }; "
-        "(Get-Location).Path | Set-Content $cwdFile; "
-        "Get-ChildItem Env: | Select-Object Name,Value | ConvertTo-Json -Compress "
-        "| Set-Content $envFile; "
-        "exit $rc"
-    )
-    env = filtered_env(mode)
-    kwargs: dict[str, Any] = {"cwd": str(cwd)}
-    if env is not None:
-        kwargs["env"] = env
-    proc = subprocess.Popen(  # noqa: S603
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],  # noqa: S607
-        **kwargs,
-    )
-    timed_out = False
-    if session.timeout_secs <= 0:
-        exit_code = proc.wait()
-    else:
-        deadline = time.monotonic() + session.timeout_secs
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                exit_code = rc
-                break
-            if time.monotonic() >= deadline:
-                subprocess.run(  # noqa: S603
-                    ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],  # noqa: S607
-                    capture_output=True,
-                    check=False,
-                )
-                proc.kill()
-                proc.wait()
-                timed_out = True
-                exit_code = -1
-                break
-            time.sleep(0.1)
-    stdout = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
-    stderr = err_file.read_text(encoding="utf-8", errors="replace") if err_file.exists() else ""
-    note = (
-        f"[timed out after {session.timeout_secs}s — process killed; output is partial]"
-        if timed_out
-        else None
-    )
-    return _format_output(stdout, stderr, exit_code, note)

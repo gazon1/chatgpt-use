@@ -1,8 +1,10 @@
 """Local tools: catalog, policy, and execution.
 
 The tool specs/catalog, implementations, and permission/approval policy are
-separate responsibilities inside this boundary. Only the catalog and executor
-entry points are exported here.
+separate responsibilities inside this boundary. `executor.py` is the facade
+that dispatches; the work lives in `filesystem`, `search`, `shell`, `skills`
+and `git`. Only the catalog, the executor and the skill roots are exported
+here.
 """
 
 from .catalog import (
@@ -13,8 +15,9 @@ from .catalog import (
     is_read_only,
     tool_specs,
 )
-from .executor import SkillRoots, ToolExecutor
+from .executor import ToolExecutor
 from .policy import gate_command
+from .skills import SkillRoots
 
 __all__ = [
     "READ_ONLY_PROFILE_TOOLS",
