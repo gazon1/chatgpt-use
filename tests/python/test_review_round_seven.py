@@ -685,7 +685,13 @@ def test_a_capped_listing_keeps_the_note_that_names_what_was_skipped(
     note = "\n[PARTIAL: broken was not read: I/O error]"
     capped = _cap(body * 200 + note)
 
-    assert len(capped) + 400 > executor_module.RESULT_MAX_CHARS  # it DID cut
+    # The cap STILL HOLDS, plus at most the bounded footer (review R24): a huge
+    # PARTIAL block may not defeat the size guarantee it exists to warn about.
+    assert len(capped) <= (
+        executor_module.RESULT_MAX_CHARS
+        + executor_module.PARTIAL_FOOTER_MAX
+        + len(executor_module.TRUNCATION_NOTE.format(total=0, limit=0))
+    ), len(capped)
     assert "broken" in capped, "the specific warning was lost in the cut"
     assert "PARTIAL" in capped
     # The generic note is still there: both facts are told.

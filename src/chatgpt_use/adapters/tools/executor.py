@@ -729,11 +729,23 @@ def _cap(content: str) -> str:
     total = len(content)
     if total <= RESULT_MAX_CHARS:
         return content
-    footer = _partial_footer(content)
-    budget = RESULT_MAX_CHARS - (len(footer) + 1 if footer else 0)
-    cut = content[: max(0, budget)]
     note = "\n" + TRUNCATION_NOTE.format(total=total, limit=RESULT_MAX_CHARS)
+    # The CONTENT cut stays at exactly RESULT_MAX_CHARS: the note promises
+    # "showing the first N", and shortening the prefix would make that promise a
+    # lie. What is bounded instead is the FOOTER (review R24): reserving its
+    # space was not enough when the footer itself was bigger than the cap,
+    # because `max(0, budget)` stopped a negative slice but still appended the
+    # whole thing. A footer may take at most PARTIAL_FOOTER_MAX, and it is CUT
+    # rather than dropped — a shorter warning that still says PARTIAL is worth
+    # more than a perfect one nobody receives.
+    footer = _partial_footer(content)[:PARTIAL_FOOTER_MAX]
+    cut = content[:RESULT_MAX_CHARS]
     return cut + (("\n" + footer) if footer else "") + note
+
+
+#: The most of a result a trailing PARTIAL footer may occupy, on top of the cap.
+#: A fixed bound, so "the result is capped" stays a checkable claim.
+PARTIAL_FOOTER_MAX = 2_000
 
 
 def _partial_footer(content: str) -> str:
