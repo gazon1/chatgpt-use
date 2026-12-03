@@ -187,10 +187,23 @@ def _refuse_if_cut(output: GitOutput, what: str) -> None:
     built from that answer is just as incomplete (reviews R8, R10).
     """
     if output.partial:
+        # The reason decides the advice (review R11). The cap means "review a
+        # smaller change"; a held pipe means the command's output was cut by
+        # something the user did not do, and telling them to commit less would
+        # send them the wrong way. Both refuse: a worktree built from a prefix
+        # is incomplete either way.
+        if output.truncated:
+            raise GitError(
+                f"{what} is larger than the {GIT_OUTPUT_CAP} byte limit, so the review "
+                "worktree would be missing part of your work. Commit some of it, or "
+                "review a smaller change. Nothing was left behind: the worktree is "
+                "removed."
+            )
         raise GitError(
-            f"{what} is larger than the {GIT_OUTPUT_CAP} byte limit, so the review "
-            "worktree would be missing part of your work. Commit some of it, or "
-            "review a smaller change. Nothing was left behind: the worktree is removed."
+            f"{what} was cut short before it finished: a process git started kept the "
+            "output pipe open after it exited, so the worktree would be missing part of "
+            "your work. This is not a size limit — re-run the review. Nothing was left "
+            "behind: the worktree is removed."
         )
 
 

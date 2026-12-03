@@ -418,7 +418,18 @@ class ToolExecutor:
             # text here is a PREFIX. Saying so is the whole contract: a partial
             # diff handed back without a note reads as the complete change, and
             # the model reviews a change it cannot see all of.
-            return out[:GIT_OUTPUT_CAP] + _truncation_note("git", GIT_OUTPUT_CAP)
+            #
+            # The NOTE names the cause it actually had (review R11). Telling a
+            # model "the output stopped at 1000000 characters" when a
+            # descendant merely left the pipe open sends it narrowing a search
+            # that was not too large — a wrong remedy for a real problem.
+            # "The cap" covers two ways the text can be a prefix at the limit:
+            # the runner stopped at the facade's cap, or THIS function cut an
+            # over-long answer at its own. Only the held-pipe case is different
+            # in kind, and only then is the size wording wrong.
+            hit_a_limit = result.truncated or len(out) > GIT_OUTPUT_CAP
+            note = _truncation_note("git", GIT_OUTPUT_CAP) if hit_a_limit else _TRUNCATION_CUT_SHORT
+            return out[:GIT_OUTPUT_CAP] + note
         if not out.strip():
             return "(no output)"
         return out
@@ -466,6 +477,15 @@ def _why(exc: jsonschema.ValidationError) -> str:
     if exc.validator in {"type", "enum", "required", "additionalProperties", "pattern"}:
         return exc.message
     return exc.message[:200]
+
+
+#: The footer of a result cut short by something OTHER than the cap — a
+#: descendant that outlived the command and kept the output pipe open.
+_TRUNCATION_CUT_SHORT = (
+    "\n\n[git output is PARTIAL: a process this command started kept the output "
+    "pipe open after it exited, so the capture stopped early. This is not a size "
+    "limit — re-run the command, or redirect its output to a file.]"
+)
 
 
 def _truncation_note(kind: str, limit: int) -> str:

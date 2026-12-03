@@ -174,10 +174,16 @@ def _grep_with_rg(
         if rendered is not None:
             matches.append(rendered)
     if stopped is None and (run.partial or run.stopped):
-        # The pipe cap cut the JSON before the match cap did: the answer is a
+        # The output cut the JSON before the match cap did: the answer is a
         # prefix, and saying so is the difference between "no more matches" and
-        # "I stopped looking".
-        stopped = f"the search output reached its {RG_OUTPUT_CAP} character budget"
+        # "I stopped looking". WHICH limit depends on the cause (review R11):
+        # naming the character budget when a descendant merely held the pipe
+        # open would suggest narrowing a pattern that was never too broad.
+        stopped = (
+            f"the search output reached its {RG_OUTPUT_CAP} character budget"
+            if run.truncated
+            else "the search output was cut short: a process it started kept the pipe open"
+        )
     traversal = Traversal.partial(stopped) if stopped else Traversal.complete()
     return GrepResult(matches=matches, traversal=traversal)
 
