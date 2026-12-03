@@ -969,11 +969,34 @@ def test_a_cancelled_git_tool_stops_the_command(git_repo: Path) -> None:
     executor = ToolExecutor(
         cwd=git_repo, permission_mode=PermissionMode.safe, auto_approve=True, cancelled=flag
     )
-    assert executor._git().cancelled is flag
     flag.set()
     result = executor.execute("git_log", {})
     assert result.ok is False
     assert "cancelled" in result.content.lower()
+
+
+def test_the_CACHED_git_facade_honours_A_LATER_calls_cancel_flag(git_repo: Path) -> None:
+    """The facade is cached; the cancel flag must not be (review R7).
+
+    Storing the first call's event on the cached facade meant every later git
+    tool polled a flag nobody would set: a cancelled remote call set ITS event,
+    and the running `git` kept going to completion or the 60s deadline. The
+    flag belongs to the call, so a second call on the same executor must be
+    stopped by its OWN event.
+    """
+    import threading
+
+    executor = _executor(git_repo)
+    # First call: discovers and caches the facade with NO flag of its own.
+    assert executor._git().cancelled is None
+
+    later = threading.Event()
+    later.set()
+    result = executor.execute("git_log", {}, cancelled=later)
+    assert result.ok is False, "a cancelled git call returned a result"
+    assert "cancelled" in result.content.lower()
+    # And the cached facade did not absorb that call's flag.
+    assert executor._git().cancelled is None
 
 
 def test_a_cancelled_grep_stops_the_search(tmp_path: Path) -> None:

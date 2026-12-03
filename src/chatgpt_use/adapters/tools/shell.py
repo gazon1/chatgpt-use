@@ -50,6 +50,8 @@ class ShellResult:
     timed_out: bool = False
     cancelled: bool = False
     truncated: bool = False
+    #: The shell exited but a DESCENDANT kept the pipe; the text is a prefix.
+    pipe_held: bool = False
     #: The deadline that stopped it, for the message.
     timeout: int = 0
 
@@ -68,7 +70,14 @@ class ShellResult:
             if out and not out.endswith("\n"):
                 out += "\n"
             out += "[stderr]\n" + self.stderr
-        if self.truncated:
+        if self.pipe_held:
+            # Not the cap: a process the command started outlived the shell and
+            # kept stdout open, so the read stopped at the grace limit.
+            out += (
+                "\n[a descendant of the command held stdout open after it exited; "
+                "output is PARTIAL]"
+            )
+        elif self.truncated:
             out += f"\n[output truncated at {BASH_OUTPUT_CAP} characters]"
         if self.exit_code != 0 and not self.cancelled:
             out += f"\n[exit code: {self.exit_code}]"
@@ -194,6 +203,14 @@ def _collect(
         exit_code=waited.returncode,
         timed_out=waited.end is End.timed_out,
         cancelled=waited.end is End.cancelled,
-        truncated=waited.end is End.capped,
+        # `pipe_held` is a PARTIAL result too: the shell exited, but a
+        # descendant kept stdout open, so what was captured is only what
+        # arrived before the grace ran out. Reporting it without saying so
+        # reads as the command's complete answer (review R7).
+        # BOTH are PARTIAL: `capped` hit the byte limit, `pipe_held` ended the
+        # read because a descendant kept stdout open. A caller that checks only
+        # `truncated` must see either one (review R7).
+        truncated=waited.end in (End.capped, End.pipe_held),
+        pipe_held=waited.end is End.pipe_held,
         timeout=timeout or 0,
     )

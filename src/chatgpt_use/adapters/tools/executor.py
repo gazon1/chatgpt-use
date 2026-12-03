@@ -20,7 +20,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -349,10 +348,11 @@ class ToolExecutor:
         every git tool in one conversation asks about the same directory.
         """
         if self._facade is None:
-            # The cancel flag goes in here: a review that is stopped must stop
-            # the `git` it started before it removes the worktree that command
-            # is still using.
-            self._facade = _GitFacade.discover(self.cwd, cancelled=self._cancel)
+            # No cancel flag HERE. The facade is cached for the whole
+            # conversation, so a flag stored on it would be the first call's,
+            # and every later call would poll an event nobody sets (review R7).
+            # The flag belongs to the CALL and is passed to `run` instead.
+            self._facade = _GitFacade.discover(self.cwd)
         return self._facade
 
     def _git_status(self, _args: dict[str, Any]) -> str:
@@ -393,6 +393,9 @@ class ToolExecutor:
         no deadline, buffered unbounded output, inherited the caller's `GIT_*`
         and ran the user's hooks — none of the guarantees the facade makes.
         There is one way to run git now, and it is not here.
+
+        The cancel flag is THIS call's, handed to the runner for the duration
+        of one command: the facade is shared, the flag is not.
         """
         cancel = self._cancel
         if cancel is not None and cancel.is_set():
@@ -403,7 +406,7 @@ class ToolExecutor:
             # guarantee: a cancelled tool does no work.
             raise ValueError(f"git {' '.join(args)} was cancelled")
         try:
-            result = self._git().run(*args)
+            result = self._git().run(*args, cancelled=cancel)
         except GitError as exc:
             raise ValueError(str(exc)) from None
         out = result.stdout
@@ -499,64 +502,79 @@ def _atomic_write(path: Path, data: bytes) -> None:
     A new file keeps `mkstemp`'s 0600 and is then relaxed to what `umask`
     would have given it, so a plain `write_file` still behaves like `open()`.
 
-    Every step is DIRFD-RELATIVE (review P2.3). `resolve_path` checks a path
-    and returns a `Path`; a process that can write to the workspace can then
-    swap a component for a symlink between the check and the write, and a
-    path-based `replace` would follow it. Here the PARENT DIRECTORY is
-    opened once, no-follow, and the temp file, the mode and the rename are
-    all named relative to that descriptor — so the rename cannot land
-    anywhere except inside the directory that was checked.
+    Every step is DIRFD-RELATIVE and it FAILS CLOSED (reviews P2.3 and R7).
+    `resolve_path` checks a path and returns a `Path`; a process that can
+    write to the workspace can then swap a component for a symlink between the
+    check and the write, and a path-based `replace` would follow it. So the
+    parent is reached by opening every component RELATIVE to the one above it,
+    with `O_NOFOLLOW` (`_open_beneath`), and the temp file, its mode and the
+    rename are all named relative to that final descriptor.
+
+    An earlier version caught the error from opening the parent and carried on
+    with path-based operations. That was the bug: `O_NOFOLLOW` refusing a
+    swapped-in symlink produced EXACTLY the OSError that triggered the
+    path-based fallback, so the race the hardening exists to stop silently
+    re-enabled the unsafe path. There is no fallback now — a parent that cannot
+    be opened safely is a refused write.
     """
-    # `Path("a/.").name` is empty, and both `mkstemp` and the rename need a
-    # real name, so the path is normalised first. This is a NAME fix, not a
-    # check: the same directory, spelled so the relative operations work.
+    # `Path("a/.").name` is empty, and the rename needs a real name, so the
+    # path is normalised first. This is a NAME fix, not a check: the same
+    # directory, spelled so the relative operations work.
     path = Path(os.path.normpath(path))
-    parent = path.parent
-    mode: int | None = None
+    dir_fd = _open_beneath(path.parent)
     try:
-        # `O_DIRECTORY` so a swapped-in non-directory is refused outright;
-        # `O_NOFOLLOW` so a symlinked parent is not traversed.
-        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
-        # A parent that cannot be opened this way (a platform without
-        # `O_DIRECTORY`, or a genuinely unusual directory) still gets the
-        # atomic write; only the race hardening is lost, and the caller is
-        # told nothing it cannot act on.
-        dir_fd = -1
-    try:
+        mode: int | None = None
         with contextlib.suppress(OSError):
             # Relative to the directory just opened, so the mode that is
-            # preserved is the file the rename will actually replace. The
-            # conditional picks the STAT RESULT; `S_IMODE` then reads it.
-            info = os.stat(path.name, dir_fd=dir_fd) if dir_fd >= 0 else path.stat()
-            mode = stat.S_IMODE(info.st_mode)
-        handle, temp_name = tempfile.mkstemp(prefix=".cgu-write-", dir=str(parent))
+            # preserved is the file the rename will actually replace.
+            mode = stat.S_IMODE(os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+        # `O_EXCL|O_CREAT` by hand rather than `mkstemp`: `mkstemp` names its
+        # file by PATH, which is the one thing this function may not do.
+        temp_name = f".cgu-write-{os.urandom(12).hex()}"
+        handle = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
         try:
             with os.fdopen(handle, "wb") as stream:
                 stream.write(data)
                 stream.flush()
+                # `fchmod` takes the DESCRIPTOR: the mode is set on the file
+                # that was just written, not on a name somebody may re-point.
+                os.fchmod(stream.fileno(), mode if mode is not None else 0o666 & ~_UMASK)
                 os.fsync(stream.fileno())
-            # `chmod` has no descriptor form, so it names the temp file the same
-            # way `mkstemp` created it — inside the directory just opened.
-            os.chmod(temp_name, mode if mode is not None else 0o666 & ~_UMASK)
-            if dir_fd >= 0:
-                # Both names are relative to the SAME descriptor, so the
-                # rename cannot be redirected by a changed path component.
-                os.rename(
-                    os.path.basename(temp_name),
-                    path.name,
-                    src_dir_fd=dir_fd,
-                    dst_dir_fd=dir_fd,
-                )
-            else:
-                os.replace(temp_name, path)
+            # Both names are relative to the SAME descriptor, so the rename
+            # cannot be redirected by a changed path component.
+            os.rename(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             with contextlib.suppress(OSError):
-                os.unlink(temp_name)
+                os.unlink(temp_name, dir_fd=dir_fd)
             raise
     finally:
-        if dir_fd >= 0:
-            os.close(dir_fd)
+        os.close(dir_fd)
+
+
+def _open_beneath(directory: Path) -> int:
+    """A descriptor for `directory`, opened one component at a time, no-follow.
+
+    `O_NOFOLLOW` protects a single component, so opening the whole path in one
+    call still traverses a symlinked ANCESTOR. Each component is therefore
+    opened relative to the descriptor of the component above it: a swap while
+    the walk is in progress is refused, and the descriptor that comes back
+    names the directory that was actually checked.
+    """
+    raw = os.path.normpath(directory)
+    anchor = Path(raw).anchor or "."
+    rest = Path(raw).parts[1:] if os.path.isabs(raw) else Path(raw).parts
+    fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in rest:
+            if part in ("", ".", ".."):
+                continue
+            deeper = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = deeper
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _current_umask() -> int:

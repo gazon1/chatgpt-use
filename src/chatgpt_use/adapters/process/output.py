@@ -116,6 +116,65 @@ class ProcessResult:
         return self.end.killed
 
 
+def _await(
+    proc: subprocess.Popen[Any],
+    *,
+    timeout: float | None,
+    cancelled: threading.Event | None,
+    out: _Drain,
+    err: _Drain | None,
+    poll: float,
+) -> tuple[int, End]:
+    """Poll to the child's exit, then settle the pipes. The ONE wait lifecycle.
+
+    Both entry points come through here: `run_bounded`, which starts its own
+    child, and `wait_bounded`, which waits on one the shell started. The
+    deadline, the cancel flag, the cap verdict, the process-tree kill, the
+    bounded drain and the "a descendant still holds the pipe" outcome are
+    therefore one implementation — a fix to any of them cannot land in one path
+    and miss the other (review R7). A second copy of this loop is exactly how
+    the shell ended up with an unbounded `join()`.
+    """
+    deadline = None if not timeout or timeout <= 0 else time.monotonic() + timeout
+    end = End.exited
+    while True:
+        code = proc.poll()
+        if code is not None:
+            break
+        if cancelled is not None and cancelled.is_set():
+            end = End.cancelled
+        elif deadline is not None and time.monotonic() >= deadline:
+            end = End.timed_out
+        elif out.truncated or (err is not None and err.truncated):
+            # The cap is the point of this call: stop the child rather than
+            # keep draining output nobody will read.
+            end = End.capped
+        if end is not End.exited:
+            kill_tree(proc)
+            code = proc.wait()
+            break
+        time.sleep(poll)
+
+    # The child is gone, but a DESCENDANT may still hold the pipe. Wait a
+    # bounded time for EOF, then stop the tree and take the read ends away so
+    # the readers cannot block for ever on a pipe nobody will close.
+    if not _settle(out, err):
+        kill_tree(proc)
+        for reader in (out, err):
+            if reader is not None:
+                reader.close()
+        _settle(out, err)
+        if end is End.exited:
+            end = End.pipe_held
+    # A fast child can finish before the wait loop ever observes the cap, so the
+    # drains' own verdict decides this — not the loop's. Without it, a run that
+    # printed 5 KB into a 100-byte cap reported `exited` and `truncated: False`
+    # while handing back an obviously cut prefix.
+    if end is End.exited and (out.truncated or (err is not None and err.truncated)):
+        end = End.capped
+    return code, end
+
+
 def run_bounded(
     argv: Sequence[str],
     *,
@@ -156,43 +215,7 @@ def run_bounded(
     if stdin is not None:
         _feed(proc, stdin)
 
-    deadline = None if not timeout or timeout <= 0 else time.monotonic() + timeout
-    end = End.exited
-    while True:
-        code = proc.poll()
-        if code is not None:
-            break
-        if cancelled is not None and cancelled.is_set():
-            end = End.cancelled
-        elif deadline is not None and time.monotonic() >= deadline:
-            end = End.timed_out
-        elif out.truncated or (err is not None and err.truncated):
-            # The cap is the point of this call: stop the child rather than
-            # keep draining output nobody will read.
-            end = End.capped
-        if end is not End.exited:
-            kill_tree(proc)
-            code = proc.wait()
-            break
-        time.sleep(_POLL)
-
-    # The child is gone, but a DESCENDANT may still hold the pipe. Wait a
-    # bounded time for EOF, then stop the tree and take the read ends away so
-    # the readers cannot block for ever on a pipe nobody will close.
-    held = not _settle(out, err)
-    if held:
-        kill_tree(proc)
-        for reader in (out, err):
-            reader.close()  # type: ignore[union-attr]
-        _settle(out, err)
-        if end is End.exited:
-            end = End.pipe_held
-    # A fast child can finish before the wait loop ever observes the cap, so the
-    # drains' own verdict decides this — not the loop's. Without it, a run that
-    # printed 5 KB into a 100-byte cap reported `exited` and `truncated: False`
-    # while handing back an obviously cut prefix.
-    if end is End.exited and (out.truncated or (err is not None and err.truncated)):
-        end = End.capped
+    code, end = _await(proc, timeout=timeout, cancelled=cancelled, out=out, err=err, poll=_POLL)
     return ProcessResult(
         returncode=code,
         stdout=out.text(),
@@ -236,35 +259,7 @@ def wait_bounded(
     err = drain(proc.stderr, cap)
     out.start()
     err.start()
-    deadline = None if not timeout or timeout <= 0 else time.monotonic() + timeout
-    end = End.exited
-    while True:
-        code = proc.poll()
-        if code is not None:
-            break
-        if cancelled is not None and cancelled.is_set():
-            end = End.cancelled
-        elif deadline is not None and time.monotonic() >= deadline:
-            end = End.timed_out
-        elif out.truncated or err.truncated:
-            end = End.capped
-        if end is not End.exited:
-            kill_tree(proc)
-            code = proc.wait()
-            break
-        time.sleep(poll)
-
-    # The child is gone, but a DESCENDANT may still hold the pipe: bounded
-    # wait for EOF, then stop the tree and take the read ends away.
-    if not _settle(out, err):
-        kill_tree(proc)
-        out.close()
-        err.close()
-        _settle(out, err)
-        if end is End.exited:
-            end = End.pipe_held
-    if end is End.exited and (out.truncated or err.truncated):
-        end = End.capped
+    code, end = _await(proc, timeout=timeout, cancelled=cancelled, out=out, err=err, poll=poll)
     return WaitResult(returncode=code, stdout=out.text(), stderr=err.text(), end=end)
 
 

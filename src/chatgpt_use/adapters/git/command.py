@@ -93,10 +93,14 @@ class GitFacade:
     git_dir: Path
     timeout: float = GIT_TIMEOUT
     output_cap: int = GIT_OUTPUT_CAP
-    #: The caller's cancel flag. Set it and the `git` child is killed, not
-    #: merely stopped being awaited — a review that is cancelled deletes its
-    #: worktree in `finally`, and a `git` still holding that directory would
-    #: be racing the removal.
+    #: The DEFAULT cancel flag for this facade, if it was built with one. The
+    #: flag belongs to a CALL, not to the repository: one facade is cached and
+    #: reused for every git tool in a conversation, so storing the first call's
+    #: event here made every later call poll a flag nobody would set (review
+    #: R7). Set it and the `git` child is killed, not merely stopped being
+    #: awaited — a review that is cancelled deletes its worktree in `finally`,
+    #: and a `git` still holding that directory would be racing the removal.
+    #: Per-call flags are passed to `run` and override this.
     cancelled: threading.Event | None = None
     #: The filter drivers this repository configures. Discovered once, on the
     #: first command: it is a config read, and every command needs the same
@@ -190,22 +194,25 @@ class GitFacade:
         check: bool = True,
         stdin: str | None = None,
         cwd: Path | None = None,
+        cancelled: threading.Event | None = None,
     ) -> GitOutput:
         """Run one git command, isolated and bounded.
 
         `cwd` runs it in another directory of the same repository — the review
         worktree — which is what `worktree remove` and `apply` need.
 
-        `cancelled` is the caller's flag: a review that is stopped must stop
-        the `git` it started too, or the worktree it is about to delete is
-        still in use by a command nobody is waiting for any more.
+        `cancelled` is the caller's flag for THIS call: a review that is
+        stopped must stop the `git` it started too, or the worktree it is
+        about to delete is still in use by a command nobody is waiting for any
+        more. It overrides the facade's default, so the cached facade carries
+        no call's state.
         """
         # The config options are global, so they come before the subcommand;
         # the diff flags belong to the subcommand, so they come after it.
         argv = ["git", *self._config_for(args)]
         if args:
             argv.extend((args[0], *self._flags_for(args), *args[1:]))
-        result = self._execute(argv, stdin=stdin, cwd=cwd)
+        result = self._execute(argv, stdin=stdin, cwd=cwd, cancelled=cancelled)
         if result.end in (End.cancelled, End.timed_out) and check:
             # We killed it: there is no answer to report, only the fact that
             # there is none. A CAP is different — the child produced output and
@@ -225,7 +232,14 @@ class GitFacade:
             truncated=result.truncated,
         )
 
-    def _execute(self, argv: list[str], *, stdin: str | None, cwd: Path | None) -> ProcessResult:
+    def _execute(
+        self,
+        argv: list[str],
+        *,
+        stdin: str | None,
+        cwd: Path | None,
+        cancelled: threading.Event | None = None,
+    ) -> ProcessResult:
         """Run `argv` with the scrubbed environment, a deadline and a cancel flag.
 
         The environment is PASSED to the child, never swapped into `os.environ`.
@@ -248,7 +262,8 @@ class GitFacade:
             stdin=stdin,
             env=self._environment_for(cwd),
             timeout=self.timeout,
-            cancelled=self.cancelled,
+            # The CALL's flag, falling back to the facade's own default.
+            cancelled=cancelled if cancelled is not None else self.cancelled,
             cap=self.output_cap,
         )
 

@@ -39,6 +39,26 @@ def test_a_grandchild_holding_the_pipe_does_not_hang_the_shell(tmp_path: Path) -
     assert "started" in result.stdout
 
 
+def test_a_held_pipe_is_reported_as_partial_output(tmp_path: Path) -> None:
+    """`pipe_held` is a partial result, not a quiet success (review R7).
+
+    The shell exits, a descendant keeps stdout open, the wait kills the tree
+    after the grace and returns what arrived. Handing that back with no note
+    reads as the command's complete answer.
+    """
+    from chatgpt_use.adapters.tools.shell import run_oneshot
+
+    result = run_oneshot(
+        "sleep 20 & printf started; exit 0",
+        cwd=tmp_path,
+        mode=PermissionMode.safe,
+        timeout=10,
+    )
+    assert result.truncated, "a held pipe was not reported as partial"
+    rendered = result.render()
+    assert "PARTIAL" in rendered
+
+
 def test_wait_bounded_reports_the_cap_and_not_a_full_result() -> None:
     import subprocess
 
@@ -121,3 +141,49 @@ def test_a_root_full_of_plain_files_still_stops_at_the_visit_budget(
     listing = skills.list_skills(skills.SkillRoots(path=root))
     assert "PARTIAL" in listing
     assert "25" in listing
+
+
+# -- R7: the atomic write FAILS CLOSED, with no path-based fallback ---------
+
+
+def test_a_swapped_parent_component_is_refused_not_written_through(tmp_path: Path) -> None:
+    """The fallback WAS the hole: `O_NOFOLLOW` refusing a swap became the bug.
+
+    The old code caught every `OSError` from opening the parent and carried on
+    with path-based `mkstemp`/`replace` — so the swap the hardening exists to
+    refuse was precisely the input that re-enabled the unsafe path. A parent
+    that cannot be opened without following a link must be a REFUSED write.
+    """
+    from chatgpt_use.adapters.tools.executor import _atomic_write
+
+    real = tmp_path / "real"
+    real.mkdir()
+    target = real / "file.txt"
+    target.write_text("original\n", encoding="utf-8")
+    # A whole directory swapped in for the one that was checked.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "file.txt").write_text("original\n", encoding="utf-8")
+    link = tmp_path / "link"
+    link.symlink_to(elsewhere, target_is_directory=True)
+
+    with pytest.raises(OSError):
+        _atomic_write(link / "file.txt", b"attacker\n")
+
+    assert (elsewhere / "file.txt").read_text(encoding="utf-8") == "original\n"
+    assert target.read_text(encoding="utf-8") == "original\n"
+    # No temp file was left behind in either directory.
+    assert [p.name for p in elsewhere.iterdir() if p.name.startswith(".cgu-write-")] == []
+    assert [p.name for p in real.iterdir() if p.name.startswith(".cgu-write-")] == []
+
+
+def test_the_atomic_write_keeps_the_existing_mode(tmp_path: Path) -> None:
+    """`mkstemp` creates 0600; replacing a script must not drop its mode."""
+    from chatgpt_use.adapters.tools.executor import _atomic_write
+
+    target = tmp_path / "script.sh"
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    target.chmod(0o755)
+    _atomic_write(target, b"#!/bin/sh\necho hi\n")
+    assert target.read_text(encoding="utf-8") == "#!/bin/sh\necho hi\n"
+    assert target.stat().st_mode & 0o777 == 0o755
