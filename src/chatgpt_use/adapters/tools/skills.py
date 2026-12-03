@@ -24,6 +24,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import filesystem
 from .traversal import Traversal
 
 __all__ = [
@@ -185,16 +186,24 @@ def read_skill(roots: SkillRoots, name: str) -> str:
     if skill_md.is_symlink() or not _within(resolved_skill, skill_md):
         raise ValueError(f"read_skill: {name!r} has a SKILL.md that leaves the skill root")
 
+    # Read through a DESCRIPTOR, not by re-opening the path (review R20): the
+    # checks above describe what the path meant a moment ago, and
+    # `skill_md.open()` resolved the whole path again — so a directory or
+    # `SKILL.md` swapped for a symlink between the two reads a file outside the
+    # skills root. Opening the parent component-by-component with `O_NOFOLLOW`
+    # and the final name with `O_NOFOLLOW` makes the checked object the read
+    # object.
     try:
-        with skill_md.open("rb") as handle:
-            # Read at most the budget: a SKILL.md is prose instructions, and one
-            # that is 200 MB is not a skill anybody wrote. The budget is
-            # MARGIN over the limit so "read exactly the limit" and "the file is
-            # longer" are distinguishable: reading N bytes cannot tell those
-            # apart, and reporting a whole file as a prefix is a lie.
-            raw = handle.read(SKILL_MD_MAX_CHARS + 1)
-    except OSError as exc:
+        handle = filesystem.open_file_beneath(skill_md, os.O_RDONLY)
+    except (OSError, ValueError) as exc:
         raise ValueError(f"read_skill: cannot read {skill_md}: {exc}") from exc
+    with os.fdopen(handle, "rb") as opened:
+        # Read at most the budget: a SKILL.md is prose instructions, and one
+        # that is 200 MB is not a skill anybody wrote. The budget is MARGIN over
+        # the limit so "read exactly the limit" and "the file is longer" are
+        # distinguishable: reading N bytes cannot tell those apart, and
+        # reporting a whole file as a prefix is a lie.
+        raw = opened.read(SKILL_MD_MAX_CHARS + 1)
     instructions_cut = len(raw) > SKILL_MD_MAX_CHARS
     content = raw[:SKILL_MD_MAX_CHARS].decode("utf-8", errors="replace")
     files, files_state = _skill_files(skill_root)

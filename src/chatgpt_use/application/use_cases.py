@@ -157,9 +157,6 @@ class Ports:
     tool_executor: workflows.ToolExecutorFactory | None = None
     #: The throwaway worktree `review` reads (`ports.ReviewWorkspacePort`).
     workspace: ReviewWorkspacePort | None = None
-    #: Where the tool server records the calls it served. `work` reads it: a
-    #: report is a claim, and this is the record (review P1).
-    evidence: workflows.ToolCallEvidence | None = None
     #: The external-command runner `handoff` uses (`ports.ProcessRunner`).
     runner: ProcessRunner | None = None
     #: `init`: writes the MCP auth token.
@@ -286,16 +283,6 @@ async def _agent_command(
             specs_for_profile=ports.tool_specs,
             workspace=ports.workspace,
             say=say,
-        )
-    if isinstance(request, WorkRequest):
-        # The evidence port: the same ledger the MCP server writes, so a
-        # completed `work` is backed by a call the server recorded, not by the
-        # model's own summary (review P1).
-        return await workflows.run_work(
-            request,
-            channel_factory=channel,
-            say=say,
-            evidence=ports.evidence,
         )
     return await workflows.run_work(request, channel_factory=channel, say=say)
 

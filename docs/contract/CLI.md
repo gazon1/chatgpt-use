@@ -125,11 +125,16 @@ Note: `mcp`'s `--profile` is the **tool profile**, not the Chrome profile.
 
 ### `work`
 
+**Always exits `incomplete`.** The connector runs the tools upstream and returns no
+request-correlated record of what it executed, so this side cannot confirm that the
+task was carried out (#62). The transcript is the result: read it as a report, not
+as proof. A `STATUS: DONE` from the model ends the loop, it does not complete the run.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `TASK` (positional, required) | — | The task ChatGPT carries out on the project through its connector tools. |
-| `--retries` | `1` | Judge the report: a thin or hedged reply makes the run `incomplete` instead of `completed`. The task is **never re-sent** — a thin summary does not prove the tools did not run (#62). Kept for compatibility: `0` changes nothing. |
-| `--loop` | off | Keep going across turns until ChatGPT says `STATUS: DONE` or `--max-turns` is hit. |
+| `--retries` | `1` | Deprecated and ignored. It used to re-nudge a report that looked thin; a thin summary does not prove the tools did not run, so re-sending could repeat work. Kept so existing commands parse. |
+| `--loop` | off | Keep going across turns until ChatGPT says `STATUS: DONE` or `--max-turns` is hit. The marker only ends the loop; the run is still `incomplete`. |
 | `--max-turns` | `8` | Hard cap on turns when `--loop` is set. |
 | `--connector` | `chatgpt-use` | The ChatGPT app to @-mention. Empty mentions none. |
 

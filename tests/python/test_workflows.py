@@ -511,20 +511,25 @@ def test_work_mentions_the_connector_through_the_channel_options() -> None:
 
 
 def test_work_sends_once_without_loop() -> None:
+    """One message, and `incomplete`: nothing here can confirm execution.
+
+    Review R20: the ledger counter that claimed to confirm it was global to
+    the server, not correlated with this request, so it could be raised by a
+    concurrent client and by a call the executor rejected. It was removed
+    rather than wired; what is left is the honest answer (issue #62).
+    """
     turn = FakeTurn(["a real report: $ cargo build\n" + "x" * 40])
     outcome = asyncio.run(
         workflows.run_work(
             WorkRequest(task="t"),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
-            evidence=_advancing(seen := _recorded()),
         )
     )
-    assert outcome.status is RequestStatus.completed
+    assert outcome.status is RequestStatus.incomplete
     assert len(turn.sent) == 1
     assert "TASK: t" in turn.sent[0]
     assert "STATUS: DONE" not in turn.sent[0]
-    assert seen.total == 1, "the run must have recorded one tool call"
 
 
 def test_work_loop_stops_on_status_done() -> None:
@@ -539,10 +544,9 @@ def test_work_loop_stops_on_status_done() -> None:
             WorkRequest(task="t", loop=True),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
-            evidence=_advancing(),
         )
     )
-    assert outcome.status is RequestStatus.completed
+    assert outcome.status is RequestStatus.incomplete
     assert len(turn.sent) == 2
     assert "STATUS: CONTINUE" in turn.sent[0]
     assert outcome.text is not None
@@ -557,7 +561,6 @@ def test_work_loop_stops_at_max_turns() -> None:
             WorkRequest(task="t", loop=True, max_turns=3),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
-            evidence=_advancing(),
         )
     )
     assert len(turn.sent) == 3
@@ -585,19 +588,18 @@ def test_a_thin_report_is_never_re_sent() -> None:
     assert outcome.status is RequestStatus.incomplete
 
 
-def test_a_run_with_a_recorded_call_is_complete() -> None:
-    """A recorded call, not the reply's wording, is what completes a run."""
+def test_a_run_is_never_complete_without_correlated_evidence() -> None:
+    """Review R20: nothing here can confirm a turn, so nothing completes it."""
     turn = FakeTurn(["real: $ ls\n" + "y" * 40])
     outcome = asyncio.run(
         workflows.run_work(
             WorkRequest(task="t"),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
-            evidence=_advancing(),
         )
     )
     assert len(turn.sent) == 1
-    assert outcome.status is RequestStatus.completed
+    assert outcome.status is RequestStatus.incomplete
 
 
 def test_a_confident_report_with_no_recorded_call_is_incomplete() -> None:
@@ -619,7 +621,6 @@ def test_a_confident_report_with_no_recorded_call_is_incomplete() -> None:
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
             # The server recorded nothing: no tool was ever called.
-            evidence=_recorded(total=0),
         )
     )
     assert outcome.status is RequestStatus.incomplete, (
@@ -650,36 +651,37 @@ def test_no_retries_still_reports_an_unknown_state() -> None:
         "too short",
         "I would read the file first, then tell you what I find and let me know.",
         "无法访问其中的文件, 请提供更多信息好吗",
-        # Review P1: these were the three "evidence" replies below. They are
-        # TEXT the model wrote, and the model can write any of them without
-        # calling a single tool — so they prove nothing and are not evidence.
+        # Review P1: the three "evidence" replies. TEXT the model wrote, which
+        # it can write without calling a single tool. Review R20: the ledger
+        # counter that replaced this judgement was global to the server, so it
+        # could be raised by another client and by a call the executor
+        # rejected. Neither is evidence, so neither is consulted.
         "$ cargo test\nrunning 3 tests\nall passed, here is the summary of the work",
         "diff --git a/x b/x\n+added line\nand the build is clean now",
         "modified: src/a.py\nand then the tests passed after the change",
     ],
 )
-def test_TEXT_alone_is_never_evidence_of_a_tool_call(reply: str) -> None:
-    """No record, no proof: the reply is the model's own claim (review P1)."""
-    assert workflows._unevidenced(None, None, lambda _line: None) is True
+def test_no_reply_text_can_confirm_execution(reply: str) -> None:
+    """Text is a claim in both directions: it never confirms, never refutes."""
+    said: list[str] = []
+    unconfirmed = workflows._unconfirmable(said.append)
+    assert unconfirmed is True
+    # And it SAYS so, rather than reporting a silent `incomplete`.
+    assert said and "correlated" in said[0]
+    assert reply is not None  # the text is not consulted at all
 
 
-def test_a_recorded_call_is_the_evidence() -> None:
-    """The tool server's own count is what decides, not the wording."""
-
-    class Recorded:
-        def __init__(self, total: int) -> None:
-            self.total = total
-
-        def calls_total(self) -> int:
-            return self.total
-
-    say = lambda _line: None  # noqa: E731 - a one-line stub, not a definition
-    # It says it ran nothing and prints a perfect report: still unevidenced.
-    claim = "$ pytest\nAll 120 tests passed.\nSTATUS: DONE"
-    assert claim  # the text is irrelevant either way
-    assert workflows._unevidenced(Recorded(7), 7, say) is True
-    # One call recorded since the mark: evidence, whatever the wording.
-    assert workflows._unevidenced(Recorded(8), 7, say) is False
+def test_a_confident_status_done_is_not_completion() -> None:
+    """Issue #62: `STATUS: DONE` is the model's claim, not proof."""
+    turn = FakeTurn(["$ pytest\nAll 120 tests passed.\nSTATUS: DONE"])
+    outcome = asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", loop=True, max_turns=3),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.incomplete
 
 
 # -- the STATUS marker: one unambiguous, final answer (review round four) ---
@@ -915,45 +917,39 @@ def test_work_reports_incomplete_when_max_turns_is_hit() -> None:
             WorkRequest(task="t", loop=True, max_turns=2),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
-            evidence=_advancing(),
         )
     )
     assert outcome.status is RequestStatus.incomplete
     assert outcome.text is not None, "the transcript is still returned"
 
 
-def test_work_reports_completed_when_the_model_says_done() -> None:
+def test_work_reports_incomplete_when_the_model_says_done() -> None:
+    """Review R20: the DONE is a claim, and the state stays unconfirmed."""
     turn = FakeTurn(["$ make\nall tests passed\nSTATUS: DONE"])
     outcome = asyncio.run(
         workflows.run_work(
             WorkRequest(task="t", loop=True, max_turns=3),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
-            evidence=_advancing(),
         )
     )
-    assert outcome.status is RequestStatus.completed
+    assert outcome.status is RequestStatus.incomplete
 
 
-# -- the loop's completion rule is ONE rule, the last turn included ---------
+# -- the loop still honours --max-turns and stops at a DONE ------------------
 
 
-def test_done_on_the_only_permitted_turn_is_completed() -> None:
-    """--max-turns 1 used to report `incomplete` for a task finished on turn 1.
-
-    The done-check sat at the TOP of the loop, so the final permitted reply
-    was never examined: the loop checked, sent a continuation, then broke.
-    """
+def test_a_done_on_the_only_permitted_turn_sends_no_continuation() -> None:
+    """--max-turns 1 must not send a continuation after a DONE on turn 1."""
     turn = FakeTurn(["$ make\nall tests passed\nSTATUS: DONE"])
     outcome = asyncio.run(
         workflows.run_work(
             WorkRequest(task="t", loop=True, max_turns=1),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
-            evidence=_advancing(),
         )
     )
-    assert outcome.status is RequestStatus.completed
+    assert outcome.status is RequestStatus.incomplete
     assert len(turn.sent) == 1, "no continuation should have been sent"
 
 
@@ -970,21 +966,16 @@ def test_a_bare_status_marker_is_not_completion() -> None:
     assert outcome.status is RequestStatus.incomplete
 
 
-def test_a_short_report_proves_nothing_either_way() -> None:
-    """Length was never the test — the RECORD is (review P1)."""
+def test_a_short_reply_and_a_long_one_are_judged_the_same() -> None:
+    """Length was never the test, and after R20 there is no test at all.
 
-    class Recorded:
-        def __init__(self, total: int) -> None:
-            self.total = total
-
-        def calls_total(self) -> int:
-            return self.total
-
+    Both a two-word reply and a confident report are unconfirmed, because the
+    thing that would confirm them — a request-correlated record — does not
+    exist on this side (#62).
+    """
     say = lambda _line: None  # noqa: E731 - a one-line stub
-    # A two-word reply after a real call still counts as real work.
-    assert workflows._unevidenced(Recorded(1), 0, say) is False
-    # A long, confident STATUS: DONE with no call behind it does not.
-    assert workflows._unevidenced(Recorded(4), 4, say) is True
+    assert workflows._unconfirmable(say) is True
+    assert workflows._unconfirmable(say) is True
 
 
 # -- P1-5: a cancel must stop the CHILD, not only the wait -------------------

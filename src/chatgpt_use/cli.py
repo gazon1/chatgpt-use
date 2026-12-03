@@ -616,7 +616,8 @@ def work(
         help=(
             "Keep the task going across turns: ChatGPT ends each report with `STATUS: DONE` "
             'or `STATUS: CONTINUE`, and we auto-send "continue" until it says DONE or '
-            "`--max-turns` is hit. Lets one task span many tool steps"
+            "`--max-turns` is hit. Lets one task span many tool steps. DONE only ends the "
+            "loop; it does not make the run `completed` (see the command help)"
         ),
         metavar="LOOP",
     ),
@@ -644,7 +645,10 @@ def work(
 ) -> None:
     """Closed loop — dispatch a task to ChatGPT which DOES it on the local project via
     its chatgpt-use MCP connector (read/build/test/logs), then reports back. Requires
-    the connector connected + an `mcp --profile full` server running"""
+    the connector connected + an `mcp --profile full` server running. ALWAYS exits
+    `incomplete`: the connector returns no request-correlated record of what it ran,
+    so this side cannot confirm the task was carried out (issue #62). The transcript
+    is the result — treat it as a report, not as proof"""
     _dispatch(
         build_runtime(),
         WorkRequest(

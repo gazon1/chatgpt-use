@@ -361,10 +361,7 @@ async def _run_call(
     return envelope
 
 
-def create_server(
-    runner: ToolRunner | None = None,
-    record: Callable[[str, dict[str, Any]], None] | None = None,
-) -> Server[Any]:
+def create_server(runner: ToolRunner | None = None) -> Server[Any]:
     """The MCP server: the official SDK's, with the contract's catalog.
 
     The SDK does the protocol; the catalog, the argument validation and the
@@ -386,14 +383,6 @@ def create_server(
 
     async def call_tool(ctx: Any, params: ToolCallParams) -> CallToolResult:
         # RECORDED HERE, not inferred later (review P1). This server is the only
-        # place that knows a tool call actually happened: the model's reply is
-        # text it wrote, and a workflow reading the reply cannot tell "$ pytest"
-        # it ran from "$ pytest" it made up. One line per call, timestamped, so
-        # `work` can ask "does the record show ANY call since I sent the task?".
-        # Best effort: `Ledger.record` only warns, because telemetry must never
-        # fail the call it describes.
-        if record is not None:
-            record("tool_call", {"tool": str(params.name)})
         name = params.name
         if not isinstance(name, str) or not name:
             raise MCPError(-32602, "tools/call: missing required param 'name'")
@@ -460,9 +449,6 @@ async def serve_stdio(runner: ToolRunner | None = None) -> None:
     When the input ends, the calls that are still running are cancelled and
     get no answer: the same as the Rust reference (`src/cmd/agent_mcp.rs`).
     """
-    # No ledger here: this is the AGENT-facing stdio server, whose caller reads
-    # the reply directly. The tool-call record exists for `work`, whose caller
-    # cannot see the calls at all.
     server = create_server(runner)
     read_writer, read_stream = anyio.create_memory_object_stream[SessionMessage | Exception](0)
     write_stream, write_reader = anyio.create_memory_object_stream[SessionMessage](0)

@@ -70,20 +70,6 @@ class ToolExecutorFactory(Protocol):
     ) -> ToolRunner: ...
 
 
-class ToolCallEvidence(Protocol):
-    """Did the CONNECTOR's side actually run any tool since a point in time?
-
-    The question a workflow cannot answer by reading the model's reply: that
-    reply is text the model wrote, so "$ pytest — 120 passed" in it is a claim,
-    not a record. An implementation reads the tool server's own log, which is
-    written by the process that ran the calls (review P1).
-    """
-
-    def calls_total(self) -> int:
-        """Calls the server has recorded so far — a baseline, taken before a turn."""
-        ...
-
-
 class SpecsForProfile(Protocol):
     def __call__(self, profile: str) -> list[dict[str, Any]]: ...
 
@@ -408,47 +394,46 @@ HEDGE_MARKERS = (
     "无法完成",
 )
 
-#: Every marker ABOVE is a claim, and a claim is not evidence (review P1).
+#: Every marker above is a CLAIM, and a claim is not evidence (reviews P1, R20).
 #:
-#: An earlier version treated these strings as proof a tool had run: a reply
-#: containing "```", "$ " or "diff --git" was called substantiated. It is not.
-#: The model writes its own reply, so it can print "$ pytest — 120 passed"
-#: without calling anything, and the workflow counted that as a real run and
-#: reported `completed`. The same text at the wrong moment also licensed a
-#: `Continue` while the files may already have been changed (#62).
+#: An earlier version treated these strings as proof that a tool had run: a
+#: reply containing "```", "$ " or "diff --git" was called substantiated. It is
+#: not. The model writes its own reply, so it can print "$ pytest — 120 passed"
+#: without calling anything.
 #:
-#: The heuristics are gone from the decision. What decides now is
-#: `ToolCallEvidence`, read from the TOOL SERVER's own record — written by the
-#: process that ran the calls, on this side of the connector, where the model
-#: cannot reach it. `HEDGE_MARKERS` is left in place only because the CLI's
-#: help still names the concept; nothing here reads it.
+#: The next attempt counted lines in the tool server's ledger, and that was
+#: wrong for a different reason: the count is GLOBAL to the server, not tied to
+#: this request. A concurrent client's `bash` raised it while this task called
+#: nothing, and a rejected call (bad arguments, refused by the executor) raised
+#: it without doing any work. It could therefore neither confirm nor refute
+#: anything, and it was never wired in production — the honest reading of that
+#: experiment is that it could not be made correct, so it is GONE rather than
+#: connected.
+#:
+#: What remains is true by construction: the only evidence this side can have
+#: about a tool call is one correlated with THIS request, and the connector does
+#: not provide one (#62). So text is never evidence, and `work` reports
+#: `incomplete` whenever it cannot confirm the state. `HEDGE_MARKERS` is left in
+#: place only because the CLI's help still names the concept; nothing reads it.
 
 
-def _unevidenced(
-    evidence: ToolCallEvidence | None,
-    started: int | None,
-    say: Callable[[str], None],
-) -> bool:
-    """Did this turn record NO tool call at all?
+def _unconfirmable(say: Callable[[str], None]) -> bool:
+    """Is this turn's execution state unknown? Always `True`, and that is the point.
 
-    `True` means "unknown", not "did nothing": the record is the only source
-    that can say a call happened, and when there is no source at all the honest
-    answer is that the workflow cannot tell. Both cases are reported as
-    `incomplete` rather than completed, which is the safe side — a false
-    "done" is a task the user believes finished.
+    `work` sees only the model's final text. Whether the connector ran a tool is
+    decided on the far side, and no request-correlated record of it comes back
+    (issue #62). A reply that claims results, a reply that stays silent and a
+    reply that hedges are all indistinguishable from this side, so the honest
+    answer is always "cannot confirm" — never "done".
+
+    Deliberately not a heuristic: a heuristic means guessing which texts to
+    trust, and the two review rounds that tried it found the guess wrong in both
+    directions — a confident fake passed, and a real one-line result failed.
     """
-    if evidence is None or started is None:
-        say(
-            "work: no tool-call record is available, so this run cannot confirm "
-            "that any tool ran; reporting the result as incomplete"
-        )
-        return True
-    calls = evidence.calls_total() - started
-    if calls > 0:
-        return False
     say(
-        f"work: the tool server recorded NO call in {1} turn while the reply claims "
-        "results; a report is not proof, so this run is reported as incomplete"
+        "work: the connector returns no request-correlated record of tool "
+        "execution, so this run cannot confirm that anything ran; reporting "
+        "incomplete (issue #62)"
     )
     return True
 
@@ -458,7 +443,6 @@ async def run_work(
     *,
     channel_factory: ChannelFactory,
     say: Callable[[str], None],
-    evidence: ToolCallEvidence | None = None,
 ) -> CommandOutcome:
     """The connector-driven closed loop.
 
@@ -480,7 +464,6 @@ async def run_work(
                 request.loop,
                 request.max_turns,
                 say,
-                evidence,
             )
     except Exception as exc:
         return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
@@ -499,17 +482,13 @@ async def _drive_work(
     loop: bool,
     max_turns: int,
     say: Callable[[str], None],
-    evidence: ToolCallEvidence | None = None,
 ) -> tuple[str, bool]:
-    """The transcript, and whether the turn budget ran out without `STATUS: DONE`.
+    """The transcript, and whether the execution state is unconfirmed.
 
-    Every judgement about whether work HAPPENED goes through `evidence`, the
-    tool server's own record. The reply cannot answer it: see
-    `_is_thin_report` for the defect this replaces (review P1).
+    The second value is `True` unless the loop saw an unambiguous
+    `STATUS: DONE`, and even that is only the model's claim — see
+    `_unconfirmable`. The caller reports `incomplete` on `True`.
     """
-    # The mark is taken BEFORE the first message: a call recorded after it
-    # happened in THIS run, which is the only thing this workflow may claim.
-    started = evidence.calls_total() if evidence is not None else None
     prompt = (
         f"TASK: {task}\n\n"
         "Carry out the TASK above RIGHT NOW on the local project using your connected "
@@ -526,49 +505,20 @@ async def _drive_work(
 
     reply = await _send_once(session, prompt)
     transcript = reply
-    thin = _unevidenced(evidence, started, say)
+    unconfirmed = _unconfirmable(say)
     if not loop:
-        # An unevidenced turn is NOT a reason to send the task again — but it IS
-        # a reason not to call the run complete. The caller reports
-        # `incomplete`.
-        return transcript, thin
+        # Not a reason to send the task again, and a reason not to call the run
+        # complete: the caller reports `incomplete`.
+        return transcript, unconfirmed
 
-    # ONE rule for every turn, the last one included: the work is done only
-    # when the reply ENDS with an unambiguous `STATUS: DONE` AND the report
-    # is not thin. Two separate ways this used to go wrong:
-    #
-    # - the check sat at the TOP of the loop, so a `STATUS: DONE` on the last
-    #   permitted turn was never looked at and `--max-turns 1` reported
-    #   `incomplete` for a task that finished on turn 1;
-    # - `thin` was ignored here, so a reply that was nothing but
-    #   `STATUS: DONE` — no evidence of a single tool call — counted as
-    #   done. A marker is a claim; a thin report is the absence of anything
-    #   supporting it, and #62 says an unknown state is not a completed one.
-    def finished(text: str, is_thin: bool) -> bool:
-        return not is_thin and _status_is_done(text)
-
+    # `--loop` still drives extra turns: that is useful, and refusing to
+    # continue would make the flag a lie. What it may never do is CONCLUDE.
+    # `STATUS: DONE` is the model's claim and nothing here can check it, so the
+    # loop keeps working until the model says DONE or the turn budget runs out,
+    # and the result is `incomplete` either way (issue #62).
     turn = 1
     limit = max(1, max_turns)
-    while True:
-        if finished(reply, thin):
-            say(f"loop: ChatGPT reported STATUS: DONE after {turn} turn(s)")
-            return transcript, False
-        if thin:
-            # A THIN reply is an UNKNOWN state, and an unknown state is not a
-            # reason to continue either. Continuing here sent `Continue the
-            # TASK` while it was unknown whether the previous turn had
-            # already written files — the same duplicate-side-effect risk as
-            # re-sending the task, one step removed (review P1.1, #62).
-            # A continuation is only safe when the previous turn is known to
-            # have been working, and a thin report is exactly the case where
-            # that is NOT known.
-            say(
-                "loop: the last reply is ambiguous (no evidence of a tool call); "
-                "stopping rather than sending a continuation that may redo work"
-            )
-            return transcript, True
-        if turn >= limit:
-            break
+    while not _status_is_done(reply) and turn < limit:
         turn += 1
         say(f"loop: turn {turn}/{max_turns} — sending continue")
         cont = (
@@ -578,10 +528,10 @@ async def _drive_work(
         )
         reply = await _send_once(session, cont)
         transcript += "\n\n---\n\n" + reply
-        thin = _unevidenced(evidence, started, say)
+
     say(
-        f"loop: hit --max-turns {max_turns} without a substantiated STATUS: DONE — "
-        "returning progress so far"
+        f"loop: stopping after {turn} turn(s); no state this side can confirm, because "
+        "the connector returns no request-correlated record of tool execution (#62)"
     )
     return transcript, True
 

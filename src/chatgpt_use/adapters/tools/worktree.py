@@ -31,6 +31,7 @@ from pathlib import Path
 
 from ...application.ports import ReviewWorkspace
 from ..git.command import GIT_OUTPUT_CAP, GitError, GitFacade, GitOutput
+from . import filesystem
 
 __all__ = ["UNTRACKED_MAX_BYTES", "GitWorktree", "ReviewWorkspace"]
 
@@ -144,24 +145,15 @@ def _copy_changes(
     _refuse_if_cut(listing, "the untracked file list")
     untracked = listing.stdout
     repo = git.root
-    copied = 0
+    budget = _Budget()
     for rel in untracked.split("\0"):
         if not rel:
             continue
         source = repo / rel
-        # A dump, an image or a generated file in the working tree can be
-        # gigabytes. The review must not copy it silently: the budget is on
-        # the TOTAL, so ten medium files cannot add up to one enormous one.
-        if source.is_file() and not source.is_symlink():
-            copied += source.stat().st_size
-            if copied > UNTRACKED_MAX_BYTES:
-                raise GitError(
-                    f"the untracked files are over the {UNTRACKED_MAX_BYTES} byte review "
-                    f"budget (hit while adding {rel!r}); commit them, add them to "
-                    "`.gitignore`, or review a smaller change. Nothing was left behind: "
-                    "the worktree is removed."
-                )
-        if not _materialise(repo, source, worktree / rel):
+        # The budget is charged INSIDE `_materialise`, from the descriptor it
+        # copies through: a size read from the path first would describe a
+        # different file whenever the entry is swapped (review R20).
+        if not _materialise(repo, source, worktree / rel, budget):
             # Skipped on purpose (an outward link, a fifo, a device). Recorded
             # so the review can say its workspace is smaller than the tree.
             excluded.append(rel)
@@ -170,6 +162,29 @@ def _copy_changes(
         # file that was never committed; `IndexFile.add()` is not the same.
         git.run("add", "--intent-to-add", "--", rel, cwd=worktree, cancelled=cancelled)
     return tuple(excluded)
+
+
+class _Budget:
+    """The total bytes of untracked content the review will copy.
+
+    A dump, an image or a generated file can be gigabytes. The limit is on the
+    TOTAL, so ten medium files cannot add up to one enormous one, and it is
+    charged from the descriptor that is about to be copied rather than from a
+    path stat (review R20).
+    """
+
+    def __init__(self) -> None:
+        self.total = 0
+
+    def add(self, size: int, source: Path) -> None:
+        self.total += size
+        if self.total > UNTRACKED_MAX_BYTES:
+            raise GitError(
+                f"the untracked files are over the {UNTRACKED_MAX_BYTES} byte review "
+                f"budget (hit while adding {source.name!r}); commit them, add them to "
+                "`.gitignore`, or review a smaller change. Nothing was left behind: "
+                "the worktree is removed."
+            )
 
 
 def _refuse_if_cut(output: GitOutput, what: str) -> None:
@@ -207,28 +222,51 @@ def _refuse_if_cut(output: GitOutput, what: str) -> None:
         )
 
 
-def _materialise(repo: Path, src: Path, dst: Path) -> bool:
+def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget) -> bool:
     """Recreate one untracked entry inside the worktree, or skip it.
 
     A link that points outside the repository is SKIPPED, not copied. Copying
     the link alone would still let the reviewer read through it, and copying
     what it points at would copy the secret outright; the review never needs
     either. A link that stays inside the repository is reproduced as a link.
+
+    The REGULAR-FILE branch opens `src` ONCE, verified, and copies from that
+    descriptor (review R20). It used to call `islink`, then `isfile`, then
+    `shutil.copyfile(src, dst)` — three path walks, so a file swapped for a
+    link between the checks and the copy was FOLLOWED, and an untracked
+    `notes.txt` replaced by `secret -> ~/.ssh/id_ed25519` would have the
+    secret copied into the review worktree for the agent to read. The size
+    for the budget comes from the same descriptor, for the same reason.
     """
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if os.path.islink(src):
+    if src.is_symlink():
         target = os.readlink(src)
         if not _link_stays_inside(repo.resolve(), src, target):
             return False
         with contextlib.suppress(FileExistsError):
             os.symlink(target, dst)
         return True
-    if not os.path.isfile(src):
-        # A FIFO, socket or device is not reviewable content; skip it rather
-        # than block reading it or copy a device node.
+
+    # `O_NOFOLLOW` on the file AND on every parent component. A FIFO, socket or
+    # device is refused by the fstat check inside, rather than opened and
+    # blocked on.
+    try:
+        handle = filesystem.open_file_beneath(src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        # Not a regular file (or no longer reachable): not reviewable content.
         return False
-    shutil.copyfile(src, dst)
+    try:
+        info = os.fstat(handle)
+        budget.add(info.st_size, src)
+        with os.fdopen(handle, "rb") as reader, dst.open("wb") as writer:
+            handle = -1  # `fdopen` owns it now
+            shutil.copyfileobj(reader, writer, 1 << 20)
+    finally:
+        if handle >= 0:
+            os.close(handle)
     with contextlib.suppress(OSError):
+        # The MODE comes from the path, which is fine: it is a permission bit,
+        # not content, and a wrong one cannot leak anything.
         shutil.copymode(src, dst)
     return True
 

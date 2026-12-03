@@ -33,7 +33,7 @@ import hmac
 import json
 import sys
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Protocol
@@ -191,16 +191,12 @@ class ToolCatalog:
     specs: tuple[ToolSpec, ...]
     executor: ToolExecutorPort
     read_only: bool
-    #: Where the server RECORDS every tool call it serves. This is the only
-    #: evidence that a call happened: the model's reply is text it wrote, so a
-    #: workflow that reads the reply cannot tell a command it ran from one it
-    #: made up. `work` reads this to decide whether the turn did anything
-    #: (review P1).
-    #:
-    #: A plain CALLABLE, not a ledger object: the layer map forbids
-    #: `adapters.mcp` from depending on `infrastructure`, so the composition
-    #: root injects the writer and this adapter only calls it.
-    record: Callable[[str, dict[str, Any]], None] | None = None
+    #: NOTE: a per-call `record` hook was added here and then REMOVED (review
+    #: R20). `work` needs evidence correlated with ONE request; a hook on this
+    #: shared server cannot supply it. What it wrote was global to the server,
+    #: so a concurrent client's call, or a call the executor rejected for bad
+    #: arguments, looked like this task's work. The hook is gone rather than
+    #: left as a plausible-looking switch that cannot answer the question.
     #: Every tool the full profile has, so the read-only refusal can tell
     #: "withheld by the profile" apart from "not a tool at all".
     all_tool_names: frozenset[str] = frozenset()
@@ -223,7 +219,6 @@ def create_server(
     # on one client's share of it. Created here rather than per call so two
     # concurrent calls actually see each other.
     calls = anyio.CapacityLimiter(max_concurrent_calls)
-    record = catalog.record
 
     async def list_tools(_ctx: Any, _params: ListToolsParams) -> ListToolsResult:
         return ListToolsResult(
@@ -255,8 +250,6 @@ def create_server(
         # Before the call, not after, because a tool that changes files and
         # then fails still changed them — and "it did something" is exactly the
         # question a continuation must not get wrong.
-        if record is not None:
-            record("tool_call", {"tool": name, "profile": catalog.read_only})
         # The flag this call hands to the executor. A client that cancels a
         # long `bash` must stop the child, not merely stop the server waiting
         # for it (review P1.3): the thread cannot be killed, so the executor

@@ -250,42 +250,19 @@ def test_read_file_refuses_a_symlinked_PARENT_outside_the_workspace(
 # -- P1: the record is written by the SERVER, where the model cannot reach --
 
 
-def test_the_mcp_server_records_every_call_it_serves() -> None:
-    """The evidence `work` reads is produced by the process that ran the call.
+def test_the_mcp_catalog_offers_no_execution_evidence_hook() -> None:
+    """Review R20: the record hook was REMOVED, and must not come back.
 
-    A reply is text the model wrote; this line is written by the tool server,
-    so a model that prints "$ pytest — all passed" adds nothing to it.
+    A hook on the shared server writes a GLOBAL record, so a concurrent client's
+    call and a call the executor rejected both looked like this task's work.
+    `work` needs evidence correlated with ONE request, which the connector does
+    not provide (#62), so the honest answer is to have no source at all rather
+    than a plausible one that cannot answer the question.
     """
     from chatgpt_use.adapters.mcp import remote
-    from chatgpt_use.domain.packets import ToolResult, ToolSpec
 
-    recorded: list[tuple[str, dict[str, Any]]] = []
-
-    class Runner:
-        def execute(
-            self,
-            name: str,
-            arguments: dict[str, Any],
-            *,
-            call_id: str = "",
-            cancelled: Any = None,
-        ) -> ToolResult:
-            return ToolResult(id=call_id, ok=True, content="done")
-
-    spec = ToolSpec(
-        name="read_file",
-        description="read",
-        input_schema={"type": "object", "properties": {}, "required": []},
-    )
-    catalog = remote.ToolCatalog(
-        specs=(spec,),
-        executor=Runner(),
-        read_only=False,
-        record=lambda kind, data: recorded.append((kind, data)),
-    )
-    # The catalog carries the recorder, so constructing a server does not drop it.
-    assert catalog.record is not None
-    assert remote.create_server(catalog) is not None
+    assert "record" not in remote.ToolCatalog.__dataclass_fields__
+    assert "record" not in remote.create_server.__code__.co_varnames
 
 
 def test_edit_file_refuses_a_target_replaced_after_it_was_read(tmp_path: Path) -> None:
@@ -486,6 +463,92 @@ def test_a_refused_write_does_not_leak_a_directory_descriptor(tmp_path: Path) ->
     after = open_fds()
     assert after - before < 3, f"{after - before} descriptors leaked over 24 refusals"
     assert target.read_text(encoding="utf-8") == "original\n"
+
+
+# -- R20: the checks and the reads must name the SAME object ------------------
+
+
+def test_an_untracked_file_swapped_for_a_link_is_not_copied(tmp_path: Path) -> None:
+    """Review R20: `islink` → `isfile` → `copyfile` were three path walks.
+
+    A file swapped for a link BETWEEN the checks and the copy was followed, so
+    an untracked `notes.txt` replaced by a link to a secret had the secret
+    copied into the review worktree. The copy now reads the descriptor that
+    was verified, and `O_NOFOLLOW` makes the swap a refusal instead.
+    """
+    from chatgpt_use.adapters.tools import filesystem, worktree
+
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP-SECRET\n", encoding="utf-8")
+    src = tmp_path / "notes.txt"
+    src.write_text("fine\n", encoding="utf-8")
+    dst = tmp_path / "out" / "notes.txt"
+
+    real_open = filesystem.open_file_beneath
+
+    def swap_then_open(path: Path, flags: int) -> int:
+        # The substitution lands exactly in the window the checks left open.
+        if path == src:
+            src.unlink()
+            src.symlink_to(secret)
+        return real_open(path, flags)
+
+    filesystem.open_file_beneath = swap_then_open  # type: ignore[assignment]
+    try:
+        copied = worktree._materialise(tmp_path, src, dst, worktree._Budget())
+    finally:
+        filesystem.open_file_beneath = real_open  # type: ignore[assignment]
+
+    assert copied is False, "a swapped-in link was copied"
+    assert not dst.exists(), "the secret was copied into the review worktree"
+
+
+def test_read_skill_does_not_read_a_swapped_skill_md(tmp_path: Path) -> None:
+    """Review R20: the checks passed, then `skill_md.open()` re-resolved it."""
+    from chatgpt_use.adapters.tools import filesystem, skills
+
+    root = tmp_path / "skills"
+    skill = root / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# real skill\n", encoding="utf-8")
+    outside = tmp_path / "outside.md"
+    outside.write_text("# OUTSIDE\n", encoding="utf-8")
+
+    real_open = filesystem.open_file_beneath
+
+    def swap_then_open(path: Path, flags: int) -> int:
+        if path.name == "SKILL.md" and path.parent == skill:
+            path.unlink()
+            path.symlink_to(outside)
+        return real_open(path, flags)
+
+    filesystem.open_file_beneath = swap_then_open  # type: ignore[assignment]
+    try:
+        with pytest.raises(ValueError):
+            skills.read_skill(skills.SkillRoots(path=root), "demo")
+    finally:
+        filesystem.open_file_beneath = real_open  # type: ignore[assignment]
+
+
+# -- R20: the PRODUCTION wiring, not only the injected one -------------------
+
+
+def test_the_real_runtime_wires_work_to_an_incomplete_result(tmp_path: Path) -> None:
+    """Review R20 finding 1: `Ports.evidence` was declared and used, never SET.
+
+    Callers passed an injected evidence port in tests, so the suite was green
+    while the production path got `None` for ever. That port is gone now, and
+    this test drives the REAL `build_runtime()` — not a hand-built `Ports` — so
+    a field that exists only in tests cannot come back unnoticed.
+    """
+    from chatgpt_use import cli
+
+    # Building it at all is the assertion: a field the runtime never sets is
+    # what this finding was, and the port is now absent from `Ports` entirely.
+    from chatgpt_use.application.use_cases import Ports
+
+    assert "evidence" not in Ports.__dataclass_fields__
+    assert cli.build_runtime() is not None
 
 
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:

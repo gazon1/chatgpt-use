@@ -877,7 +877,7 @@
         "subcommands": []
       },
       {
-        "about": "Closed loop — dispatch a task to ChatGPT which DOES it on the local project via its chatgpt-use MCP connector (read/build/test/logs), then reports back. Requires the connector connected + an `mcp --profile full` server running",
+        "about": "Closed loop — dispatch a task to ChatGPT which DOES it on the local project via its chatgpt-use MCP connector (read/build/test/logs), then reports back. Requires the connector connected + an `mcp --profile full` server running. ALWAYS exits `incomplete`: the connector returns no request-correlated record of what it ran, so this side cannot confirm the task was carried out (issue #62). The transcript is the result — treat it as a report, not as proof",
         "aliases": [],
         "args": [
           {
