@@ -17,7 +17,6 @@ shell is now killable from outside the thread:
 from __future__ import annotations
 
 import os
-import signal
 import subprocess
 import threading
 import time
@@ -26,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ...domain.enums import PermissionMode
+from ..process.output import drain, kill_tree
 from .policy import filtered_env
 
 __all__ = [
@@ -182,12 +182,15 @@ def _collect(
 ) -> ShellResult:
     """Wait for `proc`, killing its group on a deadline or a cancel.
 
-    Both streams are read by threads into a capped buffer: a pipe nobody drains
-    blocks the child, and an uncapped buffer is a memory leak with a helper
-    thread attached.
+    The draining, the cap, the process-group kill and the wait were a second
+    implementation of `adapters/process/output.py` — different timeout rules,
+    a different cap constant and its own copy of `kill_tree`. Review R2-11
+    named that: one mechanism, not three. The child is already started here
+    (the shell needs `start_new_session` for its own reasons), so this waits on
+    it with the same pieces the runner uses rather than re-deriving them.
     """
-    out = _Drain(proc.stdout)
-    err = _Drain(proc.stderr)
+    out = drain(proc.stdout, BASH_OUTPUT_CAP)
+    err = drain(proc.stderr, BASH_OUTPUT_CAP)
     out.start()
     err.start()
     deadline = None if timeout is None or timeout <= 0 else time.monotonic() + timeout
@@ -199,12 +202,12 @@ def _collect(
             break
         if cancelled is not None and cancelled.is_set():
             was_cancelled = True
-            _terminate(proc)
+            kill_tree(proc)
             code = proc.wait()
             break
         if deadline is not None and time.monotonic() >= deadline:
             timed_out = True
-            _terminate(proc)
+            kill_tree(proc)
             code = proc.wait()
             break
         time.sleep(_POLL)
@@ -219,48 +222,3 @@ def _collect(
         truncated=out.truncated or err.truncated,
         timeout=timeout or 0,
     )
-
-
-def _terminate(proc: subprocess.Popen[Any]) -> None:
-    """Kill the child's whole process group, not just the child."""
-    if os.name != "nt":
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        return
-    subprocess.run(  # noqa: S603
-        ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],  # noqa: S607
-        capture_output=True,
-        check=False,
-    )
-
-
-class _Drain(threading.Thread):
-    """Read one pipe to a capped buffer, so the child never blocks on a full pipe."""
-
-    def __init__(self, stream: Any) -> None:
-        super().__init__(daemon=True)
-        self._stream = stream
-        self._chunks: list[bytes] = []
-        self._size = 0
-        self.truncated = False
-
-    def run(self) -> None:
-        if self._stream is None:
-            return
-        while True:
-            chunk = self._stream.read(65_536)
-            if not chunk:
-                break
-            room = BASH_OUTPUT_CAP - self._size
-            if room <= 0:
-                self.truncated = True
-                continue
-            self._chunks.append(chunk[:room])
-            self._size += min(len(chunk), room)
-            if len(chunk) > room:
-                self.truncated = True
-
-    def text(self) -> str:
-        return b"".join(self._chunks).decode("utf-8", errors="replace")

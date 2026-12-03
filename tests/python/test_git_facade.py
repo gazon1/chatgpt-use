@@ -526,3 +526,139 @@ def test_a_failed_budget_check_leaves_no_worktree_behind(repo: Path) -> None:
         prepare_workspace(repo, "main")
     after = set(Path(tempfile.gettempdir()).glob("chatgpt-use-review-*"))
     assert after <= before, f"a worktree was left behind: {after - before}"
+
+
+# -- fourth review: global env swap, filters, hooks lifecycle ---------------
+
+
+def test_running_git_never_swaps_the_process_environment(repo: Path) -> None:
+    """R1-1: the swap was a process-global write racing every other subprocess.
+
+    `Popen(env=…)` gives the CHILD an environment; `os.environ` is shared by
+    every thread in the process. The old shape saved, cleared, ran and restored
+    it, so a concurrent shell, grep or git command could start inside that
+    window and inherit an environment nobody meant for it — and a concurrent
+    write to `os.environ` was lost when the saved copy was restored.
+    """
+    before = dict(os.environ)
+    facade = GitFacade.discover(repo)
+    facade.run("status", "--short")
+    (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    facade.run("diff")
+    assert dict(os.environ) == before, "a git command changed os.environ"
+
+
+def test_the_child_gets_the_scrubbed_environment_and_the_parent_does_not(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The redirector must be absent for the CHILD only, not the process."""
+    monkeypatch.setenv("GIT_DIR", "/nonexistent/elsewhere/.git")
+    facade = GitFacade.discover(repo)
+    status = facade.run("status", "--short")
+    assert "a.txt" in status.stdout, "the child honoured GIT_DIR"
+    assert os.environ.get("GIT_DIR") == "/nonexistent/elsewhere/.git"
+
+
+def test_a_smudge_filter_does_not_run_while_preparing_a_review(repo: Path) -> None:
+    """R1-3: `git worktree add` checks the worktree out, and a checkout smudges.
+
+    This was the finding that mattered most: a filter driver is arbitrary code
+    the user configured, and it runs on the path that looks harmless. Without
+    neutralising `filter.<name>.smudge`, `review` ran the user's command.
+    """
+    marker = repo.parent / "SMUDGE-RAN"
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "filter.pwn.smudge", f"sh -c 'touch {marker}; cat'"],
+        check=True,
+    )
+    (repo / ".gitattributes").write_text("*.txt filter=pwn\n", encoding="utf-8")
+
+    workspace = prepare_workspace(repo, "main")
+    try:
+        assert not marker.exists(), "the smudge filter ran during review"
+        assert (workspace.dir / "a.txt").read_text(encoding="utf-8") == "one\ntwo\n"
+    finally:
+        cleanup_workspace(workspace)
+
+
+def test_a_clean_filter_does_not_run_on_status_or_diff(repo: Path) -> None:
+    """The clean side runs on the way in, so `status` and `diff` reach it too."""
+    marker = repo.parent / "CLEAN-RAN"
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "filter.pwn.clean", f"sh -c 'touch {marker}; cat'"],
+        check=True,
+    )
+    (repo / ".gitattributes").write_text("*.txt filter=pwn\n", encoding="utf-8")
+    facade = GitFacade.discover(repo)
+    facade.run("status", "--short")
+    facade.run("diff")
+    assert not marker.exists(), "the clean filter ran"
+
+
+def test_a_required_filter_does_not_break_the_review(repo: Path) -> None:
+    """fail-closed, not fail-broken: disabling a `required` filter must not fail.
+
+    Setting the command to the empty string disables the driver, but a
+    repository that marks the driver `required` would then refuse the checkout
+    (`smudge filter pwn failed`). `required=false` is what keeps the promise
+    consistent: no user code runs AND the review still works.
+    """
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "filter.pwn.smudge", "sh -c 'cat'"], check=True
+    )
+    subprocess.run(["git", "-C", str(repo), "config", "filter.pwn.required", "true"], check=True)
+    (repo / ".gitattributes").write_text("*.txt filter=pwn\n", encoding="utf-8")
+    workspace = prepare_workspace(repo, "main")
+    try:
+        assert (workspace.dir / "a.txt").read_text(encoding="utf-8") == "one\ntwo\n"
+    finally:
+        cleanup_workspace(workspace)
+
+
+def test_the_hooks_directory_is_removed_at_exit(repo: Path) -> None:
+    """R2-16: a per-process directory that is never removed is still a leak."""
+    from chatgpt_use.adapters.git import command as git_command
+
+    hooks = Path(git_command._hooks_dir())
+    assert hooks.is_dir()
+    git_command._remove_hooks_dir()
+    assert not hooks.exists()
+    # And the next ask makes a fresh one, rather than returning a dead path.
+    git_command._HOOKS_DIR = None
+    again = Path(git_command._hooks_dir())
+    try:
+        assert again.is_dir() and again != hooks
+    finally:
+        git_command._remove_hooks_dir()
+
+
+def test_git_and_another_subprocess_get_their_own_environments(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-1: the two run at once, and neither sees the other's environment."""
+    sample = repo.parent / "env-probe.sh"
+    sample.write_text('#!/bin/sh\nprintf %s "$GIT_DIR"\n', encoding="utf-8")
+    sample.chmod(0o755)
+
+    facade = GitFacade.discover(repo)
+    monkeypatch.setenv("GIT_DIR", "/should/not/reach/the/child")
+    seen: dict[str, str] = {}
+
+    def run_git() -> None:
+        seen["git"] = facade.run("status", "--short").stdout
+
+    def run_other() -> None:
+        import subprocess as sp
+
+        seen["other"] = sp.run([str(sample)], capture_output=True, text=True, check=True).stdout
+
+    import threading
+
+    threads = [threading.Thread(target=run_git), threading.Thread(target=run_other)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert "a.txt" in seen["git"]
+    assert seen["other"] == "/should/not/reach/the/child", "the other child lost its env"

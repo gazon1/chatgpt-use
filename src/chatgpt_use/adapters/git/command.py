@@ -35,17 +35,19 @@ The three guarantees applied to every command:
 
 from __future__ import annotations
 
-import functools
+import atexit
 import os
+import shutil
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from git import Git, GitCommandError, InvalidGitRepositoryError, NoSuchPathError, Repo
+from git import InvalidGitRepositoryError, NoSuchPathError, Repo
 
-from ..process.output import run_bounded
+from ..process.output import ProcessResult, run_bounded
 
 __all__ = [
     "GIT_OUTPUT_CAP",
@@ -80,7 +82,7 @@ class GitOutput:
     truncated: bool = False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class GitFacade:
     """One repository, and the commands that need more than GitPython's API.
 
@@ -93,11 +95,29 @@ class GitFacade:
     git_dir: Path
     timeout: float = GIT_TIMEOUT
     output_cap: int = GIT_OUTPUT_CAP
+    #: The caller's cancel flag. Set it and the `git` child is killed, not
+    #: merely stopped being awaited — a review that is cancelled deletes its
+    #: worktree in `finally`, and a `git` still holding that directory would
+    #: be racing the removal.
+    cancelled: threading.Event | None = None
+    #: The filter drivers this repository configures. Discovered once, on the
+    #: first command: it is a config read, and every command needs the same
+    #: answer. Guarded because a remote MCP server runs tools in parallel.
+    #:
+    #: `compare=False`: it is a cache of the repository's config, not part of
+    #: what makes two facades the same one.
+    _filters: tuple[str, ...] | None = field(default=None, compare=False, repr=False)
 
     # -- construction --------------------------------------------------------
 
     @classmethod
-    def discover(cls, cwd: Path, *, timeout: float = GIT_TIMEOUT) -> GitFacade:
+    def discover(
+        cls,
+        cwd: Path,
+        *,
+        timeout: float = GIT_TIMEOUT,
+        cancelled: threading.Event | None = None,
+    ) -> GitFacade:
         """The repository containing `cwd`, refusing a bare one."""
         try:
             repo = Repo(cwd, search_parent_directories=True, expand_vars=False)
@@ -112,6 +132,7 @@ class GitFacade:
             root=Path(repo.working_tree_dir),
             git_dir=Path(repo.git_dir),
             timeout=timeout,
+            cancelled=cancelled,
         )
 
     # -- what GitPython answers directly -------------------------------------
@@ -143,82 +164,92 @@ class GitFacade:
 
         `cwd` runs it in another directory of the same repository — the review
         worktree — which is what `worktree remove` and `apply` need.
+
+        `cancelled` is the caller's flag: a review that is stopped must stop
+        the `git` it started too, or the worktree it is about to delete is
+        still in use by a command nobody is waiting for any more.
         """
-        argv = ["git", *self._pinned_config()]
+        # The config options are global, so they come before the subcommand;
+        # the diff flags belong to the subcommand, so they come after it.
+        argv = ["git", *self._config_for(args)]
         if args:
             argv.extend((args[0], *self._flags_for(args), *args[1:]))
-        env = self._environment_for(cwd)
-        try:
-            status, stdout, stderr, truncated = self._execute(argv, env, stdin=stdin, cwd=cwd)
-        except GitCommandError as exc:
-            err = _text(getattr(exc, "stderr", "") or "")
-            if check:
-                raise GitError(f"git {' '.join(args)} failed: {err.strip()}") from None
-            code = exc.status if isinstance(exc.status, int) else 1
-            return GitOutput(stdout="", stderr=err, returncode=code)
-        if check and status != 0:
-            raise GitError(f"git {' '.join(args)} failed: {(stderr or stdout).strip()}")
+        result = self._execute(argv, stdin=stdin, cwd=cwd)
+        if result.stopped and check:
+            # A stopped command has a partial answer at best; a caller that
+            # asked for a result must not be handed one as if it were complete.
+            raise GitError(f"git {' '.join(args)} was cancelled")
+        if check and result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            raise GitError(f"git {' '.join(args)} failed: {detail}")
         # The output is already at most `output_cap`: it was bounded while the
         # pipe was read. Nothing is cut here, so `truncated` reports what the
         # reader decided, not what this function could still have removed.
         return GitOutput(
-            stdout=_text(stdout),
-            stderr=_text(stderr),
-            returncode=status,
-            truncated=truncated,
+            stdout=_text(result.stdout),
+            stderr=_text(result.stderr),
+            returncode=result.returncode,
+            truncated=result.truncated,
         )
 
-    def _execute(
-        self, argv: list[str], env: dict[str, str], *, stdin: str | None, cwd: Path | None
-    ) -> tuple[int, str, str, bool]:
-        """Run `argv` through GitPython's command wrapper, with a deadline.
+    def _execute(self, argv: list[str], *, stdin: str | None, cwd: Path | None) -> ProcessResult:
+        """Run `argv` with the scrubbed environment, a deadline and a cancel flag.
 
-        The environment is scrubbed around the call rather than passed into it.
-        `Git.execute` starts from `os.environ.copy()` and merely *updates* it
-        with `env=`, so a variable it must NOT see — an exported `GIT_DIR`, say
-        — cannot be removed by an argument. Temporarily replacing the process
-        environment is the only way to make the guarantee hold, and it is safe
-        here because the call is synchronous and the previous environment is
-        restored in `finally`.
+        The environment is PASSED to the child, never swapped into `os.environ`.
+        An earlier version replaced the process environment for the duration of
+        the call, which was wrong in two ways: with GitPython's `execute` it was
+        the only way to *remove* an inherited `GIT_DIR`, but it is a
+        process-global write, so a concurrent subprocess — the shell, ripgrep,
+        another git command — could start inside the window and inherit an
+        environment nobody meant for it, and a concurrent `os.environ` write
+        could be lost when the saved copy was restored.
+
+        `subprocess.Popen(env=…)` takes the environment of the CHILD only, so
+        the same guarantee costs nothing and races nothing. That is why git no
+        longer computes a `Git` object for its working directory: `cwd` says
+        where the child runs, and GitPython is not in this path at all.
         """
-        # A `Git` object is bound to one working directory and has no setter to
-        # re-bind it, so a different `cwd` gets its own.
-        runner = Git(str(self.root)) if cwd is None else Git(str(cwd))
-        saved = dict(os.environ)
-        try:
-            os.environ.clear()
-            os.environ.update(env)
-            result = run_bounded(
-                argv,
-                cwd=str(runner.working_dir) if runner.working_dir else str(self.root),
-                stdin=stdin,
-                env=env,
-                timeout=self.timeout,
-                cap=self.output_cap,
-            )
-        finally:
-            os.environ.clear()
-            os.environ.update(saved)
-        return result.returncode, result.stdout, result.stderr, result.truncated
+        return run_bounded(
+            argv,
+            cwd=str(cwd or self.root),
+            stdin=stdin,
+            env=self._environment_for(cwd),
+            timeout=self.timeout,
+            cancelled=self.cancelled,
+            cap=self.output_cap,
+        )
 
     # -- isolation -----------------------------------------------------------
 
-    @staticmethod
-    def _pinned_config() -> list[str]:
-        """Per-command config: run no hooks and no external helper.
+    def _config_for(self, args: Sequence[str]) -> list[str]:
+        """Per-command config: run no hooks, no helper, no filter driver.
 
-        Three separate ways git can execute something the user configured:
+        Every way `git` can be made to execute something the user configured:
 
         - `core.hooksPath` → a private, empty directory, so `post-checkout` and
           friends cannot run during a review;
-        - `diff.external` / `textconv` → disabled, so `diff` and `show` cannot
-          start a configured program;
-        - `core.fsmonitor` → disabled, so `status` cannot start a helper.
+        - `diff.external` / `textconv` → `--no-ext-diff`/`--no-textconv` after
+          the subcommand, so `diff` and `show` cannot start a configured
+          program;
+        - `core.fsmonitor` → disabled, so `status` cannot start a helper;
+        - **`filter.<name>.clean/smudge/process`** → neutralised, which is the
+          one that matters most and was missing.
 
-        The facade promises it runs no builds and no arbitrary commands; these
-        are the settings that make that true rather than merely likely.
+        A filter driver is worse than the others because it runs on the paths
+        that LOOK harmless. Reproduced before this was added: with
+        `filter.pwn.smudge` set to a command, a plain `git worktree add` ran
+        it, because the worktree's initial checkout is a smudge. `review`
+        prepares exactly such a worktree, so `review` ran user code — the one
+        thing this facade promises not to do. `status` and `diff` can run the
+        `clean` side for the same reason.
+
+        Setting the three commands to the empty string disables each one;
+        `required=false` only lowers `filter.<name>.required`, so a repository
+        with `required = true` does not turn its own checkout into a failure.
+        The names are read from the repository's own config, so a filter the
+        user adds later is covered without this list changing.
         """
-        return [
+        config = [
             "-c",
             f"core.hooksPath={_hooks_dir()}",
             "-c",
@@ -227,6 +258,27 @@ class GitFacade:
             "core.fsmonitor=false",
             "--no-pager",
         ]
+        for name in self._filter_names():
+            config.extend(
+                [
+                    "-c",
+                    f"filter.{name}.clean=",
+                    "-c",
+                    f"filter.{name}.smudge=",
+                    "-c",
+                    f"filter.{name}.process=",
+                    "-c",
+                    f"filter.{name}.required=false",
+                ]
+            )
+        return config
+
+    def _filter_names(self) -> tuple[str, ...]:
+        """The filter drivers this repository configures, cached per facade."""
+        with _FILTERS_LOCK:
+            if self._filters is None:
+                self._filters = _configured_filters(self.root, self._environment_for(None))
+            return self._filters
 
     #: Subcommands that honour `--no-ext-diff`/`--no-textconv` — and would
     #: otherwise start a program the user configured for diffing.
@@ -270,7 +322,13 @@ class GitFacade:
         return base
 
 
-@functools.cache
+#: Guards the lazy discovery of the filter names, and the hooks directory.
+_FILTERS_LOCK = threading.Lock()
+
+#: The hooks directory this process points `core.hooksPath` at, and its cleanup.
+_HOOKS_DIR: str | None = None
+
+
 def scrubbed_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
     """The caller's environment without the variables that relocate a repository.
 
@@ -278,6 +336,12 @@ def scrubbed_environment(base: Mapping[str, str] | None = None) -> dict[str, str
     their relatives let a hook, a submodule or a stale export point git at a
     different checkout. Every command here names its own directory, so those
     variables can only make it act on the wrong one.
+
+    Deliberately NOT cached. It used to be, keyed on the base mapping, which
+    made the dict a shared object: a caller that wrote one key into it (`PWD`,
+    which is exactly what the environment build does) changed the answer for
+    every later command. Reading `os.environ` and copying it is a handful of
+    microseconds, and correctness beats that.
     """
     source = dict(os.environ if base is None else base)
     safe = {"GIT_EXEC_PATH", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT"}
@@ -286,7 +350,6 @@ def scrubbed_environment(base: Mapping[str, str] | None = None) -> dict[str, str
     }
 
 
-@functools.cache
 def _hooks_dir() -> str:
     """A private, empty directory to point `core.hooksPath` at.
 
@@ -295,11 +358,53 @@ def _hooks_dir() -> str:
     facade would faithfully run them. `mkdtemp` creates a directory only this
     process owns, with mode 0700.
 
-    CACHED, because it is read for every git command: without the cache each
-    command made a new directory in `/tmp` and left it there (measured: 1569
-    of them after one test session). One per process, not one per command.
+    Created once per process and REMOVED when the process ends, which is the
+    difference between a lifecycle and a leak: the first version created one
+    per command and left them behind (measured: 1569 directories after one test
+    session), and the second created one per process but still never removed
+    it. `atexit` also runs for the ordinary exit of `mcp` and `review`, so the
+    directory does not survive the command that made it.
     """
-    return tempfile.mkdtemp(prefix="chatgpt-use-nohooks-")
+    global _HOOKS_DIR
+    with _FILTERS_LOCK:
+        if _HOOKS_DIR is None:
+            _HOOKS_DIR = tempfile.mkdtemp(prefix="chatgpt-use-nohooks-")
+            atexit.register(_remove_hooks_dir)
+        return _HOOKS_DIR
+
+
+def _remove_hooks_dir() -> None:
+    """Remove the hooks directory, if one was made."""
+    if _HOOKS_DIR is not None:
+        shutil.rmtree(_HOOKS_DIR, ignore_errors=True)
+
+
+def _configured_filters(root: Path, env: Mapping[str, str]) -> tuple[str, ...]:
+    """The filter driver names this repository configures.
+
+    Read with the same scrubbed environment as every other command, and with
+    the hooks pointed at the empty directory, so asking the question cannot run
+    anything. A failure to read the config is not fatal: an empty answer means
+    "no filter to neutralise", which is the safe reading for a repository with
+    no config to read.
+    """
+    result = run_bounded(
+        ["git", "config", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
+        cwd=str(root),
+        env=dict(env),
+        timeout=GIT_TIMEOUT,
+        cap=64_000,
+    )
+    if result.returncode != 0:
+        # Exit 1 is "no match", which is the common case: no filters at all.
+        return ()
+    names: set[str] = set()
+    for line in result.stdout.splitlines():
+        key = line.split(" ", 1)[0]
+        parts = key.split(".")
+        if len(parts) >= 3 and parts[0] == "filter":
+            names.add(parts[1])
+    return tuple(sorted(names))
 
 
 def _text(value: Any) -> str:

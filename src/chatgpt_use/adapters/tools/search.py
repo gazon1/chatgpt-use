@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -77,17 +78,35 @@ def rg_available() -> str | None:
     return None
 
 
-def grep(pattern: str, search: Path, workspace: Path) -> GrepResult:
-    """Search `search` for `pattern`, confined to `workspace`, within budget."""
+def grep(
+    pattern: str,
+    search: Path,
+    workspace: Path,
+    *,
+    cancelled: threading.Event | None = None,
+) -> GrepResult:
+    """Search `search` for `pattern`, confined to `workspace`, within budget.
+
+    `cancelled` is the caller's flag. A cancelled workflow must stop the
+    search it started: a `grep` over a large tree otherwise keeps a core busy
+    for its whole 30-second budget after nobody is waiting for the answer.
+    """
     rg = rg_available()
     if rg is None:
         from . import search_python
 
-        return search_python.grep(pattern, search, workspace)
-    return _grep_with_rg(rg, pattern, search, workspace)
+        return search_python.grep(pattern, search, workspace, cancelled=cancelled)
+    return _grep_with_rg(rg, pattern, search, workspace, cancelled=cancelled)
 
 
-def _grep_with_rg(rg: str, pattern: str, search: Path, workspace: Path) -> GrepResult:
+def _grep_with_rg(
+    rg: str,
+    pattern: str,
+    search: Path,
+    workspace: Path,
+    *,
+    cancelled: threading.Event | None = None,
+) -> GrepResult:
     argv = [rg, *_PARITY_FLAGS, "--json", "-n", "--", pattern, str(search)]
     try:
         # Bounded at the pipe: a search over a large tree produces far more JSON
@@ -96,10 +115,13 @@ def _grep_with_rg(rg: str, pattern: str, search: Path, workspace: Path) -> GrepR
         run = run_bounded(
             argv,
             timeout=GREP_TIMEOUT,
+            cancelled=cancelled,
             cap=RG_OUTPUT_CAP,
         )
     except OSError as exc:
         raise ValueError(f"grep: could not run ripgrep: {exc}") from None
+    if cancelled is not None and cancelled.is_set():
+        return GrepResult(matches=[], stopped="the search was cancelled")
     if run.stopped and not run.stdout:
         return GrepResult(matches=[], stopped=f"the search ran out of its {GREP_TIMEOUT:g}s budget")
 

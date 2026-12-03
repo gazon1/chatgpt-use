@@ -2006,11 +2006,13 @@
         "-32700": "parse error — the body is not JSON"
       },
       "limits": {
-        "max_body_bytes": 1000000,
-        "max_concurrent_tool_calls": 8,
+        "argument_size": "the tool schemas bound every string argument (maxLength), so a call that passes the schema cannot carry more than the tool accepts",
+        "body_concurrency": "at most max_concurrent_bodies request bodies are buffered at once; a POST that cannot get a slot is refused with 429 and a JSON-RPC -32000 body rather than queued, because queueing is the memory the limit bounds",
         "body_too_large": "a request body over max_body_bytes is refused with 400 and a JSON-RPC -32600 body, while it streams: it is never buffered to find out",
         "concurrency": "at most max_concurrent_tool_calls calls run at once; a call over the cap waits for a free slot instead of failing",
-        "argument_size": "the tool schemas bound every string argument (maxLength), so a call that passes the schema cannot carry more than the tool accepts"
+        "max_body_bytes": 1000000,
+        "max_concurrent_bodies": 8,
+        "max_concurrent_tool_calls": 8
       },
       "methods": {
         "initialize": {
@@ -2116,6 +2118,7 @@
         "not_found": 404,
         "notification": 204,
         "ok": 200,
+        "too_many_requests": 429,
         "unauthorized": 401
       },
       "transport": "HTTP JSON-RPC 2.0, one request per POST"

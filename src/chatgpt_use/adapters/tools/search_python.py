@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +56,13 @@ GREP_MAX_FILES = 2_000
 GREP_MAX_FILE_BYTES = 4_000_000
 
 
-def grep(pattern: str, search: Path, workspace: Path) -> GrepResult:
+def grep(
+    pattern: str,
+    search: Path,
+    workspace: Path,
+    *,
+    cancelled: threading.Event | None = None,
+) -> GrepResult:
     """Search `search` for `pattern`, confined to `workspace`, within budget."""
     regex = _compile(pattern)
     matches: list[str] = []
@@ -64,6 +71,10 @@ def grep(pattern: str, search: Path, workspace: Path) -> GrepResult:
     stopped: str | None = None
 
     for path in _files_under(search):
+        if cancelled is not None and cancelled.is_set():
+            # Checked per entry, not per match: a cancelled walk must give the
+            # thread back promptly even while nothing matches.
+            return GrepResult(matches=matches, stopped="the search was cancelled")
         visited += 1
         if visited > GREP_MAX_VISITED:
             stopped = f"stopped at {GREP_MAX_VISITED} entries visited"
@@ -72,9 +83,14 @@ def grep(pattern: str, search: Path, workspace: Path) -> GrepResult:
         if opened > GREP_MAX_FILES:
             stopped = f"stopped at {GREP_MAX_FILES} files read"
             break
-        text = _read_text(path)
-        if text is None:
+        read = _read_text(path)
+        if read is None:
             continue
+        text, file_cut = read
+        if file_cut and stopped is None:
+            # Recorded, not fatal: the matches found so far are real, but the
+            # file was not searched to the end, so the answer is partial.
+            stopped = f"{path.name} is larger than {GREP_MAX_FILE_BYTES} bytes"
         rel = _relative(path, workspace)
         try:
             for line_no, line in _matches(regex, text):
@@ -148,20 +164,30 @@ def _files_under(search: Path):
             continue
 
 
-def _read_text(path: Path) -> str | None:
-    """The first budget of the file as text, or `None` when it is not text.
+def _read_text(path: Path) -> tuple[str, bool] | None:
+    """The first budget of the file as text, and whether the file was longer.
 
     The read is bounded, so a multi-gigabyte file costs the budget and no more.
+    The second half of the answer is the one that was missing: reading
+    `GREP_MAX_FILE_BYTES` and stopping looks EXACTLY like a file that ended
+    there, so a match past the budget was reported as "no matches" — a
+    confident wrong answer, which is the worst kind. One extra byte is read to
+    tell the two apart.
+
+    `None` means "not a text file", which is not an error and not a
+    truncation either.
     """
+    budget = GREP_MAX_FILE_BYTES
     try:
         with path.open("rb") as handle:
-            data = handle.read(GREP_MAX_FILE_BYTES)
+            data = handle.read(budget + 1)
     except OSError:
         return None
     try:
-        return data.decode("utf-8")
+        text = data[:budget].decode("utf-8")
     except UnicodeDecodeError:
         return None
+    return text, len(data) > budget
 
 
 class _RegexTimeout(RuntimeError):

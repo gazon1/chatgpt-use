@@ -267,7 +267,7 @@ class ToolExecutor:
         search = self._resolve(raw if isinstance(raw, str) and raw else ".", must_exist=True)
         # `search.grep` walks with `scandir` and skips every symlink, so a link
         # to a file outside the workspace is never opened or searched.
-        return search_tool.grep(pattern, search, self.cwd).render(pattern)
+        return search_tool.grep(pattern, search, self.cwd, cancelled=self.cancelled).render(pattern)
 
     def _bash(self, args: dict[str, Any]) -> str:
         command = self._require_string(args, "command")
@@ -310,7 +310,10 @@ class ToolExecutor:
         every git tool in one conversation asks about the same directory.
         """
         if self._facade is None:
-            self._facade = _GitFacade.discover(self.cwd)
+            # The cancel flag goes in here: a review that is stopped must stop
+            # the `git` it started before it removes the worktree that command
+            # is still using.
+            self._facade = _GitFacade.discover(self.cwd, cancelled=self.cancelled)
         return self._facade
 
     def _git_status(self, _args: dict[str, Any]) -> str:
@@ -353,13 +356,18 @@ class ToolExecutor:
         There is one way to run git now, and it is not here.
         """
         try:
-            out = self._git().run(*args).stdout
+            result = self._git().run(*args)
         except GitError as exc:
             raise ValueError(str(exc)) from None
+        out = result.stdout
+        if result.truncated or len(out) > GIT_OUTPUT_CAP:
+            # The facade bounded the output while it read the pipe, so the
+            # text here is a PREFIX. Saying so is the whole contract: a partial
+            # diff handed back without a note reads as the complete change, and
+            # the model reviews a change it cannot see all of.
+            return out[:GIT_OUTPUT_CAP] + _truncation_note("git", GIT_OUTPUT_CAP)
         if not out.strip():
             return "(no output)"
-        if len(out) > GIT_OUTPUT_CAP:
-            return out[:GIT_OUTPUT_CAP] + "\n…(truncated)"
         return out
 
     # -- skills --------------------------------------------------------------
@@ -405,6 +413,14 @@ def _why(exc: jsonschema.ValidationError) -> str:
     if exc.validator in {"type", "enum", "required", "additionalProperties", "pattern"}:
         return exc.message
     return exc.message[:200]
+
+
+def _truncation_note(kind: str, limit: int) -> str:
+    """The honest footer of a result that was cut at the pipe."""
+    return (
+        f"\n\n[{kind} output stopped at {limit} characters; the result is PARTIAL. "
+        "Narrow it: `git diff -- <path>`, `--stat`, or a shorter revision range.]"
+    )
 
 
 def _budget_note(kind: str, shown: int, limit: int, extra: str = "") -> str:

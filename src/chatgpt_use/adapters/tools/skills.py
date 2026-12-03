@@ -79,15 +79,30 @@ def _disabled_message() -> DiscoveryDisabled:
 
 
 def list_skills(roots: SkillRoots) -> str:
-    """The skills under the root, one `- name: description` line each."""
+    """The skills under the root, one `- name: description` line each.
+
+    The listing says so when it is not the whole answer. A root with more
+    directories than the budget is a root that was not listed completely, and
+    handing that back as a plain list reads as "these are all the skills" — the
+    model then never learns about the ones it cannot see.
+    """
     root = skills_dir(roots)
     if root is None:
         raise _disabled_message()
+    entries: list[Path] = []
+    stopped = False
     try:
-        # `scandir` streams: a skills root with a million entries costs the
-        # budget, not a list materialised before the budget is consulted.
+        # `scandir` streams AND the budget is applied inside the loop: slicing
+        # a materialised list bounded the ANSWER while the list itself had
+        # already cost every entry in the directory.
         with os.scandir(root) as scanned:
-            entries = [Path(entry.path) for entry in scanned if entry.is_dir()][:SKILL_MAX_FILES]
+            for entry in scanned:
+                if not entry.is_dir():
+                    continue
+                if len(entries) >= SKILL_MAX_FILES:
+                    stopped = True
+                    break
+                entries.append(Path(entry.path))
     except OSError as exc:
         raise ValueError(f"list_skills: cannot read skills dir {root}: {exc}") from exc
 
@@ -116,6 +131,11 @@ def list_skills(roots: SkillRoots) -> str:
         "",
     ]
     lines.extend(f"- {name}: {desc}" for name, desc in found)
+    if stopped:
+        lines.append(
+            f"\n[PARTIAL: this is the first {SKILL_MAX_FILES} directories under {root}; "
+            "the listing stopped at the budget, so a skill you expect may be missing.]"
+        )
     return "\n".join(lines)
 
 
@@ -149,33 +169,57 @@ def read_skill(roots: SkillRoots, name: str) -> str:
     try:
         with skill_md.open("rb") as handle:
             # Read at most the budget: a SKILL.md is prose instructions, and one
-            # that is 200 MB is not a skill anybody wrote.
-            content = handle.read(SKILL_MD_MAX_CHARS).decode("utf-8", errors="replace")
+            # that is 200 MB is not a skill anybody wrote. The budget is
+            # MARGIN over the limit so "read exactly the limit" and "the file is
+            # longer" are distinguishable: reading N bytes cannot tell those
+            # apart, and reporting a whole file as a prefix is a lie.
+            raw = handle.read(SKILL_MD_MAX_CHARS + 1)
     except OSError as exc:
         raise ValueError(f"read_skill: cannot read {skill_md}: {exc}") from exc
-    files = _skill_files(skill_root)
+    instructions_cut = len(raw) > SKILL_MD_MAX_CHARS
+    content = raw[:SKILL_MD_MAX_CHARS].decode("utf-8", errors="replace")
+    files, files_stopped = _skill_files(skill_root)
     files_block = "\n".join(f"- {item}" for item in files)
+    notes: list[str] = []
+    if instructions_cut:
+        notes.append(
+            f"[PARTIAL: SKILL.md is longer than {SKILL_MD_MAX_CHARS} characters; "
+            "these are its first ones.]"
+        )
+    if files_stopped:
+        notes.append(
+            f"[PARTIAL: the file listing stopped at the budget "
+            f"({SKILL_MAX_FILES} files / {SKILL_MAX_VISITED} entries); "
+            "the skill has more.]"
+        )
+    tail = ("\n\n" + "\n".join(notes)) if notes else ""
     return (
         f"# skill: {name}\n"
         f"# location: {skill_root}\n\n"
-        f"## SKILL.md\n{content}\n\n"
-        f"## files in this skill ({len(files)} total)\n{files_block}\n\n"
+        f"## SKILL.md\n{content}{tail}\n\n"
+        f"## files in this skill ({len(files)}"
+        f"{'+ shown' if files_stopped else ' total'})\n{files_block}\n\n"
         "To use this skill, run the relevant commands with the bash tool "
         f"(paths above are relative to {skill_root})."
     )
 
 
-def _skill_files(skill_root: Path) -> list[str]:
-    """The files in one skill, up to the budget, never through a link out."""
+def _skill_files(skill_root: Path) -> tuple[list[str], bool]:
+    """The files in one skill, and whether the budget cut the walk short.
+
+    The flag is the point: the caller used to get a plain list that looked
+    complete whether the walk had finished or hit `SKILL_MAX_FILES`.
+    """
     resolved = _resolved(skill_root)
     files: list[str] = []
     if not skill_root.is_dir():
-        return files
+        return files, False
     # A streamed walk with a VISIT budget, not `sorted(rglob())`: the sort
     # materialised the whole tree, so `SKILL_MAX_FILES` bounded the answer and
     # not the cost. Symlinks are never followed.
     visited = 0
     stack = [skill_root]
+    stopped = False
     while stack and len(files) < SKILL_MAX_FILES and visited < SKILL_MAX_VISITED:
         directory = stack.pop()
         try:
@@ -183,6 +227,7 @@ def _skill_files(skill_root: Path) -> list[str]:
                 for entry in scanned:
                     visited += 1
                     if visited >= SKILL_MAX_VISITED or len(files) >= SKILL_MAX_FILES:
+                        stopped = True
                         break
                     path = Path(entry.path)
                     if entry.is_symlink():
@@ -197,7 +242,10 @@ def _skill_files(skill_root: Path) -> list[str]:
                         files.append(path.relative_to(skill_root).as_posix())
         except OSError:
             continue
-    return sorted(files)
+    if stack:
+        # Entries were left to visit when the loop ended.
+        stopped = True
+    return sorted(files), stopped
 
 
 def parse_skill_frontmatter(text: str, fallback_name: str) -> tuple[str, str]:

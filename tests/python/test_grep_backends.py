@@ -315,3 +315,52 @@ def test_json_parsing_ignores_non_match_events(tmp_path: Path) -> None:
     )
     matches = [json.loads(line) for line in raw.splitlines() if json.loads(line)["type"] == "match"]
     assert matches == []
+
+
+# -- fourth review: a truncated FILE is not a complete answer (R2-9) --------
+#
+# `_read_text` read exactly GREP_MAX_FILE_BYTES. A file that ENDED there and a
+# file that was CUT there look identical from that read, so the cut was
+# reported as "no matches" — a confident wrong answer.
+
+
+def test_a_file_larger_than_the_budget_is_reported_as_partial(tmp_path: Path) -> None:
+    from chatgpt_use.adapters.tools import search_python
+
+    big = tmp_path / "big.txt"
+    budget = search_python.GREP_MAX_FILE_BYTES
+    # The needle is PAST the budget: a complete search would not find it, and
+    # an unchecked truncation would call that "no matches".
+    with big.open("wb") as stream:
+        stream.write(b"x" * (budget + 10))
+        stream.write(b"\nneedle\n")
+
+    result = search_python.grep("needle", tmp_path, tmp_path)
+    assert result.matches == []
+    assert result.stopped is not None, "a truncated file was reported as complete"
+    assert "larger than" in result.stopped
+    assert "PARTIAL" in result.render("needle")
+
+
+def test_a_file_exactly_at_the_budget_is_not_partial(tmp_path: Path) -> None:
+    from chatgpt_use.adapters.tools import search_python
+
+    budget = search_python.GREP_MAX_FILE_BYTES
+    exact = tmp_path / "exact.txt"
+    with exact.open("wb") as stream:
+        stream.write(b"needle\n")
+        stream.write(b"x" * (budget - len("needle\n")))
+
+    result = search_python.grep("needle", tmp_path, tmp_path)
+    assert result.stopped is None, result.stopped
+    assert result.matches
+
+
+def test_a_binary_file_is_skipped_without_being_called_truncated(tmp_path: Path) -> None:
+    """Not text is not the same as cut, and neither is an error."""
+    from chatgpt_use.adapters.tools import search_python
+
+    (tmp_path / "bin.dat").write_bytes(b"\xff\xfe\x00\x01binary")
+    result = search_python.grep("binary", tmp_path, tmp_path)
+    assert result.matches == []
+    assert result.stopped is None

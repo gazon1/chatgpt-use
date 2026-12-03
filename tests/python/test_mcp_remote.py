@@ -388,7 +388,10 @@ def test_the_body_limit_and_the_call_cap_are_the_contract() -> None:
     limits = CONTRACT["mcp"]["http_server"]["limits"]
     assert limits["max_body_bytes"] == remote.MAX_BODY_BYTES
     assert limits["max_concurrent_tool_calls"] == remote.MAX_CONCURRENT_TOOL_CALLS
-    assert CONTRACT["mcp"]["http_server"]["status_codes"]["body_too_large"] == 400
+    assert limits["max_concurrent_bodies"] == remote.MAX_CONCURRENT_BODIES
+    codes = CONTRACT["mcp"]["http_server"]["status_codes"]
+    assert codes["body_too_large"] == 400
+    assert codes["too_many_requests"] == 429
 
 
 def test_an_argument_ceiling_is_advertised_and_enforced_from_one_table() -> None:
@@ -626,3 +629,87 @@ def test_the_redaction_filter_covers_only_this_process() -> None:
     assert _install_token_redaction.__doc__ is not None
     assert "IN-PROCESS" in _install_token_redaction.__doc__
     assert "nothing in this module can reach it" in _install_token_redaction.__doc__
+
+
+# -- fourth review: the ASGI layer must bound CONCURRENT bodies (R1-5) ------
+#
+# The tool-call cap lives inside the handler, which `BodyLimit` only reaches
+# after it has read and buffered the body. So `max_concurrent_tool_calls` said
+# nothing about how much request memory was in flight: N clients could each
+# hold a body and wait.
+
+
+def test_a_body_over_the_concurrent_limit_is_refused_without_being_read() -> None:
+    """Refused, not queued: queueing is the memory the limit exists to bound."""
+    served: list[str] = []
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, receive, send
+        served.append("served")
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    async def receive() -> dict[str, Any]:
+        raise AssertionError("a saturated server must not read the body")
+
+    limit = remote.BodyLimit(app, max_concurrent=2)
+    limit._reading = 2  # every slot taken
+    anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
+
+    assert served == []
+    assert sent[0]["status"] == 429
+    assert json.loads(sent[1]["body"])["error"]["code"] == -32000
+
+
+def test_a_finished_body_releases_its_slot() -> None:
+    """The counter is what the limit is checked against, so it must come back."""
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, send
+        while True:
+            message = await receive()
+            if not message.get("more_body"):
+                break
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    pending = [{"type": "http.request", "body": b"{}", "more_body": False}]
+
+    async def receive() -> dict[str, Any]:
+        return pending.pop(0)
+
+    limit = remote.BodyLimit(app, max_concurrent=1)
+    anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
+    assert limit._reading == 0
+
+
+def test_a_failing_body_read_still_releases_its_slot() -> None:
+    """A disconnect is the common case; leaking a slot would jam the server."""
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, send
+        await receive()
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    limit = remote.BodyLimit(app, max_concurrent=1)
+    anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
+    assert limit._reading == 0
+    assert sent == []
+
+
+def test_the_two_limits_are_separate_numbers() -> None:
+    """A call cap and a body cap answer different questions (review R1-5)."""
+    assert remote.MAX_CONCURRENT_BODIES > 0
+    assert remote.MAX_BODY_BYTES > 0
+    # One body slot per call slot, so an accepted request is never starved.
+    assert remote.MAX_CONCURRENT_BODIES >= remote.MAX_CONCURRENT_TOOL_CALLS

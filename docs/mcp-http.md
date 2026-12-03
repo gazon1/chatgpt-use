@@ -138,11 +138,37 @@ not claim the token is safe to put in a URL, because it is not.
 | Limit | Value | Where |
 |---|---|---|
 | `max_body_bytes` | 1 MB | `BodyLimit`, outermost ASGI layer. Counts bytes as they stream, so a chunked body with no `Content-Length` is caught too. Over the limit: `400` and a JSON-RPC `-32600` body — the request is unparseable as sent. |
+| `max_concurrent_bodies` | 8 | `BodyLimit` as well, but counting requests whose body is being **buffered right now**. A POST that cannot get a slot is refused with `429` and a `-32000` body. |
 | `max_concurrent_tool_calls` | 8 | One `anyio.CapacityLimiter` per server. A call over the cap **waits** for a slot; it is queued, not refused. |
 | argument size | per tool | `maxLength` in the advertised schema (`catalog.ARG_LIMITS`), enforced by the same table. A string over its ceiling is refused before the tool runs. |
 
+**Why there are two concurrency numbers.** They answer different questions, and
+confusing them was a real defect. `max_concurrent_tool_calls` is applied inside
+the `tools/call` handler — which is reached only after `BodyLimit` has already
+read and buffered the body. So the call cap said nothing about how much request
+memory was in flight: N clients could each hold up to 1 MB of body and wait,
+and "8 concurrent calls" would still be true.
+
+So the body cap is on the ASGI layer and the call cap is on the work:
+
+- the body cap **refuses**, because queueing a body is exactly the memory the
+  limit exists to bound;
+- the call cap **queues**, because a caller that got this far asked for real
+  work and a short wait is better than an error it cannot act on.
+
+The body cap is at least as large as the call cap, so a request that was
+accepted is never starved of a slot it will never get. A disconnect while
+reading releases the slot: the buffer goes out of scope with the frame.
+
 The body limit is on the parse, which is the part that costs memory before any
 validation could refuse the call: a schema bound is only reached once the JSON
-exists. The cap is on the machine's work, not on one client's share of it —
-each call may be a `bash` command that runs for minutes.
+exists.
+
+### Cancellation reaches the subprocesses
+
+A cancelled workflow sets one event, and every long-running thing polls it:
+the shell kills its process group, `git` is killed by the runner, and both grep
+backends stop walking. This matters most for `review`, which removes its
+worktree in `finally`: a `git` still running against that directory would be
+racing the removal.
 

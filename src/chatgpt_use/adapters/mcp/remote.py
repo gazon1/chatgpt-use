@@ -79,6 +79,21 @@ MAX_BODY_BYTES = 1_000_000
 #: waits for a slot rather than failing: the caller asked for real work.
 MAX_CONCURRENT_TOOL_CALLS = 8
 
+#: How many request BODIES may be buffered at once.
+#:
+#: A different limit from the one above, and it has to exist separately: the
+#: tool-call cap is applied inside the handler, which is reached only after
+#: `BodyLimit` has already read and buffered the body. So N clients could each
+#: hold up to `MAX_BODY_BYTES` of memory while waiting their turn, and the
+#: "8 concurrent calls" number would say nothing about it.
+#:
+#: This is the ASGI-level limit: a request that cannot get a slot while reading
+#: its body is refused with `429` and a JSON-RPC `-32000` body, rather than
+#: queued — queueing here would keep exactly the memory the limit exists to
+#: bound. Eight is one per tool-call slot, so a client whose request was
+#: accepted is never refused for lack of a slot it will never get.
+MAX_CONCURRENT_BODIES = 8
+
 #: `contract.json` → `mcp.http_server.methods.tools/call.read_only_refusal`:
 #: what a mutating tool answers under the read-only profile.
 READ_ONLY_REFUSAL = (
@@ -347,27 +362,65 @@ class BodyLimit:
         },
     }
 
-    def __init__(self, app: object, *, max_bytes: int = MAX_BODY_BYTES) -> None:
+    #: The refusal when every body slot is taken: `429`, and the same
+    #: `-32000` shape the token gate uses, because it is the same class of
+    #: answer — the request is understood and refused.
+    TOO_MANY: ClassVar[dict[str, Any]] = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": -32000,
+            "message": "too many requests: the server is already reading "
+            f"{MAX_CONCURRENT_BODIES} request bodies",
+        },
+    }
+
+    def __init__(
+        self,
+        app: object,
+        *,
+        max_bytes: int = MAX_BODY_BYTES,
+        max_concurrent: int = MAX_CONCURRENT_BODIES,
+    ) -> None:
         self.app = app
         self.max_bytes = max_bytes
+        self.max_concurrent = max_concurrent
+        # Counted in the ASGI loop, not with a lock: `__call__` runs on the one
+        # event loop, and the read below `await`s. The counter is the number of
+        # bodies being buffered RIGHT NOW.
+        self._reading = 0
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http" or scope.get("method") != "POST":
             await self.app(scope, receive, send)  # type: ignore[operator]
             return
 
+        if self._reading >= self.max_concurrent:
+            # Refused, not queued: queueing is what would hold the memory this
+            # limit exists to bound.
+            await self._refuse(send, self.TOO_MANY, 429)
+            return
+        self._reading += 1
+        try:
+            await self._read_and_serve(scope, receive, send)
+        finally:
+            self._reading -= 1
+
+    async def _read_and_serve(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         chunks: list[bytes] = []
         size = 0
         finished = False
         while not finished:
             message = await receive()
             if message.get("type") != "http.request":
-                # A disconnect before the body ended: nothing to answer.
+                # A disconnect before the body ended: nothing to answer, and
+                # nothing more to hold either — the buffer goes out of scope
+                # with this frame.
                 return
             chunk = message.get("body", b"")
             size += len(chunk)
             if size > self.max_bytes:
-                await self._refuse(send)
+                await self._refuse(send, self.TOO_LARGE, 400)
                 return
             chunks.append(chunk)
             finished = not message.get("more_body", False)
@@ -385,12 +438,12 @@ class BodyLimit:
 
         await self.app(scope, replay, send)  # type: ignore[operator]
 
-    async def _refuse(self, send: Any) -> None:
-        body = json.dumps(self.TOO_LARGE).encode()
+    async def _refuse(self, send: Any, payload: Mapping[str, Any], status: int) -> None:
+        body = json.dumps(payload).encode()
         await send(
             {
                 "type": "http.response.start",
-                "status": 400,
+                "status": status,
                 "headers": [
                     (b"content-type", b"application/json"),
                     (b"content-length", str(len(body)).encode()),

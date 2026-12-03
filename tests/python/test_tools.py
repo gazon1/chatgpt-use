@@ -951,3 +951,80 @@ def test_a_git_tool_outside_a_repository_is_an_error_not_a_traceback(tmp_path: P
     result = executor.execute("git_status", {})
     assert result.ok is False
     assert "traceback" not in result.content.lower()
+
+
+# -- fourth review: cancellation reaches git and grep (R1-2) -----------------
+#
+# `_threaded` set the executor's flag, but only the shell polled it. A cancelled
+# review therefore kept running `git` for up to 60s and `ripgrep` for 30s —
+# while `finally` was trying to delete the worktree those commands still used.
+
+
+def test_a_cancelled_git_tool_stops_the_command(git_repo: Path) -> None:
+    import threading
+
+    flag = threading.Event()
+    executor = ToolExecutor(
+        cwd=git_repo, permission_mode=PermissionMode.safe, auto_approve=True, cancelled=flag
+    )
+    assert executor._git().cancelled is flag
+    flag.set()
+    result = executor.execute("git_log", {})
+    assert result.ok is False
+    assert "cancelled" in result.content.lower()
+
+
+def test_a_cancelled_grep_stops_the_search(tmp_path: Path) -> None:
+    import threading
+
+    flag = threading.Event()
+    executor = ToolExecutor(
+        cwd=tmp_path, permission_mode=PermissionMode.safe, auto_approve=True, cancelled=flag
+    )
+    (tmp_path / "a.txt").write_text("needle\n", encoding="utf-8")
+    flag.set()
+    out = executor.execute("grep", {"pattern": "needle", "path": "."}).content
+    assert "cancel" in out.lower()
+    # No `file:line` match line: the pattern itself appears in the message,
+    # which is why the assertion is about the shape of a match, not the word.
+    assert "a.txt:1" not in out, "a cancelled search still reported matches"
+    assert "PARTIAL" in out
+
+
+def test_the_python_fallback_grep_honours_the_cancel(tmp_path: Path) -> None:
+    import threading
+
+    from chatgpt_use.adapters.tools import search_python
+
+    (tmp_path / "a.txt").write_text("needle\n", encoding="utf-8")
+    flag = threading.Event()
+    flag.set()
+    result = search_python.grep("needle", tmp_path, tmp_path, cancelled=flag)
+    assert result.matches == []
+    assert result.stopped == "the search was cancelled"
+
+
+# -- fourth review: a capped git result must say it is capped (R2-13) ------
+
+
+def test_a_capped_git_result_is_reported_as_partial(git_repo: Path) -> None:
+    """The facade bounds the output; the tool used to drop the flag."""
+    from chatgpt_use.adapters.tools import executor as executor_module
+
+    executor = _executor(git_repo)
+    # A diff longer than the tool cap: one huge added file.
+    (git_repo / "a.txt").write_text("".join(f"line {n}\n" for n in range(40_000)), encoding="utf-8")
+    saved = executor_module.GIT_OUTPUT_CAP
+    executor_module.GIT_OUTPUT_CAP = 200
+    try:
+        body = executor.execute("git_diff", {}).content
+    finally:
+        executor_module.GIT_OUTPUT_CAP = saved
+
+    assert "PARTIAL" in body, body[-300:]
+    assert "git output stopped at 200" in body
+
+
+def test_a_short_git_result_is_not_marked_partial(git_repo: Path) -> None:
+    body = _executor(git_repo).execute("git_status", {}).content
+    assert "PARTIAL" not in body

@@ -32,6 +32,8 @@ nothing else.
 | `application` | The use cases: ask, run, review, work, handoff, resume, cancel — plus the ports they declare. | `domain` |
 | `adapters/browser` | The `chrome-use` subprocess adapter, the DOM probes, the conversation transport, the turn state machine. | `domain`, `infrastructure` |
 | `adapters/tools` | The tool catalog and schemas, the filesystem/shell/git implementations, the permission and approval policy. | `domain` |
+| `adapters/git` | The one place `git` runs: discovery through GitPython, every command through the bounded runner. | `domain` |
+| `adapters/process` | The one bounded-capture mechanism every subprocess owner shares (`output.py`, a leaf), and the `handoff` runner over it. | `application` (the port), `domain` |
 | `adapters/mcp`, `adapters/http` | The MCP servers and the Anthropic-compatible endpoint. | `application`, `domain` |
 | `infrastructure` | The receipt persistence, the surface lock, the paths, the update check, the process-wide SIGTERM owner (`infrastructure/lifecycle.py`, #36). | `domain` |
 | `cli` | The Typer commands and the composition root. | everything — but only to wire |
@@ -102,7 +104,7 @@ concrete uses of it:
 |---|---|---|
 | The browser transport | the browser port the use cases talk to | `adapters/browser` (process, page, conversation, turn) |
 | The receipt store | read and write one receipt | `infrastructure` (receipt persistence) |
-| The process runner | run one subprocess with a deadline | `adapters/browser/process.py` |
+| The process runner | run one subprocess with a deadline | `adapters/browser/process.py` (the browser), `adapters/process/runner.py` (`handoff`, over the shared bounded capture) |
 | The clock | the wall clock and the timer | `infrastructure` |
 
 The use cases depend on the ports, never on the adapters. The ports land with

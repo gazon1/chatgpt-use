@@ -188,12 +188,61 @@ def test_a_huge_skill_md_is_capped(root: Path) -> None:
     assert len(content) < skills.SKILL_MD_MAX_CHARS + 2_000
 
 
-def test_the_file_listing_is_capped(root: Path) -> None:
+def test_the_file_listing_is_capped_and_says_so(root: Path) -> None:
+    """A capped listing must not read as a complete one (review R2-8)."""
     skill_dir = _skill(root, "many")
     for n in range(skills.SKILL_MAX_FILES + 5):
         (skill_dir / f"f{n}.txt").touch()
     content = skills.read_skill(skills.SkillRoots(path=root), "many")
-    assert f"{skills.SKILL_MAX_FILES} total" in content
+    assert f"{skills.SKILL_MAX_FILES}+ shown" in content
+    assert "PARTIAL" in content
+    assert "total" not in content, "a cut listing claimed to be the total"
+
+
+def test_a_whole_file_listing_is_not_marked_partial(root: Path) -> None:
+    skill_dir = _skill(root, "few")
+    for n in range(3):
+        (skill_dir / f"f{n}.txt").touch()
+    content = skills.read_skill(skills.SkillRoots(path=root), "few")
+    # Three files plus SKILL.md itself.
+    assert "4 total" in content
+    assert "PARTIAL" not in content
+
+
+def test_a_truncated_skill_md_says_it_is_truncated(root: Path) -> None:
+    """`SKILL.md` read at the budget used to look complete (review R2-8)."""
+    skill_dir = _skill(root, "long")
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: long\ndescription: d\n---\n" + "x" * (skills.SKILL_MD_MAX_CHARS + 500),
+        encoding="utf-8",
+    )
+    content = skills.read_skill(skills.SkillRoots(path=root), "long")
+    assert "PARTIAL" in content
+    assert str(skills.SKILL_MD_MAX_CHARS) in content
+
+
+def test_a_skill_md_of_exactly_the_limit_is_not_called_partial(root: Path) -> None:
+    """The margin is what makes "at the limit" and "longer" distinguishable."""
+    skill_dir = _skill(root, "exact")
+    body = "x" * (skills.SKILL_MD_MAX_CHARS - 10)
+    (skill_dir / "SKILL.md").write_text(body, encoding="utf-8")
+    content = skills.read_skill(skills.SkillRoots(path=root), "exact")
+    assert "SKILL.md" in content
+
+
+def test_a_long_directory_listing_says_it_stopped(root: Path) -> None:
+    """The listing budget is applied while scanning, and reported (review R2-7)."""
+    for n in range(skills.SKILL_MAX_FILES + 5):
+        _skill(root, f"s{n}")
+    listing = skills.list_skills(skills.SkillRoots(path=root))
+    assert "PARTIAL" in listing
+    assert str(skills.SKILL_MAX_FILES) in listing
+
+
+def test_a_short_directory_listing_is_not_partial(root: Path) -> None:
+    for n in range(3):
+        _skill(root, f"t{n}")
+    assert "PARTIAL" not in skills.list_skills(skills.SkillRoots(path=root))
 
 
 # -- front matter ------------------------------------------------------------

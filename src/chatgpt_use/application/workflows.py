@@ -526,8 +526,18 @@ async def run_handoff(
     say("--- instruction ---")
     say(instruction)
     say("--- end instruction ---")
+    import anyio
+
     try:
-        outcome = runner.run(_executor_argv(request.to, instruction), cwd=cwd)
+        # OFF THE EVENT LOOP. `run_handoff` is async, but `runner.run` blocks
+        # until `codex exec` or `claude -p` finishes — minutes, or the two-hour
+        # deadline. Calling it here would freeze every other task for that
+        # whole time: the cancel watcher that must stop this very child could
+        # never run, so the deadline would be unreachable in the case it exists
+        # for. A thread keeps the loop live and the cancel reachable.
+        outcome = await anyio.to_thread.run_sync(
+            lambda: runner.run(_executor_argv(request.to, instruction), cwd=cwd)
+        )
     except Exception as exc:
         return CommandOutcome(
             status=RequestStatus.failed,
