@@ -374,8 +374,9 @@ argv, where every process on the machine can read it.
 
 Nothing else is read, and no other secret is read from the environment: the `bash`
 tool rebuilds the child's environment without secret-looking names. A test in
-`src/contract.rs` scans the shipped source and fails if a variable is read
-without being listed here.
+`tests/python/test_contract_coverage.py` checks the contract against the code;
+the environment list itself is maintained in
+[`contract.json`](contract.json) → `environment`.
 
 ## Install, upgrade, release
 

@@ -58,13 +58,20 @@ what stop them drifting from the code. Everything else — `CLI.md`,
 `FIXTURES.md`, this file — is **informative prose**, and no test compares it to
 the JSON.
 
-What is normative *inside* `contract.json` includes the parts that are not clap
+What is normative *inside* `contract.json` includes the parts that are not CLI
 metadata: the `output` section (per-command stdout, stderr and writes), the
-`paths`, the `environment` and the `exit_codes`. Those are hand-maintained
-literals in `src/contract.rs`, not derived from the code, so a change to a real
-path or a runtime default must be made in both places. A test guards the shape
-(every command has an entry and a stdout/stderr line; `status` declares no
-request-state write), not the literal values.
+`paths`, the `environment` and the `exit_codes`. Those are maintained **in this
+file and nowhere else** — they used to be literals in the deleted
+`src/contract.rs`, and no code derives them now. A change to a real path or a
+runtime default is therefore a change to `contract.json`, and the tests that
+hold it are the ones in the table under *Regenerating* above: they guard the
+SHAPE (every command has an entry and a stdout/stderr line; `status` declares
+no request-state write) and compare the parts that ARE code — the CLI surface,
+the tool catalog, the MCP tool list and `CONTRACT_VERSION` — but they do not
+read the path and output literals back out of the implementation.
+
+Where a literal is checked, the checker is named: `test_paths.py` decides the
+paths the state directory actually resolves to.
 
 That leaves a real limitation, stated plainly: if a default changes in the code,
 `contract.json` is regenerated, the golden test passes, and the prose may still

@@ -5,12 +5,17 @@
 - **Scope:** who owns what, where the one lock is taken, what may happen while a
   turn is running, and how a cancellation reaches its owner.
 
-Everything below describes the **actual implementation**, not a plan: the Rust
-binary (`src/channel.rs`, `src/proc.rs`, `src/cmd/cancel.rs`) and the Python
-modules that already exist (`src/chatgpt_use/adapters/browser/process.py`,
-`src/chatgpt_use/infrastructure/surface_lock.py`). Where the Python port has
-not reached a behaviour yet, the row says who owns it — the row is not a
-promise.
+Everything below describes the **actual implementation**:
+`src/chatgpt_use/adapters/browser/process.py` and
+`src/chatgpt_use/infrastructure/surface_lock.py`.
+
+This document was written while a Rust binary shared the same lock file, so
+some rows cite it by path and line (`src/channel.rs:…`). That binary has since
+been removed (#20): those citations are HISTORY — they record which behaviour
+the port had to match, not code you can open. The behaviour itself is
+unchanged and is checked by `tests/python/test_surface_lock.py`, which takes
+the lock with the same OS primitive a second implementation would use
+(`flock` on Unix).
 
 ## 1. The resources, and who owns them
 

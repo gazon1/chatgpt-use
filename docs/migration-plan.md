@@ -1,7 +1,17 @@
-# The Python migration plan
+# The Python migration plan — COMPLETED
 
-How `chatgpt-use` becomes a Python implementation without losing behavior, and
-without a period where the two disagree about what the tool does.
+> **Status: finished.** The migration is over: the Python tree is the only
+> implementation, the Rust reference and its `cargo` job were removed (#20),
+> and every parity gate below passes in the Python tree. This document is kept
+> as the RECORD of how that was done and why — the rules and gates are a
+> history, not instructions to follow. Where it says "the Rust source stays",
+> read that as what the rule was while both implementations existed. What is
+> authoritative NOW is `docs/contract/contract.json` and the tests named in
+> the gates; what describes the present state is
+> [`architecture.md`](architecture.md) and [`testing.md`](testing.md).
+
+How `chatgpt-use` became a Python implementation without losing behavior, and
+without a period where the two disagreed about what the tool does.
 
 The authority for *what* the tool does is the contract in
 [`contract/`](contract/). This plan is the authority for *when* things are
@@ -16,9 +26,9 @@ leave the port because it is unimportant.
    whichever implementation is newer. That file describes one pinned commit;
    [`contract/BASELINE.md`](contract/BASELINE.md) names it and records every
    deviation from the last release.
-2. **Nothing is deleted before its replacement is proven.** The Rust source
-   stays until every parity gate below passes. #20 is the only issue that
-   removes Rust, and it is last.
+2. **Nothing is deleted before its replacement is proven.** *(Discharged.)* The
+   Rust source stayed until every parity gate below passed; #20 removed it
+   last, which is what happened.
 3. **Offline.** No test in this plan opens chatgpt.com, touches the user's
    Chrome profile, or spends the user's quota. The browser-facing behavior is
    proven against fixtures and the pure decision functions.
@@ -62,7 +72,7 @@ prints the same version string.
 |---|---|---|
 | **#2** | Every `chrome-use` subprocess has a real deadline. | An offline test with a hanging child proves the deadline kills it. |
 | **#3** | Cleanup touches only the invocation-owned process. | An offline test proves the daemon, shared Chrome and unrelated pids survive. |
-| **#4** | The bounded cross-process lock, with busy and cancelled outcomes. | The lock behaves as `contract.json` → `errors` describes (`busy`, `cancelled`), and is interoperable with the Rust lock on the same file. |
+| **#4** | The bounded cross-process lock, with busy and cancelled outcomes. | The lock behaves as `contract.json` → `errors` describes (`busy`, `cancelled`). *(Interoperability with the Rust lock was a requirement while that binary existed; it is checked now against the OS primitives themselves by `test_surface_lock.py`.)* |
 | **#5** | The offline OS integration tests for the process and lock behavior. | The tests pass on every declared supported platform. |
 | **#15** | The browser channel: small asyncio adapters and a tested turn state machine. | The state machine's transitions match the failure corpus cases 1.1, 1.3, 2.3, 3.1 and 4.1. |
 | **#16** | `ask`, the receipts, `status`, `resume`, `cancel`, the structured output. | The envelopes, statuses and exit codes match `contract.json`; the receipt lifecycle matches `contract.json` → `receipts`. |
@@ -141,10 +151,10 @@ Rust release did, with the same user-visible contract.
   sit on the channel.
 - **#16 precedes #17 and #18.** The tool executor and the MCP servers consume
   the application request layer.
-- **#7, #9 and #10** can be built once the package exists, but the release
-  cutover waits for parity.
-- **#20 is last.** No Rust source or Cargo file is deleted before every gate
-  above passes.
+- **#7, #9 and #10** could be built once the package existed, but the release
+  cutover waited for parity.
+- **#20 was last**, and has happened. No Rust source or Cargo file was deleted
+  before every gate above passed.
 
 ## Parity gates, in one place
 
@@ -157,19 +167,23 @@ A gate is a check, not a feeling. Each one is executable and offline.
 | P3 | The envelopes | The same outcome produces the same envelope shape, the same `status` and the same `error.kind` strings. |
 | P4 | The exit codes | The same status produces the same code, per `contract.json` → `exit_codes.by_status`; `cancel` forces 0 for `cancelled` and `already_finished` in both. |
 | P5 | The receipts | The same request id produces the same receipt fields, the same state names and the same "may this id be sent again" rule. |
-| P6 | The failure corpus | Every case marked `automated: true` in `failure-corpus.json` is decided by a passing test, and the corpus names that test — the Rust reference until the port owns the case, the Python tree after. Every case the port owns (sections 1–5) is decided by a test in the Python tree; the name of that test is in the same file, and `tests/python/test_corpus_coverage.py` fails if the name does not resolve to a real test. A case nobody decides names the issue that owns it. |
+| P6 | The failure corpus | Every case marked `automated: true` in `failure-corpus.json` is decided by a passing test, and the corpus names that test — the Rust reference until the port owns the case, the Python tree after. Every case the port owns (sections 1–5) is decided by a test in the Python tree; the name of that test is in the same file, and `tests/python/test_corpus_coverage.py` fails if the name does not resolve to a real test. A case nobody decides names the issue that owns it. *(Completed: all 30 decidable cases are decided by the Python tree; the Rust reference no longer decides anything.)* |
 | P7 | The delegation packets | The packet schema, the prompts and the verdicts match `contract.json` → `delegation`. |
 | P8 | The tools | The catalog, the input schemas, the permission policy and the result shape match `contract.json` → `tools`. |
 | P9 | The MCP servers | The routes, the JSON-RPC codes, the notifications, the progress and the cancellation match `contract.json` → `mcp`. |
 | P10 | The Anthropic endpoint | The routes, the status codes, the payloads and the SSE event order match `contract.json` → `serve`. |
 | P11 | OAuth | The discovery, registration, authorization, token and bearer behavior match `contract.json` → `oauth`. |
 | P12 | The paths and the environment | The state directory, the receipt paths, the lock path, the update-check cache and the environment variables match `contract.json` → `paths` and `environment`. |
-| P13 | The process and lock behavior | The offline OS integration tests from #5 pass on every supported platform, including interoperability with the Rust lock. |
+| P13 | The process and lock behavior | The offline OS integration tests from #5 pass (Linux, the one supported platform). Interoperability with the Rust lock was superseded by #20. |
 | P14 | Install and upgrade | A clean install and an upgrade work on every declared platform, with the same user-visible contract. |
 
-The Rust binary is the reference implementation, and it stays alive until P1–P14
-pass in the Python tree. After #20 removes it, the Python tree becomes the
-reference and the contract files become the history.
+The Rust binary WAS the reference implementation, and it stayed alive until
+P1–P14 passed in the Python tree. #20 then removed it: **the Python tree is the
+reference now**, and the contract files are the frozen record of what it must
+keep doing. The interoperability clauses above (P4's lock, P13's) described a
+requirement that only had meaning while two binaries could contend for the same
+lock file; with one implementation left they are history, and the lock is
+checked against itself by `tests/python/test_surface_lock.py`.
 
 ## Explicit exclusions
 

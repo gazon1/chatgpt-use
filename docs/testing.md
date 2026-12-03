@@ -43,14 +43,21 @@ generate the inputs and shrink the counterexample, so a rule is checked for
 every value rather than for the three a test author thought of.
 
 The async tests do not need a plugin: they call `asyncio.run` themselves, so
-the suite stays backend-agnostic. `pytest-asyncio` arrives with the code that
-is genuinely async — the browser channel (#15).
+the suite stays backend-agnostic.
 
 ## The failure corpus
 
 `docs/failure-semantics-corpus.md` states what must happen and what must
-never happen. `docs/contract/failure-corpus.json` is that file as data, and
-`src/contract/corpus.rs` generates it — so the two cannot disagree.
+never happen. `docs/contract/failure-corpus.json` is that file as data.
+
+It used to be GENERATED from the markdown by `src/contract/corpus.rs`, so the
+two could not disagree. The generator went with the Rust tree, so the JSON is
+now maintained by hand beside the markdown — and what keeps them together is
+the test, not a generator: `tests/python/test_failure_corpus.py` reads the
+JSON and fails on a case whose decider does not exist, on a case that claims to
+be automated without a test, and on a case that names an issue the migration
+plan does not know. Editing the markdown without the JSON is therefore a test
+failure, which is the guarantee the generator used to provide.
 
 Every case says who decides it, and `tests/python/test_failure_corpus.py`
 checks that the name is real:
