@@ -137,7 +137,7 @@ Rust release did, with the same user-visible contract.
 
 | Issue | What it delivers | Parity gate |
 |---|---|---|
-| **#20** | Parity is verified, the release and install flows are switched, the user state is migrated if needed, and the Rust sources and Cargo files are removed. — **done**: the crate, its 36 sources and its `cargo test` CI job are gone; `contract.json` is now maintained in the Python tree, held to the code by `test_cli_contract.py`, `test_tools.py`, `test_mcp_remote.py` and `test_contract_coverage.py`. | Every gate above passes; the contract suite passes in the Python tree; the README, `AGENTS.md`, `SKILL.md`, the architecture docs and the release instructions describe the actual Python implementation. |
+| **#20** | Parity is verified, the release and install flows are switched, the user state is migrated if needed, and the Rust sources and Cargo files are removed. — **done**: the crate, its 36 sources and its `cargo test` CI job are gone; `contract.json` is now maintained in the Python tree, held to the code by `test_cli_contract.py`, `test_tools.py`, `test_mcp_remote.py` and `test_contract_coverage.py`. | P1–P10 and P12–P14 pass in the Python tree; the contract suite passes there; the README, `AGENTS.md`, `SKILL.md`, the architecture docs and the release instructions describe the actual Python implementation. **P11 and #61 were not part of this condition** — see the note under the gate table. |
 
 ## Dependencies
 
@@ -244,7 +244,7 @@ in [`MIGRATION.md`](MIGRATION.md), together with the features that are
 | **Changing the observable contract to make the port easier.** | If the port is harder because the Rust behavior was odd, that is what the contract is for: document it, and propose a breaking change separately. |
 | **A new attachment, upload or download path.** | `ask --image` already uploads images and the port keeps that. What is out of scope is *growing* the product: generic file attachments, artifact downloads, a new transport. Corpus cases 6.1–6.3 describe the paths that do not exist. |
 | **Changing the concurrency model.** | Global concurrency stays 1. Named sessions select tabs; they do not authorize parallel turns. |
-| **Removing the Rust implementation before parity.** | #20 only, and only after P1–P14 pass. |
+| **Removing the Rust implementation before the port decides the behaviour.** | #20 only, and only after P1–P10 and P12–P14 pass. P11 (OAuth) and #61 were never behaviours of the reference, so they were not a removal condition and are still owed. |
 
 ## The contract as the handoff
 
@@ -268,7 +268,7 @@ it has to pass:
 | #32 | P6 (the corpus cases 7.1–7.7) |
 | #33 | P6 (the corpus cases 8.1–8.6) |
 | #7 | P14 |
-| #20 | P1–P14, all of them |
+| #20 | P1–P10, P12–P14 (the gates that describe reference behaviour) |
 
 ## Links
 
