@@ -862,3 +862,92 @@ def test_a_write_to_a_symlink_that_escapes_the_workspace_is_refused(tmp_path: Pa
     assert result.ok is False
     assert "escapes the workspace" in result.content
     assert secret.read_text(encoding="utf-8") == "SECRET"
+
+
+# -- P1-2: every git tool goes through the one facade ------------------------
+#
+# The git tools used to run their own `subprocess.run`, which meant no deadline,
+# unbounded output capture and the caller's `GIT_*` redirectors. The proof that
+# they go through the facade is that they now inherit its behaviour — so these
+# tests assert the BEHAVIOUR, not that some private method was called.
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path) -> Path:
+    """A one-commit repository with a modified file."""
+    import subprocess
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
+
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    (tmp_path / "a.txt").write_text("one\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    (tmp_path / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_every_git_tool_answers(git_repo: Path) -> None:
+    executor = _executor(git_repo)
+    assert "a.txt" in executor.execute("git_status", {}).content
+    assert "+two" in executor.execute("git_diff", {}).content
+    assert "first" in executor.execute("git_log", {}).content
+    assert "first" in executor.execute("git_show", {}).content
+    blamed = executor.execute("git_blame", {"path": "a.txt"}).content
+    assert "one" in blamed and "Not Committed Yet" in blamed
+
+
+def test_a_git_tool_cannot_be_redirected_out_of_the_workspace(
+    git_repo: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """The facade's scrubbed environment reaches these tools too.
+
+    A `GIT_DIR` in the caller's environment used to point every one of them at
+    another checkout, because they ran their own `git`.
+    """
+    other = tmp_path_factory.mktemp("elsewhere")
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    (other / "other.txt").write_text("other\n", encoding="utf-8")
+
+    executor = _executor(git_repo)
+    import os
+
+    saved = os.environ.get("GIT_DIR")
+    os.environ["GIT_DIR"] = str(other / ".git")
+    try:
+        status = executor.execute("git_status", {}).content
+    finally:
+        if saved is None:
+            os.environ.pop("GIT_DIR", None)
+        else:
+            os.environ["GIT_DIR"] = saved
+    assert "other.txt" not in status, f"the tool followed GIT_DIR: {status!r}"
+
+
+def test_a_git_tool_result_is_bounded(git_repo: Path) -> None:
+    """The facade's cap applies, so a huge `git log` cannot flood the answer."""
+    import subprocess
+
+    for index in range(40):
+        (git_repo / f"f{index}.txt").write_text(f"{index}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(git_repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(git_repo), "commit", "-qm", f"commit {index}"],
+            check=True,
+            capture_output=True,
+        )
+    executor = _executor(git_repo)
+    # The tool itself caps at 30 commits, and the RESULT is capped on top.
+    assert executor.execute("git_log", {}).content.count("\n") <= 30
+
+
+def test_a_git_tool_outside_a_repository_is_an_error_not_a_traceback(tmp_path: Path) -> None:
+    executor = _executor(tmp_path)
+    result = executor.execute("git_status", {})
+    assert result.ok is False
+    assert "traceback" not in result.content.lower()
