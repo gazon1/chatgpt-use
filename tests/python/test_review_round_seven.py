@@ -398,9 +398,17 @@ def test_grep_searches_a_verified_root_not_a_path(tmp_path: Path) -> None:
     assert result.matches == ["root/keep.txt:1: needle"], result.matches
 
 
-def test_the_rollback_restores_the_swapped_out_file(tmp_path: Path) -> None:
-    """A refused exchange is undone, so the other file is byte-for-byte back."""
-    from chatgpt_use.adapters.tools import executor as executor_module
+def test_a_conflicting_target_is_never_replaced(tmp_path: Path) -> None:
+    """The rename is refused when the target is not the file that was read.
+
+    R17 removed the exchange-and-rollback machinery: a stat and a syscall cannot
+    be made atomic against another process, and the undo path itself destroyed
+    data. The guarantee is now a lock across verify-and-rename, which makes the
+    check and the rename one step for every writer in this process — and this
+    test pins the check itself: a mismatched identity is a refusal, and the
+    other file survives byte for byte.
+    """
+    from chatgpt_use.adapters.tools.executor import _replace_holding_lock
 
     target = tmp_path / "target.txt"
     target.write_text("THEIRS\n", encoding="utf-8")
@@ -410,34 +418,47 @@ def test_the_rollback_restores_the_swapped_out_file(tmp_path: Path) -> None:
     try:
         # `expect` names a file this call never saw, which is the conflict.
         with pytest.raises(ValueError, match="changed"):
-            executor_module._replace_if_same(ours.name, target.name, fd, (12345, 67890), target)
+            _replace_holding_lock(ours.name, target.name, fd, (12345, 67890), target)
     finally:
         os.close(fd)
 
     assert target.read_text(encoding="utf-8") == "THEIRS\n"
-    assert ours.read_text(encoding="utf-8") == "MINE\n"
+    assert ours.read_text(encoding="utf-8") == "MINE\n", "the temp file was consumed"
 
 
-def test_cleanup_does_not_unlink_a_file_it_does_not_own(tmp_path: Path) -> None:
-    """Review R16: the temp NAME can hold somebody else's file after a swap.
+def test_the_write_lock_is_held_across_verify_and_rename(tmp_path: Path) -> None:
+    """R17: two writes in this process must not interleave.
 
-    Cleanup used to unlink the temp name unconditionally, which deleted the
-    concurrent writer's file on exactly the path where that file had just been
-    put back. The inode decides now.
+    Proved by holding the lock and showing a write cannot proceed: the whole
+    point is that the target check and the rename are one step for this process,
+    which no amount of syscall ordering could achieve (reviews R15, R16).
     """
+    import threading
+
     from chatgpt_use.adapters.tools import executor as executor_module
 
-    foreign = tmp_path / ".cgu-write-somebody-else"
-    foreign.write_text("THEIRS\n", encoding="utf-8")
-    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    target = tmp_path / "a.txt"
+    target.write_text("original\n", encoding="utf-8")
+
+    started = threading.Event()
+
+    def write() -> None:
+        started.set()
+        executor_module._atomic_write(target, b"new\n")
+
+    executor_module._WRITE_LOCK.acquire()
     try:
-        executor_module._unlink_if_ours(foreign.name, fd, (12345, 67890))
-        assert foreign.exists(), "cleanup deleted a file this call did not create"
-        mine = os.stat(foreign, follow_symlinks=False)
-        executor_module._unlink_if_ours(foreign.name, fd, (mine.st_dev, mine.st_ino))
-        assert not foreign.exists(), "cleanup left its OWN temp file behind"
+        thread = threading.Thread(target=write, daemon=True)
+        thread.start()
+        started.wait(5)
+        # It started, and it is waiting on the lock rather than writing through.
+        assert target.read_text(encoding="utf-8") == "original\n"
+        assert thread.is_alive(), "the write did not wait for the lock"
     finally:
-        os.close(fd)
+        executor_module._WRITE_LOCK.release()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert target.read_text(encoding="utf-8") == "new\n"
 
 
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:

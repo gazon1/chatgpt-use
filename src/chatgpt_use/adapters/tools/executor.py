@@ -555,152 +555,108 @@ def _atomic_write(path: Path, data: bytes, *, expect: tuple[int, int] | None = N
     # directory, spelled so the relative operations work.
     path = Path(os.path.normpath(path))
     dir_fd = filesystem.open_beneath(path.parent)
+    # Held from the first stat to the rename (review R17): see `_WRITE_LOCK`.
+    with _WRITE_LOCK:
+        _write_locked(path, data, expect, dir_fd)
+
+
+def _write_locked(path: Path, data: bytes, expect: tuple[int, int] | None, dir_fd: int) -> None:
+    """The body of `_atomic_write`, with the directory descriptor already open.
+
+    Split out only so the lock has a clean scope: every exit from here, including
+    a refusal, releases it.
+    """
+    mode: int | None = None
+    with contextlib.suppress(OSError):
+        # Relative to the directory just opened, so the mode that is
+        # preserved is the file the rename will actually replace.
+        current = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+        mode = stat.S_IMODE(current.st_mode)
+        if expect is not None and (current.st_dev, current.st_ino) != expect:
+            # Somebody put a DIFFERENT file under this name since it was
+            # read. Renaming over it would destroy a file this call never
+            # saw, so it is refused instead (review R14).
+            raise ValueError(
+                f"{path} changed since it was read; refusing to replace a file "
+                "this edit did not see"
+            )
+    # `O_EXCL|O_CREAT` by hand rather than `mkstemp`: `mkstemp` names its
+    # file by PATH, which is the one thing this function may not do.
+    temp_name = f".cgu-write-{os.urandom(12).hex()}"
+    handle = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+    # From here the temp name is this call's alone: the lock is held, so no
+    # other write in this process can move a file onto it, and cleanup can
+    # therefore unlink it without asking whose it is (review R17).
     try:
-        mode: int | None = None
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            # `fchmod` takes the DESCRIPTOR: the mode is set on the file
+            # that was just written, not on a name somebody may re-point.
+            os.fchmod(stream.fileno(), mode if mode is not None else 0o666 & ~_UMASK)
+            os.fsync(stream.fileno())
+        if expect is None:
+            # A plain create/overwrite: nothing was read first, so there is
+            # no identity to protect. Both names are relative to the SAME
+            # descriptor, so the rename cannot be redirected by a changed
+            # path component.
+            os.rename(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            _replace_holding_lock(temp_name, path.name, dir_fd, expect, path)
+    except BaseException:
+        # The temp name is this call's alone while the lock is held, so an
+        # unconditional unlink is safe here: nobody else can have moved a
+        # file onto it.
         with contextlib.suppress(OSError):
-            # Relative to the directory just opened, so the mode that is
-            # preserved is the file the rename will actually replace.
-            current = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
-            mode = stat.S_IMODE(current.st_mode)
-            if expect is not None and (current.st_dev, current.st_ino) != expect:
-                # Somebody put a DIFFERENT file under this name since it was
-                # read. Renaming over it would destroy a file this call never
-                # saw, so it is refused instead (review R14).
-                raise ValueError(
-                    f"{path} changed since it was read; refusing to replace a file "
-                    "this edit did not see"
-                )
-        # `O_EXCL|O_CREAT` by hand rather than `mkstemp`: `mkstemp` names its
-        # file by PATH, which is the one thing this function may not do.
-        temp_name = f".cgu-write-{os.urandom(12).hex()}"
-        handle = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
-        # The inode THIS call created. Cleanup removes the temp file only while
-        # that is still what the name holds: after an exchange the name can hold
-        # somebody else's file, and unlinking it would be the data loss this
-        # whole path exists to prevent (review R16).
-        owned = os.fstat(handle)
-        try:
-            with os.fdopen(handle, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                # `fchmod` takes the DESCRIPTOR: the mode is set on the file
-                # that was just written, not on a name somebody may re-point.
-                os.fchmod(stream.fileno(), mode if mode is not None else 0o666 & ~_UMASK)
-                os.fsync(stream.fileno())
-            if expect is None:
-                # A plain create/overwrite: nothing was read first, so there is
-                # no identity to protect. Both names are relative to the SAME
-                # descriptor, so the rename cannot be redirected by a changed
-                # path component.
-                os.rename(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            else:
-                _replace_if_same(temp_name, path.name, dir_fd, expect, path)
-        except BaseException:
-            _unlink_if_ours(temp_name, dir_fd, (owned.st_dev, owned.st_ino))
-            raise
+            os.unlink(temp_name, dir_fd=dir_fd)
+        raise
     finally:
         os.close(dir_fd)
 
 
-#: `renameat2`'s "swap the two names" flag. The exchange is ATOMIC: after it,
-#: the old target is at `src` and the new content is at `dst`, with no instant
-#: where either name is missing.
-_RENAME_EXCHANGE = 2
+#: The directory lock held across "verify the target, then rename onto it".
+#:
+#: Two reviews (R15, R16) took this apart: a stat and a syscall are separate, so
+#: no amount of re-checking makes an inode-conditional replace atomic. Review
+#: R17 named the two ways that fails — a writer can land between the last stat
+#: and the rename, or between the ownership stat and the unlink — and its own
+#: suggested fix was the right one: `synchronization shared by all writers`.
+#:
+#: So there is a lock instead of a cleverer syscall sequence, and the exchange
+#: and rollback machinery is GONE rather than patched again. Every write in this
+#: process takes this lock for the whole verify-and-rename, so two of our own
+#: edits can no longer interleave. A writer OUTSIDE this process is out of scope
+#: for a lock we cannot share: the workspace check, the no-follow walk and the
+#: identity check still narrow that window, and the honest statement of the
+#: guarantee is "no interleaving among this process's writes, and a detectable
+#: conflict with anything else" — not "atomic against an arbitrary attacker".
+#:
+#: A `threading.Lock`, not a file lock: the tools run on threads of one server
+#: (the local agent loop and the remote MCP server both), and a file lock would
+#: add a second failure mode (stale locks) to buy protection against a
+#: hypothetical other process this tool cannot cooperate with anyway.
+_WRITE_LOCK = threading.Lock()
 
 
-def _replace_if_same(
+def _replace_holding_lock(
     temp_name: str,
     name: str,
     dir_fd: int,
     expect: tuple[int, int],
     path: Path,
 ) -> None:
-    """Replace `name` with `temp_name` ONLY if it is still the file `expect` names.
+    """Rename `temp_name` onto `name` only while it is still the file `expect` names.
 
-    A stat followed by a rename is two syscalls, and the reviewer was right that
-    a writer could win the gap between them (review R15): the check would pass,
-    the other file would take the name, and the rename would destroy it. The
-    check cannot be made safe by moving it closer.
-
-    So there is no gap for the SWAP: `renameat2(RENAME_EXCHANGE)` trades the two
-    names in ONE atomic operation, and what got swapped out is then inspected at
-    `temp_name`.
-
-    Rolling back is a SECOND exchange, and the reviewer was right that it is not
-    automatically safe (review R16): a writer that lands between the inspect and
-    the undo would have its file swapped into `temp_name` and then unlinked by
-    the caller's cleanup. So the undo is CONDITIONAL — it happens only if both
-    names still hold the inodes this function just observed. When they do not,
-    the exchange is left in place and reported: a conflict the caller must
-    resolve beats an undo that destroys somebody else's work.
-
-    ```text
-    first exchange   temp_name ↔ name      atomic
-    inspect          temp_name  ino == expect ?
-    second exchange  temp_name ↔ name      only if BOTH sides are unchanged
-    ```
+    Called with `_WRITE_LOCK` already held, which is what makes the stat and
+    the rename one step as far as this process is concerned: no other edit here
+    can slip between them.
     """
-    _exchange(temp_name, name, dir_fd)
-    swapped_out = os.stat(temp_name, dir_fd=dir_fd, follow_symlinks=False)
-    swapped_in = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    ours = (swapped_in.st_dev, swapped_in.st_ino)
-    if (swapped_out.st_dev, swapped_out.st_ino) == expect:
-        # Ours, as read: the temp file now holds the old content and is removed
-        # by the caller's cleanup.
-        return
-    # Somebody else's file came out. Put it back — but only if nobody has
-    # touched either name since the swap above.
-    now_temp = os.stat(temp_name, dir_fd=dir_fd, follow_symlinks=False)
-    now_target = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    if (now_temp.st_dev, now_temp.st_ino) != (
-        swapped_out.st_dev,
-        swapped_out.st_ino,
-    ) or (now_target.st_dev, now_target.st_ino) != ours:
-        # The undo would itself destroy something. Leave both names as they are
-        # and say so: this needs a human, not a clever guess.
+    current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if (current.st_dev, current.st_ino) != expect:
         raise ValueError(
-            f"{path} changed while it was being written, and the rollback is no "
-            "longer safe: the concurrent writer's file is at the temporary name "
-            f"{temp_name!r} in {path.parent}. Nothing was deleted."
+            f"{path} changed since it was read; refusing to replace a file this edit did not see"
         )
-    _exchange(temp_name, name, dir_fd)
-    raise ValueError(
-        f"{path} changed while it was being written; refusing to replace a file "
-        "this edit did not see"
-    )
-
-
-def _unlink_if_ours(name: str, dir_fd: int, mine: tuple[int, int]) -> None:
-    """Remove `name` only while it still holds the inode this call made.
-
-    A failure after an exchange leaves somebody else's file at the temp name.
-    Unlinking it "because it is the temp file" would delete their work, so the
-    inode is checked first and a name that changed is left alone.
-    """
-    with contextlib.suppress(OSError):
-        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        if (info.st_dev, info.st_ino) == mine:
-            os.unlink(name, dir_fd=dir_fd)
-
-
-def _exchange(first: str, second: str, dir_fd: int) -> None:
-    """Atomically swap two names in one directory, via `renameat2`.
-
-    Reached through `ctypes` because `os` exposes neither the syscall nor the
-    flag. `AT_FDCWD` is not used: both names are resolved against `dir_fd`, the
-    directory that was opened and verified, so neither can be redirected.
-    """
-    import ctypes
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    renameat2 = getattr(libc, "renameat2", None)
-    if renameat2 is None:
-        raise ValueError("this platform cannot replace a file atomically (no renameat2)")
-    first_b, second_b = first.encode(), second.encode()
-    result = renameat2(dir_fd, first_b, dir_fd, second_b, _RENAME_EXCHANGE)
-    if result != 0:
-        errno = ctypes.get_errno()
-        raise OSError(errno, os.strerror(errno))
+    os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
 
 def _read_verified(path: Path, *, limit: int, tool: str) -> tuple[str, tuple[int, int]]:
