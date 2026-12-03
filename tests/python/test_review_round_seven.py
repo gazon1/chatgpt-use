@@ -162,6 +162,35 @@ def test_a_failure_right_after_the_directory_is_made_leaves_nothing(
     assert not leftovers, f"a cancelled prepare left {leftovers} behind"
 
 
+def test_a_timed_out_search_is_not_blamed_on_a_held_pipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The footer must name the real cause (review R12).
+
+    `run.stopped` is every non-exited outcome, so branching on "not truncated"
+    told the model a descendant had taken the pipe when a DEADLINE had fired:
+    a timeout that races a natural exit leaves status 0/1 with output present
+    and no cap. The message is now chosen from `run.end`.
+    """
+    from chatgpt_use.adapters.process.output import End, ProcessResult
+    from chatgpt_use.adapters.tools import search
+
+    (tmp_path / "a.txt").write_text("needle\n", encoding="utf-8")
+    event = (
+        '{"type":"match","data":{"path":{"text":"a.txt"},"line_number":1,'
+        '"lines":{"text":"needle\\n"}}}'
+    )
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> ProcessResult:
+        return ProcessResult(returncode=0, stdout=event, stderr="", end=End.timed_out)
+
+    monkeypatch.setattr(search, "run_bounded", fake_run)
+    result = search.grep("needle", tmp_path, tmp_path)
+    assert result.stopped is not None
+    assert "pipe" not in result.stopped, result.stopped
+    assert "budget" in result.stopped, result.stopped
+
+
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:
     """`truncated` means the CAP; `partial` is the broader prefix (review R10).
 

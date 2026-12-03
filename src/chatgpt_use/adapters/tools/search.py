@@ -32,7 +32,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from ..process.output import run_bounded
+from ..process.output import End, run_bounded
 from .search_base import GREP_MAX_LINE_CHARS, GREP_MAX_MATCHES, GrepResult
 from .traversal import Traversal
 
@@ -176,14 +176,24 @@ def _grep_with_rg(
     if stopped is None and (run.partial or run.stopped):
         # The output cut the JSON before the match cap did: the answer is a
         # prefix, and saying so is the difference between "no more matches" and
-        # "I stopped looking". WHICH limit depends on the cause (review R11):
-        # naming the character budget when a descendant merely held the pipe
-        # open would suggest narrowing a pattern that was never too broad.
-        stopped = (
-            f"the search output reached its {RG_OUTPUT_CAP} character budget"
-            if run.truncated
-            else "the search output was cut short: a process it started kept the pipe open"
-        )
+        # "I stopped looking". WHICH limit depends on the cause, and the cause
+        # is `run.end` — not a boolean (review R12).
+        #
+        # `run.stopped` is every non-exited outcome, so a branch on "not
+        # `truncated`" blamed a held pipe for a TIMEOUT: a deadline that fired
+        # as the process exited leaves status 0/1 with output present, no cap,
+        # and a message telling the model a descendant had taken the pipe.
+        if run.truncated:
+            stopped = f"the search output reached its {RG_OUTPUT_CAP} character budget"
+        elif run.end is End.timed_out:
+            stopped = f"the search ran out of its {GREP_TIMEOUT:g}s budget"
+        elif run.end is End.pipe_held:
+            stopped = "the search output was cut short: a process it started kept the pipe open"
+        else:
+            # `End.cancelled` with output already captured, or a stop this
+            # module does not have a better sentence for. Name the outcome
+            # rather than guess at a cause.
+            stopped = f"the search was stopped early ({run.end.value})"
     traversal = Traversal.partial(stopped) if stopped else Traversal.complete()
     return GrepResult(matches=matches, traversal=traversal)
 
