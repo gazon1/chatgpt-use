@@ -135,12 +135,18 @@ def list_skills(roots: SkillRoots) -> str:
         # above are gone with it: `open_file_beneath` refuses a symlinked
         # component AND a symlinked file, so there is nothing left to check
         # separately.
+        #
+        # The READ is inside the same `try` as the open (review R21): it used
+        # to be outside, so an I/O error on one file aborted the whole listing
+        # instead of skipping that skill — one unreadable file hid every other
+        # skill. `fdopen` owns the descriptor, so the `with` still closes it on
+        # the error path.
         try:
             handle = filesystem.open_file_beneath(skill_md, os.O_RDONLY)
+            with os.fdopen(handle, "rb") as opened:
+                head = opened.read(_FRONTMATTER_BYTES).decode("utf-8", errors="replace")
         except (OSError, ValueError):
             continue
-        with os.fdopen(handle, "rb") as opened:
-            head = opened.read(_FRONTMATTER_BYTES).decode("utf-8", errors="replace")
         found.append(parse_skill_frontmatter(head, entry.name))
 
     if not found:

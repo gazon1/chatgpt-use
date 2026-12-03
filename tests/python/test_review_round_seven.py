@@ -628,6 +628,43 @@ def test_a_failing_destination_does_not_close_a_reused_descriptor(tmp_path: Path
     assert after <= before, f"{after - before} descriptors leaked on a failed copy"
 
 
+def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> None:
+    """Review R21: the read fell outside the `try`, so one bad file aborted all.
+
+    The open was guarded and the READ was not, so an I/O error on a single
+    SKILL.md propagated out of `list_skills` instead of skipping that skill:
+    one unreadable file hid every other skill.
+    """
+    from chatgpt_use.adapters.tools import skills
+
+    root = tmp_path / "skills"
+    for name, desc in (("good1", "first"), ("broken", "never"), ("good2", "second")):
+        skill = root / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {desc}\n---\n", encoding="utf-8"
+        )
+
+    real_fdopen = os.fdopen
+
+    def read_error(fd: int, *args: Any, **kwargs: Any) -> Any:
+        # The descriptor still names its file, so it is identified by PATH.
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        if target.endswith("broken/SKILL.md"):
+            os.close(fd)
+            raise OSError("I/O error")
+        return real_fdopen(fd, *args, **kwargs)
+
+    os.fdopen = read_error  # type: ignore[assignment]
+    try:
+        listing = skills.list_skills(skills.SkillRoots(path=root))
+    finally:
+        os.fdopen = real_fdopen  # type: ignore[assignment]
+
+    assert "good1" in listing, listing
+    assert "good2" in listing, listing
+
+
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:
     """`truncated` means the CAP; `partial` is the broader prefix (review R10).
 
