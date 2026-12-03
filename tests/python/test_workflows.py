@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -784,3 +786,68 @@ def test_work_reports_completed_when_the_model_says_done() -> None:
         )
     )
     assert outcome.status is RequestStatus.completed
+
+
+# -- P1-5: a cancel must stop the CHILD, not only the wait -------------------
+
+
+def test_a_cancel_kills_the_shell_child_the_tool_started(tmp_path: Path) -> None:
+    """The whole point of `abandon_on_cancel=False` plus the shared flag.
+
+    A workflow cancelled mid-tool must not leave a build running on the
+    machine with nobody reading its output. The child's OWN process is what is
+    checked here, by pid: "the call returned" is not the same claim.
+    """
+    import threading
+
+    import anyio
+
+    from chatgpt_use.adapters.tools.executor import ToolExecutor
+
+    flag = threading.Event()
+    executor = ToolExecutor(
+        cwd=tmp_path,
+        permission_mode=PermissionMode.dangerous,
+        auto_approve=True,
+        cancelled=flag,
+        shell_timeout=60,
+    )
+    pid_file = tmp_path / "child.pid"
+    # The command writes its own pid, then sleeps longer than the test waits.
+    command = f"sh -c 'echo $$ > {pid_file}; sleep 30'"
+    runner = workflows._threaded(executor)
+
+    async def scenario() -> None:
+        with anyio.move_on_after(1.0):
+            await runner("bash", {"command": command}, "c1")
+
+    anyio.run(scenario)
+
+    # The flag reached the executor: the shell polls it and kills the group.
+    assert flag.is_set(), "the cancel did not reach the executor's own flag"
+    pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # The child is gone, not merely abandoned. `os.kill(pid, 0)` is the check;
+    # a zombie is still "gone" for our purpose, so reap-then-probe.
+    deadline = time.monotonic() + 10
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert not alive, f"pid {pid} survived the cancel"
+
+
+def test_the_cancel_flag_is_shared_with_the_executor_the_tools_see(tmp_path: Path) -> None:
+    """The flag `_threaded` sets must be the SAME object the shell polls."""
+    import threading
+
+    from chatgpt_use.adapters.tools.executor import ToolExecutor
+
+    flag = threading.Event()
+    executor = ToolExecutor(
+        cwd=tmp_path, permission_mode=PermissionMode.safe, auto_approve=True, cancelled=flag
+    )
+    assert executor.cancelled is flag

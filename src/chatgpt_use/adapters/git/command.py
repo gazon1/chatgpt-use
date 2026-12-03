@@ -35,14 +35,17 @@ The three guarantees applied to every command:
 
 from __future__ import annotations
 
-import contextlib
+import functools
 import os
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from git import Git, GitCommandError, InvalidGitRepositoryError, NoSuchPathError, Repo
+
+from ..process.output import run_bounded
 
 __all__ = [
     "GIT_OUTPUT_CAP",
@@ -50,6 +53,7 @@ __all__ = [
     "GitError",
     "GitFacade",
     "GitOutput",
+    "scrubbed_environment",
 ]
 
 #: How long one git command may run.
@@ -113,14 +117,18 @@ class GitFacade:
     # -- what GitPython answers directly -------------------------------------
 
     def merge_base(self, base: str) -> str:
-        """The merge-base of `base` and HEAD, as a SHA."""
-        try:
-            commits = self.repo.merge_base(base, "HEAD")
-        except (GitCommandError, ValueError) as exc:
-            raise GitError(f"no merge-base with {base!r}: {exc}") from None
-        if not commits:
+        """The merge-base of `base` and HEAD, as a SHA.
+
+        Through `run`, not `Repo.merge_base`: the high-level call is a separate
+        `git` invocation with no deadline, no output cap and no isolation, so
+        using it here would leave one command outside every guarantee the rest
+        of the facade makes.
+        """
+        out = self.run("merge-base", base, "HEAD", check=False)
+        sha = out.stdout.strip()
+        if out.returncode != 0 or not sha:
             raise GitError(f"no merge-base with {base!r}; pass --base <branch or commit>")
-        return commits[0].hexsha
+        return sha
 
     # -- what needs the command wrapper --------------------------------------
 
@@ -136,109 +144,165 @@ class GitFacade:
         `cwd` runs it in another directory of the same repository — the review
         worktree — which is what `worktree remove` and `apply` need.
         """
-        argv = ["git", *self._pinned_config(), *args]
-        env = self._pinned_environment()
+        argv = ["git", *self._pinned_config()]
+        if args:
+            argv.extend((args[0], *self._flags_for(args), *args[1:]))
+        env = self._environment_for(cwd)
         try:
-            status, stdout, stderr = self._execute(argv, env, stdin=stdin, cwd=cwd)
+            status, stdout, stderr, truncated = self._execute(argv, env, stdin=stdin, cwd=cwd)
         except GitCommandError as exc:
             err = _text(getattr(exc, "stderr", "") or "")
             if check:
                 raise GitError(f"git {' '.join(args)} failed: {err.strip()}") from None
             code = exc.status if isinstance(exc.status, int) else 1
             return GitOutput(stdout="", stderr=err, returncode=code)
-        out, cut_out = _cap(_text(stdout), self.output_cap)
-        err, cut_err = _cap(_text(stderr), self.output_cap)
         if check and status != 0:
-            raise GitError(f"git {' '.join(args)} failed: {(err or out).strip()}")
-        return GitOutput(stdout=out, stderr=err, returncode=status, truncated=cut_out or cut_err)
+            raise GitError(f"git {' '.join(args)} failed: {(stderr or stdout).strip()}")
+        # The output is already at most `output_cap`: it was bounded while the
+        # pipe was read. Nothing is cut here, so `truncated` reports what the
+        # reader decided, not what this function could still have removed.
+        return GitOutput(
+            stdout=_text(stdout),
+            stderr=_text(stderr),
+            returncode=status,
+            truncated=truncated,
+        )
 
     def _execute(
         self, argv: list[str], env: dict[str, str], *, stdin: str | None, cwd: Path | None
-    ) -> Any:
+    ) -> tuple[int, str, str, bool]:
         """Run `argv` through GitPython's command wrapper, with a deadline.
 
-        A `Git` object is bound to one working directory and cannot be re-bound
-        (`working_dir` has no setter), so a different `cwd` gets its own.
+        The environment is scrubbed around the call rather than passed into it.
+        `Git.execute` starts from `os.environ.copy()` and merely *updates* it
+        with `env=`, so a variable it must NOT see — an exported `GIT_DIR`, say
+        — cannot be removed by an argument. Temporarily replacing the process
+        environment is the only way to make the guarantee hold, and it is safe
+        here because the call is synchronous and the previous environment is
+        restored in `finally`.
         """
-        runner = self.repo.git if cwd is None else Git(str(cwd))
-        if cwd is not None:
-            runner.update_environment(**self._pinned_environment())
-        if stdin is None:
-            return runner.execute(
-                argv,
-                env=env,
-                with_extended_output=True,
-                kill_after_timeout=self.timeout,
-                # GitPython strips one trailing newline by default. A patch is
-                # byte-exact: a stripped final newline makes `git apply` report
-                # "corrupt patch", so keep git's output as it is.
-                strip_newline_in_stdout=False,
-            )
-        return self._execute_with_stdin(runner, argv, env, stdin)
-
-    def _execute_with_stdin(
-        self, runner: Git, argv: list[str], env: dict[str, str], stdin: str
-    ) -> Any:
-        """A command that reads stdin (a patch), fed from a temp file."""
-        handle, name = tempfile.mkstemp(suffix=".patch")
+        # A `Git` object is bound to one working directory and has no setter to
+        # re-bind it, so a different `cwd` gets its own.
+        runner = Git(str(self.root)) if cwd is None else Git(str(cwd))
+        saved = dict(os.environ)
         try:
-            with os.fdopen(handle, "wb") as write:
-                write.write(stdin.encode("utf-8"))
-            with open(name, "rb") as read:
-                return runner.execute(  # type: ignore[call-overload]
-                    argv,
-                    istream=read,
-                    env=env,
-                    with_extended_output=True,
-                    kill_after_timeout=self.timeout,
-                    strip_newline_in_stdout=False,
-                )
+            os.environ.clear()
+            os.environ.update(env)
+            result = run_bounded(
+                argv,
+                cwd=str(runner.working_dir) if runner.working_dir else str(self.root),
+                stdin=stdin,
+                env=env,
+                timeout=self.timeout,
+                cap=self.output_cap,
+            )
         finally:
-            with contextlib.suppress(OSError):
-                os.unlink(name)
+            os.environ.clear()
+            os.environ.update(saved)
+        return result.returncode, result.stdout, result.stderr, result.truncated
 
     # -- isolation -----------------------------------------------------------
 
     @staticmethod
     def _pinned_config() -> list[str]:
-        """Per-command config: no hooks, and no detached-HEAD advice noise."""
+        """Per-command config: run no hooks and no external helper.
+
+        Three separate ways git can execute something the user configured:
+
+        - `core.hooksPath` → a private, empty directory, so `post-checkout` and
+          friends cannot run during a review;
+        - `diff.external` / `textconv` → disabled, so `diff` and `show` cannot
+          start a configured program;
+        - `core.fsmonitor` → disabled, so `status` cannot start a helper.
+
+        The facade promises it runs no builds and no arbitrary commands; these
+        are the settings that make that true rather than merely likely.
+        """
         return [
             "-c",
-            f"core.hooksPath={_empty_hooks_dir()}",
+            f"core.hooksPath={_hooks_dir()}",
             "-c",
             "advice.detachedHead=false",
+            "-c",
+            "core.fsmonitor=false",
+            "--no-pager",
         ]
 
-    def _pinned_environment(self) -> dict[str, str]:
-        """The redirectors, set to THIS repository's real locations.
+    #: Subcommands that honour `--no-ext-diff`/`--no-textconv` — and would
+    #: otherwise start a program the user configured for diffing.
+    _DIFF_LIKE = frozenset({"diff", "show", "log", "blame"})
 
-        Not a merge: `Git.execute` starts from `os.environ` and updates it, so
-        the only way to neutralise an exported `GIT_WORK_TREE` is to name the
-        right one.
+    @classmethod
+    def _flags_for(cls, args: Sequence[str]) -> list[str]:
+        """The per-subcommand flags that stop git starting a user's helper.
+
+        They are git-diff options, so they belong after the subcommand: putting
+        them before it makes `merge-base` fail as an unknown option.
         """
-        common = Path(self.repo.common_dir)
-        return {
-            "GIT_DIR": str(self.git_dir),
-            "GIT_WORK_TREE": str(self.root),
-            "GIT_INDEX_FILE": str(self.git_dir / "index"),
-            "GIT_OBJECT_DIRECTORY": str(common / "objects"),
-        }
+        if args and args[0] in cls._DIFF_LIKE:
+            return ["--no-ext-diff", "--no-textconv"]
+        return []
+
+    def _environment_for(self, cwd: Path | None) -> dict[str, str]:
+        """The environment for a command, with the redirectors NEUTRALISED.
+
+        `Git.execute` starts from `os.environ` and only *adds* to it, so an
+        exported `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` would survive and
+        point the command at another checkout or index.
+
+        The earlier shape pinned them to the values of the repository this
+        facade was opened on. That is wrong twice over: for a linked worktree
+        it pointed `git apply` at the user's tree, and `git worktree add` itself
+        wrote through the pinned `GIT_INDEX_FILE` and DROPPED the user's staged
+        entries from their index (reproduced: 2 staged entries became 1).
+
+        The redirectors are therefore removed, not set. Git discovers the
+        repository from the working directory, which is the only answer that is
+        right for both a repository and its worktrees. `Git.execute` cannot
+        delete a variable from the inherited environment, so every `Git` object
+        this facade builds gets an environment rebuilt from the scrubbed base.
+        """
+        base = dict(scrubbed_environment())
+        # A COPY: `scrubbed_environment` is cached, so writing `PWD` into the
+        # dict it returns would carry one command's directory into the next.
+        if cwd is not None:
+            base["PWD"] = str(cwd)
+        return base
 
 
-def _empty_hooks_dir() -> str:
-    """A directory with no hooks, shared per process."""
-    directory = Path(tempfile.gettempdir()) / "chatgpt-use-no-hooks"
-    directory.mkdir(parents=True, exist_ok=True)
-    return str(directory)
+@functools.cache
+def scrubbed_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The caller's environment without the variables that relocate a repository.
+
+    `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and
+    their relatives let a hook, a submodule or a stale export point git at a
+    different checkout. Every command here names its own directory, so those
+    variables can only make it act on the wrong one.
+    """
+    source = dict(os.environ if base is None else base)
+    safe = {"GIT_EXEC_PATH", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT"}
+    return {
+        key: value for key, value in source.items() if not key.startswith("GIT_") or key in safe
+    }
+
+
+@functools.cache
+def _hooks_dir() -> str:
+    """A private, empty directory to point `core.hooksPath` at.
+
+    Not a fixed name in the temp directory: on a shared machine another user
+    could create `chatgpt-use-no-hooks` first, fill it with hooks, and the
+    facade would faithfully run them. `mkdtemp` creates a directory only this
+    process owns, with mode 0700.
+
+    CACHED, because it is read for every git command: without the cache each
+    command made a new directory in `/tmp` and left it there (measured: 1569
+    of them after one test session). One per process, not one per command.
+    """
+    return tempfile.mkdtemp(prefix="chatgpt-use-nohooks-")
 
 
 def _text(value: Any) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return str(value or "")
-
-
-def _cap(text: str, limit: int) -> tuple[str, bool]:
-    if len(text) <= limit:
-        return text, False
-    return text[:limit], True

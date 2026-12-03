@@ -12,6 +12,7 @@ and the other infrastructure services arrive with the port that uses them
 from __future__ import annotations
 
 import sys
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -306,9 +307,18 @@ def _tool_executor(
     The profile is carried by the specs the caller offers: a call to a tool
     nobody offered is refused by the loop before it reaches the executor, so
     the executor itself does not filter.
+
+    One cancel flag per executor: the workflow sets it when it is cancelled,
+    and the shell polls it so a running command is killed rather than left
+    behind.
     """
     del profile
-    return ToolExecutor(cwd=cwd, permission_mode=permission_mode, auto_approve=auto_approve)
+    return ToolExecutor(
+        cwd=cwd,
+        permission_mode=permission_mode,
+        auto_approve=auto_approve,
+        cancelled=threading.Event(),
+    )
 
 
 def _diagnostic(line: str) -> None:

@@ -2005,6 +2005,13 @@
         "-32602": "invalid params",
         "-32700": "parse error — the body is not JSON"
       },
+      "limits": {
+        "max_body_bytes": 1000000,
+        "max_concurrent_tool_calls": 8,
+        "body_too_large": "a request body over max_body_bytes is refused with 400 and a JSON-RPC -32600 body, while it streams: it is never buffered to find out",
+        "concurrency": "at most max_concurrent_tool_calls calls run at once; a call over the cap waits for a free slot instead of failing",
+        "argument_size": "the tool schemas bound every string argument (maxLength), so a call that passes the schema cannot carry more than the tool accepts"
+      },
       "methods": {
         "initialize": {
           "id": 1,
@@ -2105,6 +2112,7 @@
       ],
       "status_codes": {
         "bad_request": 400,
+        "body_too_large": 400,
         "not_found": 404,
         "notification": 204,
         "ok": 200,
@@ -2796,7 +2804,8 @@
             },
             "path": {
               "description": "Path to the file (relative to the working directory or absolute).",
-              "type": "string"
+              "type": "string",
+              "maxLength": 4096
             }
           },
           "required": [
@@ -2813,11 +2822,13 @@
           "properties": {
             "content": {
               "description": "The content to write into the file.",
-              "type": "string"
+              "type": "string",
+              "maxLength": 4000000
             },
             "path": {
               "description": "Path to the file to write (relative or absolute).",
-              "type": "string"
+              "type": "string",
+              "maxLength": 4096
             }
           },
           "required": [
@@ -2835,7 +2846,8 @@
           "properties": {
             "path": {
               "description": "Directory path to list (relative or absolute). Defaults to the working directory if omitted.",
-              "type": "string"
+              "type": "string",
+              "maxLength": 4096
             }
           },
           "required": [],
@@ -2850,11 +2862,13 @@
           "properties": {
             "path": {
               "description": "File or directory path to search (relative or absolute). Defaults to the working directory if omitted.",
-              "type": "string"
+              "type": "string",
+              "maxLength": 4096
             },
             "pattern": {
               "description": "A regular expression to search for.",
-              "type": "string"
+              "type": "string",
+              "maxLength": 100000
             }
           },
           "required": [
@@ -2871,7 +2885,8 @@
           "properties": {
             "command": {
               "description": "The shell command to execute.",
-              "type": "string"
+              "type": "string",
+              "maxLength": 100000
             }
           },
           "required": [
@@ -2888,15 +2903,18 @@
           "properties": {
             "new_string": {
               "description": "Replacement text.",
-              "type": "string"
+              "type": "string",
+              "maxLength": 200000
             },
             "old_string": {
               "description": "Exact text to replace (must occur exactly once).",
-              "type": "string"
+              "type": "string",
+              "maxLength": 200000
             },
             "path": {
               "description": "File to edit (workspace-relative).",
-              "type": "string"
+              "type": "string",
+              "maxLength": 4096
             }
           },
           "required": [
@@ -2925,11 +2943,13 @@
           "properties": {
             "path": {
               "description": "Optional path to diff (workspace-relative).",
-              "type": "string"
+              "type": "string",
+              "maxLength": 4096
             },
             "rev": {
               "description": "Optional commit to diff the working tree against.",
-              "type": "string"
+              "type": "string",
+              "maxLength": 1024
             },
             "stat": {
               "description": "Only the per-file summary (--stat).",
@@ -2958,7 +2978,8 @@
           "properties": {
             "rev": {
               "description": "Git revision/ref (default HEAD).",
-              "type": "string"
+              "type": "string",
+              "maxLength": 1024
             }
           },
           "required": [],
@@ -2973,7 +2994,8 @@
           "properties": {
             "path": {
               "description": "File to blame (workspace-relative).",
-              "type": "string"
+              "type": "string",
+              "maxLength": 4096
             }
           },
           "required": [
@@ -3000,7 +3022,8 @@
           "properties": {
             "name": {
               "description": "Skill name (as shown by list_skills).",
-              "type": "string"
+              "type": "string",
+              "maxLength": 200
             }
           },
           "required": [

@@ -29,6 +29,10 @@ __all__ = ["AUTH_VERSION", "FileTokenStore"]
 #: The version marker the reference writes next to the token.
 AUTH_VERSION = 1
 
+#: The largest file that could plausibly hold the token. A real one is ~70
+#: bytes; this is generous and still refuses a file someone redirected us at.
+MAX_TOKEN_FILE_BYTES = 4_096
+
 
 class FileTokenStore:
     """One token file: read it, or replace it atomically."""
@@ -91,19 +95,49 @@ def _private_directory(directory: Path) -> None:
 def _read_no_follow(path: Path) -> str | None:
     """Read the token file without following a symlink at its path.
 
-    `O_NOFOLLOW` is the POSIX answer; where it is unavailable, a pre-read
-    `lstat` check refuses a link instead of reading through it.
+    Three checks, because no single one is enough:
+
+    - `lstat` before the open refuses a link, a directory, a FIFO or a device
+      outright — the type is known without touching the file.
+    - `O_NOFOLLOW` refuses a link on POSIX. Windows has no such flag, so the
+      open there would follow one. `O_NONBLOCK` is what makes the open itself
+      safe: without it, opening a FIFO at this path BLOCKS until a writer
+      arrives, and the process hangs before any check can run (found by the
+      FIFO test: the read never returned).
+    - the opened DESCRIPTOR is checked with `fstat`, and only a regular file is
+      read. That is what covers Windows, and what closes the race on POSIX: the
+      path could be swapped after the `lstat`.
+
+    The read is capped at `MAX_TOKEN_FILE_BYTES`: the file holds a short JSON
+    object, so anything larger is not a token file and must not be buffered.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         handle = os.open(path, flags)
-    except FileNotFoundError:
-        return None
     except OSError:
-        # `ELOOP` from O_NOFOLLOW means the path is a link: refuse it.
+        # `ELOOP` from O_NOFOLLOW means the path is a link: refuse it. A
+        # missing file lands here too, and is equally "no token".
         return None
     try:
+        opened = os.fstat(handle)
+        if not stat.S_ISREG(opened.st_mode):
+            return None
+        if opened.st_size > MAX_TOKEN_FILE_BYTES:
+            return None
         with os.fdopen(handle, "rb") as stream:
-            return stream.read().decode("utf-8", errors="replace")
+            handle = -1  # `fdopen` owns it now, and closes it on exit.
+            return stream.read(MAX_TOKEN_FILE_BYTES).decode("utf-8", errors="replace")
     except OSError:
         return None
+    finally:
+        if handle != -1:
+            # Every refusal above returns before `fdopen` takes the descriptor.
+            with contextlib.suppress(OSError):
+                os.close(handle)

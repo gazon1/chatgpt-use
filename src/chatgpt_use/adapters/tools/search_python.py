@@ -26,6 +26,12 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import Any
+
+try:  # pragma: no cover - depends on the environment
+    import regex as regex_bound
+except ImportError:  # pragma: no cover
+    regex_bound = None
 
 from .search_base import GREP_MAX_LINE_CHARS, GREP_MAX_MATCHES, GrepResult
 
@@ -41,6 +47,8 @@ __all__ = [
 
 #: How many filesystem entries the walk may visit.
 GREP_MAX_VISITED = 20_000
+#: How long one pattern may search one line, when a bounded engine is present.
+REGEX_TIMEOUT = 1.0
 #: How many files it may open.
 GREP_MAX_FILES = 2_000
 #: How many bytes of one file it reads.
@@ -68,17 +76,36 @@ def grep(pattern: str, search: Path, workspace: Path) -> GrepResult:
         if text is None:
             continue
         rel = _relative(path, workspace)
-        for line_no, line in _matches(regex, text):
-            if len(matches) >= GREP_MAX_MATCHES:
-                stopped = f"stopped at {GREP_MAX_MATCHES} matches"
-                break
-            matches.append(f"{rel}:{line_no}: {_cut(line)}")
+        try:
+            for line_no, line in _matches(regex, text):
+                if len(matches) >= GREP_MAX_MATCHES:
+                    stopped = f"stopped at {GREP_MAX_MATCHES} matches"
+                    break
+                matches.append(f"{rel}:{line_no}: {_cut(line)}")
+        except _RegexTimeout:
+            stopped = f"the pattern ran out of its {REGEX_TIMEOUT:g}s budget"
+            break
         if stopped is not None:
             break
     return GrepResult(matches=matches, stopped=stopped)
 
 
-def _compile(pattern: str) -> re.Pattern[str]:
+def _compile(pattern: str) -> Any:
+    """The pattern, with a TIME BOUND when the `regex` package is available.
+
+    `re` cannot bound a pathological pattern: `(a+)+$` against a long line of
+    `a` runs for effectively ever, and the worker thread is stuck. The third
+    party `regex` package is API-compatible and takes a `timeout`, so it is
+    preferred when installed and `re` is the fallback of the fallback.
+
+    Both are bounded the same way for the caller: a search that runs out of
+    time raises `_RegexTimeout`, which `grep` reports as a stopped search.
+    """
+    if regex_bound is not None:
+        try:
+            return regex_bound.compile(pattern)
+        except regex_bound.error as exc:
+            raise ValueError(f"grep: invalid regex {pattern!r}: {exc}") from exc
     try:
         return re.compile(pattern)
     except re.error as exc:
@@ -98,23 +125,27 @@ def _files_under(search: Path):
         yield search
         return
     stack = [search]
+    visited = 0
     while stack:
         directory = stack.pop()
         try:
-            entries = list(os.scandir(directory))
+            # Streamed, and every entry counts — including a directory. The
+            # budget used to be checked only against yielded files, so a tree
+            # of empty directories walked for free.
+            with os.scandir(directory) as scanned:
+                for entry in scanned:
+                    visited += 1
+                    if visited > GREP_MAX_VISITED:
+                        return
+                    # `is_symlink` first: `is_file`/`is_dir` follow the link.
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir():
+                        stack.append(Path(entry.path))
+                    elif entry.is_file():
+                        yield Path(entry.path)
         except OSError:
             continue
-        for entry in entries:
-            # `is_symlink` first: `is_file`/`is_dir` would follow the link.
-            if entry.is_symlink():
-                continue
-            try:
-                if entry.is_dir():
-                    stack.append(Path(entry.path))
-                elif entry.is_file():
-                    yield Path(entry.path)
-            except OSError:
-                continue
 
 
 def _read_text(path: Path) -> str | None:
@@ -133,9 +164,25 @@ def _read_text(path: Path) -> str | None:
         return None
 
 
-def _matches(regex: re.Pattern[str], text: str):
+class _RegexTimeout(RuntimeError):
+    """A pattern that took longer than its budget on one line."""
+
+
+def _matches(regex: Any, text: str):
+    """Yield `(line, text)` for the lines the pattern matches.
+
+    With the `regex` package the search is time-bounded per line; with `re` it
+    is not, and a pathological pattern is the documented cost of the fallback.
+    """
     for line_no, line in enumerate(text.splitlines(), start=1):
-        if regex.search(line):
+        if regex_bound is not None:
+            try:
+                found = regex.search(line, timeout=REGEX_TIMEOUT)
+            except TimeoutError as exc:
+                raise _RegexTimeout(str(exc)) from None
+        else:
+            found = regex.search(line)
+        if found:
             yield line_no, line
 
 

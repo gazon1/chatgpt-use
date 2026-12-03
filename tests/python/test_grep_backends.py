@@ -257,18 +257,50 @@ def test_the_override_variable_is_exported() -> None:
     assert search.RG_ENV == "CHATGPT_USE_RG"
 
 
-def test_a_timeout_is_reported_as_partial(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A search that runs out of time says so instead of hanging."""
+def test_a_stopped_search_is_reported_as_partial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A search the runner had to stop says so instead of claiming an answer."""
 
-    class _Timeout:
-        def run(self, *_args: object, **_kwargs: object) -> object:
-            raise __import__("subprocess").TimeoutExpired("rg", 1)
+    def _stopped(*_args: object, **_kwargs: object) -> object:
+        from chatgpt_use.adapters.process.output import ProcessResult
 
-    monkeypatch.setattr(search.subprocess, "run", _Timeout().run)
+        return ProcessResult(returncode=-9, stdout="", stderr="", stopped=True)
+
+    monkeypatch.setattr(search, "run_bounded", _stopped)
     result = search._grep_with_rg("/usr/bin/rg", "x", tmp_path, tmp_path)
     assert result.stopped is not None
     assert "budget" in result.stopped
     assert "PARTIAL" in result.render("x")
+
+
+def test_a_truncated_stream_is_reported_as_partial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The pipe cap can bite before the match cap: that is still partial."""
+    import json as _json
+
+    event = _json.dumps(
+        {
+            "type": "match",
+            "data": {
+                "path": {"text": str(tmp_path / "a.txt")},
+                "line_number": 1,
+                "lines": {"text": "hit\n"},
+            },
+        }
+    )
+
+    def _truncated(*_args: object, **_kwargs: object) -> object:
+        from chatgpt_use.adapters.process.output import ProcessResult
+
+        return ProcessResult(returncode=0, stdout=event + "\n", stderr="", truncated=True)
+
+    monkeypatch.setattr(search, "run_bounded", _truncated)
+    result = search._grep_with_rg("/usr/bin/rg", "hit", tmp_path, tmp_path)
+    assert result.matches == ["a.txt:1: hit"]
+    assert result.stopped is not None
+    assert "character budget" in result.stopped
 
 
 def test_json_parsing_ignores_non_match_events(tmp_path: Path) -> None:

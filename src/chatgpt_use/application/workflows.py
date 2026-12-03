@@ -593,13 +593,34 @@ def _threaded(executor: ToolRunner) -> Any:
     root already runs the whole command under it, so this needs no new one.
     """
 
+    cancel = getattr(executor, "cancelled", None)
+
     async def execute(name: str, arguments: dict[str, Any], call_id: str) -> Any:
         import anyio
 
-        return await anyio.to_thread.run_sync(
-            lambda: executor.execute(name, arguments, call_id=call_id),
-            abandon_on_cancel=True,
-        )
+        try:
+            return await anyio.to_thread.run_sync(
+                lambda: executor.execute(name, arguments, call_id=call_id),
+                # Abandon the WAIT but not the work: the cancel has to reach
+                # this frame now, so the flag below can be set now.
+                #
+                # `abandon_on_cancel=False` looks safer and is the opposite: it
+                # makes anyio hold the cancellation until the thread finishes,
+                # so the flag was set only after the command it was meant to
+                # stop had already run to completion (measured: a 30-second
+                # `sleep` kept running, and the flag flipped at second 30).
+                abandon_on_cancel=True,
+            )
+        except BaseException:
+            # The workflow was cancelled (or failed) while a tool ran. The
+            # executor's own flag is what the shell polls, so setting it here is
+            # what turns "stop waiting" into "stop the command". The abandoned
+            # thread keeps running just long enough to see the flag and kill its
+            # child, then exits; its return value is dropped, which is correct
+            # for a call nobody is waiting for any more.
+            if cancel is not None:
+                cancel.set()
+            raise
 
     return execute
 

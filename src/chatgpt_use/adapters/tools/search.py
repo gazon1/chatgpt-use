@@ -28,10 +28,10 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from pathlib import Path
 from typing import Any
 
+from ..process.output import run_bounded
 from .search_base import GREP_MAX_LINE_CHARS, GREP_MAX_MATCHES, GrepResult
 
 __all__ = [
@@ -46,6 +46,10 @@ __all__ = [
 
 #: How long one search may run. This is the bound Python's `re` could not give.
 GREP_TIMEOUT = 30.0
+#: How much of ripgrep's JSON stream is read. `--json` is verbose — a path
+#: object per event — so this is generous, and it is a memory bound, not a
+#: match bound: `GREP_MAX_MATCHES` decides how many lines the answer carries.
+RG_OUTPUT_CAP = 8_000_000
 
 #: Names a non-default `rg`, for a machine where it is not on `PATH`.
 RG_ENV = "CHATGPT_USE_RG"
@@ -86,33 +90,32 @@ def grep(pattern: str, search: Path, workspace: Path) -> GrepResult:
 def _grep_with_rg(rg: str, pattern: str, search: Path, workspace: Path) -> GrepResult:
     argv = [rg, *_PARITY_FLAGS, "--json", "-n", "--", pattern, str(search)]
     try:
-        proc = subprocess.run(  # noqa: S603 - a fixed argv, never a shell
+        # Bounded at the pipe: a search over a large tree produces far more JSON
+        # than the answer needs, and `subprocess.run` would hold all of it in
+        # memory before the match cap was ever consulted.
+        run = run_bounded(
             argv,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=GREP_TIMEOUT,
-            check=False,
+            cap=RG_OUTPUT_CAP,
         )
-    except subprocess.TimeoutExpired:
-        return GrepResult(matches=[], stopped=f"the search ran out of its {GREP_TIMEOUT:g}s budget")
     except OSError as exc:
         raise ValueError(f"grep: could not run ripgrep: {exc}") from None
+    if run.stopped and not run.stdout:
+        return GrepResult(matches=[], stopped=f"the search ran out of its {GREP_TIMEOUT:g}s budget")
 
     # Exit 1 is "no matches". Exit 2 is an error, but `rg` still prints the
     # matches it found before it; only a failure with no output is fatal.
-    if proc.returncode not in (0, 1) and not proc.stdout:
-        detail = (proc.stderr or "").strip()
+    if run.returncode not in (0, 1) and not run.stdout:
+        detail = run.stderr.strip()
         if "regex parse error" in detail or "regex error" in detail:
             # The reference's wording for a bad pattern, so a caller that
             # matched on it keeps working.
             raise ValueError(f"grep: invalid regex {pattern!r}: {detail}")
-        raise ValueError(f"grep: ripgrep failed: {detail or f'exit {proc.returncode}'}")
+        raise ValueError(f"grep: ripgrep failed: {detail or f'exit {run.returncode}'}")
 
     matches: list[str] = []
     stopped: str | None = None
-    for line in proc.stdout.splitlines():
+    for line in run.stdout.splitlines():
         if not line.strip():
             continue
         try:
@@ -127,6 +130,11 @@ def _grep_with_rg(rg: str, pattern: str, search: Path, workspace: Path) -> GrepR
         rendered = _render(event, workspace)
         if rendered is not None:
             matches.append(rendered)
+    if stopped is None and (run.truncated or run.stopped):
+        # The pipe cap cut the JSON before the match cap did: the answer is a
+        # prefix, and saying so is the difference between "no more matches" and
+        # "I stopped looking".
+        stopped = f"the search output reached its {RG_OUTPUT_CAP} character budget"
     return GrepResult(matches=matches, stopped=stopped)
 
 

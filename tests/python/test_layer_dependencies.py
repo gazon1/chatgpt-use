@@ -94,14 +94,35 @@ TARGETS: frozenset[str] = frozenset(
 )
 
 
+#: Modules that import nothing of the project — a shared leaf, not a layer.
+#:
+#: `adapters.process.output` is bounded stdout/stderr capture and nothing else:
+#: no ports, no domain, no sibling adapter. Both subprocess owners need it —
+#: `adapters.git` (which may not import the process PORT) and `adapters.tools`
+#: — so treating it as a layer would force a dependency direction that does not
+#: exist. A leaf may be imported by anyone; `test_a_leaf_imports_nothing_of_the_project`
+#: keeps the name honest.
+LEAVES: frozenset[str] = frozenset({"adapters.process.output"})
+
+
 def _layer_of(module: str) -> str:
-    """The layer a module belongs to."""
+    """The layer a module belongs to, or `leaf:<module>` for a shared leaf."""
     parts = module.split(".")
+    if len(parts) > 2:
+        dotted = ".".join(parts[1:])
+        if dotted in LEAVES:
+            return f"leaf:{dotted}"
     if len(parts) == 1:
         return "root"
     if parts[1] == "adapters":
         return f"adapters.{parts[2]}" if len(parts) > 2 else "adapters"
     return parts[1]
+
+
+def _is_leaf(module: str) -> bool:
+    """Is this module path a shared leaf rather than a layer?"""
+    parts = module.split(".")
+    return len(parts) > 2 and ".".join(parts[1:]) in LEAVES
 
 
 def _covers(source: str, target: str) -> bool:
@@ -143,7 +164,10 @@ def test_every_module_belongs_to_a_documented_layer(graph: grimp.ImportGraph) ->
     of its own: until the map names it, nothing may depend on it.
     """
     for module in graph.modules:
-        assert _layer_of(module) in ALLOWED, f"{module} belongs to no documented layer"
+        layer = _layer_of(module)
+        if layer.startswith("leaf:"):
+            continue
+        assert layer in ALLOWED, f"{module} belongs to no documented layer"
 
 
 def test_no_layer_depends_on_a_layer_the_map_does_not_allow(
@@ -153,8 +177,28 @@ def test_no_layer_depends_on_a_layer_the_map_does_not_allow(
     for layer, allowed in ALLOWED.items():
         if isinstance(allowed, str):
             continue
-        unexpected = dependencies[layer] - allowed
+        # A leaf is importable from anywhere, so it is not a dependency to
+        # justify — its own emptiness is what is checked.
+        unexpected = {
+            name for name in dependencies[layer] - allowed if not name.startswith("leaf:")
+        }
         assert not unexpected, f"{layer} depends on {sorted(unexpected)}"
+
+
+def test_a_leaf_imports_nothing_of_the_project(graph: grimp.ImportGraph) -> None:
+    """The exemption above is only sound while it stays empty.
+
+    If a leaf ever grows a project import it becomes a layer, and the map has
+    to say which direction that layer points.
+    """
+    for leaf in LEAVES:
+        module = f"chatgpt_use.{leaf}"
+        reached = {
+            imported
+            for imported in graph.find_modules_directly_imported_by(module)
+            if imported.startswith("chatgpt_use")
+        }
+        assert not reached, f"{leaf} imports {sorted(reached)}; it is not a leaf any more"
 
 
 def _contracts() -> list[dict[str, object]]:
@@ -192,5 +236,21 @@ def test_the_forbidden_lists_cover_every_layer_the_map_does_not_allow() -> None:
         for target in TARGETS:
             if target == layer or target in allowed:
                 continue
-            covered = any(_covers(module, PATHS[target]) for module in forbidden)
-            assert covered, f"{path} may not depend on {PATHS[target]}, but nothing forbids it"
+            root = PATHS[target]
+
+            def _forbids(module: str, root: str = root) -> bool:
+                """Does this forbidden entry ban the layer, or enough of it?
+
+                A whole-layer entry (`…adapters.process`) bans everything under
+                it. When the layer holds a shared leaf, the entry names the
+                OTHER modules instead (`…adapters.process.runner`) — the leaf is
+                the one softening in the map, and
+                `test_a_leaf_imports_nothing_of_the_project` keeps it narrow.
+                """
+                if _covers(module, root):
+                    return True
+                return module.startswith(f"{root}.") and not _is_leaf(module)
+
+            assert any(_forbids(module) for module in forbidden), (
+                f"{path} may not depend on {root}, but nothing forbids it"
+            )

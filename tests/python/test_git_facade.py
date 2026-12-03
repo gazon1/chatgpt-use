@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -143,17 +144,23 @@ def test_a_failing_command_is_a_git_error(repo: Path) -> None:
         facade.run("rev-parse", "--verify", "no-such-ref")
 
 
-def test_output_is_capped(repo: Path) -> None:
+def test_output_is_capped_while_it_is_read(repo: Path) -> None:
+    """The cap is applied at the pipe, not after the whole output is in memory.
+
+    The command has to produce genuinely more than the cap: a small `show` never
+    overflowed, which is why the earlier version of this test passed against a
+    post-hoc truncation that did not bound memory at all.
+    """
     facade = GitFacade.discover(repo)
-    (repo / "big.txt").write_text("x\n" * 5000, encoding="utf-8")
+    (repo / "big.txt").write_text("".join(f"line {n}\n" for n in range(20_000)), encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "big.txt"], check=True)
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-qm", "big"], check=True, capture_output=True
     )
-    capped = GitFacade(repo=facade.repo, root=facade.root, git_dir=facade.git_dir, output_cap=100)
-    out = capped.run("show", "--stat", "HEAD")
+    capped = GitFacade(repo=facade.repo, root=facade.root, git_dir=facade.git_dir, output_cap=500)
+    out = capped.run("show", "HEAD")
     assert out.truncated is True
-    assert len(out.stdout) <= 100
+    assert len(out.stdout) <= 500
 
 
 def test_the_default_cap_is_generous_but_finite() -> None:
@@ -289,3 +296,233 @@ def _worktree_list(repo: Path) -> str:
         text=True,
         check=True,
     ).stdout
+
+
+# -- P1-1: the review worktree must not touch the user's index ---------------
+#
+# The first version of the worktree pinned `GIT_DIR`, `GIT_WORK_TREE` and
+# `GIT_INDEX_FILE` from the source repository onto every command it ran. That
+# reads as careful isolation and is the opposite: `git worktree add` with a
+# pinned index writes through to the file it was handed, so preparing a review
+# silently rewrote the user's staged state. The fix is to hand git an
+# environment with the redirectors REMOVED (GitPython cannot unset a variable,
+# so the facade swaps `os.environ`), and the only test that catches a
+# regression is a byte comparison of the index itself.
+
+
+def _index_bytes(repo: Path) -> bytes:
+    return (repo / ".git" / "index").read_bytes()
+
+
+def test_preparing_a_review_leaves_the_users_index_byte_identical(repo: Path) -> None:
+    """The staged state is the user's work. Preparing a review may not touch it."""
+    # A repository whose index holds something no `git status` would recreate
+    # the same way: one file staged, one modified after staging.
+    (repo / "staged.txt").write_text("staged\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "staged.txt"], check=True)
+    (repo / "a.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+
+    before = _index_bytes(repo)
+    staged_before = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--cached", "--name-only"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+    workspace = prepare_workspace(repo, "main")
+    try:
+        # Both halves of the assertion matter: the bytes, and what they mean.
+        assert _index_bytes(repo) == before, "the review rewrote the user's index"
+        staged_after = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--cached", "--name-only"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        assert staged_after == staged_before, "the user's staged state changed"
+        assert "staged.txt" in staged_before
+    finally:
+        cleanup_workspace(workspace)
+
+
+def test_the_review_still_carries_staged_unstaged_and_untracked_work(repo: Path) -> None:
+    """Isolation may not cost completeness: all three reach the worktree.
+
+    This is the other half of P1-1. The pinning was there to make the worktree
+    see the user's work, so removing it has to be proved not to lose any.
+    """
+    (repo / "staged.txt").write_text("staged\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "staged.txt"], check=True)
+    (repo / "a.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    (repo / "untracked.txt").write_text("untracked\n", encoding="utf-8")
+
+    workspace = prepare_workspace(repo, "main")
+    try:
+        review = workspace.dir
+        # unstaged edit to a tracked file
+        assert (review / "a.txt").read_text(encoding="utf-8") == "one\ntwo\nthree\n"
+        # newly staged file
+        assert (review / "staged.txt").read_text(encoding="utf-8") == "staged\n"
+        # untracked file
+        assert (review / "untracked.txt").read_text(encoding="utf-8") == "untracked\n"
+    finally:
+        cleanup_workspace(workspace)
+
+
+def test_the_facade_removes_inherited_redirectors_rather_than_pinning_them(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The environment the facade runs git in has no `GIT_*` redirector.
+
+    A pinned value is still a redirected command; only removal is safe.
+    """
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(repo / ".git" / "index"))
+
+    facade = GitFacade.discover(repo)
+    env = facade._environment_for(repo)
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        assert name not in env, f"{name} survived into the git environment"
+
+
+def test_the_hooks_directory_is_private_and_empty(repo: Path) -> None:
+    """P1-6: a shared or guessable hooks dir is a way to run code as the user."""
+    from chatgpt_use.adapters.git.command import _hooks_dir
+
+    hooks = Path(_hooks_dir())
+    assert hooks.is_dir()
+    assert list(hooks.iterdir()) == [], "the hooks dir is not empty"
+    # Private: nobody else on the machine can write into it.
+    assert hooks.stat().st_mode & 0o077 == 0, oct(hooks.stat().st_mode)
+    # Not under the repository the user could pre-seed.
+    assert repo.resolve() not in hooks.resolve().parents
+
+
+def test_the_hooks_directory_is_created_once_per_process(repo: Path) -> None:
+    """One directory, not one per git command.
+
+    `_hooks_dir()` is read for every command the facade runs. Without the
+    cache each command left a new directory in `/tmp`: 1569 of them collected
+    during one test session, and an `mcp` server running for a day would leave
+    thousands more.
+    """
+    from chatgpt_use.adapters.git.command import _hooks_dir
+
+    first = _hooks_dir()
+    facade = GitFacade.discover(repo)
+    for _ in range(5):
+        facade.run("status", "--short")
+    assert _hooks_dir() == first
+
+
+def test_the_environment_is_rebuilt_per_command(repo: Path) -> None:
+    """`scrubbed_environment()` is cached, so its result must be COPIED.
+
+    Writing `PWD` into the cached dict would carry one command's directory into
+    the next — a command run for the worktree would report the source checkout.
+    """
+    from chatgpt_use.adapters.git.command import scrubbed_environment
+
+    facade = GitFacade.discover(repo)
+    facade._environment_for(repo)
+    untouched = scrubbed_environment()
+    assert untouched.get("PWD") != str(repo), "the cached environment was mutated"
+    assert facade._environment_for(repo)["PWD"] == str(repo)
+    # And two calls do not share one dict.
+    assert facade._environment_for(repo) is not facade._environment_for(repo)
+
+
+def test_external_diff_and_textconv_are_disabled(repo: Path) -> None:
+    """P1-7: a config value must not turn `git diff` into running a program."""
+    marker = repo.parent / "DIFF-RAN"
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "diff.external", f"sh -c 'touch {marker}'"],
+        check=True,
+    )
+    facade = GitFacade.discover(repo)
+    out = facade.run("diff", "--no-color")
+    assert "a.txt" in out.stdout, out.stdout
+    assert not marker.exists(), "an external diff program ran"
+
+
+def test_a_textconv_driver_is_not_run(repo: Path) -> None:
+    """The `.gitattributes` path: a driver is a program, and must not run."""
+    marker = repo.parent / "TEXTCONV-RAN"
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "diff.nosuch.textconv", f"sh -c 'touch {marker}'"],
+        check=True,
+    )
+    (repo / ".gitattributes").write_text("*.txt diff=nosuch\n", encoding="utf-8")
+    facade = GitFacade.discover(repo)
+    facade.run("diff", "--no-color")
+    assert not marker.exists(), "a textconv driver ran"
+
+
+def test_an_fsmonitor_hook_is_not_used(repo: Path) -> None:
+    """P1-7: `core.fsmonitor` is a command git runs on nearly every operation."""
+    marker = repo.parent / "FSMONITOR-RAN"
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "core.fsmonitor", f"sh -c 'touch {marker}'"],
+        check=True,
+    )
+    facade = GitFacade.discover(repo)
+    facade.run("status", "--short")
+    assert not marker.exists(), "the fsmonitor hook ran"
+
+
+# -- P2-16: the untracked copy has a total budget ----------------------------
+
+
+def test_an_untracked_file_over_the_budget_stops_the_review(repo: Path) -> None:
+    """A dump or an image in the working tree must not be copied silently.
+
+    And it must not be copied silently SKIPPED either: a review that quietly
+    reviewed less than the working tree is worse than one that refuses, so the
+    refusal is an error and it says so. Nothing is left behind.
+    """
+    from chatgpt_use.adapters.tools import worktree as worktree_module
+
+    big = repo / "dump.bin"
+    with big.open("wb") as stream:
+        stream.truncate(worktree_module.UNTRACKED_MAX_BYTES + 1)
+
+    with pytest.raises(GitError, match="untracked files are over"):
+        prepare_workspace(repo, "main")
+
+
+def test_the_untracked_budget_is_on_the_total_not_one_file(repo: Path) -> None:
+    """Ten medium files must not add up to one enormous one."""
+    from chatgpt_use.adapters.tools import worktree as worktree_module
+
+    each = worktree_module.UNTRACKED_MAX_BYTES // 3 + 1
+    for index in range(3):
+        with (repo / f"dump{index}.bin").open("wb") as stream:
+            stream.truncate(each)
+
+    with pytest.raises(GitError, match="untracked files are over"):
+        prepare_workspace(repo, "main")
+
+
+def test_a_clean_untracked_file_under_the_budget_is_carried(repo: Path) -> None:
+    """The budget refuses what is over it, and costs nothing under it."""
+    (repo / "small.txt").write_text("small\n", encoding="utf-8")
+    workspace = prepare_workspace(repo, "main")
+    try:
+        assert (workspace.dir / "small.txt").read_text(encoding="utf-8") == "small\n"
+    finally:
+        cleanup_workspace(workspace)
+
+
+def test_a_failed_budget_check_leaves_no_worktree_behind(repo: Path) -> None:
+    """`prepare_workspace` cleans up after its own failure."""
+    from chatgpt_use.adapters.tools import worktree as worktree_module
+
+    before = set(Path(tempfile.gettempdir()).glob("chatgpt-use-review-*"))
+    with (repo / "dump.bin").open("wb") as stream:
+        stream.truncate(worktree_module.UNTRACKED_MAX_BYTES + 1)
+    with pytest.raises(GitError):
+        prepare_workspace(repo, "main")
+    after = set(Path(tempfile.gettempdir()).glob("chatgpt-use-review-*"))
+    assert after <= before, f"a worktree was left behind: {after - before}"

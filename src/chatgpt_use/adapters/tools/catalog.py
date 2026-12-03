@@ -30,10 +30,54 @@ TRUNCATION_NOTE = (
     "Narrow it: grep -n a pattern, head / tail, sed -n 'a,bp', or read_file with offset/limit.]"
 )
 
+#: The ceiling on a string argument, in characters, per (tool, property).
+#:
+#: A call arrives as a JSON message body, so an argument has to be bounded
+#: before it is read, not after: the schema is the only place that runs ahead
+#: of the tool. These are the contract's `maxLength` values, and the tools
+#: enforce the same ones — a tool cannot accept what its schema refuses, or
+#: the other way round.
+PATH_MAX_CHARS = 4_096
+WRITE_MAX_BYTES = 4_000_000
+EDIT_MAX_PATTERN_CHARS = 200_000
+PATTERN_MAX_CHARS = 100_000
+COMMAND_MAX_CHARS = 100_000
+REV_MAX_CHARS = 1_024
+SKILL_NAME_MAX_CHARS = 200
+
+#: (tool, property) → the ceiling the catalog advertises and the tool applies.
+ARG_LIMITS: dict[tuple[str, str], int] = {
+    ("read_file", "path"): PATH_MAX_CHARS,
+    ("write_file", "path"): PATH_MAX_CHARS,
+    # `write_file` takes the CONTENT as a string argument, so the file ceiling
+    # is also the argument ceiling.
+    ("write_file", "content"): WRITE_MAX_BYTES,
+    ("list_dir", "path"): PATH_MAX_CHARS,
+    ("grep", "pattern"): PATTERN_MAX_CHARS,
+    ("grep", "path"): PATH_MAX_CHARS,
+    ("bash", "command"): COMMAND_MAX_CHARS,
+    ("edit_file", "path"): PATH_MAX_CHARS,
+    ("edit_file", "old_string"): EDIT_MAX_PATTERN_CHARS,
+    ("edit_file", "new_string"): EDIT_MAX_PATTERN_CHARS,
+    ("git_diff", "path"): PATH_MAX_CHARS,
+    ("git_diff", "rev"): REV_MAX_CHARS,
+    ("git_show", "rev"): REV_MAX_CHARS,
+    ("git_blame", "path"): PATH_MAX_CHARS,
+    ("read_skill", "name"): SKILL_NAME_MAX_CHARS,
+}
+
 
 def _spec(
     name: str, description: str, properties: dict[str, Any], required: list[str], read_only: bool
 ) -> ToolSpec:
+    # The size ceilings are stamped here rather than written into every
+    # property: `ARG_LIMITS` is the one table, and the executor reads the same
+    # one, so the advertised schema and the enforced limit cannot drift.
+    for prop, schema in properties.items():
+        limit = ARG_LIMITS.get((name, prop))
+        if limit is not None:
+            schema = {**schema, "maxLength": limit}
+            properties[prop] = schema
     return ToolSpec(
         name=name,
         description=description,

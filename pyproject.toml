@@ -37,6 +37,10 @@ dependencies = [
     # that inherited the pid. psutil reads it on every platform, so the
     # project does not hand-roll `/proc` and `tasklist` (PR #48 review).
     "psutil>=5.9,<8",
+    # A bounded regex engine for the `grep` fallback. Python's `re` cannot stop
+    # a pathological pattern, and the fallback has to promise the same bound
+    # ripgrep gives; `regex` is API-compatible and accepts a timeout.
+    "regex>=2024.5,<2027",
     # The Git facade for the review worktree and the read-only git tools
     # (#53). GitPython is in maintenance mode; that trade-off is recorded in
     # docs/adr/0002-gitpython-facade.md. It still needs the `git` executable.
@@ -211,9 +215,10 @@ forbidden_modules = [
 
 # The tools are driven by the use cases and talk to the domain; the durable
 # state belongs to the infrastructure, and the browser is its own thing. They
-# may import `application.ports` (the interface they implement) and
-# `adapters.git` (the one place git runs) — that is the direction those
-# dependencies exist for — but never an application use case.
+# may import `application.ports` (the interface they implement),
+# `adapters.git` (the one place git runs) and `adapters.process.output` (the
+# bounded stdout/stderr capture both subprocess owners share) — that is the
+# direction those dependencies exist for — but never an application use case.
 [[tool.importlinter.contracts]]
 name = "the tool adapter depends on the domain, the ports and the git facade only"
 type = "forbidden"
@@ -223,7 +228,7 @@ forbidden_modules = [
     "chatgpt_use.adapters.browser",
     "chatgpt_use.adapters.http",
     "chatgpt_use.adapters.mcp",
-    "chatgpt_use.adapters.process",
+    "chatgpt_use.adapters.process.runner",
     "chatgpt_use.application.agent_loop",
     "chatgpt_use.application.ask",
     "chatgpt_use.application.channel",
@@ -237,7 +242,10 @@ forbidden_modules = [
 
 # The git facade is the one place git runs: GitPython plus its bounded command
 # wrapper. It is an outside thing with no project logic, so it imports nothing
-# but the domain — the tools adapter depends on IT, not the other way round.
+# but the domain and the bounded-capture leaf — the tools adapter depends on
+# IT, not the other way round. `adapters.process.output` imports nothing of the
+# project, so it is a leaf, not a layer (that is why only `output` is exempt
+# here and the rest of `adapters.process` is not).
 [[tool.importlinter.contracts]]
 name = "the git adapter depends on the domain only"
 type = "forbidden"
@@ -247,7 +255,7 @@ forbidden_modules = [
     "chatgpt_use.adapters.browser",
     "chatgpt_use.adapters.http",
     "chatgpt_use.adapters.mcp",
-    "chatgpt_use.adapters.process",
+    "chatgpt_use.adapters.process.runner",
     "chatgpt_use.adapters.tools",
     "chatgpt_use.application",
     "chatgpt_use.cli",

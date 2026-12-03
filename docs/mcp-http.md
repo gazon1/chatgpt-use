@@ -86,3 +86,63 @@ the tests that decide it are in `tests/python/test_mcp_protocol.py`.
 
 HTTP auth is applied only to `mcp`: `agent-mcp` runs on stdio and has no HTTP
 surface at all.
+
+## What the server will not do for you
+
+Two limits are the caller's to respect. Both are honest statements about the
+design, not bugs waiting to be fixed.
+
+### `?token=` is an infrastructure-level leak
+
+`contract.json` → `mcp.http_server.auth` fixes two ways to present the token:
+`Authorization: Bearer <token>`, and `?token=<token>` in the query string. The
+query form exists because some connectors cannot send a header. It is also
+strictly less safe, and the server cannot fix that:
+
+- **A query string is written down in places a header is not.** The browser
+  keeps it in history and in the address bar. Cloudflare Tunnel, nginx and
+  every other reverse proxy log the full request URI by default — so the token
+  lands in *their* logs, on disk, in someone else's retention window.
+- **`access_log=False` on uvicorn protects uvicorn's log and nothing else.**
+  It is set deliberately (`serve_http`), and it is not the protection it looks
+  like: the tunnel in front of the server has its own access log, and this
+  server cannot reach into it.
+- **`_install_token_redaction` covers in-process loggers only.** It rewrites the
+  literal secret in records from `uvicorn*`, `mcp` and `starlette` — a
+  traceback or a 401 that quotes the URL. A log written by another process
+  before the request arrives here is out of reach.
+
+So: **prefer `Authorization: Bearer`** wherever the connector supports it. When
+the query form is the only option, treat the token as having been published to
+every log on the path:
+
+1. **Scrub the query string in the tunnel's log.** Cloudflare Tunnel, nginx and
+   Caddy can all be configured to log the path without the query. Do that
+   before exposing the server, not after.
+2. **Rotate the token if a log may have caught it.** `chatgpt-use init` writes
+   a fresh one to `~/.chatgpt-use/auth.json`; `--token` takes one you chose.
+   Restart the server after rotating — the value is read once at startup.
+3. **Restrict the token's reach.** It is one shared secret with no scopes and
+   no expiry. On the read-only profile it can read the workspace; on
+   `--profile full` with `--permission-mode dangerous` it is a shell on the
+   machine. Tunnel the full profile only on a host you would hand a terminal
+   to.
+
+The startup banner says `auth: Bearer token required` or `auth: NONE`. It does
+not claim the token is safe to put in a URL, because it is not.
+
+### The size and concurrency limits are the server's, not the network's
+
+`contract.json` → `mcp.http_server.limits`, implemented in `remote.py`:
+
+| Limit | Value | Where |
+|---|---|---|
+| `max_body_bytes` | 1 MB | `BodyLimit`, outermost ASGI layer. Counts bytes as they stream, so a chunked body with no `Content-Length` is caught too. Over the limit: `400` and a JSON-RPC `-32600` body — the request is unparseable as sent. |
+| `max_concurrent_tool_calls` | 8 | One `anyio.CapacityLimiter` per server. A call over the cap **waits** for a slot; it is queued, not refused. |
+| argument size | per tool | `maxLength` in the advertised schema (`catalog.ARG_LIMITS`), enforced by the same table. A string over its ceiling is refused before the tool runs. |
+
+The body limit is on the parse, which is the part that costs memory before any
+validation could refuse the call: a schema bound is only reached once the JSON
+exists. The cap is on the machine's work, not on one client's share of it —
+each call may be a `bash` command that runs for minutes.
+

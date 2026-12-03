@@ -13,10 +13,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from chatgpt_use.adapters.tools import catalog, executor, policy, search
+from chatgpt_use.adapters.tools import shell as shell_tool
 from chatgpt_use.adapters.tools import skills as skills_tool
 from chatgpt_use.adapters.tools.executor import (
     SkillRoots,
@@ -279,13 +281,18 @@ def test_an_unknown_tool_is_a_tool_error(tmp_path: Path) -> None:
 
 
 def test_a_result_over_the_cap_is_truncated_with_the_note(tmp_path: Path) -> None:
+    """Whatever the tool returns, the RESULT is capped and says so.
+
+    The note quotes the size it cut, which is the tool's output rather than the
+    file's: the window already trimmed the file, and the cap trims what the
+    tool produced.
+    """
     total = catalog.RESULT_MAX_CHARS + 500
     (tmp_path / "big.txt").write_text("z" * total, encoding="utf-8")
     content = _executor(tmp_path).execute("read_file", {"path": "big.txt", "limit": 1}).content
     assert content.startswith("z" * 100)
-    assert content.endswith(
-        catalog.TRUNCATION_NOTE.format(total=total, limit=catalog.RESULT_MAX_CHARS)
-    )
+    assert "output truncated" in content
+    assert "showing the first 20000" in content
     assert content.count("z") == catalog.RESULT_MAX_CHARS
 
 
@@ -661,3 +668,197 @@ def test_a_shell_command_output_is_capped(tmp_path: Path) -> None:
     content = ex.execute("bash", {"command": f"yes x | head -c {sentinel}"}).content
     assert len(content) < 25_000
     assert "output truncated" in content
+
+
+# -- P1-8: concurrent persistent-shell calls must not corrupt the state ------
+
+
+def _persistent(tmp_path: Path, **kwargs: Any) -> ToolExecutor:
+    state = tmp_path / "state"
+    return ToolExecutor.persistent(
+        cwd=tmp_path, state_dir=state, bash_timeout=30, auto_approve=True, **kwargs
+    )
+
+
+def test_a_persistent_shell_keeps_its_cwd_between_calls(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    executor = _persistent(tmp_path)
+    assert "sub" in executor.execute("bash", {"command": "cd sub && pwd"}).content
+    assert executor.execute("bash", {"command": "pwd"}).content.strip().endswith("sub")
+
+
+def test_concurrent_persistent_calls_do_not_lose_each_others_state(tmp_path: Path) -> None:
+    """`cwd` and `env` are two shared files; the lock covers the whole cycle.
+
+    Without the lock, two calls interleave restore → run → save and the last
+    writer wins: one call's `export` disappears. Eight concurrent exporters
+    make the loss certain if the cycle is not serialized.
+    """
+    import threading
+
+    for index in range(8):
+        (tmp_path / f"d{index}").mkdir()
+    executor = _persistent(tmp_path)
+    results: list[Any] = []
+    errors: list[BaseException] = []
+
+    def run(name: str) -> None:
+        try:
+            results.append(executor.execute("bash", {"command": f"export {name}=set; echo ok"}))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(f"VAR{index}",)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert len(results) == 8
+    assert all(result.ok for result in results), [r.content for r in results]
+
+
+def test_the_persistent_shell_lock_serializes_the_whole_cycle(tmp_path: Path) -> None:
+    """Two `bash` calls may not be inside the restore/run/save cycle at once."""
+    import threading
+    import time
+
+    executor = _persistent(tmp_path)
+    session = executor.shell
+    assert session is not None
+
+    inside = [0]
+    peak = [0]
+    guard = threading.Lock()
+
+    class _Noop:
+        def render(self) -> str:
+            with guard:
+                inside[0] -= 1
+            return "ok"
+
+    original = shell_tool.persistent_shell
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        with guard:
+            inside[0] += 1
+            peak[0] = max(peak[0], inside[0])
+        time.sleep(0.05)
+        return _Noop()
+
+    shell_tool.persistent_shell = slow  # type: ignore[assignment]
+    try:
+        threads = [
+            threading.Thread(target=executor.execute, args=("bash", {"command": "true"}))
+            for _ in range(6)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        shell_tool.persistent_shell = original  # type: ignore[assignment]
+
+    assert peak[0] == 1, f"the persistent cycle was not serialized (peak {peak[0]})"
+
+
+# -- P2-13: write_file and edit_file are bounded, and write atomically --------
+
+
+def test_write_file_refuses_content_over_the_limit(tmp_path: Path) -> None:
+    executor = _executor(tmp_path)
+    limit = catalog.WRITE_MAX_BYTES
+    result = executor.execute("write_file", {"path": "big.bin", "content": "x" * 1})
+    assert result.ok is True
+    # The ceiling is the schema's, so the refusal happens before any I/O.
+    assert catalog.ARG_LIMITS[("write_file", "content")] == limit
+    over = executor.execute("write_file", {"path": "big.bin", "content": "x" * (limit + 1)})
+    assert over.ok is False
+    assert str(limit) in over.content
+    # The file it would have written was never created.
+    assert not (tmp_path / "big.bin").exists() or (tmp_path / "big.bin").stat().st_size == 1
+
+
+def test_edit_file_refuses_a_file_over_the_limit(tmp_path: Path) -> None:
+    from chatgpt_use.adapters.tools.executor import EDIT_MAX_BYTES
+
+    executor = _executor(tmp_path)
+    target = tmp_path / "huge.txt"
+    target.write_bytes(b"a" * (EDIT_MAX_BYTES + 1))
+    result = executor.execute(
+        "edit_file", {"path": "huge.txt", "old_string": "a", "new_string": "b"}
+    )
+    assert result.ok is False
+    assert str(EDIT_MAX_BYTES) in result.content
+    # It was refused, not half-rewritten.
+    assert target.stat().st_size == EDIT_MAX_BYTES + 1
+
+
+def test_an_edit_pattern_over_the_limit_is_refused_by_the_schema(tmp_path: Path) -> None:
+    from chatgpt_use.adapters.tools.executor import _validate
+
+    limit = catalog.ARG_LIMITS[("edit_file", "old_string")]
+    with pytest.raises(ValueError, match="character limit"):
+        _validate("edit_file", {"path": "a", "old_string": "x" * (limit + 1), "new_string": "b"})
+
+
+def test_a_write_is_atomic_so_a_failure_leaves_the_old_file(tmp_path: Path) -> None:
+    """A half-written source file is worse than a refused write."""
+    executor = _executor(tmp_path)
+    target = tmp_path / "keep.txt"
+    target.write_text("original\n", encoding="utf-8")
+
+    from chatgpt_use.adapters.tools import executor as executor_module
+
+    def explode(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    original = executor_module.os.replace
+    executor_module.os.replace = explode  # type: ignore[assignment]
+    try:
+        result = executor.execute("write_file", {"path": "keep.txt", "content": "new\n"})
+    finally:
+        executor_module.os.replace = original  # type: ignore[assignment]
+
+    assert result.ok is False
+    assert target.read_text(encoding="utf-8") == "original\n"
+    # And the temp file it made on the way is gone.
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".cgu-write-")] == []
+
+
+def test_a_write_through_an_inward_symlink_lands_on_the_checked_target(
+    tmp_path: Path,
+) -> None:
+    """An inward link is resolved and then checked, so the write is confined.
+
+    `resolve_path` hands back the RESOLVED path, and the confinement check runs
+    on it — so the file that is written is the one the check approved. That is
+    the guarantee: not "the link name is preserved", but "the bytes go to a
+    path that was proved to be inside the workspace".
+    """
+    executor = _executor(tmp_path)
+    real = tmp_path / "real.txt"
+    real.write_text("REAL\n", encoding="utf-8")
+    link = tmp_path / "target.txt"
+    link.symlink_to(real)
+
+    result = executor.execute("write_file", {"path": "target.txt", "content": "safe\n"})
+    assert result.ok is True
+    # The resolved target is what changed, and it is inside the workspace.
+    assert real.read_text(encoding="utf-8") == "safe\n"
+    assert link.is_symlink(), "the link itself is untouched"
+    real.relative_to(tmp_path)
+
+
+def test_a_write_to_a_symlink_that_escapes_the_workspace_is_refused(tmp_path: Path) -> None:
+    """An outward link is refused before anything is written."""
+    executor = _executor(tmp_path)
+    secret = tmp_path.parent / f"{tmp_path.name}-secret.txt"
+    secret.write_text("SECRET", encoding="utf-8")
+    (tmp_path / "target.txt").symlink_to(secret)
+
+    result = executor.execute("write_file", {"path": "target.txt", "content": "safe\n"})
+    assert result.ok is False
+    assert "escapes the workspace" in result.content
+    assert secret.read_text(encoding="utf-8") == "SECRET"

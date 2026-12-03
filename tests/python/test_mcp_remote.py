@@ -12,15 +12,18 @@ lines the SDK chooses are documented in `docs/mcp-http.md`.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import anyio
 import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from chatgpt_use.adapters.mcp import remote
 from chatgpt_use.adapters.mcp.remote import (
     READ_ONLY_REFUSAL,
     BearerVerifier,
@@ -28,9 +31,11 @@ from chatgpt_use.adapters.mcp.remote import (
     ToolCatalog,
     create_server,
 )
+from chatgpt_use.adapters.tools import catalog
 from chatgpt_use.adapters.tools.catalog import catalog_for_profile
 from chatgpt_use.adapters.tools.executor import ToolExecutor
 from chatgpt_use.domain.enums import PermissionMode
+from chatgpt_use.domain.packets import ToolResult
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = json.loads((ROOT / "docs" / "contract" / "contract.json").read_text(encoding="utf-8"))
@@ -368,3 +373,256 @@ def test_a_unicode_result_survives_the_serialisation() -> None:
     assert _text(result) == text
     assert result.structured_content is not None
     assert result.structured_content["content"] == text
+
+
+# -- P2-17: the body limit and the cap on concurrent calls -------------------
+#
+# Both are the server's own ASGI layer, and both are decided against the
+# contract: `mcp.http_server.limits`. Neither can be left to the SDK, because
+# the SDK parses the body before any of our code sees it, and it will happily
+# start every call it is handed.
+
+
+def test_the_body_limit_and_the_call_cap_are_the_contract() -> None:
+    """`contract.json` → `mcp.http_server.limits`."""
+    limits = CONTRACT["mcp"]["http_server"]["limits"]
+    assert limits["max_body_bytes"] == remote.MAX_BODY_BYTES
+    assert limits["max_concurrent_tool_calls"] == remote.MAX_CONCURRENT_TOOL_CALLS
+    assert CONTRACT["mcp"]["http_server"]["status_codes"]["body_too_large"] == 400
+
+
+def test_an_argument_ceiling_is_advertised_and_enforced_from_one_table() -> None:
+    """The schema's `maxLength` and the tool's own check are the same number."""
+    limits = catalog.ARG_LIMITS
+    assert limits, "the ceiling table is not empty"
+    for (tool, prop), limit in limits.items():
+        spec = catalog.tool_spec(tool)
+        assert spec is not None, tool
+        assert spec.input_schema["properties"][prop]["maxLength"] == limit, (tool, prop)
+
+
+def test_the_contract_advertises_the_same_argument_ceilings() -> None:
+    """`contract.json` → `tools.catalog`: the advertised schema is the table."""
+    advertised = {
+        (tool["name"], prop): schema["maxLength"]
+        for tool in TOOLS["catalog"]
+        for prop, schema in tool["input_schema"]["properties"].items()
+        if "maxLength" in schema
+    }
+    assert advertised == catalog.ARG_LIMITS
+
+
+def test_a_string_argument_over_its_ceiling_is_refused_before_anything_runs(
+    tmp_path: Path,
+) -> None:
+    executor = ToolExecutor(cwd=tmp_path, permission_mode=PermissionMode.safe, auto_approve=True)
+    limit = catalog.ARG_LIMITS[("bash", "command")]
+    marker = tmp_path / "ran"
+    result = executor.execute("bash", {"command": f"touch {marker}\n#" + "x" * limit})
+    assert result.ok is False
+    # The ceiling is the schema's, so the refusal names the same number …
+    assert str(limit) in result.content
+    # … and the refusal does NOT quote the argument it refuses. A validator
+    # echoes the value by default, which would turn a refusal of a 100 KB
+    # argument into a 100 KB answer.
+    assert len(result.content) < 200, result.content
+    assert "xxxxx" not in result.content
+    # Nothing ran.
+    assert not marker.exists()
+
+
+def test_an_over_limit_body_is_refused_while_it_streams() -> None:
+    """A chunked body has no `Content-Length`; the limit is on the bytes."""
+    served: list[int] = []
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, send
+        body = b""
+        while True:
+            message = await receive()
+            body += message.get("body", b"")
+            if not message.get("more_body"):
+                break
+        served.append(len(body))
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    half = remote.MAX_BODY_BYTES // 2 + 10
+    pending = [
+        {"type": "http.request", "body": b"x" * half, "more_body": True},
+        {"type": "http.request", "body": b"x" * half, "more_body": True},
+        {"type": "http.request", "body": b"x" * half, "more_body": False},
+    ]
+
+    async def receive() -> dict[str, Any]:
+        return pending.pop(0)
+
+    anyio.run(remote.BodyLimit(app), {"type": "http", "method": "POST"}, receive, send)
+
+    # The app never ran, and the third chunk was never even read.
+    assert served == []
+    assert pending == [{"type": "http.request", "body": b"x" * half, "more_body": False}]
+    assert sent[0]["status"] == 400
+    assert json.loads(sent[1]["body"]) == remote.BodyLimit.TOO_LARGE
+    assert json.loads(sent[1]["body"])["error"]["code"] == -32600
+
+
+def test_a_body_that_fits_is_replayed_to_the_app_whole() -> None:
+    """The middleware buffers a body, so it has to hand back the same bytes."""
+    served: list[bytes] = []
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, send
+        body = b""
+        while True:
+            message = await receive()
+            body += message.get("body", b"")
+            if not message.get("more_body"):
+                break
+        served.append(body)
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    pending = [
+        {"type": "http.request", "body": b'{"jsonrpc":"2.0",', "more_body": True},
+        {"type": "http.request", "body": b'"method":"tools/list"}', "more_body": False},
+    ]
+
+    async def receive() -> dict[str, Any]:
+        return pending.pop(0)
+
+    anyio.run(remote.BodyLimit(app), {"type": "http", "method": "POST"}, receive, send)
+    assert served == [b'{"jsonrpc":"2.0","method":"tools/list"}']
+    assert sent == []
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_a_method_without_a_body_is_not_measured(method: str) -> None:
+    passed: list[str] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, receive, send
+        passed.append("served")
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        del message
+
+    anyio.run(remote.BodyLimit(app), {"type": "http", "method": method}, receive, send)
+    assert passed == ["served"]
+
+
+def test_a_disconnect_before_the_body_ends_answers_nothing() -> None:
+    """A client that goes away must not be answered with a refusal it caused."""
+    served: list[str] = []
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, receive, send
+        served.append("served")
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    anyio.run(remote.BodyLimit(app), {"type": "http", "method": "POST"}, receive, send)
+    assert served == []
+    assert sent == []
+
+
+def test_the_concurrent_calls_are_capped_and_queue_rather_than_fail(tmp_path: Path) -> None:
+    """A call over the cap waits for a slot; it is never an error."""
+    running = [0]
+    peak = [0]
+
+    class _Counting:
+        def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> Any:
+            del arguments
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+            try:
+                time.sleep(0.05)
+            finally:
+                running[0] -= 1
+            return ToolResult(id=call_id, ok=True, content=name)
+
+    cap = 2
+    server_catalog = ToolCatalog(
+        specs=tuple(catalog_for_profile("read-only")),
+        executor=_Counting(),  # type: ignore[arg-type]
+        read_only=True,
+    )
+    created = remote.create_server(server_catalog, max_concurrent_calls=cap)
+    handler = _call_tool_of(created)
+
+    class _Params:
+        name: str = "read_file"
+        arguments: ClassVar[dict[str, Any]] = {"path": "a.txt"}
+
+    async def run() -> list[Any]:
+        return await asyncio.gather(*(handler(None, _Params()) for _ in range(10)))
+
+    results = asyncio.run(run())
+    assert len(results) == 10
+    assert all(result.is_error is False for result in results)
+    assert peak[0] == cap, f"the cap was {cap}, the peak was {peak[0]}"
+
+
+def _call_tool_of(server: Any) -> Any:
+    """The `tools/call` handler the SDK will dispatch to."""
+    entry = server.get_request_handler("tools/call")
+    assert entry is not None, "tools/call is not registered"
+    return entry.handler
+
+
+# -- P2-18: the query-token risk is documented, not hidden -------------------
+
+
+def test_the_query_token_risk_is_written_down_honestly() -> None:
+    """The docs must not sell `access_log=False` as protection for `?token=`.
+
+    A reviewer reads this file to decide whether the risk is understood. The
+    claims the implementation can keep are asserted here; the ones it cannot
+    are asserted to be absent.
+    """
+    doc = (ROOT / "docs" / "mcp-http.md").read_text(encoding="utf-8")
+    # The leak surfaces are named, because they are the ones an operator owns.
+    assert "browser" in doc and "history" in doc
+    assert "Cloudflare Tunnel" in doc
+    # And the mitigation that actually works is the one stated.
+    assert "Authorization: Bearer" in doc
+    assert "rotate" in doc.lower()
+    # The honest reading of the uvicorn setting.
+    assert "protects uvicorn's log and nothing else" in doc
+    # It must not claim the problem is solved.
+    for overclaim in ("prevents the token from leaking", "cannot leak", "fully protects"):
+        assert overclaim not in doc
+
+
+def test_the_redaction_filter_covers_only_this_process() -> None:
+    """The filter is real, and its own docstring states its scope."""
+    import logging
+
+    from chatgpt_use.adapters.mcp.remote import _install_token_redaction
+
+    logger = logging.getLogger("uvicorn.error")
+    _install_token_redaction("super-secret-token")
+    record = logging.LogRecord(
+        "uvicorn.error", 30, __file__, 1, "GET /?token=super-secret-token 401", (), None
+    )
+    for installed in logger.filters:
+        installed.filter(record)  # type: ignore[union-attr]
+    assert "super-secret-token" not in record.getMessage()
+    assert "<redacted>" in record.getMessage()
+
+    assert _install_token_redaction.__doc__ is not None
+    assert "IN-PROCESS" in _install_token_redaction.__doc__
+    assert "nothing in this module can reach it" in _install_token_redaction.__doc__

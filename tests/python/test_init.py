@@ -130,3 +130,53 @@ def test_the_agent_mcp_server_exposes_only_the_ask_lifecycle() -> None:
     from chatgpt_use.adapters.mcp import server as stdio
 
     assert {tool["name"] for tool in stdio.TOOLS} == {"ask", "status", "resume", "cancel"}
+
+
+# -- P2-14: the token read is bounded and refuses a non-regular file ---------
+
+
+def test_a_token_file_over_the_cap_is_refused_rather_than_buffered(tmp_path: Path) -> None:
+    """`stream.read()` used to take whatever was there.
+
+    The file holds a short JSON object. Anything bigger is not a token file, and
+    reading it would let a planted path cost the process its memory.
+    """
+    from chatgpt_use.adapters.auth.token_store import MAX_TOKEN_FILE_BYTES
+
+    store = _store(tmp_path)
+    store.path.write_text(
+        '{"token": "' + "x" * (MAX_TOKEN_FILE_BYTES + 100) + '"}', encoding="utf-8"
+    )
+    assert store.read() is None
+
+
+def test_a_token_file_at_the_cap_still_reads(tmp_path: Path) -> None:
+    """The cap refuses what is over it, not what is exactly it."""
+    from chatgpt_use.adapters.auth.token_store import MAX_TOKEN_FILE_BYTES
+
+    store = _store(tmp_path)
+    token = "t" * (MAX_TOKEN_FILE_BYTES - len('{"token": ""}'))
+    store.path.write_text('{"token": "' + token + '"}', encoding="utf-8")
+    assert store.path.stat().st_size == MAX_TOKEN_FILE_BYTES
+    assert store.read() == token
+
+
+def test_a_fifo_at_the_token_path_is_refused(tmp_path: Path) -> None:
+    """The `fstat` type check, which is what covers Windows and closes the race.
+
+    A FIFO is not a regular file and has no size to trust: opening it for a
+    read would block until a writer arrives.
+    """
+    import os
+
+    store = _store(tmp_path)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(store.path)
+    assert store.read() is None
+
+
+def test_a_directory_at_the_token_path_is_refused(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.mkdir()
+    assert store.read() is None

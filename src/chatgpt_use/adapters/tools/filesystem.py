@@ -36,6 +36,10 @@ READ_WINDOW_LINES = 600
 READ_MAX_LINES = 2_000
 #: Most characters one `read_file` call returns.
 READ_MAX_CHARS = 30_000
+#: The smallest single read `read_file` will do, so a tiny window still gets
+#: whole lines; and the ceiling past which one line is reported as cut.
+_LINE_READ_FLOOR = 64_000
+
 #: How many entries `list_dir` will name.
 LIST_MAX_ENTRIES = 5_000
 #: How many filesystem entries `list_dir` will visit before it gives up.
@@ -47,9 +51,11 @@ def read_window_streaming(
 ) -> str:
     """The window of `path` from 1-based `offset`, reading only what it needs.
 
-    The file is read line by line and the loop stops at the end of the window,
-    so a huge file costs the window and not the file. Memory is the window, not
-    the file.
+    Memory is the window, not the file — and not one line of it. `for line in
+    handle` would materialise a whole line before any budget applied, and a
+    file with no newline in it is ONE line: 200 MB went straight into `raw`.
+    `readline(size)` caps how much a single read can return, so an oversized
+    line costs the budget and nothing more.
     """
     if offset < 1:
         offset = 1
@@ -58,26 +64,48 @@ def read_window_streaming(
     last = offset - 1
     total_unknown = False
     shown_lines = 0
+    # A generous ceiling per read: enough for any realistic line, small enough
+    # that a pathological one cannot allocate the file.
+    read_size = max(_LINE_READ_FLOOR, max_chars * 4)
     with path.open("rb") as handle:
-        for line_no, raw in enumerate(handle, start=1):
+        line_no = 0
+        while True:
+            raw = handle.readline(read_size)
+            if not raw:
+                break
+            line_no += 1
             if line_no < offset:
                 continue
             if shown_lines >= limit:
                 total_unknown = True
                 break
+            ended = raw.endswith(b"\n")
+            if not ended:
+                # The read hit its ceiling: the line continues, or the file
+                # ended without a newline. Tell them apart without allocating.
+                probe = handle.peek(1) if hasattr(handle, "peek") else b""
+                oversized = bool(probe)
+                if oversized:
+                    rest = _skip_line(handle, read_size)
+                    total_unknown = total_unknown or rest
+                raw = raw + (b"\n" if not oversized else b"")
             line = raw.decode("utf-8", errors="replace")
             if chars + len(line) > max_chars and shown_lines > 0:
+                total_unknown = True
+                break
+            if len(line) > max_chars - chars:
+                head = line[: max_chars - chars]
+                out.append(head + "…[line truncated]\n")
+                chars += len(head)
+                last = line_no
                 total_unknown = True
                 break
             out.append(line)
             chars += len(line)
             shown_lines += 1
             last = line_no
-        # Only when the window ended on the file's last line is the total known
-        # without a second pass; otherwise the footer says "at least".
         if not total_unknown:
-            remaining = handle.readline()
-            total_unknown = bool(remaining)
+            total_unknown = bool(handle.readline(1))
 
     if offset > last and not out:
         raise ValueError(f"read_file: offset {offset} is past the end of the file")
@@ -99,6 +127,16 @@ def read_window_streaming(
     return body + footer
 
 
+def _skip_line(handle: object, read_size: int) -> bool:
+    """Consume the rest of an oversized line. Returns True when one was cut."""
+    while True:
+        chunk = handle.readline(read_size)  # type: ignore[attr-defined]
+        if not chunk:
+            return True
+        if chunk.endswith(b"\n"):
+            return True
+
+
 def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[list[str], bool]:
     """The entries under `root`, relative to it, up to a budget.
 
@@ -112,28 +150,32 @@ def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[li
     while stack:
         directory = stack.pop()
         try:
-            entries = list(os.scandir(directory))
+            # `scandir` is an iterator: a directory with a million entries is
+            # visited until the budget, not materialised whole first.
+            with os.scandir(directory) as scanned:
+                for entry in scanned:
+                    visited += 1
+                    if visited > LIST_MAX_VISITED or len(lines) >= max_entries:
+                        return lines, True
+                    _record(entry, root, lines, stack)
         except OSError:
             continue
-        for entry in entries:
-            visited += 1
-            if visited > LIST_MAX_VISITED or len(lines) >= max_entries:
-                return lines, True
-            if entry.is_symlink():
-                # Named, but not entered: the caller sees it exists and is not
-                # asked to follow it.
-                lines.append(_relative(Path(entry.path), root) + "@")
-                continue
-            try:
-                if entry.is_dir():
-                    lines.append(_relative(Path(entry.path), root) + "/")
-                    stack.append(Path(entry.path))
-                else:
-                    lines.append(_relative(Path(entry.path), root))
-            except OSError:
-                continue
     lines.sort()
     return lines, False
+
+
+def _record(entry: os.DirEntry[str], root: Path, lines: list[str], stack: list[Path]) -> None:
+    """Note one entry, and queue a directory to walk."""
+    if entry.is_symlink():
+        # Named, but not entered: the caller sees it exists and is not asked
+        # to follow it.
+        lines.append(_relative(Path(entry.path), root) + "@")
+        return
+    if entry.is_dir():
+        lines.append(_relative(Path(entry.path), root) + "/")
+        stack.append(Path(entry.path))
+    else:
+        lines.append(_relative(Path(entry.path), root))
 
 
 def _relative(path: Path, root: Path) -> str:

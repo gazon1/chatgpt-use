@@ -29,9 +29,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ...application.ports import ReviewWorkspace
-from ..git.command import GitFacade
+from ..git.command import GitError, GitFacade
 
-__all__ = ["GitWorktree", "ReviewWorkspace"]
+__all__ = ["UNTRACKED_MAX_BYTES", "GitWorktree", "ReviewWorkspace"]
+
+#: How much untracked content the review workspace will copy. Reviewing a
+#: working tree is meant to cover source changes; an uncommitted multi-gigabyte
+#: artifact is neither reviewable nor something to copy into a temp directory.
+#: Reaching it refuses the review with a message, rather than pretending the
+#: change was covered.
+UNTRACKED_MAX_BYTES = 200_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,10 +110,24 @@ def _copy_changes(git: GitFacade, worktree: Path) -> None:
 
     untracked = git.run("ls-files", "--others", "--exclude-standard", "-z").stdout
     repo = git.root
+    copied = 0
     for rel in untracked.split("\0"):
         if not rel:
             continue
-        if _materialise(repo, repo / rel, worktree / rel):
+        source = repo / rel
+        # A dump, an image or a generated file in the working tree can be
+        # gigabytes. The review must not copy it silently: the budget is on
+        # the TOTAL, so ten medium files cannot add up to one enormous one.
+        if source.is_file() and not source.is_symlink():
+            copied += source.stat().st_size
+            if copied > UNTRACKED_MAX_BYTES:
+                raise GitError(
+                    f"the untracked files are over the {UNTRACKED_MAX_BYTES} byte review "
+                    f"budget (hit while adding {rel!r}); commit them, add them to "
+                    "`.gitignore`, or review a smaller change. Nothing was left behind: "
+                    "the worktree is removed."
+                )
+        if _materialise(repo, source, worktree / rel):
             # `--intent-to-add` is what makes `git diff` in the worktree show a
             # file that was never committed; `IndexFile.add()` is not the same.
             git.run("add", "--intent-to-add", "--", rel, cwd=worktree)

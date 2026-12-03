@@ -52,13 +52,32 @@ from ...domain.enums import PermissionMode
 from ...domain.packets import ToolResult, ToolSpec
 
 __all__ = [
+    "MAX_BODY_BYTES",
+    "MAX_CONCURRENT_TOOL_CALLS",
     "READ_ONLY_REFUSAL",
     "BearerVerifier",
+    "BodyLimit",
     "ToolCatalog",
     "create_server",
     "run",
     "serve_http",
 ]
+
+#: How big a `tools/call` body may be, in bytes.
+#:
+#: `contract.json` → `mcp.http_server.limits.max_body_bytes`. The schema's
+#: `maxLength` bounds an argument *after* the JSON was parsed; this bounds the
+#: parse itself, which is the part that costs memory before any validation can
+#: refuse the call.
+MAX_BODY_BYTES = 1_000_000
+
+#: How many tool calls may run at once.
+#:
+#: `contract.json` → `mcp.http_server.limits.max_concurrent_tool_calls`. Each
+#: call may be a `bash` command that runs for minutes, so an unqualified
+#: server lets one client hold every thread in the pool. A call over the cap
+#: waits for a slot rather than failing: the caller asked for real work.
+MAX_CONCURRENT_TOOL_CALLS = 8
 
 #: `contract.json` → `mcp.http_server.methods.tools/call.read_only_refusal`:
 #: what a mutating tool answers under the read-only profile.
@@ -112,6 +131,7 @@ def create_server(
     *,
     name: str = "chatgpt-use",
     version: str = "0.0.1",
+    max_concurrent_calls: int = MAX_CONCURRENT_TOOL_CALLS,
 ) -> Server[Any]:
     """The SDK server, with the contract's tool surface.
 
@@ -119,6 +139,10 @@ def create_server(
     of a result are the contract's.
     """
     exposed = {spec.name for spec in catalog.specs}
+    # One limiter for the whole server: the cap is on the machine's work, not
+    # on one client's share of it. Created here rather than per call so two
+    # concurrent calls actually see each other.
+    calls = anyio.CapacityLimiter(max_concurrent_calls)
 
     async def list_tools(_ctx: Any, _params: ListToolsParams) -> ListToolsResult:
         return ListToolsResult(
@@ -144,8 +168,11 @@ def create_server(
                 return _result(READ_ONLY_REFUSAL.format(name=name), is_error=True)
             return _result(f"tools/call: unknown tool '{name}'", is_error=True)
         arguments = params.arguments or {}
+        # The limiter waits instead of raising: a call over the cap is queued,
+        # and the caller reads a result a little later rather than an error it
+        # cannot act on.
         result = await anyio.to_thread.run_sync(
-            lambda: catalog.executor.execute(name, dict(arguments))
+            lambda: catalog.executor.execute(name, dict(arguments)), limiter=calls
         )
         return _result(result.content, is_error=not result.ok)
 
@@ -239,25 +266,38 @@ def serve_http(
         # the OAuth path (`?token=` is not part of it), and the contract fixes
         # both the header and the query form plus the -32000 body.
         app = TokenGate(app, BearerVerifier(token))
+    # Outermost, so an unauthenticated over-limit body is refused without being
+    # buffered either: the token check reads a header, the body never helps it.
+    app = BodyLimit(app)
     _install_token_redaction(token)
     uvicorn.run(
         app,
         host=host,
         port=port,
         log_level="warning",
-        # No access log: every line of it is a request, and a request may
-        # carry `?token=` from a connector that cannot send a header. The
-        # startup lines on stderr are ours and carry no secret.
+        # No uvicorn access log: every line of it is a request, and a request
+        # may carry `?token=` from a connector that cannot send a header.
+        #
+        # This is NOT protection for the query form — the tunnel in front of
+        # this server logs the URI too, and nothing here can reach that log.
+        # `docs/mcp-http.md` states the risk plainly: prefer the bearer header,
+        # and scrub the query string in the tunnel's own log.
         access_log=False,
     )
 
 
 def _install_token_redaction(token: str | None) -> None:
-    """Make sure the token cannot surface through any logger that stays on.
+    """Make sure the token cannot surface through an IN-PROCESS logger.
 
     `access_log=False` covers uvicorn's own logging, but a 401 from the gate, an
     error traceback or a third-party logger could still quote a URL. Redacting
     the literal secret at the logging filter is the belt to that brace.
+
+    The scope is exactly this process. A reverse proxy in front of the server
+    writes its own access log, in another process, before the request gets
+    here — nothing in this module can reach it. `docs/mcp-http.md` says so,
+    and asks the operator to scrub the query string there instead of reading
+    this filter as full protection.
     """
     if not token:
         return
@@ -273,6 +313,91 @@ def _install_token_redaction(token: str | None) -> None:
     redact = _Redact()
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "mcp", "starlette"):
         logging.getLogger(name).addFilter(redact)
+
+
+class BodyLimit:
+    """Refuse a request body over `max_bytes` while it is still streaming.
+
+    `Content-Length` is not evidence: a client may send a chunked body with no
+    length at all, or declare a small one and keep writing. The only honest
+    limit is on the bytes as they arrive, so this reads them, counts them and
+    stops as soon as the total goes over.
+
+    The body is buffered up to the cap and then replayed to the app through a
+    wrapped `receive`. That is the one shape that needs no cooperation from the
+    app: an ASGI application consumes `receive` until it sees `more_body:
+    False`, so handing it a finished body is a body it would have read anyway.
+    Buffering at most `max_bytes` is exactly the memory this middleware exists
+    to bound.
+
+    The refusal is the contract's `limits.body_too_large`: `400` and a JSON-RPC
+    `-32600` body — the request is unparseable as sent, not forbidden.
+
+    Only `POST` carries a body on this transport; `GET` opens the SSE stream
+    and `DELETE` tears a session down, so both pass through unmeasured.
+    """
+
+    #: The refusal body: `contract.json` → `error_codes["-32600"]`.
+    TOO_LARGE: ClassVar[dict[str, Any]] = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": -32600,
+            "message": "invalid request: the request body is too large",
+        },
+    }
+
+    def __init__(self, app: object, *, max_bytes: int = MAX_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("method") != "POST":
+            await self.app(scope, receive, send)  # type: ignore[operator]
+            return
+
+        chunks: list[bytes] = []
+        size = 0
+        finished = False
+        while not finished:
+            message = await receive()
+            if message.get("type") != "http.request":
+                # A disconnect before the body ended: nothing to answer.
+                return
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > self.max_bytes:
+                await self._refuse(send)
+                return
+            chunks.append(chunk)
+            finished = not message.get("more_body", False)
+
+        body = {"type": "http.request", "body": b"".join(chunks), "more_body": False}
+        replayed = False
+
+        async def replay() -> dict[str, Any]:
+            nonlocal replayed
+            if replayed:
+                # The body is spent; only a disconnect can follow it.
+                return await receive()
+            replayed = True
+            return body
+
+        await self.app(scope, replay, send)  # type: ignore[operator]
+
+    async def _refuse(self, send: Any) -> None:
+        body = json.dumps(self.TOO_LARGE).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 400,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
 
 
 class TokenGate:

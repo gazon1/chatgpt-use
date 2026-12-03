@@ -15,9 +15,10 @@ permission policy. Results are capped at the contract's limit.
 from __future__ import annotations
 
 import contextlib
+import os
 import re
-import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,10 +28,17 @@ import jsonschema
 
 from ...domain.enums import PermissionMode
 from ...domain.packets import ToolResult
+from ..git.command import GitError
+from ..git.command import GitFacade as _GitFacade
 from . import filesystem, skills
 from . import search as search_tool
 from . import shell as shell_tool
-from .catalog import RESULT_MAX_CHARS, TRUNCATION_NOTE, tool_spec
+from .catalog import (
+    RESULT_MAX_CHARS,
+    TRUNCATION_NOTE,
+    WRITE_MAX_BYTES,
+    tool_spec,
+)
 from .policy import gate_command
 from .skills import SkillRoots, parse_skill_frontmatter
 
@@ -56,6 +64,9 @@ LIST_MAX_ENTRIES = filesystem.LIST_MAX_ENTRIES
 GREP_MAX_MATCHES = search_tool.GREP_MAX_MATCHES
 GIT_OUTPUT_CAP = 20_000
 
+#: The largest file `edit_file` will read and rewrite.
+EDIT_MAX_BYTES = 8_000_000
+
 
 class ApprovalDenied(RuntimeError):
     pass
@@ -63,8 +74,20 @@ class ApprovalDenied(RuntimeError):
 
 @dataclass(slots=True)
 class _ShellSession:
+    """The persistent terminal's saved state, and the lock that guards it.
+
+    `cwd` and `env` are two shared files. A remote MCP server runs every tool
+    call in its own worker thread, so two `bash` calls can interleave: each
+    restores the state, runs, and saves — and the last writer wins, losing the
+    other call's `cd` or `export`.
+
+    The lock covers the WHOLE cycle. It is held by the tool call rather than by
+    the shell process, because the files are the shared thing.
+    """
+
     state_dir: Path
     timeout_secs: int
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -88,6 +111,7 @@ class ToolExecutor:
     #: How long one shell command may run.
     shell_timeout: int = shell_tool.DEFAULT_BASH_TIMEOUT
     _approval: Any = field(default=None, repr=False)
+    _facade: Any = field(default=None, repr=False)
 
     @classmethod
     def persistent(
@@ -99,6 +123,7 @@ class ToolExecutor:
         skills: SkillRoots | None = None,
         state_dir: Path,
         bash_timeout: int,
+        cancelled: threading.Event | None = None,
     ) -> ToolExecutor:
         return cls(
             cwd=cwd,
@@ -107,6 +132,7 @@ class ToolExecutor:
             skills=skills or SkillRoots(),
             shell=_ShellSession(state_dir=state_dir, timeout_secs=bash_timeout),
             shell_timeout=bash_timeout,
+            cancelled=cancelled,
         )
 
     def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult:
@@ -186,17 +212,27 @@ class ToolExecutor:
         raw_path = self._require_string(args, "path")
         content = self._require_string(args, "content")
         path = self._resolve(raw_path)
-        size = len(content.encode("utf-8"))
-        self._approve(f"write_file: overwrite/create {str(path)!r} ({size} bytes)")
+        data = content.encode("utf-8")
+        if len(data) > WRITE_MAX_BYTES:
+            raise ValueError(
+                f"write_file: {len(data)} bytes is over the {WRITE_MAX_BYTES} byte limit"
+            )
+        self._approve(f"write_file: overwrite/create {str(path)!r} ({len(data)} bytes)")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        _atomic_write(path, data)
         return f"written: {path}"
 
     def _edit_file(self, args: dict[str, Any]) -> str:
-        raw_path = self._require_string(args, "path")
+        plain_path = self._require_string(args, "path")
         old = self._require_string(args, "old_string")
         new = self._require_string(args, "new_string")
-        path = self._resolve(raw_path, must_exist=True)
+        # The size of the two patterns is the schema's job (`maxLength` in
+        # `catalog.ARG_LIMITS`, applied by `_validate` before this runs). The
+        # FILE size is not a schema question, so it is checked here.
+        path = self._resolve(plain_path, must_exist=True)
+        size = path.stat().st_size
+        if size > EDIT_MAX_BYTES:
+            raise ValueError(f"edit_file: {path} is {size} bytes, over the {EDIT_MAX_BYTES} limit")
         text = path.read_text(encoding="utf-8")
         count = text.count(old)
         if count == 0:
@@ -207,7 +243,7 @@ class ToolExecutor:
                 "context to make it unique"
             )
         self._approve(f"edit_file: 1 replacement in {str(path)!r}")
-        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+        _atomic_write(path, text.replace(old, new, 1).encode("utf-8"))
         return f"edited {path} (1 replacement)"
 
     def _list_dir(self, args: dict[str, Any]) -> str:
@@ -252,17 +288,30 @@ class ToolExecutor:
                 cancelled=self.cancelled,
             )
         else:
-            result = shell_tool.persistent_shell(
-                command,
-                cwd=self.cwd,
-                mode=self.permission_mode,
-                state_dir=self.shell.state_dir,
-                timeout=timeout,
-                cancelled=self.cancelled,
-            )
+            # Serialized: `cwd` and `env` are shared files, and two concurrent
+            # calls would overwrite each other's state.
+            with self.shell.lock:
+                result = shell_tool.persistent_shell(
+                    command,
+                    cwd=self.cwd,
+                    mode=self.permission_mode,
+                    state_dir=self.shell.state_dir,
+                    timeout=timeout,
+                    cancelled=self.cancelled,
+                )
         return result.render()
 
     # -- git -----------------------------------------------------------------
+
+    def _git(self) -> _GitFacade:
+        """The one facade for this workspace, discovered on first use.
+
+        Cached on the instance: discovering a repository is a stat walk, and
+        every git tool in one conversation asks about the same directory.
+        """
+        if self._facade is None:
+            self._facade = _GitFacade.discover(self.cwd)
+        return self._facade
 
     def _git_status(self, _args: dict[str, Any]) -> str:
         return self._run_git(["status", "--short", "--branch"])
@@ -296,25 +345,21 @@ class ToolExecutor:
         return self._run_git(["blame", "--", path])
 
     def _run_git(self, args: list[str]) -> str:
-        # A fixed argv: the revision was validated, and nothing is interpolated
-        # into a shell.
-        proc = subprocess.run(  # noqa: S603
-            ["git", "-C", str(self.cwd), *args],  # noqa: S607 - git from PATH
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()
-            name = args[0] if args else "git"
-            raise ValueError(f"git {name} failed: {detail}")
-        out = proc.stdout
+        """Every git tool, through the one facade that runs git.
+
+        This used to be its own `subprocess.run`, which meant these tools had
+        no deadline, buffered unbounded output, inherited the caller's `GIT_*`
+        and ran the user's hooks — none of the guarantees the facade makes.
+        There is one way to run git now, and it is not here.
+        """
+        try:
+            out = self._git().run(*args).stdout
+        except GitError as exc:
+            raise ValueError(str(exc)) from None
         if not out.strip():
-            out = "(no output)"
+            return "(no output)"
         if len(out) > GIT_OUTPUT_CAP:
-            out = out[:GIT_OUTPUT_CAP] + "\n…(truncated)"
+            return out[:GIT_OUTPUT_CAP] + "\n…(truncated)"
         return out
 
     # -- skills --------------------------------------------------------------
@@ -342,7 +387,24 @@ def _validate(name: str, args: dict[str, Any]) -> None:
         jsonschema.validate(args, spec.input_schema)
     except jsonschema.ValidationError as exc:
         where = ".".join(str(part) for part in exc.absolute_path) or "input"
-        raise ValueError(f"{name}: invalid {where}: {exc.message}") from exc
+        raise ValueError(f"{name}: invalid {where}: {_why(exc)}") from None
+
+
+def _why(exc: jsonschema.ValidationError) -> str:
+    """The reason an argument was refused, without quoting the argument.
+
+    A validator's own message echoes the offending value — `'xx…xx' is too
+    long`. That is exactly backwards here: the value is the part that can be a
+    megabyte, so quoting it turns the refusal of a large argument into a large
+    answer. The reason and the ceiling are what the caller can act on.
+    """
+    if exc.validator == "maxLength":
+        return f"the value is over the {exc.validator_value} character limit"
+    if exc.validator == "maxItems":
+        return f"the list is over the {exc.validator_value} item limit"
+    if exc.validator in {"type", "enum", "required", "additionalProperties", "pattern"}:
+        return exc.message
+    return exc.message[:200]
 
 
 def _budget_note(kind: str, shown: int, limit: int, extra: str = "") -> str:
@@ -359,6 +421,25 @@ def _int_arg(value: Any, *, default: int, minimum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         return default
     return max(minimum, value)
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Write through a temp file and rename, so a failure leaves the old file.
+
+    A half-written source file is worse than a refused write: the caller's next
+    read sees a file that no longer parses, and nothing says why.
+    """
+    handle, temp_name = tempfile.mkstemp(prefix=".cgu-write-", dir=str(path.parent))
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_name)
+        raise
 
 
 def _cap(content: str) -> str:

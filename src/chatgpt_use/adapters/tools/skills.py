@@ -38,6 +38,9 @@ __all__ = [
 SKILL_MD_MAX_CHARS = 100_000
 #: How many files one skill listing names.
 SKILL_MAX_FILES = 500
+#: How many entries the walk may visit before it stops. Bounds the COST of
+#: listing, not only the number of names in the answer.
+SKILL_MAX_VISITED = 20_000
 #: How much of a `SKILL.md` is read to find the front matter.
 _FRONTMATTER_BYTES = 4096
 
@@ -81,7 +84,10 @@ def list_skills(roots: SkillRoots) -> str:
     if root is None:
         raise _disabled_message()
     try:
-        entries = list(root.iterdir())
+        # `scandir` streams: a skills root with a million entries costs the
+        # budget, not a list materialised before the budget is consulted.
+        with os.scandir(root) as scanned:
+            entries = [Path(entry.path) for entry in scanned if entry.is_dir()][:SKILL_MAX_FILES]
     except OSError as exc:
         raise ValueError(f"list_skills: cannot read skills dir {root}: {exc}") from exc
 
@@ -96,7 +102,8 @@ def list_skills(roots: SkillRoots) -> str:
         if not _within(resolved_root, skill_md):
             continue
         try:
-            head = skill_md.read_text(encoding="utf-8", errors="replace")[:_FRONTMATTER_BYTES]
+            with skill_md.open("rb") as handle:
+                head = handle.read(_FRONTMATTER_BYTES).decode("utf-8", errors="replace")
         except OSError:
             continue
         found.append(parse_skill_frontmatter(head, entry.name))
@@ -139,7 +146,13 @@ def read_skill(roots: SkillRoots, name: str) -> str:
     if skill_md.is_symlink() or not _within(resolved_skill, skill_md):
         raise ValueError(f"read_skill: {name!r} has a SKILL.md that leaves the skill root")
 
-    content = skill_md.read_text(encoding="utf-8", errors="replace")[:SKILL_MD_MAX_CHARS]
+    try:
+        with skill_md.open("rb") as handle:
+            # Read at most the budget: a SKILL.md is prose instructions, and one
+            # that is 200 MB is not a skill anybody wrote.
+            content = handle.read(SKILL_MD_MAX_CHARS).decode("utf-8", errors="replace")
+    except OSError as exc:
+        raise ValueError(f"read_skill: cannot read {skill_md}: {exc}") from exc
     files = _skill_files(skill_root)
     files_block = "\n".join(f"- {item}" for item in files)
     return (
@@ -158,13 +171,33 @@ def _skill_files(skill_root: Path) -> list[str]:
     files: list[str] = []
     if not skill_root.is_dir():
         return files
-    for file_path in sorted(skill_root.rglob("*")):
-        if len(files) >= SKILL_MAX_FILES:
-            break
-        # A link inside the skill that leaves it is not a skill file.
-        if file_path.is_file() and _within(resolved, file_path):
-            files.append(file_path.relative_to(skill_root).as_posix())
-    return files
+    # A streamed walk with a VISIT budget, not `sorted(rglob())`: the sort
+    # materialised the whole tree, so `SKILL_MAX_FILES` bounded the answer and
+    # not the cost. Symlinks are never followed.
+    visited = 0
+    stack = [skill_root]
+    while stack and len(files) < SKILL_MAX_FILES and visited < SKILL_MAX_VISITED:
+        directory = stack.pop()
+        try:
+            with os.scandir(directory) as scanned:
+                for entry in scanned:
+                    visited += 1
+                    if visited >= SKILL_MAX_VISITED or len(files) >= SKILL_MAX_FILES:
+                        break
+                    path = Path(entry.path)
+                    if entry.is_symlink():
+                        # A link that stays inside the skill is a file of the
+                        # skill; one that leaves it is not. Neither is entered.
+                        if _within(resolved, path):
+                            files.append(path.relative_to(skill_root).as_posix())
+                        continue
+                    if entry.is_dir():
+                        stack.append(path)
+                    elif _within(resolved, path):
+                        files.append(path.relative_to(skill_root).as_posix())
+        except OSError:
+            continue
+    return sorted(files)
 
 
 def parse_skill_frontmatter(text: str, fallback_name: str) -> tuple[str, str]:
