@@ -82,8 +82,6 @@ def _private_directory(directory: Path) -> None:
     world-readable directory does not provide the storage this promises, and
     continuing would make the promise false.
     """
-    if os.name == "nt":
-        return
     try:
         directory.chmod(stat.S_IRWXU)
     except OSError as exc:
@@ -99,14 +97,14 @@ def _read_no_follow(path: Path) -> str | None:
 
     - `lstat` before the open refuses a link, a directory, a FIFO or a device
       outright — the type is known without touching the file.
-    - `O_NOFOLLOW` refuses a link on POSIX. Windows has no such flag, so the
-      open there would follow one. `O_NONBLOCK` is what makes the open itself
+    - `O_NOFOLLOW` refuses a link: it is the only platform this program runs
+      on, so the flag is always there. `O_NONBLOCK` is what makes the open itself
       safe: without it, opening a FIFO at this path BLOCKS until a writer
       arrives, and the process hangs before any check can run (found by the
       FIFO test: the read never returned).
     - the opened DESCRIPTOR is checked with `fstat`, and only a regular file is
-      read. That is what covers Windows, and what closes the race on POSIX: the
-      path could be swapped after the `lstat`.
+      read. That is what closes the race the flag alone cannot: the path could
+      be swapped after the `lstat`.
 
     The read is capped at `MAX_TOKEN_FILE_BYTES`: the file holds a short JSON
     object, so anything larger is not a token file and must not be buffered.

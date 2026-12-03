@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ...application.ports import ReviewWorkspace
-from ..git.command import GitError, GitFacade
+from ..git.command import GIT_OUTPUT_CAP, GitError, GitFacade, GitOutput
 
 __all__ = ["UNTRACKED_MAX_BYTES", "GitWorktree", "ReviewWorkspace"]
 
@@ -103,12 +103,20 @@ def _copy_changes(git: GitFacade, worktree: Path) -> None:
     (`os.symlink`), so its target is never dereferenced into the worktree. A
     broken link is recreated broken rather than failing the review.
     """
-    patch = git.run("diff", "HEAD", "--binary").stdout
+    diff = git.run("diff", "HEAD", "--binary")
+    _refuse_if_cut(diff, "the tracked diff")
+    patch = diff.stdout
     if patch:
         # The patch goes in on stdin, so there is no temp file to leak or cap.
         git.run("apply", "--whitespace=nowarn", "-", stdin=patch, cwd=worktree)
 
-    untracked = git.run("ls-files", "--others", "--exclude-standard", "-z").stdout
+    listing = git.run("ls-files", "--others", "--exclude-standard", "-z")
+    # A cut listing is the dangerous one: `split("\0")` on a truncated stream
+    # yields the files it got to, and the review would then look complete while
+    # silently missing untracked work. A cut PATCH is caught by `git apply`
+    # refusing it, but both are refused here with the same reason.
+    _refuse_if_cut(listing, "the untracked file list")
+    untracked = listing.stdout
     repo = git.root
     copied = 0
     for rel in untracked.split("\0"):
@@ -131,6 +139,24 @@ def _copy_changes(git: GitFacade, worktree: Path) -> None:
             # `--intent-to-add` is what makes `git diff` in the worktree show a
             # file that was never committed; `IndexFile.add()` is not the same.
             git.run("add", "--intent-to-add", "--", rel, cwd=worktree)
+
+
+def _refuse_if_cut(output: GitOutput, what: str) -> None:
+    """Refuse the review when git's answer was cut at the output cap.
+
+    The facade bounds every command's output to keep memory finite. For most
+    callers that is a note on the result; for THESE it is a correctness
+    problem, because the worktree is built out of what the command printed. A
+    truncated `diff` or `ls-files` builds a worktree that is quietly missing
+    part of the user's work, and the review then reports on a change it never
+    saw — the one thing it must not do.
+    """
+    if output.truncated:
+        raise GitError(
+            f"{what} is larger than the {GIT_OUTPUT_CAP} byte limit, so the review "
+            "worktree would be missing part of your work. Commit some of it, or "
+            "review a smaller change. Nothing was left behind: the worktree is removed."
+        )
 
 
 def _materialise(repo: Path, src: Path, dst: Path) -> bool:

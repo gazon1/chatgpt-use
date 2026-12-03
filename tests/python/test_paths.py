@@ -1,4 +1,4 @@
-"""`paths.home` follows the contract per platform, like the Rust implementation."""
+"""`paths.home` follows the contract: `HOME`, on the one platform supported."""
 
 from __future__ import annotations
 
@@ -22,26 +22,15 @@ def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     return monkeypatch
 
 
-def test_unix_uses_home_and_ignores_userprofile(env: pytest.MonkeyPatch) -> None:
+def test_home_is_home_and_nothing_else(env: pytest.MonkeyPatch) -> None:
+    """Unix-only: `HOME` is the contract, so no second resolution order exists."""
     env.setenv("HOME", "/home/dev")
     env.setenv("USERPROFILE", r"C:\Users\dev")
-    assert _home_env(windows=False) == "/home/dev"
+    assert _home_env() == "/home/dev"
 
 
-def test_windows_prefers_userprofile_over_home(env: pytest.MonkeyPatch) -> None:
-    env.setenv("HOME", "/home/dev")
-    env.setenv("USERPROFILE", r"C:\Users\dev")
-    assert _home_env(windows=True) == r"C:\Users\dev"
-
-
-def test_windows_falls_back_to_drive_and_path(env: pytest.MonkeyPatch) -> None:
-    env.setenv("HOMEDRIVE", "C:")
-    env.setenv("HOMEPATH", r"\Users\dev")
-    assert _home_env(windows=True) == r"C:\Users\dev"
-
-
-def test_without_any_home_the_current_directory_is_used(env: pytest.MonkeyPatch) -> None:
-    assert _home_env(windows=True) is None
+def test_without_home_the_current_directory_is_used(env: pytest.MonkeyPatch) -> None:
+    assert _home_env() is None
     assert _home() == Path.cwd()
 
 

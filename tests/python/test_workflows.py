@@ -440,7 +440,9 @@ class _Runner:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
 
-    def run(self, argv: Any, *, cwd: Path, timeout: float | None = None) -> Any:
+    def run(
+        self, argv: Any, *, cwd: Path, timeout: float | None = None, cancelled: Any = None
+    ) -> Any:
         from chatgpt_use.application.ports import ProcessOutcome
 
         self.calls.append(list(argv))

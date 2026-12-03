@@ -110,6 +110,13 @@ def read_window_streaming(
             total_unknown = bool(handle.readline(1))
 
     if offset > last and not out:
+        # An EMPTY file has no line 1 to be past the end OF: reading it is a
+        # successful read of nothing. Only an offset beyond a file that has
+        # lines is a caller error. (Observed: `read_file` on an empty file
+        # raised "offset 1 is past the end of the file", which reads as a bug
+        # in the caller rather than as an empty file.)
+        if line_no == 0 and offset == 1:
+            return ""
         raise ValueError(f"read_file: offset {offset} is past the end of the file")
 
     body = "".join(out)

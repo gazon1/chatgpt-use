@@ -18,7 +18,6 @@ is not an error — the relay still works without it.
 from __future__ import annotations
 
 import contextlib
-import os
 import shutil
 import sqlite3
 import sys
@@ -46,12 +45,6 @@ def chrome_roots() -> tuple[Path, ...]:
     somewhere else simply is not found, and that is not an error.
     """
     home = Path.home()
-    if os.name == "nt":
-        local = os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")
-        return (
-            Path(local) / "Google" / "Chrome" / "User Data",
-            Path(local) / "Chromium" / "User Data",
-        )
     if sys.platform == "darwin":
         return (
             home / "Library" / "Application Support" / "Google" / "Chrome",

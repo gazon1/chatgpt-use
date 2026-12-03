@@ -16,6 +16,7 @@ it satisfies. `ports` itself imports nothing from the project.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,7 +98,16 @@ class ProcessRunner(Protocol):
         *,
         cwd: Path,
         timeout: float | None = None,
-    ) -> ProcessOutcome: ...
+        cancelled: threading.Event | None = None,
+    ) -> ProcessOutcome:
+        """Run `argv` to completion, under a deadline and a cancel flag.
+
+        `cancelled` is not decoration: a handoff runs `codex exec` for up to
+        two hours, and a cancelled request must stop the child rather than wait
+        it out. A runner that ignores the flag is a runner that outlives the
+        caller.
+        """
+        ...
 
 
 class AuthTokenStore(Protocol):

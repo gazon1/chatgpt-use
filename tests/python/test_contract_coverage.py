@@ -167,8 +167,7 @@ COVERED: dict[str, tuple[str, ...]] = {
     "paths.conversations": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
     "paths.home": (
         "test_paths.py::test_the_home_directory_comes_from_the_environment",
-        "test_paths.py::test_unix_uses_home_and_ignores_userprofile",
-        "test_paths.py::test_windows_prefers_userprofile_over_home",
+        "test_paths.py::test_home_is_home_and_nothing_else",
     ),
     "paths.ledger": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
     "paths.projects": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),

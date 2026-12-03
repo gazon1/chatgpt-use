@@ -513,10 +513,9 @@ async def _spawn(
         kwargs["env"] = dict(env)
     if cwd is not None:
         kwargs["cwd"] = os.fspath(cwd)
-    if os.name != "nt":
-        # Its own session: the child's life belongs to this call, and a
-        # Ctrl-C aimed at the terminal must not reach past the deadline.
-        kwargs["start_new_session"] = True
+    # Its own session: the child's life belongs to this call, and a Ctrl-C
+    # aimed at the terminal must not reach past the deadline.
+    kwargs["start_new_session"] = True
     try:
         return await asyncio.create_subprocess_exec(
             *args,

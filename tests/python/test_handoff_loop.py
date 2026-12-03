@@ -21,8 +21,15 @@ class _SlowRunner:
         self.delay = delay
         self.runs: list[tuple[list[str], Path]] = []
 
-    def run(self, argv: Any, *, cwd: Path, timeout: float | None = None) -> ProcessOutcome:
-        del timeout
+    def run(
+        self,
+        argv: Any,
+        *,
+        cwd: Path,
+        timeout: float | None = None,
+        cancelled: Any = None,
+    ) -> ProcessOutcome:
+        del timeout, cancelled
         self.runs.append((list(argv), cwd))
         time.sleep(self.delay)
         return ProcessOutcome(returncode=0)
@@ -120,8 +127,15 @@ class _ReportingRunner:
         self.stderr = stderr
         self.end = end
 
-    def run(self, argv: Any, *, cwd: Path, timeout: float | None = None) -> ProcessOutcome:
-        del argv, cwd, timeout
+    def run(
+        self,
+        argv: Any,
+        *,
+        cwd: Path,
+        timeout: float | None = None,
+        cancelled: Any = None,
+    ) -> ProcessOutcome:
+        del argv, cwd, timeout, cancelled
         return ProcessOutcome(
             returncode=self.returncode,
             stdout=self.stdout,

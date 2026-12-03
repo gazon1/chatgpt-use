@@ -139,9 +139,8 @@ def run_bounded(
         kwargs["cwd"] = str(cwd)
     if env is not None:
         kwargs["env"] = dict(env)
-    if os.name != "nt":
-        # Its own session, so the whole tree dies with one signal.
-        kwargs["start_new_session"] = True
+    # Its own session, so the whole tree dies with one signal.
+    kwargs["start_new_session"] = True
     try:
         proc = subprocess.Popen(argv, **kwargs)  # noqa: S603 - an explicit argv
     except FileNotFoundError as exc:
@@ -212,18 +211,17 @@ def _settle(*readers: _Drain | None) -> bool:
 
 
 def kill_tree(proc: subprocess.Popen[Any]) -> None:
-    """Kill the child and everything it started, then reap it."""
-    if os.name != "nt":
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-    else:
-        subprocess.run(  # noqa: S603
-            ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],  # noqa: S607
-            capture_output=True,
-            check=False,
-        )
+    """Kill the child and everything it started, then reap it.
+
+    `start_new_session` made the child a group leader, so its pid is the id of
+    the group holding every descendant. Unix-only: there is no `taskkill`
+    branch to keep in step.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        # The group is already gone, or we may not signal it: fall back to the
+        # single process so a refunded pid cannot hang the caller.
         proc.kill()
 
 

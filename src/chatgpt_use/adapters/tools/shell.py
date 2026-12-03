@@ -16,7 +16,6 @@ shell is now killable from outside the thread:
 
 from __future__ import annotations
 
-import os
 import subprocess
 import threading
 import time
@@ -91,8 +90,8 @@ def run_oneshot(
     kwargs: dict[str, Any] = {"cwd": str(cwd)}
     if env is not None:
         kwargs["env"] = env
-    if os.name != "nt":
-        kwargs["start_new_session"] = True
+    # Its own session, so one signal reaches the whole tree.
+    kwargs["start_new_session"] = True
     try:
         proc = subprocess.Popen(  # noqa: S603
             argv,
@@ -124,8 +123,7 @@ def persistent_shell(
     kwargs: dict[str, Any] = {"cwd": str(cwd)}
     if env is not None:
         kwargs["env"] = env
-    if os.name != "nt":
-        kwargs["start_new_session"] = True
+    kwargs["start_new_session"] = True
     try:
         proc = subprocess.Popen(  # noqa: S603
             _shell_argv(_persistent_command(command, cwd, state_dir)),
@@ -139,15 +137,11 @@ def persistent_shell(
 
 
 def _shell_argv(command: str) -> list[str]:
-    if os.name == "nt":
-        return [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            command,
-        ]
+    """The argv of one shell command: POSIX `sh`, always.
+
+    Unix-only is a stated platform model (README), so there is no PowerShell
+    branch to keep in step with this one.
+    """
     return ["sh", "-c", command]
 
 

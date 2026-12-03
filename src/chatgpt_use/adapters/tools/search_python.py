@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,8 @@ __all__ = [
     "GREP_MAX_FILE_BYTES",
     "GREP_MAX_LINE_CHARS",
     "GREP_MAX_MATCHES",
+    "GREP_MAX_SECONDS",
+    "GREP_MAX_TOTAL_BYTES",
     "GREP_MAX_VISITED",
     "GrepResult",
     "grep",
@@ -54,6 +57,19 @@ GREP_MAX_VISITED = 20_000
 REGEX_TIMEOUT = 1.0
 #: How many files it may open.
 GREP_MAX_FILES = 2_000
+#: The TOTAL bytes one fallback search may read, across every file.
+#:
+#: The per-file and per-count limits multiply: 2 000 files of up to 4 MB is
+#: 8 GB of reading for ONE `grep` call, which is not a bound a review should
+#: find reassuring. This is the limit that actually holds, and the per-file one
+#: stays as the cheap early exit for a single huge file.
+GREP_MAX_TOTAL_BYTES = 200_000_000
+#: The TOTAL wall time one fallback search may spend reading.
+#:
+#: A byte budget bounds the work; it does not bound the WAIT when the bytes are
+#: slow (a network mount, a cold cache). Per-line regexes already have their own
+#: bound, so this is the bound over the walk as a whole.
+GREP_MAX_SECONDS = 20.0
 #: How many bytes of one file it reads.
 GREP_MAX_FILE_BYTES = 4_000_000
 
@@ -69,6 +85,8 @@ def grep(
     regex = _compile(pattern)
     matches: list[str] = []
     opened = 0
+    read_bytes = 0
+    started = time.monotonic()
     walk = _Walk(search)
     stop: Traversal | None = None
 
@@ -82,10 +100,19 @@ def grep(
         if opened > GREP_MAX_FILES:
             stop = Traversal.partial(f"stopped at {GREP_MAX_FILES} files read")
             break
+        if time.monotonic() - started > GREP_MAX_SECONDS:
+            stop = Traversal.partial(f"the search stopped after its {GREP_MAX_SECONDS:g}s budget")
+            break
         read = _read_text(path)
         if read is None:
             continue
         text, file_cut = read
+        read_bytes += len(text)
+        if read_bytes > GREP_MAX_TOTAL_BYTES:
+            # The per-count and per-file limits together allow gigabytes; this
+            # is the one that bounds what one call can actually cost.
+            stop = Traversal.partial(f"the search read {GREP_MAX_TOTAL_BYTES} bytes and stopped")
+            break
         if file_cut and stop is None:
             # Recorded, not fatal: the matches found so far are real, but the
             # file was not searched to the end, so the answer is partial.

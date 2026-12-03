@@ -35,22 +35,11 @@ _UNSUPPORTED = frozenset(
     if code is not None
 )
 
+
 #: On Windows a directory cannot be synced at all, and the refusals it
 #: answers with are expected rather than a sign of a broken disk.
-_UNSUPPORTED_WINDOWS = _UNSUPPORTED | frozenset(
-    code
-    for code in (
-        getattr(errno, "EBADF", None),
-        getattr(errno, "EACCES", None),
-        getattr(errno, "EPERM", None),
-    )
-    if code is not None
-)
-
-
 def _unsupported(exc: OSError) -> bool:
-    allowed = _UNSUPPORTED_WINDOWS if os.name == "nt" else _UNSUPPORTED
-    return exc.errno in allowed
+    return exc.errno in _UNSUPPORTED
 
 
 def fsync_dir(directory: Path) -> None:

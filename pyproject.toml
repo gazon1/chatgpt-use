@@ -42,17 +42,15 @@ dependencies = [
     # ripgrep gives; `regex` is API-compatible and accepts a timeout.
     "regex>=2024.5,<2027",
 ]
-# The matrix CI proves: Linux, macOS (arm64 and x86_64) and Windows, on the
-# Python versions the test job runs.
+# Unix-only, and only the Python version CI actually runs is claimed. The
+# classifiers used to list Windows and 3.12–3.15 while the test job ran 3.12 on
+# Linux alone; promising a platform and a version nobody tests is the kind of
+# claim that only fails on a user's machine.
 classifiers = [
     "Environment :: Console",
     "Operating System :: MacOS :: MacOS X",
-    "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
-    "Programming Language :: Python :: 3.15",
 ]
 
 [project.urls]

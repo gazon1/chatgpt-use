@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -448,18 +449,42 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
     A half-written source file is worse than a refused write: the caller's next
     read sees a file that no longer parses, and nothing says why.
+
+    The MODE of an existing file is preserved. `mkstemp` creates its file 0600
+    by design, so replacing a script or a private key silently dropped its
+    permissions: observed, a 0755 file became 0600 after one `edit_file`, and
+    the next run of it failed with "permission denied" for no visible reason.
+    A new file keeps `mkstemp`'s 0600 and is then relaxed to what `umask`
+    would have given it, so a plain `write_file` still behaves like `open()`.
     """
+    mode: int | None = None
+    with contextlib.suppress(OSError):
+        mode = stat.S_IMODE(path.stat().st_mode)
     handle, temp_name = tempfile.mkstemp(prefix=".cgu-write-", dir=str(path.parent))
     try:
         with os.fdopen(handle, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if mode is not None:
+            os.chmod(temp_name, mode)
+        else:
+            os.chmod(temp_name, 0o666 & ~_UMASK)
         os.replace(temp_name, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temp_name)
         raise
+
+
+def _current_umask() -> int:
+    """The process umask, read without leaving it changed."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+_UMASK = _current_umask()
 
 
 def _cap(content: str) -> str:

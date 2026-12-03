@@ -50,14 +50,16 @@ class SubprocessRunner:
         *,
         cwd: Path,
         timeout: float | None = None,
+        cancelled: threading.Event | None = None,
     ) -> ProcessOutcome:
         budget = self.default_timeout if timeout is None else timeout
+        flag = self.cancelled if cancelled is None else cancelled
         try:
             result = run_bounded(
                 list(argv),
                 cwd=str(cwd),
                 timeout=budget,
-                cancelled=self.cancelled,
+                cancelled=flag,
                 cap=self.cap,
                 # The executor's report is one interleaved log; splitting it
                 # would reorder a build's progress against its warnings.

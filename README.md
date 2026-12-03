@@ -210,9 +210,8 @@ others hostage. Three rules keep that true:
   stopped. The tree of the child is only walked while the child is confirmed to be ours: a handle
   that does not answer says neither that the child is alive nor that it is gone, so the identity
   is looked at instead — and an identity that cannot be confirmed never authorises the walk, since
-  a tree that belongs to somebody else must not be killed. On Windows only the process that was started
-  is stopped: the tree cannot be read there without a dependency this project does not have, and a
-  whole-tree kill there would take the shared browser with it.
+  a tree that belongs to somebody else must not be killed. This is a Unix-only program: the process
+  group is the mechanism, and there is no second platform path.
 - **The wait for the window is bounded.** A queued request waits at most its `--timeout` budget
   and then gives up with `busy`; when the holder's process ends — normally, by timeout, or killed
   outright — the OS releases the lock and the next request runs.
@@ -888,7 +887,8 @@ mise run fix        # apply the automatic fixes
 actionlint, zizmor, osv-scanner, basedpyright, pytest and import-linter. `hk` also
 installs the git hooks (`pre-commit` fast, `pre-push` full), so the same gates run
 before a commit. CI runs that identical command on every pull request and on pushes to
-`main`, plus pytest on Linux, macOS and Windows against Python 3.12–3.15.
+`main`, plus pytest on Linux against Python 3.12 — the versions and platforms the
+classifiers claim are exactly what CI runs. The program is Unix-only (Linux and macOS).
 
 The Rust reference has been removed: this package is the implementation, not a port
 alongside one. Its behaviour is fixed by `docs/contract/contract.json`, by the

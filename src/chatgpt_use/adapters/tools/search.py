@@ -73,7 +73,7 @@ def rg_available() -> str | None:
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         if not directory:
             continue
-        candidate = Path(directory) / ("rg.exe" if os.name == "nt" else "rg")
+        candidate = Path(directory) / "rg"
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
@@ -129,18 +129,35 @@ def _grep_with_rg(
             traversal=Traversal.partial(f"the search ran out of its {GREP_TIMEOUT:g}s budget"),
         )
 
-    # Exit 1 is "no matches". Exit 2 is an error, but `rg` still prints the
-    # matches it found before it; only a failure with no output is fatal.
-    if run.returncode not in (0, 1) and not run.stdout:
+    # `rg`'s own contract: 0 means matches were found, 1 means none were, and
+    # ANYTHING ELSE is an error (2 is "some file could not be searched", 64 is
+    # a usage error, 70 an internal one).
+    #
+    # The earlier version treated exit 2 as a success whenever output was
+    # present, on the theory that "it printed the matches it got to". That is
+    # the bug the review names: `rg` exited 2 precisely because part of the
+    # tree could not be read, so those matches are a PARTIAL answer being
+    # reported as a complete one. "No matches in what I could read" is not
+    # "no matches", and a caller that reads it that way concludes the codebase
+    # does not contain the thing it was looking for.
+    error_note: str | None = None
+    if run.returncode not in (0, 1):
         detail = run.stderr.strip()
         if "regex parse error" in detail or "regex error" in detail:
             # The reference's wording for a bad pattern, so a caller that
             # matched on it keeps working.
             raise ValueError(f"grep: invalid regex {pattern!r}: {detail}")
-        raise ValueError(f"grep: ripgrep failed: {detail or f'exit {run.returncode}'}")
+        if not run.stdout.strip():
+            raise ValueError(f"grep: ripgrep failed: {detail or f'exit {run.returncode}'}")
+        # Matches exist, but the search did not finish. Report them as partial
+        # rather than as an error: the lines found are real, and losing them
+        # would be worse than reporting them honestly.
+        error_note = f"ripgrep exited {run.returncode} and the search is incomplete"
+        if detail:
+            error_note += f": {detail.splitlines()[0]}"
 
     matches: list[str] = []
-    stopped: str | None = None
+    stopped: str | None = error_note
     for line in run.stdout.splitlines():
         if not line.strip():
             continue

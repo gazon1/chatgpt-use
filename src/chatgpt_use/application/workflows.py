@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import sys
+import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -528,21 +529,42 @@ async def run_handoff(
     say("--- end instruction ---")
     import anyio
 
+    # The flag this call passes to the runner. A cancelled request must stop
+    # `codex exec`, not wait out its two-hour deadline — and a cancellation
+    # that only stopped the await would leave the child running with nobody
+    # reading it, which is the same defect the tool executor had.
+    cancelled = threading.Event()
+
     try:
-        # OFF THE EVENT LOOP. `run_handoff` is async, but `runner.run` blocks
-        # until `codex exec` or `claude -p` finishes — minutes, or the two-hour
-        # deadline. Calling it here would freeze every other task for that
-        # whole time: the cancel watcher that must stop this very child could
-        # never run, so the deadline would be unreachable in the case it exists
-        # for. A thread keeps the loop live and the cancel reachable.
+        # OFF THE EVENT LOOP: `runner.run` blocks until `codex exec` or
+        # `claude -p` finishes — minutes, or the two-hour deadline — so calling
+        # it here would freeze every other task, including the cancel watcher
+        # that has to stop this very child.
+        #
+        # `abandon_on_cancel=True` so the cancellation reaches THIS frame at
+        # once. With the wait held (the default), the flag below would be set
+        # only after the child had already finished — the defect the tool
+        # executor had, in the same shape.
         outcome = await anyio.to_thread.run_sync(
-            lambda: runner.run(_executor_argv(request.to, instruction), cwd=cwd)
+            lambda: runner.run(
+                _executor_argv(request.to, instruction), cwd=cwd, cancelled=cancelled
+            ),
+            abandon_on_cancel=True,
         )
-    except Exception as exc:
-        return CommandOutcome(
-            status=RequestStatus.failed,
-            error=ErrorInfo(kind=ErrorKind.error, message=f"failed to run {executor_name}: {exc}"),
-        )
+    except BaseException as exc:
+        # Cancelled, or the runner raised. Setting the flag is what turns "stop
+        # waiting" into "stop the child": the runner polls it, kills the process
+        # group and reaps it. A `CancelledError` is a BaseException, so it is
+        # caught here and re-raised rather than turned into a failed outcome.
+        cancelled.set()
+        if isinstance(exc, Exception):
+            return CommandOutcome(
+                status=RequestStatus.failed,
+                error=ErrorInfo(
+                    kind=ErrorKind.error, message=f"failed to run {executor_name}: {exc}"
+                ),
+            )
+        raise
     if outcome.missing:
         return CommandOutcome(
             status=RequestStatus.failed,

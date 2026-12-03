@@ -279,17 +279,23 @@ def test_a_refused_directory_sync_is_an_error_on_posix(
         atomic.fsync_dir(tmp_path)
 
 
-def test_windows_tolerates_what_it_cannot_do(
+def test_a_directory_sync_failure_is_never_swallowed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """There a directory cannot be synced, so the refusal is expected."""
+    """Unix-only: there is no platform where the refusal is expected.
+
+    The test that used to live here pretended `os.name == "nt"` and asserted
+    the refusal was tolerated. Windows is not a supported platform, and a
+    tolerance path nobody runs is a place for a real failure to hide — so the
+    rule is now unconditional: a directory that cannot be synced raises.
+    """
 
     def denied(_handle: int) -> None:
         raise OSError(errno.EACCES, "permission denied")
 
     monkeypatch.setattr(os, "fsync", denied)
-    monkeypatch.setattr(os, "name", "nt")
-    atomic.fsync_dir(tmp_path)  # not an error on this platform
+    with pytest.raises(OSError):
+        atomic.fsync_dir(tmp_path)
 
 
 # ---------------------------------------------------------------------------
