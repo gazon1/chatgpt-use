@@ -39,8 +39,10 @@ leave the port because it is unimportant.
    [`contract/BASELINE.md`](contract/BASELINE.md) names it and records every
    deviation from the last release.
 2. **Nothing is deleted before its replacement is proven.** *(Discharged.)* The
-   Rust source stayed until every parity gate below passed; #20 removed it
-   last, which is what happened.
+   Rust source stayed until the port decided the behaviour — the gates that
+   describe something the reference DID (P1–P10, P12–P14). #20 removed it last,
+   which is what happened. Two gates were never about the reference and are
+   still owed: P11 (OAuth, #18) and the #61 orchestration decision.
 3. **Offline.** No test in this plan opens chatgpt.com, touches the user's
    Chrome profile, or spends the user's quota. The browser-facing behavior is
    proven against fixtures and the pure decision functions.
@@ -185,7 +187,9 @@ Rust release did, with the same user-visible contract.
 - **#7, #9 and #10** could be built once the package existed, but the release
   cutover waited for parity.
 - **#20 was last**, and has happened. No Rust source or Cargo file was deleted
-  before every gate above passed.
+  before the port was the one that decided the behaviour: P1–P10 and P12–P14
+  pass in the Python tree. P11 (OAuth) and #61 are not Rust behaviours, so they
+  did not gate the removal and are still owed.
 
 ## Parity gates, in one place
 
@@ -208,10 +212,19 @@ A gate is a check, not a feeling. Each one is executable and offline.
 | P13 | The process and lock behavior | The offline OS integration tests from #5 pass (Linux, the one supported platform). Interoperability with the Rust lock was superseded by #20. |
 | P14 | Install and upgrade | A clean install and an upgrade work on every declared platform, with the same user-visible contract. |
 
-The Rust binary WAS the reference implementation, and it stayed alive until
-P1–P14 passed in the Python tree. #20 then removed it: **the Python tree is the
+The Rust binary WAS the reference implementation, and it stayed alive while the
+port reached parity, gate by gate. #20 then removed it: **the Python tree is the
 reference now**, and the contract files are the frozen record of what it must
-keep doing. The interoperability clauses above (P4's lock, P13's) described a
+keep doing.
+
+One thing has to be said plainly, because the gates above now make it look
+contradictory: **removing the reference did not require every gate to pass.**
+P11 (OAuth) is still not implemented, and #61 (orchestration) is still an open
+decision — neither is a behaviour the Rust binary implemented, so neither was a
+reason to keep it. What #20 required was that nothing the port already does
+depended on the reference to be correct; what the port never did is still owed,
+and is tracked by its own issue (#18 for P11) rather than by this plan. The
+remaining gates (P1–P10, P12–P14) do pass in the Python tree. The interoperability clauses above (P4's lock, P13's) described a
 requirement that only had meaning while two binaries could contend for the same
 lock file; with one implementation left they are history, and the lock is
 checked against itself by `tests/python/test_surface_lock.py`.
