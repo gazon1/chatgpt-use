@@ -75,8 +75,9 @@ receipts as the Rust binary.
 
 | Issue | What it delivers | Parity gate |
 |---|---|---|
-| **#17** | The local tools and the agent workflows, without a custom agent framework. | The tool catalog, the schemas, the permission modes and the result shape match `contract.json` → `tools`. |
-| **#18** | Both MCP servers on the official SDK. | The routes, the JSON-RPC error codes, the notification and progress behavior and the cancellation match `contract.json` → `mcp`. |
+| **#17** | The local tool catalog/executor/policy and agent workflows. Run/review control flow follows the decision in #61; work remains a separate upstream-MCP workflow. | Tool catalog, schemas, permission modes and result shape match `contract.json` → `tools`; workflow behavior matches the selected architecture ADR. |
+| **#61** | A bounded LangGraph-vs-explicit-loop spike for the browser-backed run/review control loop. No runtime dependency is approved before its ADR. | Both candidates pass the same offline behavior cases; ADR records whether LangGraph materially reduces complexity without weakening receipts, cancellation or submission guarantees. |
+| **#18** | Both MCP servers on the official SDK; remote Streamable HTTP/auth consumes #17's tool runtime. | Routes, JSON-RPC errors, progress, cancellation and auth match `contract.json` → `mcp`; no LangChain MCP client adapter is used as a server. |
 | **#19** | The Anthropic-compatible endpoint on Litestar. | The routes, the status codes, the payload shapes and the SSE event order match `contract.json` → `serve`. |
 
 **Gate to leave Phase 4:** every machine-readable interface matches the
@@ -124,7 +125,10 @@ Rust release did, with the same user-visible contract.
                                    └─► #18
 #15 ──► #32 ──┐
 #16 ──────────┴──► #33
-#16 ───────────────────────────────► #19
+#15, #16 ──► #17 tool catalog ──► #61 ──► #17 run/review
+#53 ─────────────────────────────────► #17 review workspace
+#17 tool runtime ─────────────────────► #18 remote MCP
+#16 ──────────────────────────────────► #19
 #7, #9, #10 ──────────────────────► #20
 ```
 
@@ -141,6 +145,14 @@ Rust release did, with the same user-visible contract.
   sit on the channel.
 - **#16 precedes #17 and #18.** The tool executor and the MCP servers consume
   the application request layer.
+- **#61 is a decision gate inside #17.** Build the local tool catalog/executor
+  first, compare a minimal loop with LangGraph using offline fakes, then
+  implement run/review only after the ADR. LangGraph is optional; the explicit
+  loop remains the default if it is smaller.
+- **#53 precedes the review workflow.** It owns only safe isolated worktree
+  lifecycle; #17 owns review prompting, read-only tools and orchestration.
+- **#18 is an MCP server implementation.** Keep the official MCP SDK; LangChain
+  MCPAdapter is a client-side bridge and does not replace the server.
 - **#7, #9 and #10** can be built once the package exists, but the release
   cutover waits for parity.
 - **#20 is last.** No Rust source or Cargo file is deleted before every gate
@@ -203,6 +215,7 @@ it has to pass:
 | #15 | P6 (the decidable corpus cases) |
 | #16 | P3, P4, P5, P12 |
 | #17 | P8 |
+| #61 | P8 (architecture decision and offline loop behavior) |
 | #18 | P9, P11 |
 | #19 | P10 |
 | #32 | P6 (the corpus cases 7.1–7.7) |
