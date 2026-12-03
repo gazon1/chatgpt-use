@@ -321,47 +321,87 @@ def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[li
     lines: list[str] = []
     visited = 0
     state = Traversal.complete()
-    stack = [root]
-    while stack:
-        directory = stack.pop()
-        try:
-            # `scandir` is an iterator: a directory with a million entries is
-            # visited until the budget, not materialised whole first.
-            with os.scandir(directory) as scanned:
-                for entry in scanned:
-                    visited += 1
-                    if visited > LIST_MAX_VISITED or len(lines) >= max_entries:
-                        state = state.merge(
-                            Traversal.partial(
-                                f"the listing stopped at {max_entries} entries "
-                                f"({LIST_MAX_VISITED} directories visited)"
+    # The walk keeps DIRECTORIES OPEN rather than re-opening them by path
+    # (review R14). A path-based `scandir(directory)` re-walks the components
+    # every time, so an ancestor swapped for a symlink between the workspace
+    # check and a LATER `scandir` moved the rest of the walk outside the tree —
+    # "we skip symlinks" only ever covered the entry we were looking at. A
+    # descriptor, opened relative to its parent with `O_NOFOLLOW`, cannot be
+    # re-pointed.
+    #
+    # The root is opened the same way, so the check and the traversal name the
+    # same directory. When even that fails, nothing is claimed about the tree.
+    try:
+        stack: list[tuple[int, Path]] = [(open_beneath(root), root)]
+    except OSError as exc:
+        return [], Traversal.failed(f"cannot read {root.name!r}: {exc.strerror or exc}")
+    try:
+        while stack:
+            fd, directory = stack.pop()
+            try:
+                with os.scandir(fd) as scanned:
+                    for entry in scanned:
+                        visited += 1
+                        if visited > LIST_MAX_VISITED or len(lines) >= max_entries:
+                            state = state.merge(
+                                Traversal.partial(
+                                    f"the listing stopped at {max_entries} entries "
+                                    f"({LIST_MAX_VISITED} directories visited)"
+                                )
                             )
-                        )
-                        lines.sort()
-                        return lines, state
-                    _record(entry, root, lines, stack)
-        except OSError as exc:
-            # An unreadable directory is not a budget: the tree may hold
-            # anything, so the listing cannot be called complete.
-            state = state.merge(
-                Traversal.failed(f"cannot read {directory.name!r}: {exc.strerror or exc}")
-            )
+                            lines.sort()
+                            return lines, state
+                        _record(entry, root, lines, stack, fd, directory)
+            except OSError as exc:
+                # An unreadable directory is not a budget: the tree may hold
+                # anything, so the listing cannot be called complete.
+                state = state.merge(
+                    Traversal.failed(f"cannot read {directory.name!r}: {exc.strerror or exc}")
+                )
+            finally:
+                os.close(fd)
+    finally:
+        for fd, _directory in stack:
+            os.close(fd)
     lines.sort()
     return lines, state
 
 
-def _record(entry: os.DirEntry[str], root: Path, lines: list[str], stack: list[Path]) -> None:
-    """Note one entry, and queue a directory to walk."""
+def _record(
+    entry: os.DirEntry[str],
+    root: Path,
+    lines: list[str],
+    stack: list[tuple[int, Path]],
+    parent_fd: int,
+    parent: Path,
+) -> None:
+    """Note one entry, and queue a directory to walk.
+
+    A directory is queued as a DESCRIPTOR opened from `parent_fd` with
+    `O_NOFOLLOW`, not as a path to re-walk later: the entry could be replaced
+    between the check and the walk, and a descriptor opened now cannot be.
+    """
+    # `entry.path` is only the NAME when the directory was opened as a
+    # descriptor, so the path is built from the directory we are walking.
+    path = parent / entry.name
     if entry.is_symlink():
         # Named, but not entered: the caller sees it exists and is not asked
         # to follow it.
-        lines.append(_relative(Path(entry.path), root) + "@")
+        lines.append(_relative(path, root) + "@")
         return
     if entry.is_dir():
-        lines.append(_relative(Path(entry.path), root) + "/")
-        stack.append(Path(entry.path))
-    else:
-        lines.append(_relative(Path(entry.path), root))
+        lines.append(_relative(path, root) + "/")
+        try:
+            deeper = os.open(
+                entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+            )
+        except OSError:
+            # Swapped for something we may not open, or gone. It was named; it
+            # is simply not entered, and the caller is not told a lie about it.
+            return
+        stack.append((deeper, path))
+        return
+    lines.append(_relative(path, root))
 
 
 def _relative(path: Path, root: Path) -> str:

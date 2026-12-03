@@ -288,6 +288,74 @@ def test_the_mcp_server_records_every_call_it_serves() -> None:
     assert remote.create_server(catalog) is not None
 
 
+def test_edit_file_refuses_a_target_replaced_after_it_was_read(tmp_path: Path) -> None:
+    """Read and write are two opens of one NAME, so the identity travels (R14).
+
+    Without it, the replacement computed from file A is renamed over whatever
+    holds the name now — destroying a file this call never read.
+    """
+    from chatgpt_use.adapters.tools import executor as executor_module
+    from chatgpt_use.adapters.tools.executor import ToolExecutor
+
+    executor = ToolExecutor(
+        cwd=tmp_path,
+        permission_mode=PermissionMode.safe,
+        auto_approve=True,
+    )
+    target = tmp_path / "a.txt"
+    target.write_text("hello world\n", encoding="utf-8")
+
+    real_read = executor_module._read_verified
+
+    def read_then_swap(path: Path, *, limit: int, tool: str) -> Any:
+        text, identity = real_read(path, limit=limit, tool=tool)
+        # The name now points at a DIFFERENT file, as a concurrent writer would.
+        replacement = tmp_path / "other.txt"
+        replacement.write_text("SOMEONE ELSE\n", encoding="utf-8")
+        replacement.replace(path)
+        return text, identity
+
+    executor_module._read_verified = read_then_swap  # type: ignore[assignment]
+    try:
+        result = executor.execute(
+            "edit_file", {"path": "a.txt", "old_string": "world", "new_string": "there"}
+        )
+    finally:
+        executor_module._read_verified = real_read  # type: ignore[assignment]
+
+    assert result.ok is False, "the edit replaced a file it never read"
+    assert "changed" in result.content.lower()
+    assert target.read_text(encoding="utf-8") == "SOMEONE ELSE\n"
+
+
+def test_the_listing_walk_does_not_re_enter_directories_by_path(tmp_path: Path) -> None:
+    """`scandir(path)` re-walked components, so a swap moved the walk out (R14).
+
+    A directory is now queued as a DESCRIPTOR opened from its parent with
+    `O_NOFOLLOW`. Proved by swapping a subdirectory for an outward symlink:
+    the walk must not list what is on the far side of it.
+    """
+    from chatgpt_use.adapters.tools import filesystem
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "leak.txt").write_text("TOP-SECRET\n", encoding="utf-8")
+    root = tmp_path / "root"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "inside.txt").write_text("ok\n", encoding="utf-8")
+
+    # Replace the real subdirectory with a link to the outside directory.
+    import shutil
+
+    shutil.rmtree(root / "sub")
+    (root / "sub").symlink_to(outside, target_is_directory=True)
+
+    lines, traversal = filesystem.walk_entries(root)
+    assert not any("leak.txt" in line for line in lines), lines
+    assert any("sub@" in line for line in lines), lines
+    assert traversal.complete
+
+
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:
     """`truncated` means the CAP; `partial` is the broader prefix (review R10).
 

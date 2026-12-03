@@ -279,7 +279,7 @@ class ToolExecutor:
         # `path.read_text()` are two separate path walks, so a component
         # swapped between them made the size check describe one file and the
         # read return another — possibly one outside the workspace.
-        text = _read_verified(path, limit=EDIT_MAX_BYTES, tool="edit_file")
+        text, identity = _read_verified(path, limit=EDIT_MAX_BYTES, tool="edit_file")
         count = text.count(old)
         if count == 0:
             raise ValueError(f"edit_file: old_string not found in {path}")
@@ -289,7 +289,12 @@ class ToolExecutor:
                 "context to make it unique"
             )
         self._approve(f"edit_file: 1 replacement in {str(path)!r}")
-        _atomic_write(path, text.replace(old, new, 1).encode("utf-8"))
+        # The IDENTITY the text was read from travels with the write (review
+        # R14): reading and replacing are two opens of the same NAME, so
+        # without this the edit computed from file A could be renamed over a
+        # file B that took the name in between. `_atomic_write` refuses rather
+        # than overwriting something this call did not read.
+        _atomic_write(path, text.replace(old, new, 1).encode("utf-8"), expect=identity)
         return f"edited {path} (1 replacement)"
 
     def _list_dir(self, args: dict[str, Any]) -> str:
@@ -517,7 +522,7 @@ def _int_arg(value: Any, *, default: int, minimum: int) -> int:
     return max(minimum, value)
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _atomic_write(path: Path, data: bytes, *, expect: tuple[int, int] | None = None) -> None:
     """Write through a temp file and rename, so a failure leaves the old file.
 
     A half-written source file is worse than a refused write: the caller's next
@@ -555,7 +560,16 @@ def _atomic_write(path: Path, data: bytes) -> None:
         with contextlib.suppress(OSError):
             # Relative to the directory just opened, so the mode that is
             # preserved is the file the rename will actually replace.
-            mode = stat.S_IMODE(os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+            current = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+            mode = stat.S_IMODE(current.st_mode)
+            if expect is not None and (current.st_dev, current.st_ino) != expect:
+                # Somebody put a DIFFERENT file under this name since it was
+                # read. Renaming over it would destroy a file this call never
+                # saw, so it is refused instead (review R14).
+                raise ValueError(
+                    f"{path} changed since it was read; refusing to replace a file "
+                    "this edit did not see"
+                )
         # `O_EXCL|O_CREAT` by hand rather than `mkstemp`: `mkstemp` names its
         # file by PATH, which is the one thing this function may not do.
         temp_name = f".cgu-write-{os.urandom(12).hex()}"
@@ -568,6 +582,16 @@ def _atomic_write(path: Path, data: bytes) -> None:
                 # that was just written, not on a name somebody may re-point.
                 os.fchmod(stream.fileno(), mode if mode is not None else 0o666 & ~_UMASK)
                 os.fsync(stream.fileno())
+            # Re-checked immediately before the rename: the stat above and this
+            # rename are two syscalls, so the identity is confirmed as late as
+            # it can be rather than only at the start of the write.
+            if expect is not None:
+                final = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+                if (final.st_dev, final.st_ino) != expect:
+                    raise ValueError(
+                        f"{path} changed while it was being written; refusing to replace "
+                        "a file this edit did not see"
+                    )
             # Both names are relative to the SAME descriptor, so the rename
             # cannot be redirected by a changed path component.
             os.rename(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -579,7 +603,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
         os.close(dir_fd)
 
 
-def _read_verified(path: Path, *, limit: int, tool: str) -> str:
+def _read_verified(path: Path, *, limit: int, tool: str) -> tuple[str, tuple[int, int]]:
     """Read a file through ONE verified descriptor, refusing what is too big.
 
     The size limit and the content come from the same descriptor, so a swap
@@ -592,17 +616,20 @@ def _read_verified(path: Path, *, limit: int, tool: str) -> str:
     except OSError as exc:
         raise ValueError(f"{tool}: cannot open {path.name}: {exc.strerror or exc}") from None
     with os.fdopen(handle, "rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        if size > limit:
-            raise ValueError(f"{tool}: {path} is {size} bytes, over the {limit} limit")
+        info = os.fstat(stream.fileno())
+        if info.st_size > limit:
+            raise ValueError(f"{tool}: {path} is {info.st_size} bytes, over the {limit} limit")
         data = stream.read(limit + 1)
     if len(data) > limit:
         # The file GREW between the fstat and the read; the limit still holds.
         raise ValueError(f"{tool}: {path} grew past the {limit} byte limit while being read")
     try:
-        return data.decode("utf-8")
+        text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"{tool}: {path} is not valid UTF-8 text") from exc
+    # (device, inode): what a later write compares against, so "the file this
+    # text came from" is a fact rather than a name that can be re-pointed.
+    return text, (info.st_dev, info.st_ino)
 
 
 def _current_umask() -> int:
