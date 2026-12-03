@@ -41,10 +41,6 @@ dependencies = [
     # a pathological pattern, and the fallback has to promise the same bound
     # ripgrep gives; `regex` is API-compatible and accepts a timeout.
     "regex>=2024.5,<2027",
-    # The Git facade for the review worktree and the read-only git tools
-    # (#53). GitPython is in maintenance mode; that trade-off is recorded in
-    # docs/adr/0002-gitpython-facade.md. It still needs the `git` executable.
-    "gitpython>=3.1,<4",
 ]
 # The matrix CI proves: Linux, macOS (arm64 and x86_64) and Windows, on the
 # Python versions the test job runs.

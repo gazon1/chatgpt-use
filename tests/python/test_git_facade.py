@@ -1,6 +1,6 @@
 """The git facade and the review worktree, against real git (issue #53).
 
-Issue #53 chose GitPython as the integration facade and named the conditions:
+The facade used to wrap GitPython for discovery; it is gone (ADR 0002), and
 discovery through `Repo`, merge-base through commit objects, and the operations
 with no faithful high-level equivalent through GitPython's own command wrapper.
 It also named what must NOT happen: a `Repo` leaking past the adapter, hooks
@@ -157,7 +157,7 @@ def test_output_is_capped_while_it_is_read(repo: Path) -> None:
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-qm", "big"], check=True, capture_output=True
     )
-    capped = GitFacade(repo=facade.repo, root=facade.root, git_dir=facade.git_dir, output_cap=500)
+    capped = GitFacade(root=facade.root, git_dir=facade.git_dir, output_cap=500)
     out = capped.run("show", "HEAD")
     assert out.truncated is True
     assert len(out.stdout) <= 500

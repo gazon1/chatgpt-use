@@ -8,7 +8,9 @@ budget its own traversal.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from .traversal import Traversal, TraversalState
 
 __all__ = ["GREP_MAX_LINE_CHARS", "GREP_MAX_MATCHES", "GrepResult"]
 
@@ -20,16 +22,29 @@ GREP_MAX_LINE_CHARS = 500
 
 @dataclass(frozen=True, slots=True)
 class GrepResult:
-    """What the search produced, and whether a budget stopped it."""
+    """What the search produced, and how much of the tree it actually read.
+
+    `traversal` is the shared vocabulary: complete, partial (a budget) or
+    failed (an error). The READER of this result needs the difference — a walk
+    that stopped says nothing about the part it never reached, and a walk that
+    failed says nothing at all.
+    """
 
     matches: list[str]
-    stopped: str | None = None
+    traversal: Traversal = field(default_factory=Traversal)
+
+    @property
+    def stopped(self) -> str | None:
+        """The reason it is not a complete result, or `None` when it is."""
+        return self.traversal.reason if self.traversal.stopped else None
+
+    @property
+    def complete(self) -> bool:
+        """Can "no matches" be read as "there is nothing there"?"""
+        return self.traversal.state is TraversalState.complete
 
     def render(self, pattern: str) -> str:
         body = "\n".join(self.matches) if self.matches else f"(no matches for {pattern!r})"
-        if self.stopped is not None:
-            body += (
-                f"\n\n[grep stopped: {self.stopped}; the result is PARTIAL. "
-                "Narrow the path or the pattern.]"
-            )
+        if self.traversal.stopped:
+            body += self.traversal.note("grep")
         return body

@@ -24,6 +24,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .traversal import Traversal
+
 __all__ = [
     "SKILL_MAX_FILES",
     "SKILL_MD_MAX_CHARS",
@@ -90,7 +92,7 @@ def list_skills(roots: SkillRoots) -> str:
     if root is None:
         raise _disabled_message()
     entries: list[Path] = []
-    stopped = False
+    state = Traversal.complete()
     try:
         # `scandir` streams AND the budget is applied inside the loop: slicing
         # a materialised list bounded the ANSWER while the list itself had
@@ -100,7 +102,9 @@ def list_skills(roots: SkillRoots) -> str:
                 if not entry.is_dir():
                     continue
                 if len(entries) >= SKILL_MAX_FILES:
-                    stopped = True
+                    state = Traversal.partial(
+                        f"the listing stopped at {SKILL_MAX_FILES} directories"
+                    )
                     break
                 entries.append(Path(entry.path))
     except OSError as exc:
@@ -131,11 +135,9 @@ def list_skills(roots: SkillRoots) -> str:
         "",
     ]
     lines.extend(f"- {name}: {desc}" for name, desc in found)
-    if stopped:
-        lines.append(
-            f"\n[PARTIAL: this is the first {SKILL_MAX_FILES} directories under {root}; "
-            "the listing stopped at the budget, so a skill you expect may be missing.]"
-        )
+    listing_note = state.note("list_skills")
+    if listing_note:
+        lines.append(listing_note)
     return "\n".join(lines)
 
 
@@ -178,7 +180,7 @@ def read_skill(roots: SkillRoots, name: str) -> str:
         raise ValueError(f"read_skill: cannot read {skill_md}: {exc}") from exc
     instructions_cut = len(raw) > SKILL_MD_MAX_CHARS
     content = raw[:SKILL_MD_MAX_CHARS].decode("utf-8", errors="replace")
-    files, files_stopped = _skill_files(skill_root)
+    files, files_state = _skill_files(skill_root)
     files_block = "\n".join(f"- {item}" for item in files)
     notes: list[str] = []
     if instructions_cut:
@@ -186,40 +188,39 @@ def read_skill(roots: SkillRoots, name: str) -> str:
             f"[PARTIAL: SKILL.md is longer than {SKILL_MD_MAX_CHARS} characters; "
             "these are its first ones.]"
         )
-    if files_stopped:
-        notes.append(
-            f"[PARTIAL: the file listing stopped at the budget "
-            f"({SKILL_MAX_FILES} files / {SKILL_MAX_VISITED} entries); "
-            "the skill has more.]"
-        )
+    listing_note = files_state.note("files in this skill")
+    if listing_note:
+        notes.append(listing_note.strip())
     tail = ("\n\n" + "\n".join(notes)) if notes else ""
     return (
         f"# skill: {name}\n"
         f"# location: {skill_root}\n\n"
         f"## SKILL.md\n{content}{tail}\n\n"
         f"## files in this skill ({len(files)}"
-        f"{'+ shown' if files_stopped else ' total'})\n{files_block}\n\n"
+        f"{'+ shown' if files_state.stopped else ' total'})\n{files_block}\n\n"
         "To use this skill, run the relevant commands with the bash tool "
         f"(paths above are relative to {skill_root})."
     )
 
 
-def _skill_files(skill_root: Path) -> tuple[list[str], bool]:
-    """The files in one skill, and whether the budget cut the walk short.
+def _skill_files(skill_root: Path) -> tuple[list[str], Traversal]:
+    """The files in one skill, and how much of the tree was actually read.
 
-    The flag is the point: the caller used to get a plain list that looked
-    complete whether the walk had finished or hit `SKILL_MAX_FILES`.
+    The state is the point: the caller used to get a plain list that looked
+    complete whether the walk had finished, hit `SKILL_MAX_FILES`, or failed to
+    read a directory. An unreadable directory is NOT a budget — the skill may
+    hold anything behind it, so the listing cannot be called complete.
     """
     resolved = _resolved(skill_root)
     files: list[str] = []
+    state = Traversal.complete()
     if not skill_root.is_dir():
-        return files, False
+        return files, state
     # A streamed walk with a VISIT budget, not `sorted(rglob())`: the sort
     # materialised the whole tree, so `SKILL_MAX_FILES` bounded the answer and
     # not the cost. Symlinks are never followed.
     visited = 0
     stack = [skill_root]
-    stopped = False
     while stack and len(files) < SKILL_MAX_FILES and visited < SKILL_MAX_VISITED:
         directory = stack.pop()
         try:
@@ -227,7 +228,12 @@ def _skill_files(skill_root: Path) -> tuple[list[str], bool]:
                 for entry in scanned:
                     visited += 1
                     if visited >= SKILL_MAX_VISITED or len(files) >= SKILL_MAX_FILES:
-                        stopped = True
+                        state = state.merge(
+                            Traversal.partial(
+                                f"the walk stopped at {SKILL_MAX_FILES} files / "
+                                f"{SKILL_MAX_VISITED} entries"
+                            )
+                        )
                         break
                     path = Path(entry.path)
                     if entry.is_symlink():
@@ -240,12 +246,15 @@ def _skill_files(skill_root: Path) -> tuple[list[str], bool]:
                         stack.append(path)
                     elif _within(resolved, path):
                         files.append(path.relative_to(skill_root).as_posix())
-        except OSError:
-            continue
-    if stack:
+        except OSError as exc:
+            # Not a budget: the skill may hold anything behind this directory.
+            state = state.merge(
+                Traversal.failed(f"cannot read {directory.name!r}: {exc.strerror or exc}")
+            )
+    if stack and not state.stopped:
         # Entries were left to visit when the loop ended.
-        stopped = True
-    return sorted(files), stopped
+        state = Traversal.partial("the walk ended with directories still unvisited")
+    return sorted(files), state
 
 
 def parse_skill_frontmatter(text: str, fallback_name: str) -> tuple[str, str]:

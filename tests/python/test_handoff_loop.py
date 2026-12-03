@@ -100,3 +100,83 @@ def test_the_runner_honours_its_deadline(tmp_path: Path) -> None:
     elapsed = time.monotonic() - started
     assert outcome.returncode != 0
     assert elapsed < 5, f"the deadline did not fire ({elapsed:.1f}s)"
+
+
+# -- fifth review: the executor's report must reach the caller (P1-1) --------
+#
+# `codex exec` reports its result on stdout. Dropping it left the caller with
+# a success line and nothing the agent said, and with an exit code and no
+# stderr when it failed.
+
+
+class _ReportingRunner:
+    """A runner whose child prints a report, like a real executor."""
+
+    def __init__(
+        self, *, returncode: int = 0, stdout: str = "", stderr: str = "", end: str = "exited"
+    ) -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.end = end
+
+    def run(self, argv: Any, *, cwd: Path, timeout: float | None = None) -> ProcessOutcome:
+        del argv, cwd, timeout
+        return ProcessOutcome(
+            returncode=self.returncode,
+            stdout=self.stdout,
+            stderr=self.stderr,
+            end=self.end,
+        )
+
+
+def _handoff(tmp_path: Path, runner: Any) -> Any:
+    return anyio.run(
+        lambda: workflows.run_handoff(
+            _Request(_packet(tmp_path), tmp_path), runner=runner, say=lambda _line: None
+        )
+    )
+
+
+def test_a_successful_handoff_shows_what_the_executor_reported(tmp_path: Path) -> None:
+    """Exit 0 is not "the task is done"; the report is how the caller judges."""
+    outcome = _handoff(
+        tmp_path,
+        _ReportingRunner(stdout="Changed src/a.py to return 42. Tests pass."),
+    )
+    assert outcome.status.value == "completed"
+    assert "Changed src/a.py to return 42" in outcome.text
+    assert "status 0" in outcome.text
+
+
+def test_a_failed_handoff_keeps_the_stderr_that_explains_it(tmp_path: Path) -> None:
+    outcome = _handoff(
+        tmp_path,
+        _ReportingRunner(returncode=2, stderr="error: unknown model `x`"),
+    )
+    assert outcome.status.value == "failed"
+    assert "unknown model" in outcome.error.message
+    assert "NOT confirmed done" in outcome.error.message
+
+
+def test_a_deadline_is_reported_as_a_deadline_not_an_exit_code(tmp_path: Path) -> None:
+    """The exit status is ours in that case, so naming it would mislead."""
+    outcome = _handoff(tmp_path, _ReportingRunner(returncode=-9, end="timed_out"))
+    assert outcome.status.value == "failed"
+    assert "deadline" in outcome.error.message
+    assert "exited with status" not in outcome.error.message
+
+
+def test_a_truncated_report_says_it_is_partial(tmp_path: Path) -> None:
+    outcome = _handoff(
+        tmp_path,
+        _ReportingRunner(stdout="a lot of output", end="capped"),
+    )
+    assert outcome.status.value == "failed"
+    assert "PARTIAL" in outcome.error.message
+
+
+def test_an_executor_that_printed_nothing_says_so(tmp_path: Path) -> None:
+    outcome = _handoff(tmp_path, _ReportingRunner(stdout="", stderr=""))
+    assert outcome.status.value == "completed"
+    assert "printed nothing" in outcome.text

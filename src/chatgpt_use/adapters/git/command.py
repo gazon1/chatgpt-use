@@ -1,36 +1,32 @@
-"""The Git facade: GitPython for discovery and commits, one bounded wrapper for the rest.
+"""The Git facade: the one place `git` runs, and nothing else.
 
-Issue #53 chose GitPython as the Git integration facade, with a documented
-caveat: it is in maintenance mode, and it does not replace the `git` executable.
-The trade-off is recorded in `docs/adr/0002-gitpython-facade.md`.
+**No GitPython.** Issue #53 chose it as the integration facade, and two rounds
+of review showed the choice had stopped paying for itself: every command goes
+through the bounded runner anyway (for the deadline, the output cap, the
+environment and the cancel flag, none of which GitPython provides), so the
+library was left doing repository discovery — a job `git rev-parse` does in one
+short call. It is gone, and with it a dependency pair (`gitpython` + `gitdb` +
+`smmap`) whose only remaining use was `Repo()`. `docs/adr/0002-gitpython-facade.md`
+records the reversal.
 
-What GitPython is used for
---------------------------
-Repository discovery (`Repo(…, search_parent_directories=True)`), bare-repo
-rejection, and commit/merge-base resolution through its commit objects. Those
-are the parts where its object model removes real code.
+Why the facade exists at all: `git` is a program that runs arbitrary code the
+user configured. Hooks, diff drivers, textconv and filter drivers all let a
+repository start commands, and `review` checks a worktree out of the user's
+repository. So every command goes through one wrapper that applies:
 
-What it cannot do, and why this module still wraps commands
------------------------------------------------------------
-`worktree add/remove/prune`, binary `diff`, `apply`, NUL-delimited `ls-files`
-and `add --intent-to-add` have no GitPython high-level equivalent with identical
-semantics — #53 says so explicitly, and says not to emulate intent-to-add with
-`IndexFile.add()`. So they run through `Repo.git.execute`, GitPython's own
-command wrapper: this is **not** a second generic subprocess layer, only the
-arguments and the guarantees GitPython does not add on its own.
-
-The three guarantees applied to every command:
-
-- **No hooks.** `core.hooksPath` is pinned at an empty directory. `git worktree
-  add` fires `post-checkout`, which is arbitrary code the user controls — wrong
-  for a command that promises it runs no builds.
-- **No inherited redirectors.** `Git.execute` starts from `os.environ` and only
-  *adds* to it, so an exported `GIT_WORK_TREE` or `GIT_INDEX_FILE` survives and
-  points the command at another checkout or index (observed: `fatal: bad object
-  HEAD`). The redirectors are therefore replaced with the values this
-  repository really has, not merely merged over.
-- **A deadline and an output cap.** `kill_after_timeout` kills the process; the
-  cap keeps a large `blame` or `diff` from filling memory.
+- **No hooks.** `core.hooksPath` points at a private, empty directory.
+- **No filter drivers.** `filter.<name>.clean/smudge/process` are neutralised
+  for every driver the repository configures. A filter runs on the paths that
+  look harmless: a plain `git worktree add` smudges, and `review` prepares
+  exactly such a worktree.
+- **No external diff or textconv, and no fsmonitor.** `--no-ext-diff`,
+  `--no-textconv` and `core.fsmonitor=false`.
+- **No inherited redirectors.** `GIT_DIR` and friends are REMOVED from the
+  child's environment, never pinned: pinning `GIT_INDEX_FILE` made `git
+  worktree add` write through to the user's index and drop their staged
+  entries (reproduced: 2 staged entries became 1).
+- **A deadline, a byte cap and the caller's cancel flag**, from
+  `adapters/process/output.py`.
 """
 
 from __future__ import annotations
@@ -45,9 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from git import InvalidGitRepositoryError, NoSuchPathError, Repo
-
-from ..process.output import ProcessResult, run_bounded
+from ..process.output import End, ProcessResult, run_bounded
 
 __all__ = [
     "GIT_OUTPUT_CAP",
@@ -67,6 +61,11 @@ GIT_OUTPUT_CAP = 1_000_000
 #: The environment variables that can redirect git to another checkout or index.
 REDIRECTORS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
 
+#: How much of a short answer (`rev-parse`, `config --get-regexp`) is kept.
+#: Small on purpose: these are a line or a list of keys, so a cap that cannot
+#: be reached is a cap whose truncation actually means something.
+DISCOVERY_CAP = 64_000
+
 
 class GitError(RuntimeError):
     """A git command failed, timed out, or the path is not a repository."""
@@ -84,13 +83,12 @@ class GitOutput:
 
 @dataclass(slots=True)
 class GitFacade:
-    """One repository, and the commands that need more than GitPython's API.
+    """One repository: where it is, and the commands the tools run.
 
     The `Repo` never leaves this module: `application` and the worktree adapter
     get plain values and strings, as #53 requires.
     """
 
-    repo: Repo
     root: Path
     git_dir: Path
     timeout: float = GIT_TIMEOUT
@@ -118,32 +116,65 @@ class GitFacade:
         timeout: float = GIT_TIMEOUT,
         cancelled: threading.Event | None = None,
     ) -> GitFacade:
-        """The repository containing `cwd`, refusing a bare one."""
-        try:
-            repo = Repo(cwd, search_parent_directories=True, expand_vars=False)
-        except (InvalidGitRepositoryError, NoSuchPathError) as exc:
-            raise GitError(
-                f"chatgpt-use review must run inside a git repository ({cwd}): {exc}"
-            ) from None
-        if repo.bare or repo.working_tree_dir is None:
+        """The repository containing `cwd`, refusing a bare one.
+
+        Three `git rev-parse` calls through the same bounded runner every other
+        command uses: `--show-toplevel` finds the working tree (walking up),
+        `--is-bare-repository` answers the one question that makes a worktree
+        meaningless, and `--absolute-git-dir` names the metadata directory.
+        """
+        env = dict(scrubbed_environment())
+        # Bare FIRST: a bare repository has no working tree, so
+        # `--show-toplevel` fails there and would be reported as "not a
+        # repository" — which is the wrong answer to give about a real one.
+        bare = cls._probe(["rev-parse", "--is-bare-repository"], cwd, env, timeout, cancelled)
+        if bare.returncode != 0:
+            raise GitError(f"chatgpt-use review must run inside a git repository ({cwd})")
+        if bare.stdout.strip() == "true":
             raise GitError(f"{cwd} is inside a bare repository; review needs a working tree")
+        top = cls._probe(["rev-parse", "--show-toplevel"], cwd, env, timeout, cancelled)
+        if top.returncode != 0 or not top.stdout.strip():
+            raise GitError(f"chatgpt-use review must run inside a git repository ({cwd})")
+        root = Path(top.stdout.strip())
+        found = cls._probe(["rev-parse", "--absolute-git-dir"], root, env, timeout, cancelled)
         return cls(
-            repo=repo,
-            root=Path(repo.working_tree_dir),
-            git_dir=Path(repo.git_dir),
+            root=root,
+            git_dir=Path(found.stdout.strip() or root / ".git"),
             timeout=timeout,
             cancelled=cancelled,
         )
 
-    # -- what GitPython answers directly -------------------------------------
+    @staticmethod
+    def _probe(
+        args: Sequence[str],
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout: float,
+        cancelled: threading.Event | None,
+    ) -> ProcessResult:
+        """An unisolated short question, before a facade exists to isolate with.
+
+        Discovery has to answer before the facade can apply its config, so
+        these three calls cannot use `run` yet. They are read-only, they name
+        their own directory, and they go through the bounded runner with the
+        scrubbed environment — which is the whole guarantee they need.
+        """
+        return run_bounded(
+            ["git", *args],
+            cwd=str(cwd),
+            env=dict(env),
+            timeout=timeout,
+            cancelled=cancelled,
+            cap=DISCOVERY_CAP,
+        )
+
+    # -- questions the facade answers ----------------------------------------
 
     def merge_base(self, base: str) -> str:
         """The merge-base of `base` and HEAD, as a SHA.
 
-        Through `run`, not `Repo.merge_base`: the high-level call is a separate
-        `git` invocation with no deadline, no output cap and no isolation, so
-        using it here would leave one command outside every guarantee the rest
-        of the facade makes.
+        Through `run`, so it has the deadline, the cap, the cancel flag and the
+        isolation every other command gets.
         """
         out = self.run("merge-base", base, "HEAD", check=False)
         sha = out.stdout.strip()
@@ -175,10 +206,12 @@ class GitFacade:
         if args:
             argv.extend((args[0], *self._flags_for(args), *args[1:]))
         result = self._execute(argv, stdin=stdin, cwd=cwd)
-        if result.stopped and check:
-            # A stopped command has a partial answer at best; a caller that
-            # asked for a result must not be handed one as if it were complete.
-            raise GitError(f"git {' '.join(args)} was cancelled")
+        if result.end in (End.cancelled, End.timed_out) and check:
+            # We killed it: there is no answer to report, only the fact that
+            # there is none. A CAP is different — the child produced output and
+            # the text is a real prefix of it, which is what `truncated` says,
+            # so that case still returns a result.
+            raise GitError(f"git {' '.join(args)} was {result.end.value.replace('_', ' ')}")
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()
             raise GitError(f"git {' '.join(args)} failed: {detail}")
@@ -197,7 +230,7 @@ class GitFacade:
 
         The environment is PASSED to the child, never swapped into `os.environ`.
         An earlier version replaced the process environment for the duration of
-        the call, which was wrong in two ways: with GitPython's `execute` it was
+        the call, which was wrong: it was the only way to REMOVE a variable
         the only way to *remove* an inherited `GIT_DIR`, but it is a
         process-global write, so a concurrent subprocess — the shell, ripgrep,
         another git command — could start inside the window and inherit an
@@ -207,7 +240,7 @@ class GitFacade:
         `subprocess.Popen(env=…)` takes the environment of the CHILD only, so
         the same guarantee costs nothing and races nothing. That is why git no
         longer computes a `Git` object for its working directory: `cwd` says
-        where the child runs, and GitPython is not in this path at all.
+        where the child runs; no library sits in this path at all.
         """
         return run_bounded(
             argv,
@@ -382,28 +415,55 @@ def _remove_hooks_dir() -> None:
 def _configured_filters(root: Path, env: Mapping[str, str]) -> tuple[str, ...]:
     """The filter driver names this repository configures.
 
-    Read with the same scrubbed environment as every other command, and with
-    the hooks pointed at the empty directory, so asking the question cannot run
-    anything. A failure to read the config is not fatal: an empty answer means
-    "no filter to neutralise", which is the safe reading for a repository with
-    no config to read.
+    **This fails CLOSED.** An earlier version treated any non-zero exit as
+    "no filters here", which folded four different facts into one: exit 1 is
+    `git config --get-regexp` saying there is no match, but a timeout, a cap
+    and an unreadable config exit non-zero too — and in all three cases the
+    facade went on to check out a worktree with the user's filter drivers
+    possibly still active. That is the exact promise this module makes, so an
+    unknown answer is a refusal, not an empty list.
+
+    The exit status alone cannot tell the cases apart, so the result is read
+    the way the runner reports it: `stopped`/`truncated` mean the answer is
+    incomplete no matter what the status says, and only status 1 with complete
+    output is a real "no filters".
     """
     result = run_bounded(
         ["git", "config", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
         cwd=str(root),
         env=dict(env),
         timeout=GIT_TIMEOUT,
-        cap=64_000,
+        cancelled=None,
+        cap=DISCOVERY_CAP,
     )
-    if result.returncode != 0:
-        # Exit 1 is "no match", which is the common case: no filters at all.
+    if result.stopped or result.truncated:
+        raise GitError(
+            "cannot list the repository's filter drivers: the config read was "
+            f"interrupted ({result.end.value}), and checking out with a filter "
+            "possibly active would run the user's command"
+        )
+    if result.end is End.timed_out:
+        raise GitError("cannot list the repository's filter drivers: the config read timed out")
+    if result.returncode not in (0, 1):
+        raise GitError(
+            "cannot list the repository's filter drivers: "
+            f"`git config --get-regexp` exited {result.returncode}: "
+            f"{(result.stderr or result.stdout).strip()}"
+        )
+    # Exit 1 with a complete read is the documented "no match".
+    if result.returncode == 1:
         return ()
     names: set[str] = set()
     for line in result.stdout.splitlines():
         key = line.split(" ", 1)[0]
-        parts = key.split(".")
-        if len(parts) >= 3 and parts[0] == "filter":
-            names.add(parts[1])
+        if not key.startswith("filter."):
+            continue
+        # Split on the LAST dot, not the first and not the second: a
+        # subsection may contain dots (`filter.lfs.big.clean`) and the driver
+        # name is everything between `filter.` and the final keyword.
+        name, _, keyword = key[len("filter.") :].rpartition(".")
+        if name and keyword in ("clean", "smudge", "process"):
+            names.add(name)
     return tuple(sorted(names))
 
 

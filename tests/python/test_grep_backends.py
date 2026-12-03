@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from chatgpt_use.adapters.process.output import End
 from chatgpt_use.adapters.tools import search, search_python
 from chatgpt_use.adapters.tools.executor import ToolExecutor
 from chatgpt_use.domain.enums import PermissionMode
@@ -265,7 +266,7 @@ def test_a_stopped_search_is_reported_as_partial(
     def _stopped(*_args: object, **_kwargs: object) -> object:
         from chatgpt_use.adapters.process.output import ProcessResult
 
-        return ProcessResult(returncode=-9, stdout="", stderr="", stopped=True)
+        return ProcessResult(returncode=-9, stdout="", stderr="", end=End.timed_out)
 
     monkeypatch.setattr(search, "run_bounded", _stopped)
     result = search._grep_with_rg("/usr/bin/rg", "x", tmp_path, tmp_path)
@@ -294,7 +295,7 @@ def test_a_truncated_stream_is_reported_as_partial(
     def _truncated(*_args: object, **_kwargs: object) -> object:
         from chatgpt_use.adapters.process.output import ProcessResult
 
-        return ProcessResult(returncode=0, stdout=event + "\n", stderr="", truncated=True)
+        return ProcessResult(returncode=0, stdout=event + "\n", stderr="", end=End.capped)
 
     monkeypatch.setattr(search, "run_bounded", _truncated)
     result = search._grep_with_rg("/usr/bin/rg", "hit", tmp_path, tmp_path)

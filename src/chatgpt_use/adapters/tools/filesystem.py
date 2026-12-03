@@ -20,6 +20,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .traversal import Traversal
+
 __all__ = [
     "LIST_MAX_ENTRIES",
     "LIST_MAX_VISITED",
@@ -137,15 +139,20 @@ def _skip_line(handle: object, read_size: int) -> bool:
             return True
 
 
-def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[list[str], bool]:
+def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[list[str], Traversal]:
     """The entries under `root`, relative to it, up to a budget.
 
-    Returns the names and whether the budget cut the walk. Symlinks are never
-    followed: a listing must not be a way to enumerate outside the workspace,
-    and a link loop must not hang the walk.
+    Returns the names and how much of the tree was actually read — the same
+    vocabulary `grep` and the skill tools use, because the caller has to tell
+    a budget apart from an error. `list_dir` used to get a `bool` that folded
+    an unreadable directory into "the budget cut it", which is a different fact.
+
+    Symlinks are never followed: a listing must not be a way to enumerate
+    outside the workspace, and a link loop must not hang the walk.
     """
     lines: list[str] = []
     visited = 0
+    state = Traversal.complete()
     stack = [root]
     while stack:
         directory = stack.pop()
@@ -156,12 +163,23 @@ def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[li
                 for entry in scanned:
                     visited += 1
                     if visited > LIST_MAX_VISITED or len(lines) >= max_entries:
-                        return lines, True
+                        state = state.merge(
+                            Traversal.partial(
+                                f"the listing stopped at {max_entries} entries "
+                                f"({LIST_MAX_VISITED} directories visited)"
+                            )
+                        )
+                        lines.sort()
+                        return lines, state
                     _record(entry, root, lines, stack)
-        except OSError:
-            continue
+        except OSError as exc:
+            # An unreadable directory is not a budget: the tree may hold
+            # anything, so the listing cannot be called complete.
+            state = state.merge(
+                Traversal.failed(f"cannot read {directory.name!r}: {exc.strerror or exc}")
+            )
     lines.sort()
-    return lines, False
+    return lines, state
 
 
 def _record(entry: os.DirEntry[str], root: Path, lines: list[str], stack: list[Path]) -> None:

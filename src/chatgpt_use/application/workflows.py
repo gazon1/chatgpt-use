@@ -548,16 +548,57 @@ async def run_handoff(
             status=RequestStatus.failed,
             error=ErrorInfo(kind=ErrorKind.error, message=f"failed to spawn {executor_name}"),
         )
+
+    # The agent's own words. `codex exec` and `claude -p` report the RESULT on
+    # stdout — the diff, the summary, the files touched — so dropping it left
+    # the caller with a success line and nothing the executor actually said,
+    # and with an exit code and no stderr when it failed.
+    report = outcome.stdout.strip() or outcome.stderr.strip()
+    if outcome.truncated:
+        report += (
+            "\n\n[PARTIAL: the output was cut at the capture limit, so this is "
+            "the beginning of what the executor printed.]"
+        )
+
+    if outcome.end != "exited":
+        # Killed by us, not by the agent: its exit status is ours, so reporting
+        # it as "exited with status N" would be a lie about what happened.
+        why = {
+            "timed_out": "hit its deadline and was stopped",
+            "cancelled": "was cancelled",
+            "capped": "was stopped at the output limit",
+            "pipe_held": "exited, but left a child holding its output open",
+        }.get(outcome.end, f"ended as {outcome.end}")
+        return CommandOutcome(
+            status=RequestStatus.failed,
+            error=ErrorInfo(
+                kind=ErrorKind.error,
+                message=f"{executor_name} {why}." + (f"\n\n{report}" if report else ""),
+            ),
+        )
+
     if outcome.returncode != 0:
         return CommandOutcome(
             status=RequestStatus.failed,
             error=ErrorInfo(
                 kind=ErrorKind.error,
-                message=f"{executor_name} exited with status {outcome.returncode}",
+                message=(
+                    f"{executor_name} exited with status {outcome.returncode}; "
+                    "the task is NOT confirmed done."
+                    + (f"\n\n{report}" if report else "\n\n(it printed nothing)")
+                ),
             ),
         )
+
+    # Exit 0 is not the same claim as "the task is done": the process stopped
+    # cleanly, and that is all this command can honestly say. The report is what
+    # the caller reads to judge the work.
     return CommandOutcome(
-        status=RequestStatus.completed, text=f"{executor_name} completed successfully."
+        status=RequestStatus.completed,
+        text=(
+            f"{executor_name} exited successfully (status 0). Its report:\n\n"
+            + (report if report else "(it printed nothing)")
+        ),
     )
 
 

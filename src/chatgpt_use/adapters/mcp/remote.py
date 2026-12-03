@@ -94,6 +94,14 @@ MAX_CONCURRENT_TOOL_CALLS = 8
 #: accepted is never refused for lack of a slot it will never get.
 MAX_CONCURRENT_BODIES = 8
 
+#: How long ONE request body may take to arrive, in seconds.
+#:
+#: The size and count limits bound how much a body costs; this bounds how long
+#: it may hold a slot. A client that opens a POST and dribbles never finishes,
+#: and the slot it holds is one another caller cannot have — the same wedge the
+#: endpoint's own `BODY_READ_TIMEOUT` closes, for the same reason.
+BODY_READ_TIMEOUT = 30.0
+
 #: `contract.json` → `mcp.http_server.methods.tools/call.read_only_refusal`:
 #: what a mutating tool answers under the read-only profile.
 READ_ONLY_REFUSAL = (
@@ -276,14 +284,20 @@ def serve_http(
         token_verifier=verifier,
         host=host,
     )
+    # BodyLimit is INNER and TokenGate is OUTER, which is the only order that
+    # makes the token a gate rather than a filter. Wrapping the other way round
+    # meant an unauthenticated POST had its body read and buffered first — so a
+    # client with no token could hold every body slot and block legitimate
+    # callers, and the "unauthenticated bodies are never buffered" comment
+    # beside this code described something the code did not do.
+    #
+    # The token check reads a header, so nothing about it needs the body.
+    app = BodyLimit(app)
     if token is not None:
         # Token mode: the contract's own gate. The SDK's bearer middleware is
         # the OAuth path (`?token=` is not part of it), and the contract fixes
         # both the header and the query form plus the -32000 body.
         app = TokenGate(app, BearerVerifier(token))
-    # Outermost, so an unauthenticated over-limit body is refused without being
-    # buffered either: the token check reads a header, the body never helps it.
-    app = BodyLimit(app)
     _install_token_redaction(token)
     uvicorn.run(
         app,
@@ -365,6 +379,16 @@ class BodyLimit:
     #: The refusal when every body slot is taken: `429`, and the same
     #: `-32000` shape the token gate uses, because it is the same class of
     #: answer — the request is understood and refused.
+    #: The refusal when the body did not arrive in time: `408`, same shape.
+    TOO_SLOW: ClassVar[dict[str, Any]] = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": -32000,
+            "message": f"request timeout: the body did not arrive within {BODY_READ_TIMEOUT:g}s",
+        },
+    }
+
     TOO_MANY: ClassVar[dict[str, Any]] = {
         "jsonrpc": "2.0",
         "id": None,
@@ -381,10 +405,12 @@ class BodyLimit:
         *,
         max_bytes: int = MAX_BODY_BYTES,
         max_concurrent: int = MAX_CONCURRENT_BODIES,
+        read_timeout: float = BODY_READ_TIMEOUT,
     ) -> None:
         self.app = app
         self.max_bytes = max_bytes
         self.max_concurrent = max_concurrent
+        self.read_timeout = read_timeout
         # Counted in the ASGI loop, not with a lock: `__call__` runs on the one
         # event loop, and the read below `await`s. The counter is the number of
         # bodies being buffered RIGHT NOW.
@@ -410,20 +436,29 @@ class BodyLimit:
         chunks: list[bytes] = []
         size = 0
         finished = False
-        while not finished:
-            message = await receive()
-            if message.get("type") != "http.request":
-                # A disconnect before the body ended: nothing to answer, and
-                # nothing more to hold either — the buffer goes out of scope
-                # with this frame.
-                return
-            chunk = message.get("body", b"")
-            size += len(chunk)
-            if size > self.max_bytes:
-                await self._refuse(send, self.TOO_LARGE, 400)
-                return
-            chunks.append(chunk)
-            finished = not message.get("more_body", False)
+        # The WHOLE read has a deadline, not the gap between two chunks: a
+        # client that sends one byte at a time is bounded by it too. Without
+        # this, the slot it holds is taken for as long as it likes.
+        with anyio.move_on_after(self.read_timeout) as deadline:
+            while not finished:
+                message = await receive()
+                if message.get("type") != "http.request":
+                    # A disconnect before the body ended: nothing to answer, and
+                    # nothing more to hold either — the buffer goes out of scope
+                    # with this frame, and the slot is released by the caller.
+                    return
+                chunk = message.get("body", b"")
+                size += len(chunk)
+                if size > self.max_bytes:
+                    await self._refuse(send, self.TOO_LARGE, 400)
+                    return
+                chunks.append(chunk)
+                finished = not message.get("more_body", False)
+        if deadline.cancelled_caught or not finished:
+            # Late, and only part of it: 408, because the request was not wrong,
+            # it never arrived.
+            await self._refuse(send, self.TOO_SLOW, 408)
+            return
 
         body = {"type": "http.request", "body": b"".join(chunks), "more_body": False}
         replayed = False

@@ -54,11 +54,33 @@ class ReviewWorkspacePort(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class ProcessOutcome:
-    """What running an external command ended as."""
+    """What running an external command ended as.
 
+    `end` is the port's own vocabulary, not an `int`: "the child exited 0" and
+    "we killed it at its deadline" are different facts, and a caller that has
+    only a returncode cannot tell them apart. `stdout`/`stderr` are here
+    because `handoff` runs an AGENT: its report is the result, and a run that
+    printed a diff and said "done" is not the same as one that printed nothing.
+    """
+
+    #: The child's exit status, or -1 when it never ran.
     returncode: int
-    #: `None` when the process could not be started at all.
+    #: `True` when the executable could not be started at all.
     missing: bool = False
+    stdout: str = ""
+    stderr: str = ""
+    #: `"exited"`, `"timed_out"`, `"cancelled"`, `"capped"` or `"pipe_held"`.
+    end: str = "exited"
+
+    @property
+    def succeeded(self) -> bool:
+        """The process ran to its own end with status 0."""
+        return not self.missing and self.end == "exited" and self.returncode == 0
+
+    @property
+    def truncated(self) -> bool:
+        """The captured text is a prefix of what the child printed."""
+        return self.end in ("capped", "pipe_held")
 
 
 class ProcessRunner(Protocol):

@@ -253,12 +253,9 @@ class ToolExecutor:
             raise ValueError(f"list_dir: not a directory: {path}")
         # The budget bounds the WALK, not only the printed lines: the old
         # shape sorted the whole tree and then sliced it.
-        lines, stopped = filesystem.walk_entries(path)
+        lines, traversal = filesystem.walk_entries(path)
         body = "\n".join(lines) if lines else "(empty directory)"
-        if stopped:
-            body += _budget_note(
-                "list_dir", len(lines), filesystem.LIST_MAX_ENTRIES, "Symlinks are shown with @. "
-            )
+        body += traversal.note("list_dir")
         return body
 
     def _grep(self, args: dict[str, Any]) -> str:

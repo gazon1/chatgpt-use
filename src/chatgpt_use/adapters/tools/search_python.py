@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ except ImportError:  # pragma: no cover
     regex_bound = None
 
 from .search_base import GREP_MAX_LINE_CHARS, GREP_MAX_MATCHES, GrepResult
+from .traversal import Traversal
 
 __all__ = [
     "GREP_MAX_FILES",
@@ -66,44 +68,45 @@ def grep(
     """Search `search` for `pattern`, confined to `workspace`, within budget."""
     regex = _compile(pattern)
     matches: list[str] = []
-    visited = 0
     opened = 0
-    stopped: str | None = None
+    walk = _Walk(search)
+    stop: Traversal | None = None
 
-    for path in _files_under(search):
+    for path in walk.files():
         if cancelled is not None and cancelled.is_set():
             # Checked per entry, not per match: a cancelled walk must give the
             # thread back promptly even while nothing matches.
-            return GrepResult(matches=matches, stopped="the search was cancelled")
-        visited += 1
-        if visited > GREP_MAX_VISITED:
-            stopped = f"stopped at {GREP_MAX_VISITED} entries visited"
+            stop = Traversal.partial("the search was cancelled")
             break
         opened += 1
         if opened > GREP_MAX_FILES:
-            stopped = f"stopped at {GREP_MAX_FILES} files read"
+            stop = Traversal.partial(f"stopped at {GREP_MAX_FILES} files read")
             break
         read = _read_text(path)
         if read is None:
             continue
         text, file_cut = read
-        if file_cut and stopped is None:
+        if file_cut and stop is None:
             # Recorded, not fatal: the matches found so far are real, but the
             # file was not searched to the end, so the answer is partial.
-            stopped = f"{path.name} is larger than {GREP_MAX_FILE_BYTES} bytes"
+            stop = Traversal.partial(f"{path.name} is larger than {GREP_MAX_FILE_BYTES} bytes")
         rel = _relative(path, workspace)
         try:
             for line_no, line in _matches(regex, text):
                 if len(matches) >= GREP_MAX_MATCHES:
-                    stopped = f"stopped at {GREP_MAX_MATCHES} matches"
+                    stop = Traversal.partial(f"stopped at {GREP_MAX_MATCHES} matches")
                     break
                 matches.append(f"{rel}:{line_no}: {_cut(line)}")
         except _RegexTimeout:
-            stopped = f"the pattern ran out of its {REGEX_TIMEOUT:g}s budget"
+            stop = Traversal.partial(f"the pattern ran out of its {REGEX_TIMEOUT:g}s budget")
             break
-        if stopped is not None:
+        if stop is not None:
             break
-    return GrepResult(matches=matches, stopped=stopped)
+
+    # The WALK's own verdict counts too: its budget and its unreadable
+    # directories are facts the loop above never sees.
+    stop = walk.state if stop is None else walk.state.merge(stop)
+    return GrepResult(matches=matches, traversal=stop)
 
 
 def _compile(pattern: str) -> Any:
@@ -128,40 +131,55 @@ def _compile(pattern: str) -> Any:
         raise ValueError(f"grep: invalid regex {pattern!r}: {exc}") from exc
 
 
-def _files_under(search: Path):
-    """Yield regular files under `search`, never following a symlink.
+class _Walk:
+    """A streamed walk, with the reason it stopped kept ON THE WALK.
 
-    A single file is yielded as itself. A directory is walked with `scandir`,
-    which gives the entry type without a second stat, and a symlink — to a
-    file or a directory — is skipped outright.
+    The generator used to `return` at its budget and leave the caller to
+    infer what happened from how many files came out. A tree of empty
+    directories made that inference wrong: the walk hit its visit budget with
+    almost no files yielded, and the caller reported a complete search. The
+    reason belongs to the walk, not to a count the caller re-derives.
     """
-    if search.is_symlink():
-        return
-    if search.is_file():
-        yield search
-        return
-    stack = [search]
-    visited = 0
-    while stack:
-        directory = stack.pop()
-        try:
-            # Streamed, and every entry counts — including a directory. The
-            # budget used to be checked only against yielded files, so a tree
-            # of empty directories walked for free.
-            with os.scandir(directory) as scanned:
-                for entry in scanned:
-                    visited += 1
-                    if visited > GREP_MAX_VISITED:
-                        return
-                    # `is_symlink` first: `is_file`/`is_dir` follow the link.
-                    if entry.is_symlink():
-                        continue
-                    if entry.is_dir():
-                        stack.append(Path(entry.path))
-                    elif entry.is_file():
-                        yield Path(entry.path)
-        except OSError:
-            continue
+
+    def __init__(self, search: Path) -> None:
+        self.search = search
+        self.state = Traversal.complete()
+        self.visited = 0
+
+    def files(self) -> Iterator[Path]:
+        """Yield regular files under `search`, never following a symlink."""
+        if self.search.is_symlink():
+            self.state = Traversal.partial("the path is a symlink and was not followed")
+            return
+        if self.search.is_file():
+            yield self.search
+            return
+        stack = [self.search]
+        while stack:
+            directory = stack.pop()
+            try:
+                # Streamed, and every entry counts — including a directory.
+                with os.scandir(directory) as scanned:
+                    for entry in scanned:
+                        self.visited += 1
+                        if self.visited > GREP_MAX_VISITED:
+                            self.state = Traversal.partial(
+                                f"the walk stopped at {GREP_MAX_VISITED} entries visited"
+                            )
+                            return
+                        # `is_symlink` first: `is_file`/`is_dir` follow the link.
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir():
+                            stack.append(Path(entry.path))
+                        elif entry.is_file():
+                            yield Path(entry.path)
+            except OSError as exc:
+                # An unreadable directory is NOT a budget: the tree may hold
+                # anything, so the result cannot be called complete.
+                self.state = self.state.merge(
+                    Traversal.failed(f"cannot read {directory.name!r}: {exc.strerror or exc}")
+                )
 
 
 def _read_text(path: Path) -> tuple[str, bool] | None:

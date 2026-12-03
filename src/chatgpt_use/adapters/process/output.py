@@ -1,22 +1,29 @@
 """Bounded process output, shared by every adapter that starts a subprocess.
 
-The review of PR #52 found the same defect in three places: `git`, `ripgrep` and
-the shell all captured a child's whole output into memory and *then* applied a
-limit. A large `git diff`, a chatty search or a runaway command therefore cost
-memory proportional to its output, not to the cap.
+One mechanism, because the review found the same defect in three places: `git`,
+`ripgrep` and the shell all captured a child's whole output into memory and
+*then* applied a limit. A large `git diff`, a chatty search or a runaway command
+therefore cost memory proportional to its output, not to the cap.
 
-The limit has to be applied while the pipe is read. This module does that: it
-drains stdout and stderr on their own threads into fixed-size buffers, and when
-either overflows it stops the process group and reports the result as partial.
-A child that cannot be drained blocks, so both pipes are always read.
+The limit is applied while the pipe is read: both streams are drained on their
+own threads into capped buffers, and a child that cannot be drained blocks, so
+both pipes are always read.
 
-`ProcessResult` is deliberately small — a status, the two texts, and the two
-flags a caller has to report honestly. It is not a process framework.
+Two things this module is careful about, both from review:
+
+- **Units are BYTES.** The cap counts bytes on the wire and is reported in
+  bytes. "Characters" of UTF-8 and bytes are different numbers, and a limit
+  that does not say which is which cannot be checked against the memory it
+  claims to bound. Text is decoded only after the capture.
+- **A CLI killed by its own deadline is not the same as one that exited with a
+  code.** `End` names the five ways a run can finish, so a caller never has to
+  infer "timed out" from an exit status that a child could also have chosen.
 """
 
 from __future__ import annotations
 
 import contextlib
+import enum
 import os
 import signal
 import subprocess
@@ -29,30 +36,82 @@ from typing import Any
 
 __all__ = [
     "DEFAULT_CAP",
+    "End",
     "ProcessResult",
     "drain",
     "kill_tree",
     "run_bounded",
 ]
 
-#: How much of one stream is kept by default.
+#: How many BYTES of one stream are kept by default.
 DEFAULT_CAP = 1_000_000
 
 #: How often a wait loop checks its deadline and its cancel flag.
 _POLL = 0.05
 
+#: How long the drain threads get to reach EOF once the child has exited.
+#:
+#: A grandchild that inherited the pipe keeps it open after its parent is gone,
+#: so `read()` never returns EOF and a plain `join()` waits for a pipe nobody
+#: will close. The read ends are ours: after this grace we kill the group and
+#: close them, which is what turns "waits forever" into "waits a moment".
+DRAIN_GRACE = 2.0
+
+
+class End(enum.Enum):
+    """How a bounded run finished.
+
+    Five outcomes, because a caller has to tell them apart and none of them is
+    derivable from another:
+
+    - `exited` — the child chose to stop; `returncode` is its own.
+    - `timed_out` — the deadline killed it; the returncode is ours, not its.
+    - `cancelled` — the caller's flag killed it.
+    - `capped` — the output cap killed it: the text is a prefix.
+    - `pipe_held` — the child exited but a descendant held the pipe; the text
+      is what arrived before the grace ran out.
+    """
+
+    exited = "exited"
+    timed_out = "timed_out"
+    cancelled = "cancelled"
+    capped = "capped"
+    pipe_held = "pipe_held"
+
+    @property
+    def killed(self) -> bool:
+        """Did WE stop the child, rather than it stopping itself?"""
+        return self is not End.exited
+
+    @property
+    def complete(self) -> bool:
+        """Is the captured text the whole output?"""
+        return self is End.exited
+
 
 @dataclass(frozen=True, slots=True)
 class ProcessResult:
-    """What a bounded run produced."""
+    """What a bounded run produced.
+
+    `stdout`/`stderr` are the captured text; `captured_bytes` is how much of it
+    there is, in the unit the cap is expressed in.
+    """
 
     returncode: int
     stdout: str
     stderr: str
-    #: A cap was reached; the text is a prefix, not the whole output.
-    truncated: bool = False
-    #: The deadline or the cancel flag stopped it.
-    stopped: bool = False
+    end: End = End.exited
+    captured_bytes: int = 0
+
+    @property
+    def truncated(self) -> bool:
+        """The text is a prefix of the output, not the whole of it."""
+        return self.end in (End.capped, End.pipe_held)
+
+    @property
+    def stopped(self) -> bool:
+        """We killed the child (deadline, cancel or cap)."""
+        return self.end.killed
 
 
 def run_bounded(
@@ -66,7 +125,7 @@ def run_bounded(
     cap: int = DEFAULT_CAP,
     merge_stderr: bool = False,
 ) -> ProcessResult:
-    """Run `argv`, keeping at most `cap` characters of each stream.
+    """Run `argv`, keeping at most `cap` BYTES of each stream.
 
     `merge_stderr` sends stderr into stdout, for a child whose output is one
     interleaved log (a shell command's progress, say).
@@ -97,37 +156,59 @@ def run_bounded(
         _feed(proc, stdin)
 
     deadline = None if not timeout or timeout <= 0 else time.monotonic() + timeout
-    stopped = False
+    end = End.exited
     while True:
         code = proc.poll()
         if code is not None:
             break
-        if (cancelled is not None and cancelled.is_set()) or (
-            deadline is not None and time.monotonic() >= deadline
-        ):
-            stopped = True
-            kill_tree(proc)
-            code = proc.wait()
-            break
-        if out.truncated or (err is not None and err.truncated):
+        if cancelled is not None and cancelled.is_set():
+            end = End.cancelled
+        elif deadline is not None and time.monotonic() >= deadline:
+            end = End.timed_out
+        elif out.truncated or (err is not None and err.truncated):
             # The cap is the point of this call: stop the child rather than
             # keep draining output nobody will read.
-            stopped = True
+            end = End.capped
+        if end is not End.exited:
             kill_tree(proc)
             code = proc.wait()
             break
         time.sleep(_POLL)
 
-    out.join()
-    if err is not None:
-        err.join()
+    # The child is gone, but a DESCENDANT may still hold the pipe. Wait a
+    # bounded time for EOF, then stop the tree and take the read ends away so
+    # the readers cannot block for ever on a pipe nobody will close.
+    held = not _settle(out, err)
+    if held:
+        kill_tree(proc)
+        for reader in (out, err):
+            reader.close()  # type: ignore[union-attr]
+        _settle(out, err)
+        if end is End.exited:
+            end = End.pipe_held
+    # A fast child can finish before the wait loop ever observes the cap, so the
+    # drains' own verdict decides this — not the loop's. Without it, a run that
+    # printed 5 KB into a 100-byte cap reported `exited` and `truncated: False`
+    # while handing back an obviously cut prefix.
+    if end is End.exited and (out.truncated or (err is not None and err.truncated)):
+        end = End.capped
     return ProcessResult(
         returncode=code,
         stdout=out.text(),
         stderr="" if err is None else err.text(),
-        truncated=out.truncated or (err is not None and err.truncated),
-        stopped=stopped,
+        end=end,
+        captured_bytes=out.size + (0 if err is None else err.size),
     )
+
+
+def _settle(*readers: _Drain | None) -> bool:
+    """Give the readers `DRAIN_GRACE` to finish. False when one is still stuck."""
+    stop = time.monotonic() + DRAIN_GRACE
+    for reader in readers:
+        if reader is None:
+            continue
+        reader.join(max(0.0, stop - time.monotonic()))
+    return all(reader is None or not reader.is_alive() for reader in readers)
 
 
 def kill_tree(proc: subprocess.Popen[Any]) -> None:
@@ -179,24 +260,36 @@ class _Drain(threading.Thread):
         self._stream = stream
         self._cap = cap
         self._chunks: list[bytes] = []
-        self._size = 0
+        self.size = 0
         self.truncated = False
+
+    def close(self) -> None:
+        """Take the read end away, so a blocked `read()` returns."""
+        with contextlib.suppress(OSError, ValueError):
+            if self._stream is not None:
+                self._stream.close()
 
     def run(self) -> None:
         if self._stream is None:
             return
         while True:
-            chunk = self._stream.read(65_536)
+            try:
+                chunk = self._stream.read(65_536)
+            except (OSError, ValueError):
+                # The descriptor was closed under us: that is the bound doing
+                # its job, not an error to report.
+                self.truncated = True
+                return
             if not chunk:
                 break
-            room = self._cap - self._size
+            room = self._cap - self.size
             if room <= 0:
                 self.truncated = True
                 # Keep reading so the child is not blocked on a full pipe;
                 # nothing more is kept.
                 continue
             self._chunks.append(chunk[:room])
-            self._size += min(len(chunk), room)
+            self.size += min(len(chunk), room)
             if len(chunk) > room:
                 self.truncated = True
 

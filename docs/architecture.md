@@ -32,7 +32,7 @@ nothing else.
 | `application` | The use cases: ask, run, review, work, handoff, resume, cancel — plus the ports they declare. | `domain` |
 | `adapters/browser` | The `chrome-use` subprocess adapter, the DOM probes, the conversation transport, the turn state machine. | `domain`, `infrastructure` |
 | `adapters/tools` | The tool catalog and schemas, the filesystem/shell/git implementations, the permission and approval policy. | `domain` |
-| `adapters/git` | The one place `git` runs: discovery through GitPython, every command through the bounded runner. | `domain` |
+| `adapters/git` | The one place `git` runs: discovery and every command through the shared bounded runner, with hooks, filter drivers and redirectors neutralised. | `domain` |
 | `adapters/process` | The one bounded-capture mechanism every subprocess owner shares (`output.py`, a leaf), and the `handoff` runner over it. | `application` (the port), `domain` |
 | `adapters/mcp`, `adapters/http` | The MCP servers and the Anthropic-compatible endpoint. | `application`, `domain` |
 | `infrastructure` | The receipt persistence, the surface lock, the paths, the update check, the process-wide SIGTERM owner (`infrastructure/lifecycle.py`, #36). | `domain` |
@@ -111,6 +111,23 @@ The use cases depend on the ports, never on the adapters. The ports land with
 the use cases that need them (#15, #16); until then the application layer has
 nothing to inject, and an unused `Protocol` would be an abstraction without a
 use.
+
+### Two process contracts, on purpose
+
+There is **one bounded-capture mechanism** — `adapters/process/output.py` —
+and **two owners** with different lifecycles. That is the split, not an
+oversight:
+
+| Owner | What it owns | Why it is not the other one |
+|---|---|---|
+| `adapters/process/runner.py` | One `handoff` command: an argv, a deadline, a report. | Runs to completion and exits. Its result is text the caller reads. |
+| `adapters/browser/process.py` | The `chrome-use` session: spawn, health, shutdown, restart. | A long-lived process with a lifecycle of its own: it is started before a turn, kept across turns, and deliberately NOT killed by a turn's timeout. |
+
+Both share the capture, the cap, the process-tree kill and the wait loop. What
+they must not share is a single "universal ProcessRunner" class: a session that
+outlives the request and a command that answers one are different contracts,
+and one class pretending to be both would make the browser's shutdown path look
+like a command's exit.
 
 ## Resource ownership
 

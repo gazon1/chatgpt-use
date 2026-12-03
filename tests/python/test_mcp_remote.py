@@ -713,3 +713,155 @@ def test_the_two_limits_are_separate_numbers() -> None:
     assert remote.MAX_BODY_BYTES > 0
     # One body slot per call slot, so an accepted request is never starved.
     assert remote.MAX_CONCURRENT_BODIES >= remote.MAX_CONCURRENT_TOOL_CALLS
+
+
+# -- fifth review: the gate is OUTSIDE the body reader (P1-2) --------------
+#
+# Wrapping the other way round meant an unauthenticated POST had its body read
+# and buffered BEFORE the token was checked, so a client with no token could
+# hold every body slot and keep legitimate callers out. These tests decide the
+# order and the ASGI request lifecycle around it.
+
+
+def _gate_stack(served: list[str]) -> Any:
+    """TokenGate outside BodyLimit, as `serve_http` builds it."""
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, send
+        body = b""
+        while True:
+            message = await receive()
+            body += message.get("body", b"")
+            if not message.get("more_body"):
+                break
+        served.append(body.decode())
+
+    return remote.TokenGate(remote.BodyLimit(app), remote.BearerVerifier("ok"))
+
+
+def test_an_unauthenticated_post_never_has_its_body_read() -> None:
+    """The finding: the body was buffered before the token was checked."""
+    served: list[str] = []
+    sent: list[dict[str, Any]] = []
+    reads: list[int] = []
+
+    stack = _gate_stack(served)
+
+    async def receive() -> dict[str, Any]:
+        reads.append(1)
+        return {"type": "http.request", "body": b"x" * 4096, "more_body": True}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    anyio.run(stack, {"type": "http", "method": "POST", "headers": []}, receive, send)
+    assert sent[0]["status"] == 401
+    assert served == []
+    assert reads == [], "an unauthorised body was read"
+
+
+def test_an_authenticated_post_still_reaches_the_tool() -> None:
+    served: list[str] = []
+    sent: list[dict[str, Any]] = []
+    stack = _gate_stack(served)
+    pending = [{"type": "http.request", "body": b'{"a":1}', "more_body": False}]
+
+    async def receive() -> dict[str, Any]:
+        return pending.pop(0)
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    anyio.run(
+        stack,
+        {
+            "type": "http",
+            "method": "POST",
+            "headers": [(b"authorization", b"Bearer ok")],
+        },
+        receive,
+        send,
+    )
+    assert served == ['{"a":1}']
+    assert sent == []
+
+
+def test_a_slow_body_is_refused_when_its_deadline_expires() -> None:
+    """A client that dribbles cannot hold a slot for ever."""
+    served: list[str] = []
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, receive, send
+        served.append("served")
+
+    limit = remote.BodyLimit(app, read_timeout=0.05)
+    received = [0]
+
+    async def receive() -> dict[str, Any]:
+        received[0] += 1
+        await anyio.sleep(0.05)
+        return {"type": "http.request", "body": b"x", "more_body": True}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
+    assert served == []
+    assert sent[0]["status"] == 408
+    assert json.loads(sent[1]["body"])["error"]["code"] == -32000
+    assert received[0] <= 3, "the deadline did not stop the read"
+
+
+def test_a_disconnect_mid_body_answers_nothing_and_frees_the_slot() -> None:
+    served: list[str] = []
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, receive, send
+        served.append("served")
+
+    limit = remote.BodyLimit(app)
+    pending = [
+        {"type": "http.request", "body": b"x", "more_body": True},
+        {"type": "http.disconnect"},
+    ]
+
+    async def receive() -> dict[str, Any]:
+        return pending.pop(0)
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
+    assert served == []
+    assert sent == []
+    assert limit._reading == 0, "a disconnect leaked its body slot"
+
+
+def test_a_replayed_body_reports_a_later_disconnect_rather_than_ending() -> None:
+    """After the body is spent, `receive()` must still see the disconnect."""
+    seen: list[str] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, send
+        first = await receive()
+        seen.append(first["type"])
+        second = await receive()
+        seen.append(second["type"])
+
+    limit = remote.BodyLimit(app)
+    pending = [
+        {"type": "http.request", "body": b"{}", "more_body": False},
+        {"type": "http.disconnect"},
+    ]
+
+    async def receive() -> dict[str, Any]:
+        return pending.pop(0)
+
+    async def send(message: dict[str, Any]) -> None:
+        del message
+
+    anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
+    assert seen == ["http.request", "http.disconnect"]
+    assert limit._reading == 0

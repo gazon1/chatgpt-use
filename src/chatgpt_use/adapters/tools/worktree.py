@@ -55,7 +55,7 @@ class _Located(ReviewWorkspace):
 def prepare_workspace(cwd: Path, base: str) -> ReviewWorkspace:
     """A detached worktree of HEAD with the working tree's changes applied.
 
-    Discovery and the merge-base come from GitPython (`adapters/git`); the
+    Discovery and the merge-base come from the git facade (`adapters/git`); the
     worktree commands and the binary patch go through its bounded wrapper. No
     `Repo` object leaves that module.
     """

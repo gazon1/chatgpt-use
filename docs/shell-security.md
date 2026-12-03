@@ -38,6 +38,32 @@ filter only removes values that were already exported into its environment.
 **Treat `dangerous` as "I am giving this model a terminal as me."** It inherits
 the full environment and gates nothing.
 
+## The path check is static, not race-free
+
+`write_file`, `edit_file` and `read_file` confine the path to the workspace.
+That check is real, and it is **not** an atomic sandbox:
+
+- it resolves the path (`Path.resolve`) and compares the result against the
+  workspace root, so a symlink that leaves the workspace, a `..` component and
+  an absolute path out of tree are all refused;
+- the file operation happens *afterwards* — `mkdir`, `open`, `stat`,
+  `os.replace` — so a process that can write to the workspace can swap a
+  component for a symlink in between. Closing that needs dirfd-relative
+  operations with `O_NOFOLLOW` and an inode check on every hop, which is a
+  different piece of work and is not claimed here.
+
+**The threat model, stated plainly:** the check protects against the paths a
+model *asks for* — traversal, an out-of-tree link, an absolute path — not
+against another process racing the filesystem while a tool runs. If a caller
+can write into the workspace concurrently, treat the confinement as advisory.
+
+Two properties do hold whatever the race does:
+
+- `write_file` writes through a temp file and `os.replace`, so a failed write
+  leaves the old file intact rather than half-written;
+- a write never goes *through* an outward symlink: the outward link is refused
+  at resolve time, and an inward one resolves to a path the check approved.
+
 ## The remote MCP server
 
 The remote `mcp` server authenticates the *client*: a shared token proves the

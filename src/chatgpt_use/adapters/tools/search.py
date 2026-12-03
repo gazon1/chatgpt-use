@@ -34,6 +34,7 @@ from typing import Any
 
 from ..process.output import run_bounded
 from .search_base import GREP_MAX_LINE_CHARS, GREP_MAX_MATCHES, GrepResult
+from .traversal import Traversal
 
 __all__ = [
     "GREP_MAX_LINE_CHARS",
@@ -121,9 +122,12 @@ def _grep_with_rg(
     except OSError as exc:
         raise ValueError(f"grep: could not run ripgrep: {exc}") from None
     if cancelled is not None and cancelled.is_set():
-        return GrepResult(matches=[], stopped="the search was cancelled")
+        return GrepResult(matches=[], traversal=Traversal.partial("the search was cancelled"))
     if run.stopped and not run.stdout:
-        return GrepResult(matches=[], stopped=f"the search ran out of its {GREP_TIMEOUT:g}s budget")
+        return GrepResult(
+            matches=[],
+            traversal=Traversal.partial(f"the search ran out of its {GREP_TIMEOUT:g}s budget"),
+        )
 
     # Exit 1 is "no matches". Exit 2 is an error, but `rg` still prints the
     # matches it found before it; only a failure with no output is fatal.
@@ -157,7 +161,8 @@ def _grep_with_rg(
         # prefix, and saying so is the difference between "no more matches" and
         # "I stopped looking".
         stopped = f"the search output reached its {RG_OUTPUT_CAP} character budget"
-    return GrepResult(matches=matches, stopped=stopped)
+    traversal = Traversal.partial(stopped) if stopped else Traversal.complete()
+    return GrepResult(matches=matches, traversal=traversal)
 
 
 def _render(event: dict[str, Any], workspace: Path) -> str | None:
