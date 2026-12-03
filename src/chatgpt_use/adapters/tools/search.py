@@ -173,7 +173,7 @@ def _grep_with_rg(
         rendered = _render(event, workspace)
         if rendered is not None:
             matches.append(rendered)
-    if stopped is None and (run.truncated or run.stopped):
+    if stopped is None and (run.partial or run.stopped):
         # The pipe cap cut the JSON before the match cap did: the answer is a
         # prefix, and saying so is the difference between "no more matches" and
         # "I stopped looking".

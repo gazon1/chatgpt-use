@@ -78,7 +78,12 @@ class GitOutput:
     stdout: str
     stderr: str
     returncode: int
+    #: The BYTE CAP was hit. One meaning, like `ProcessResult.truncated`: a
+    #: held pipe is a different fact and must not be reported as this one.
     truncated: bool = False
+    #: The output is a PREFIX, for any reason (cap or held pipe). What a caller
+    #: that hands the text on needs, because either is an incomplete answer.
+    partial: bool = False
 
 
 @dataclass(slots=True)
@@ -232,6 +237,7 @@ class GitFacade:
             stderr=_text(result.stderr),
             returncode=result.returncode,
             truncated=result.truncated,
+            partial=result.partial,
         )
 
     def _execute(
@@ -468,7 +474,7 @@ def _configured_filters(
     unknown answer is a refusal, not an empty list.
 
     The exit status alone cannot tell the cases apart, so the result is read
-    the way the runner reports it: `stopped`/`truncated` mean the answer is
+    the way the runner reports it: `stopped`/`partial` mean the answer is
     incomplete no matter what the status says, and only status 1 with complete
     output is a real "no filters".
     """
@@ -480,7 +486,7 @@ def _configured_filters(
         cancelled=cancelled,
         cap=DISCOVERY_CAP,
     )
-    if result.stopped or result.truncated:
+    if result.stopped or result.partial:
         raise GitError(
             "cannot list the repository's filter drivers: the config read was "
             f"interrupted ({result.end.value}), and checking out with a filter "

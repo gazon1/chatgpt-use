@@ -162,6 +162,26 @@ def test_a_failure_right_after_the_directory_is_made_leaves_nothing(
     assert not leftovers, f"a cancelled prepare left {leftovers} behind"
 
 
+def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:
+    """`truncated` means the CAP; `partial` is the broader prefix (review R10).
+
+    Same conflation the shell result had, one layer down: a caller reporting
+    the output hit its 1 MB limit cannot act on a descendant having left the
+    pipe open, and the remedies differ. Both are prefixes, so `partial` is the
+    honest question for a caller that hands the text on.
+    """
+    from chatgpt_use.adapters.process.output import ProcessResult
+
+    capped = ProcessResult(returncode=0, stdout="x", stderr="", end=End.capped)
+    held = ProcessResult(returncode=0, stdout="x", stderr="", end=End.pipe_held)
+    whole = ProcessResult(returncode=0, stdout="x", stderr="", end=End.exited)
+
+    assert capped.truncated and capped.partial
+    assert not held.truncated, "a held pipe was reported as a byte-cap truncation"
+    assert held.partial, "a held pipe is still a prefix"
+    assert not whole.truncated and not whole.partial
+
+
 def test_wait_bounded_reports_the_cap_and_not_a_full_result() -> None:
     import subprocess
 

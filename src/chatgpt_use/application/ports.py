@@ -90,7 +90,17 @@ class ProcessOutcome:
 
     @property
     def truncated(self) -> bool:
-        """The captured text is a prefix of what the child printed."""
+        """The BYTE CAP was hit, so the text is a prefix.
+
+        One meaning: a caller reporting "the output hit its limit" cannot act on
+        a held pipe, which is a different failure with a different remedy. Use
+        `partial` to ask the broader question.
+        """
+        return self.end == "capped"
+
+    @property
+    def partial(self) -> bool:
+        """The captured text is a prefix of what the child printed, for any reason."""
         return self.end in ("capped", "pipe_held")
 
 

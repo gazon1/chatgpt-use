@@ -173,16 +173,20 @@ def _copy_changes(
 
 
 def _refuse_if_cut(output: GitOutput, what: str) -> None:
-    """Refuse the review when git's answer was cut at the output cap.
+    """Refuse the review when git's answer is a PREFIX, for any reason.
 
     The facade bounds every command's output to keep memory finite. For most
     callers that is a note on the result; for THESE it is a correctness
     problem, because the worktree is built out of what the command printed. A
-    truncated `diff` or `ls-files` builds a worktree that is quietly missing
-    part of the user's work, and the review then reports on a change it never
-    saw — the one thing it must not do.
+    cut `diff` or `ls-files` builds a worktree that is quietly missing part of
+    the user's work, and the review then reports on a change it never saw — the
+    one thing it must not do.
+
+    `partial`, not `truncated`: the cap is only one way the text can be a
+    prefix. A descendant holding the pipe cuts it just as short, and a worktree
+    built from that answer is just as incomplete (reviews R8, R10).
     """
-    if output.truncated:
+    if output.partial:
         raise GitError(
             f"{what} is larger than the {GIT_OUTPUT_CAP} byte limit, so the review "
             "worktree would be missing part of your work. Commit some of it, or "

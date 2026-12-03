@@ -698,10 +698,13 @@ async def run_handoff(
     # the caller with a success line and nothing the executor actually said,
     # and with an exit code and no stderr when it failed.
     report = outcome.stdout.strip() or outcome.stderr.strip()
-    if outcome.truncated:
+    # `partial`, not `truncated`: the report is a prefix whether the cap cut it
+    # or the pipe was held open, and either way handing it back as the whole of
+    # what the executor said is a lie the caller cannot detect.
+    if outcome.partial:
         report += (
-            "\n\n[PARTIAL: the output was cut at the capture limit, so this is "
-            "the beginning of what the executor printed.]"
+            "\n\n[PARTIAL: the output was cut short, so this is the beginning "
+            "of what the executor printed.]"
         )
 
     if outcome.end != "exited":

@@ -107,7 +107,26 @@ class ProcessResult:
 
     @property
     def truncated(self) -> bool:
-        """The text is a prefix of the output, not the whole of it."""
+        """The BYTE CAP was hit: the text is a prefix of the output.
+
+        One meaning, because a caller deciding whether to report "the output hit
+        its 1 MB limit" cannot act on "a descendant left the pipe open" — the
+        remedies differ. `pipe_held` is a late EOF, not a limit, and it has its
+        own place in `end`: reviews R8 and R10 both found the two folded
+        together, once in `ShellResult` and once here.
+        """
+        return self.end is End.capped
+
+    @property
+    def partial(self) -> bool:
+        """The text is a prefix of the output, for ANY reason.
+
+        The honest question for most callers is this one, not `truncated`: a
+        `git diff` read through a cap and a `git diff` cut short because a
+        descendant held the pipe are both incomplete answers, and a caller that
+        hands either back unlabelled claims completeness. `truncated` adds the
+        narrower "which kind" on top.
+        """
         return self.end in (End.capped, End.pipe_held)
 
     @property

@@ -410,7 +410,10 @@ class ToolExecutor:
         except GitError as exc:
             raise ValueError(str(exc)) from None
         out = result.stdout
-        if result.truncated or len(out) > GIT_OUTPUT_CAP:
+        # `partial`, not `truncated`: a diff cut by the cap and a diff cut
+        # because a descendant held the pipe are both prefixes, and handing
+        # either back unlabelled claims a completeness this call does not have.
+        if result.partial or len(out) > GIT_OUTPUT_CAP:
             # The facade bounded the output while it read the pipe, so the
             # text here is a PREFIX. Saying so is the whole contract: a partial
             # diff handed back without a note reads as the complete change, and
