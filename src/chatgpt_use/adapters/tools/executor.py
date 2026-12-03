@@ -749,17 +749,29 @@ PARTIAL_FOOTER_MAX = 2_000
 
 
 def _partial_footer(content: str) -> str:
-    """The trailing `[PARTIAL: …]` block of a result, if it ends with one."""
-    marker = "[PARTIAL"
-    start = content.rfind(marker)
-    if start == -1:
-        return ""
-    # Only a FOOTER: it has to reach the end of the result, possibly across a
-    # couple of lines of continuation.
-    tail = content[start:]
-    if "\n\n" in tail:
-        return ""
-    return tail.strip()
+    """The trailing status footer of a result, if it ends with one.
+
+    The REAL formats come from `Traversal.note()` and are `[<kind>: PARTIAL —
+    ...]` and `[<kind>: FAILED — ...]` (review R25). Matching `[PARTIAL` was
+    wrong twice over: it never found a traversal footer, and the test that
+    covered it built a synthetic string in that wrong shape, so it proved
+    nothing about the real output. `[PARTIAL:` is kept for the notes the
+    executor writes itself.
+    """
+    for marker in (": PARTIAL — ", ": FAILED — ", "[PARTIAL"):
+        start = content.rfind(marker)
+        if start == -1:
+            continue
+        # Back up to the opening bracket of that footer, then keep it only if
+        # it reaches the END of the result.
+        opened = content.rfind("[", 0, start)
+        if opened == -1:
+            continue
+        tail = content[opened:]
+        if "\n\n" in tail.strip():
+            continue
+        return tail.strip()
+    return ""
 
 
 def read_window(text: str, *, offset: int, limit: int, max_chars: int) -> str:

@@ -669,33 +669,32 @@ def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> N
     assert "broken" in listing, listing
 
 
-def test_a_capped_listing_keeps_the_note_that_names_what_was_skipped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Review R23: `_cap` kept only the beginning, so the footer was lost.
+def test_a_capped_listing_keeps_the_REAL_partial_footer() -> None:
+    """Review R23 and R25: the footer must survive the cap AND be recognised.
 
-    `list_skills` puts the named PARTIAL note at the END. A listing long
-    enough to exceed `RESULT_MAX_CHARS` therefore lost the one line that said
-    which skill was missing — a truncated inventory with no reason given.
+    The first version of this test built `[PARTIAL: …]` by hand. The real
+    footer comes from `Traversal.note()` and reads `[list_skills: PARTIAL —
+    …]`, so `_partial_footer` did not recognise it and the test proved nothing
+    about the output a caller actually gets. This one uses the real note.
     """
     from chatgpt_use.adapters.tools import executor as executor_module
     from chatgpt_use.adapters.tools.executor import _cap
+    from chatgpt_use.adapters.tools.traversal import Traversal
 
-    body = "- skill: " + "x" * 500
-    note = "\n[PARTIAL: broken was not read: I/O error]"
-    capped = _cap(body * 200 + note)
+    footer = Traversal.partial("broken was not read: I/O error").note("list_skills")
+    content = ("- skill: " + "x" * 500) * 200 + footer
+    capped = _cap(content)
 
-    # The cap STILL HOLDS, plus at most the bounded footer (review R24): a huge
-    # PARTIAL block may not defeat the size guarantee it exists to warn about.
+    assert "broken was not read" in capped, "the specific warning was lost in the cut"
+    assert "PARTIAL" in capped
+    # The generic note is there too: the caller is told it was cut, and why.
+    assert "truncated" in capped.lower() or "showing" in capped.lower()
+    # And the size guarantee still holds (review R24).
     assert len(capped) <= (
         executor_module.RESULT_MAX_CHARS
         + executor_module.PARTIAL_FOOTER_MAX
         + len(executor_module.TRUNCATION_NOTE.format(total=0, limit=0))
-    ), len(capped)
-    assert "broken" in capped, "the specific warning was lost in the cut"
-    assert "PARTIAL" in capped
-    # The generic note is still there: both facts are told.
-    assert "truncated" in capped.lower() or "showing" in capped.lower()
+    )
 
 
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:
