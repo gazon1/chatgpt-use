@@ -717,11 +717,37 @@ _UMASK = _current_umask()
 
 
 def _cap(content: str) -> str:
+    """Bound a result, and keep any PARTIAL footer it already carries.
+
+    A generic "output was cut" note does not replace a SPECIFIC one (review
+    R23): a listing whose last line says WHICH skill could not be read loses
+    exactly that line when the cap keeps only the beginning, so the caller is
+    told the list is short without being told why — or that a skill is missing
+    at all. The footer's space is reserved before the cut, so the specific
+    warning survives next to the generic one.
+    """
     total = len(content)
     if total <= RESULT_MAX_CHARS:
         return content
-    cut = content[:RESULT_MAX_CHARS]
-    return cut + "\n" + TRUNCATION_NOTE.format(total=total, limit=RESULT_MAX_CHARS)
+    footer = _partial_footer(content)
+    budget = RESULT_MAX_CHARS - (len(footer) + 1 if footer else 0)
+    cut = content[: max(0, budget)]
+    note = "\n" + TRUNCATION_NOTE.format(total=total, limit=RESULT_MAX_CHARS)
+    return cut + (("\n" + footer) if footer else "") + note
+
+
+def _partial_footer(content: str) -> str:
+    """The trailing `[PARTIAL: …]` block of a result, if it ends with one."""
+    marker = "[PARTIAL"
+    start = content.rfind(marker)
+    if start == -1:
+        return ""
+    # Only a FOOTER: it has to reach the end of the result, possibly across a
+    # couple of lines of continuation.
+    tail = content[start:]
+    if "\n\n" in tail:
+        return ""
+    return tail.strip()
 
 
 def read_window(text: str, *, offset: int, limit: int, max_chars: int) -> str:

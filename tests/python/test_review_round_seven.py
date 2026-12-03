@@ -669,6 +669,29 @@ def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> N
     assert "broken" in listing, listing
 
 
+def test_a_capped_listing_keeps_the_note_that_names_what_was_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review R23: `_cap` kept only the beginning, so the footer was lost.
+
+    `list_skills` puts the named PARTIAL note at the END. A listing long
+    enough to exceed `RESULT_MAX_CHARS` therefore lost the one line that said
+    which skill was missing — a truncated inventory with no reason given.
+    """
+    from chatgpt_use.adapters.tools import executor as executor_module
+    from chatgpt_use.adapters.tools.executor import _cap
+
+    body = "- skill: " + "x" * 500
+    note = "\n[PARTIAL: broken was not read: I/O error]"
+    capped = _cap(body * 200 + note)
+
+    assert len(capped) + 400 > executor_module.RESULT_MAX_CHARS  # it DID cut
+    assert "broken" in capped, "the specific warning was lost in the cut"
+    assert "PARTIAL" in capped
+    # The generic note is still there: both facts are told.
+    assert "truncated" in capped.lower() or "showing" in capped.lower()
+
+
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:
     """`truncated` means the CAP; `partial` is the broader prefix (review R10).
 
