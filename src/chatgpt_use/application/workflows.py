@@ -448,12 +448,29 @@ async def _drive_work(
         # A thin report is NOT a reason to send the task again — but it IS a
         # reason not to call the run complete. The caller reports `incomplete`.
         return transcript, thin
+
+    # ONE rule for every turn, the last one included: the work is done only
+    # when the reply ENDS with an unambiguous `STATUS: DONE` AND the report
+    # is not thin. Two separate ways this used to go wrong:
+    #
+    # - the check sat at the TOP of the loop, so a `STATUS: DONE` on the last
+    #   permitted turn was never looked at and `--max-turns 1` reported
+    #   `incomplete` for a task that finished on turn 1;
+    # - `thin` was ignored here, so a reply that was nothing but
+    #   `STATUS: DONE` — no evidence of a single tool call — counted as
+    #   done. A marker is a claim; a thin report is the absence of anything
+    #   supporting it, and #62 says an unknown state is not a completed one.
+    def finished(text: str, is_thin: bool) -> bool:
+        return not is_thin and _status_is_done(text)
+
     turn = 1
     limit = max(1, max_turns)
-    while turn < limit:
-        if _status_is_done(reply):
+    while True:
+        if finished(reply, thin):
             say(f"loop: ChatGPT reported STATUS: DONE after {turn} turn(s)")
             return transcript, False
+        if turn >= limit:
+            break
         turn += 1
         say(f"loop: turn {turn}/{max_turns} — sending continue")
         cont = (
@@ -465,11 +482,10 @@ async def _drive_work(
         transcript += "\n\n---\n\n" + reply
         if thin:
             say("the last turn's report shows no evidence of a real tool call")
-        if turn >= limit and not _status_is_done(reply):
-            say(
-                f"loop: hit --max-turns {max_turns} without STATUS: DONE — "
-                "returning progress so far"
-            )
+    say(
+        f"loop: hit --max-turns {max_turns} without a substantiated STATUS: DONE — "
+        "returning progress so far"
+    )
     return transcript, True
 
 
@@ -510,11 +526,16 @@ async def _send_until_substantive(
 def _is_thin_report(reply: str) -> bool:
     """Does the reply show no evidence of a real tool call?"""
     text = reply.strip()
-    if len(text) < 40:
-        return True
     lower = text.lower()
+    # EVIDENCE FIRST, then length, then hedging. The order matters now that a
+    # thin report is reported as `incomplete` rather than re-sent: judging by
+    # length first called "$ make all tests passed" thin, so a short but
+    # genuinely evidenced report became an incomplete run. A tool marker is
+    # proof the tools were called; brevity is not proof they were not.
     if any(marker in lower for marker in _STRONG):
         return False
+    if len(text) < 40:
+        return True
     return any(marker in lower for marker in HEDGE_MARKERS)
 
 

@@ -839,6 +839,46 @@ def test_work_reports_completed_when_the_model_says_done() -> None:
     assert outcome.status is RequestStatus.completed
 
 
+# -- the loop's completion rule is ONE rule, the last turn included ---------
+
+
+def test_done_on_the_only_permitted_turn_is_completed() -> None:
+    """--max-turns 1 used to report `incomplete` for a task finished on turn 1.
+
+    The done-check sat at the TOP of the loop, so the final permitted reply
+    was never examined: the loop checked, sent a continuation, then broke.
+    """
+    turn = FakeTurn(["$ make\nall tests passed\nSTATUS: DONE"])
+    outcome = asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", loop=True, max_turns=1, retries=1),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert len(turn.sent) == 1, "no continuation should have been sent"
+
+
+def test_a_bare_status_marker_is_not_completion() -> None:
+    """A marker is a claim; with no evidence the state is unknown (#62)."""
+    turn = FakeTurn(["STATUS: DONE"])
+    outcome = asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", loop=True, max_turns=3, retries=1),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.incomplete
+
+
+def test_a_short_report_with_evidence_is_not_thin() -> None:
+    """Length is not the test: an evidenced one-liner is evidence."""
+    assert workflows._is_thin_report("$ make") is False
+    assert workflows._is_thin_report("STATUS: DONE") is True
+
+
 # -- P1-5: a cancel must stop the CHILD, not only the wait -------------------
 
 
