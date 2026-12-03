@@ -663,6 +663,10 @@ def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> N
 
     assert "good1" in listing, listing
     assert "good2" in listing, listing
+    # And the skip is REPORTED, not folded away: a listing that omitted a skill
+    # cannot call itself the complete set (review R22).
+    assert "PARTIAL" in listing, listing
+    assert "broken" in listing, listing
 
 
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:

@@ -145,7 +145,16 @@ def list_skills(roots: SkillRoots) -> str:
             handle = filesystem.open_file_beneath(skill_md, os.O_RDONLY)
             with os.fdopen(handle, "rb") as opened:
                 head = opened.read(_FRONTMATTER_BYTES).decode("utf-8", errors="replace")
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            # SKIPPED, and the listing must SAY so (review R22). The same rule
+            # the budget already follows: a walk that omitted something cannot
+            # be reported as the complete set, or a consumer reads an
+            # incomplete inventory as the whole of what is available.
+            state = state.merge(
+                Traversal.partial(
+                    f"{entry.name} was not read: {getattr(exc, 'strerror', None) or exc}"
+                )
+            )
             continue
         found.append(parse_skill_frontmatter(head, entry.name))
 
