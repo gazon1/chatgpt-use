@@ -1,14 +1,14 @@
 """The page probes, against DOM fixtures of each known ChatGPT renderer.
 
 The fixtures live in `scripts/dom-fixtures.mjs` and run under jsdom: no
-browser, no chatgpt.com. The Rust reference has always been checked this
-way (`scripts/check-dom.sh`); this test does the same for the Python port,
-so a probe that stops parsing, or that reads a page differently, fails here
+browser, no chatgpt.com. This test runs them over the Python port's probes, so
+a probe that stops parsing, or that reads a page differently, fails here
 instead of in a live session.
 
-Node is not part of the pinned toolchain, so the test skips when it is not
-there. Run `scripts/check-dom.sh` to run the same fixtures over both probe
-sets, the Rust one and this one.
+Node is required — `mise install` provides it, and CI runs it — so the test
+fails rather than skips when it is missing. Run `scripts/check-dom.sh` to run
+the same fixtures over both probe sets: `scripts/probe-js`, the checked-in
+baseline the retired Rust reference produced, and the port's own.
 """
 
 from __future__ import annotations
@@ -24,12 +24,12 @@ REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "scripts" / "dom-fixtures.mjs"
 DUMP = REPO / "scripts" / "dump_probe_js.py"
 
-#: The reference probes, checked in (`scripts/update-probes.sh` refreshes them
-#: from the Rust source of truth). They are always there, so the comparisons
-#: below never skip.
+#: The checked-in baseline probes: byte for byte the ones the retired Rust
+#: reference produced, kept as the pinned behaviour the port is measured
+#: against. They are always there, so the comparisons below never skip.
 REFERENCE = REPO / "scripts" / "probe-js"
 
-#: The probes the port has: the reference's probes, byte for byte, minus the
+#: The probes the port has: the baseline's probes, byte for byte, minus the
 #: ones it does not have yet.
 PORT_PROBES = frozenset(
     {
@@ -43,7 +43,7 @@ PORT_PROBES = frozenset(
         "dismiss_dialog.js",
         "insert_hello.js",
         "last_assistant.js",
-        "rejection.js",  # the port's probe; the reference has no such path
+        "rejection.js",  # the port's probe; the baseline has no such path
         "state.js",
         "tag_upload.js",
         "upload_state.js",
@@ -51,21 +51,21 @@ PORT_PROBES = frozenset(
     }
 )
 
-#: The probes the port has that the Rust reference does not. They are the page
+#: The probes the port has that the baseline does not. They are the page
 #: recovery's (#32): the chat-specific load limit and its own Retry control,
-#: which the reference never classified. They share `scripts/probe-js` with the
-#: reference's probes — that directory is what the harness reads — and they are
+#: which the baseline never classified. They share `scripts/probe-js` with the
+#: baseline's probes — that directory is what the harness reads — and they are
 #: declared here so the parity tests can tell the two kinds apart.
 PORT_ONLY = frozenset({"chat_loading.js", "click_retry.js"})
 
-#: The reference probes the port does not have yet, and the reason for each:
+#: The baseline probes the port does not have yet, and the reason for each:
 #: the file picker, the model picker and the `@`-mention menu belong to
 #: features that are still Rust-only (#17-#19).
 #:
 #: This is a **declared** gap, not a silent one. The tests below pin both
 #: sides of it exactly: a probe that goes missing without being listed here,
 #: or one that is ported without being taken off this list, fails — so the
-#: parity of the port cannot quietly drift away from the reference.
+#: parity of the port cannot quietly drift away from the baseline.
 NOT_PORTED_YET = frozenset(
     {
         "click_radio_latest.js",  # the model picker
@@ -129,13 +129,16 @@ DELIBERATE_DIVERGENCE = {
 }
 
 
-def test_the_probes_are_the_rust_reference_probes_byte_for_byte(tmp_path: Path) -> None:
-    """The port's probes are the reference's probes, not a rewrite of them.
+def test_the_probes_are_the_baseline_probes_byte_for_byte(tmp_path: Path) -> None:
+    """The port's probes are the baseline's probes, not a rewrite of them.
 
-    The reference probes are checked in (`scripts/probe-js`, refreshed from
-    the Rust source of truth by `scripts/update-probes.sh`); where the port
-    has the probe, the two must match byte for byte — except the ones named in
-    `DELIBERATE_DIVERGENCE`, whose difference is the point.
+    The baseline is checked in (`scripts/probe-js`); where the port has the
+    probe, the two must match byte for byte — except the ones named in
+    `DELIBERATE_DIVERGENCE`, whose difference is the point. With the Rust tree
+    gone this comparison no longer has a generator behind it, which is exactly
+    why it stays: it pins the behaviour that was agreed, and a probe rewritten
+    "for clarity" would otherwise change what the browser does without saying
+    so.
     """
     reference = REFERENCE
 

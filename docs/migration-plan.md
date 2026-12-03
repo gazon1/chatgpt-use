@@ -37,7 +37,7 @@ leave the port because it is unimportant.
 
 | Issue | What it delivers | Parity gate |
 |---|---|---|
-| **#13** | The frozen contract: the inventory, the golden fixtures, the failure corpus, this plan and the ADR. | `cargo test contract::` passes; the contract files are regenerated and reviewed. |
+| **#13** | The frozen contract: the inventory, the golden fixtures, the failure corpus, this plan and the ADR. | The contract files are decided by the Python suite (`test_contract_coverage.py`); a change is a reviewed diff of the JSON. |
 | **#6** | The browser-ownership and lock-scope invariants, written down. | The document matches `contract.json` → `paths` and the lock behavior in the code. |
 | **#11** | The Python module boundaries and the enforced import direction. | `import-linter` passes with the agreed contracts. |
 | **#12** | The offline pytest suite: contract tests, property tests, targeted mutation tests. | The suite runs offline on every platform in CI. |
@@ -111,7 +111,7 @@ Rust release did, with the same user-visible contract.
 
 | Issue | What it delivers | Parity gate |
 |---|---|---|
-| **#20** | Parity is verified, the release and install flows are switched, the user state is migrated if needed, and the Rust sources and Cargo files are removed. | Every gate above passes; the contract suite passes in the Python tree; the README, `AGENTS.md`, `SKILL.md`, the architecture docs and the release instructions describe the actual Python implementation. |
+| **#20** | Parity is verified, the release and install flows are switched, the user state is migrated if needed, and the Rust sources and Cargo files are removed. — **done**: the crate, its 36 sources and its `cargo test` CI job are gone; `contract.json` is now maintained in the Python tree, held to the code by `test_cli_contract.py`, `test_tools.py`, `test_mcp_remote.py` and `test_contract_coverage.py`. | Every gate above passes; the contract suite passes in the Python tree; the README, `AGENTS.md`, `SKILL.md`, the architecture docs and the release instructions describe the actual Python implementation. |
 
 ## Dependencies
 

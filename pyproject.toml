@@ -111,7 +111,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
 # `AuthMode.token` is an auth mode, not a credential.
 "src/chatgpt_use/domain/enums.py" = ["S105"]
 # The tool catalog and the delegation prompts are DATA transcribed from
-# `docs/contract/contract.json`, which is generated from the Rust reference.
+# `docs/contract/contract.json`, which is the source of truth for the surface.
 # A description or a prompt sentence must stay byte-identical to the contract,
 # so it cannot be wrapped for line length: wrapping it in the source is fine
 # (adjacent literals), but the generator writes them as single strings and the

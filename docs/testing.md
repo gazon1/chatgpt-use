@@ -199,10 +199,10 @@ the map.
 
 ## The DOM harness
 
-The harness runs both probe sets against the same fixtures: the reference
-ones, checked in (`scripts/probe-js`), and the port's own, dumped from the
-tree (`scripts/dump_probe_js.py`). The reference set is checked in, so the
-harness needs no cargo:
+The harness runs both probe sets against the same fixtures: the checked-in
+baseline (`scripts/probe-js`, the probes the retired Rust reference produced)
+and the port's own, dumped from the tree (`scripts/dump_probe_js.py`). Both
+sets are files in the tree, so the harness needs node and nothing else:
 
 ```bash
 mise run test-dom
@@ -224,15 +224,18 @@ version is pinned by `mise.toml`.
 directions: a probe the harness runs must be checked in, and a checked-in
 probe must be run by the harness — otherwise it is a probe nobody tests.
 
-`scripts/update-probes.sh` refreshes the checked-in copies from the Rust
-source of truth; it is the only step that needs cargo. It goes away with the
-Rust tree — the port's probes are already in the tree, in
-`src/chatgpt_use/adapters/browser/`.
+`scripts/update-probes.sh` used to refresh the checked-in copies from the Rust
+source of truth, and was the only step that needed cargo. It went away with the
+Rust tree; the port's probes live in `src/chatgpt_use/adapters/browser/`, and
+`scripts/probe-js` is now the pinned baseline rather than a generated copy.
 
 `tests/python/test_dom_fixtures.py` is the Python side of the same gate: the
-port's probes must be the reference's, byte for byte, and the probes the port
+port's probes must be the baseline's, byte for byte, and the probes the port
 does not have yet are a declared list — the model picker, the upload tiles and
 the `@`-mention menu — so the gap cannot grow or be forgotten by accident.
+With no generator behind the baseline any more, this comparison is the only
+thing stopping a probe being rewritten "for clarity" and quietly changing what
+the browser does.
 
 ## Mutation testing
 

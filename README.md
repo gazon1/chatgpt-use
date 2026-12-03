@@ -307,7 +307,7 @@ Two things are worth knowing before you point a client at it:
 The wire contract itself — every field, every refusal, every event — is
 [`docs/contract/contract.json`](docs/contract/contract.json) → `serve.endpoint`. It is the source of
 truth, and `tests/python/test_http_protocol.py` checks the endpoint against it; where the Python
-port is stricter than the Rust reference, `docs/contract/BASELINE.md` says so.
+port is stricter than the reference it was ported from, `docs/contract/BASELINE.md` says so.
 
 **The endpoint binds to loopback by default, and refuses to leave it without a token.** Anything that
 can reach the port can spend your ChatGPT account, so binding beyond this machine needs `--token`, and
@@ -386,7 +386,7 @@ not been run here.
 
 ```
   ┌─────────────────────────────────────────────────────────────────┐
-  │  chatgpt-use  (Rust CLI)                                         │
+  │  chatgpt-use  (CLI)                                              │
   │                                                                  │
   │   task ─▶ system prompt + tool protocol                          │
   │              │                                                   │
@@ -890,9 +890,11 @@ installs the git hooks (`pre-commit` fast, `pre-push` full), so the same gates r
 before a commit. CI runs that identical command on every pull request and on pushes to
 `main`, plus pytest on Linux, macOS and Windows against Python 3.12–3.15.
 
-The Rust sources are still shipped and still built by CI; the Python port replaces
-them step by step (see `docs/migration-plan.md`). The package's layers and their
-import direction are in `docs/architecture.md`, the test suite in `docs/testing.md`.
+The Rust reference has been removed: this package is the implementation, not a port
+alongside one. Its behaviour is fixed by `docs/contract/contract.json`, by the
+deviations recorded in `docs/contract/BASELINE.md`, and by the checked-in page
+probes in `scripts/probe-js`. The package's layers and their import direction are
+in `docs/architecture.md`, the test suite in `docs/testing.md`.
 
 ---
 
@@ -935,7 +937,7 @@ import direction are in `docs/architecture.md`, the test suite in `docs/testing.
   reply's DOM re-render can't wedge the wait; ≥1200s per-turn budget; heartbeat logs `msgs`/`len`),
   retries a thin/hedging report (`--retries`), and spans many tool steps via a `STATUS: DONE|CONTINUE`
   sentinel (`--loop`/`--max-turns`). Scheduling recipe + `examples/work-nightly.plist` for cron/launchd.
-  **Live-verified**: a single `work` turn returned the 3 real latest commit subjects + `Cargo.toml`
+  **Live-verified**: a single `work` turn returned the 3 real latest commit subjects + `pyproject.toml`
   version `0.0.1`; `--loop` advanced turn 1 → "continue" → turn 2 against live ChatGPT-Instant.
 - [x] **Persistent terminal** — under `--profile full`, `bash` is a real shell session: cwd + exported
   env carry over between calls, bounded by `--bash-timeout`. With `--permission-mode dangerous` it's an

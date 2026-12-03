@@ -19,6 +19,7 @@ import json
 import re
 from pathlib import Path
 
+import chatgpt_use
 from chatgpt_use.domain.enums import DelegationMode
 from chatgpt_use.domain.errors import Submitted
 from chatgpt_use.domain.models import ReceiptState, valid_request_id
@@ -27,7 +28,6 @@ from chatgpt_use.domain.packets import DelegationPacket, DelegationVerdict
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests" / "python"
 CONTRACT_PATH = ROOT / "docs" / "contract" / "contract.json"
-RUST_CONTRACT_PATH = ROOT / "src" / "contract.rs"
 PLAN_PATH = ROOT / "docs" / "migration-plan.md"
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
@@ -44,7 +44,7 @@ COVERED: dict[str, tuple[str, ...]] = {
     "cli.name": ("test_contract_coverage.py::test_the_cli_and_the_package_are_the_contract_names",),
     "cli.version": ("test_cli_contract.py::test_version_matches_the_contract",),
     "contract_version": (
-        "test_contract_coverage.py::test_the_contract_version_is_the_one_the_rust_code_declares",
+        "test_contract_coverage.py::test_the_contract_version_is_the_one_the_code_declares",
     ),
     "delegation.modes": (
         "test_contract_coverage.py::test_the_delegation_modes_are_the_contract_modes",
@@ -337,12 +337,14 @@ def test_the_cli_and_the_package_are_the_contract_names() -> None:
     assert CONTRACT["cli"]["name"] == CONTRACT["package"]["name"] == "chatgpt-use"
 
 
-def test_the_contract_version_is_the_one_the_rust_code_declares() -> None:
-    """The JSON inventory and the Rust source must bump together."""
-    source = RUST_CONTRACT_PATH.read_text(encoding="utf-8")
-    declared = re.search(r"CONTRACT_VERSION:\s*u32\s*=\s*(\d+)", source)
-    assert declared is not None, "src/contract.rs does not declare CONTRACT_VERSION"
-    assert CONTRACT["contract_version"] == int(declared.group(1))
+def test_the_contract_version_is_the_one_the_code_declares() -> None:
+    """The JSON inventory and the code must bump together.
+
+    This used to read `src/contract.rs`, because the Rust tree generated the
+    JSON. The Rust tree is gone, so the constant lives in the shipped package
+    and the coupling is the import rather than a regex over another language.
+    """
+    assert CONTRACT["contract_version"] == chatgpt_use.CONTRACT_VERSION
 
 
 def test_the_delegation_modes_are_the_contract_modes() -> None:
