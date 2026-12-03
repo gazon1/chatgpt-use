@@ -43,6 +43,14 @@ class ReviewWorkspace:
     dir: Path
     merge_base: str
     changed_files: int
+    #: Untracked entries that were NOT carried into the worktree, and why.
+    #:
+    #: They are skipped on purpose — an outward symlink would let the reviewer
+    #: read a file outside the repository, and a FIFO or a device node is not
+    #: reviewable content — but a worktree that is quietly smaller than the
+    #: working tree makes the review claim coverage it does not have. Empty
+    #: means the worktree holds everything the repository does.
+    excluded: tuple[str, ...] = ()
 
 
 class ReviewWorkspacePort(Protocol):

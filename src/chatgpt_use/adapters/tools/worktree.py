@@ -68,7 +68,7 @@ def prepare_workspace(cwd: Path, base: str) -> ReviewWorkspace:
     git.run("worktree", "prune", check=False)
     try:
         git.run("worktree", "add", "--detach", str(worktree), "HEAD")
-        _copy_changes(git, worktree)
+        excluded = _copy_changes(git, worktree)
         # `-z` and a NUL split: a git path may contain a newline, so
         # `splitlines()` would undercount a file whose name has one.
         changed = git.run("diff", merge_base, "--name-only", "-z", cwd=worktree).stdout
@@ -77,6 +77,7 @@ def prepare_workspace(cwd: Path, base: str) -> ReviewWorkspace:
             dir=worktree,
             merge_base=merge_base,
             changed_files=len([name for name in changed.split("\0") if name]),
+            excluded=excluded,
         )
     except BaseException:
         # Cleanup runs for cancellation too: `git worktree add` has already
@@ -96,13 +97,17 @@ def _fresh_directory(repo: Path) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"chatgpt-use-review-{os.getpid()}-"))
 
 
-def _copy_changes(git: GitFacade, worktree: Path) -> None:
+def _copy_changes(git: GitFacade, worktree: Path) -> tuple[str, ...]:
     """Apply the tracked diff, then materialise the untracked files.
+
+    Returns the untracked entries that were NOT carried into the worktree, so
+    the review can say its workspace is smaller than the working tree.
 
     Untracked entries are recreated as what they are: a symlink stays a symlink
     (`os.symlink`), so its target is never dereferenced into the worktree. A
     broken link is recreated broken rather than failing the review.
     """
+    excluded: list[str] = []
     diff = git.run("diff", "HEAD", "--binary")
     _refuse_if_cut(diff, "the tracked diff")
     patch = diff.stdout
@@ -135,10 +140,15 @@ def _copy_changes(git: GitFacade, worktree: Path) -> None:
                     "`.gitignore`, or review a smaller change. Nothing was left behind: "
                     "the worktree is removed."
                 )
-        if _materialise(repo, source, worktree / rel):
-            # `--intent-to-add` is what makes `git diff` in the worktree show a
-            # file that was never committed; `IndexFile.add()` is not the same.
-            git.run("add", "--intent-to-add", "--", rel, cwd=worktree)
+        if not _materialise(repo, source, worktree / rel):
+            # Skipped on purpose (an outward link, a fifo, a device). Recorded
+            # so the review can say its workspace is smaller than the tree.
+            excluded.append(rel)
+            continue
+        # `--intent-to-add` is what makes `git diff` in the worktree show a
+        # file that was never committed; `IndexFile.add()` is not the same.
+        git.run("add", "--intent-to-add", "--", rel, cwd=worktree)
+    return tuple(excluded)
 
 
 def _refuse_if_cut(output: GitOutput, what: str) -> None:

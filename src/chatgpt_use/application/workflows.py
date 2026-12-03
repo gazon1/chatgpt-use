@@ -146,6 +146,14 @@ async def run_review(
         f"reviewing {ws.changed_files} change(s) since {request.base} "
         f"({ws.merge_base[:12]}) in {ws.dir}"
     )
+    if ws.excluded:
+        # The worktree is deliberately smaller than the working tree: an
+        # outward symlink would let the reviewer read a file outside the
+        # repository, and a fifo or a device is not reviewable content. But a
+        # review that quietly covered less than the tree claims coverage it
+        # does not have, so the omission is named — once, up front, where the
+        # user reads it — and repeated in the result.
+        say(f"NOT carried into the review worktree ({len(ws.excluded)}): " + ", ".join(ws.excluded))
     try:
         executor = tool_executor(
             cwd=ws.dir,
@@ -311,6 +319,27 @@ STATUS_LINE = (
     "complete, or `STATUS: CONTINUE` if more tool steps remain."
 )
 
+#: Why there is NO automatic re-nudge, though one used to live here.
+#:
+#: `work` drives ChatGPT through the browser, and the model calls the local tools
+#: through the remote MCP connector. The only thing this side sees is the final
+#: text. A short, hedging or evidence-free reply does NOT prove that no tool ran:
+#: the model may have modified files, committed, built, or deployed and then
+#: written a bad summary. The old code judged the text with the heuristics below
+#: and re-sent the task — which turned "the summary was thin" into "do it again".
+#:
+#: Issue #62 is explicit: a thin reply alone must never trigger a resend; a
+#: retry needs positive, request-correlated evidence that NOTHING executed; and
+#: unknown state is reported as incomplete rather than retried. The connector
+#: exposes no such evidence (`work` is the `experimental` class precisely
+#: because of that), so there is no case in which this code may resend. The
+#: markers below stay because `_is_thin_report` still DECIDES SOMETHING: it
+#: decides whether the reply is reported as thin, which a caller reads.
+#:
+#: The flags are kept for compatibility (`--retries` is still accepted and
+#: still defaulted); it now only says how thin a report has to be before the
+#: result is reported as `incomplete` instead of `completed`.
+
 #: Phrases that mean the model described the work instead of doing it.
 HEDGE_MARKERS = (
     "i would",
@@ -413,10 +442,12 @@ async def _drive_work(
     if loop:
         prompt += "\n\n" + STATUS_LINE
 
-    reply = await _send_until_substantive(session, prompt, retries, say)
+    reply, thin = await _send_until_substantive(session, prompt, retries, say)
     transcript = reply
     if not loop:
-        return transcript, False
+        # A thin report is NOT a reason to send the task again — but it IS a
+        # reason not to call the run complete. The caller reports `incomplete`.
+        return transcript, thin
     turn = 1
     limit = max(1, max_turns)
     while turn < limit:
@@ -430,8 +461,10 @@ async def _drive_work(
             "do not repeat already-finished steps, and report what you did this turn. "
             f"{STATUS_LINE}"
         )
-        reply = await _send_until_substantive(session, cont, retries, say)
+        reply, thin = await _send_until_substantive(session, cont, retries, say)
         transcript += "\n\n---\n\n" + reply
+        if thin:
+            say("the last turn's report shows no evidence of a real tool call")
         if turn >= limit and not _status_is_done(reply):
             say(
                 f"loop: hit --max-turns {max_turns} without STATUS: DONE — "
@@ -442,23 +475,33 @@ async def _drive_work(
 
 async def _send_until_substantive(
     session: Any, message: str, retries: int, say: Callable[[str], None]
-) -> str:
-    """Send, and re-nudge in the same conversation while the report is thin."""
+) -> tuple[str, bool]:
+    """Send ONE task, and report whether its report was thin.
+
+    It does not re-send, and that is the fix rather than an omission. The tool
+    calls run on the far side of the connector: a thin reply says the SUMMARY
+    was thin, not that the task did not happen. Re-sending on that guess is how
+    a "finish the refactor" turns into a second refactor — see #62 and the note
+    above `HEDGE_MARKERS`.
+
+    Returns the reply and whether it was judged thin, so the caller can report
+    `incomplete` instead of `completed`. `retries` is still accepted because
+    the flag is part of the CLI's surface: it now needs to be non-zero for the
+    thinness judgement to be made at all, so `--retries 0` means "trust any
+    reply" and a caller that asked for no retries still gets the old
+    behaviour of not caring.
+    """
     reply = await session.turn.run(message, budget=None)
-    attempt = 0
-    while attempt < retries and _is_thin_report(reply):
-        attempt += 1
+    if retries <= 0:
+        return reply, False
+    thin = _is_thin_report(reply)
+    if thin:
         say(
-            f"report looks thin (no evidence of a real tool call) — re-nudging "
-            f"({attempt}/{retries})"
+            "the report shows no evidence of a real tool call; it is reported as "
+            "incomplete rather than re-sent, because a thin summary does not prove "
+            "the tools did not run (they may already have changed files)"
         )
-        nudge = (
-            "That did not show any actual tool output. Call your `chatgpt-use` tools NOW "
-            "(start with the one most relevant to the task), then report the REAL command "
-            "output you got back — not a description of what you would do."
-        )
-        reply = await session.turn.run(nudge, budget=None)
-    return reply
+    return reply, thin
 
 
 def _is_thin_report(reply: str) -> bool:

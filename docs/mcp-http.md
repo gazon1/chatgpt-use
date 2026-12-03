@@ -102,11 +102,12 @@ the tests that decide it are in `tests/python/test_mcp_protocol.py`.
   byte-by-byte early return is a timing oracle. No token configured means the
   server accepts every request, which is the contract's
   `auth.no_token_configured` case.
-- **OAuth mode.** Not ported. The contract's `oauth` section and the Rust
-  `src/oauth.rs` describe an authorization-code + PKCE provider whose state is
-  process-local. Mapping it onto the SDK's `OAuthAuthorizationServerProvider`
-  is the remaining piece, and `tests/python/test_contract_coverage.py` records
-  it as owned by #18 rather than pretending it is decided.
+- **OAuth mode.** Not implemented. The contract's `oauth` section describes an
+  authorization-code + PKCE provider whose state is process-local; mapping it
+  onto the SDK's `OAuthAuthorizationServerProvider` is the remaining piece, and
+  `tests/python/test_contract_coverage.py` records it as owned by #18 rather
+  than pretending it is decided. **The remote server is therefore token-only:
+  do not read a working HTTP endpoint as "the #18 auth migration is done".**
 
 HTTP auth is applied only to `mcp`: `agent-mcp` runs on stdio and has no HTTP
 surface at all.

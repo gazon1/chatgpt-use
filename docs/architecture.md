@@ -18,7 +18,9 @@ code lives; the contract says what it does.
 cli
  ├─► application ─────────────► domain
  ├─► adapters/browser ─────────► infrastructure ─► domain
- ├─► adapters/tools ───────────► domain
+ ├─► adapters/tools ───────────► domain, application.ports, adapters.git
+ ├─► adapters/git ─────────────► domain, adapters/process.output (a leaf)
+ ├─► adapters/process ─────────► application.ports, domain
  └─► adapters/mcp, adapters/http ► application, domain
 ```
 
@@ -31,7 +33,7 @@ nothing else.
 | `domain` | The typed errors, the request and receipt states, the protocol-neutral models, the invariants. | nothing of the project |
 | `application` | The use cases: ask, run, review, work, handoff, resume, cancel — plus the ports they declare. | `domain` |
 | `adapters/browser` | The `chrome-use` subprocess adapter, the DOM probes, the conversation transport, the turn state machine. | `domain`, `infrastructure` |
-| `adapters/tools` | The tool catalog and schemas, the filesystem/shell/git implementations, the permission and approval policy. | `domain` |
+| `adapters/tools` | The tool catalog and schemas, the filesystem/shell/search implementations, the permission and approval policy, and the dispatcher the agent loop and the MCP server call. | `domain`, `application` (the ports it implements), `adapters/git` (the one place git runs), `adapters/process.output` (the shared bounded capture) |
 | `adapters/git` | The one place `git` runs: discovery and every command through the shared bounded runner, with hooks, filter drivers and redirectors neutralised. | `domain` |
 | `adapters/process` | The one bounded-capture mechanism every subprocess owner shares (`output.py`, a leaf), and the `handoff` runner over it. | `application` (the port), `domain` |
 | `adapters/mcp`, `adapters/http` | The MCP servers and the Anthropic-compatible endpoint. | `application`, `domain` |

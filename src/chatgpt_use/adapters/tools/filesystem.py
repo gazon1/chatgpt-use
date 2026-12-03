@@ -13,11 +13,21 @@ Path confinement is `resolve_path`'s job (it refuses `..`, absolute escapes and
 symlinks that leave the workspace). These helpers assume they were given a path
 that already passed it, and they add the one check `resolve_path` cannot make
 for them: they never follow a link after the fact.
+
+A `read_file` on something that is NOT a regular file is refused rather than
+opened. A FIFO in the workspace used to block the read for ever: `open()` on a
+fifo waits for a writer, so the tool hung and the model had no answer — no
+error, no timeout, just a stuck turn (reproduced: still blocked after 3s, and
+it stays blocked). A device node has the same problem with a worse ending, and
+a directory raises an unhelpful `IsADirectoryError`. The check is the same
+`fstat`-after-open discipline the token store uses, so it also covers a path
+that is swapped between the stat and the open.
 """
 
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 from .traversal import Traversal
@@ -69,7 +79,34 @@ def read_window_streaming(
     # A generous ceiling per read: enough for any realistic line, small enough
     # that a pathological one cannot allocate the file.
     read_size = max(_LINE_READ_FLOOR, max_chars * 4)
-    with path.open("rb") as handle:
+    # `O_NONBLOCK` makes the OPEN itself safe: without it, opening a FIFO waits
+    # for a writer and the tool hangs before any check can run. With it the
+    # open returns at once and the `fstat` below refuses what is not a file.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        handle_raw = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"read_file: cannot open {path.name}: {exc.strerror or exc}") from None
+    # The type is decided from the DESCRIPTOR, and it has to be decided HERE:
+    # `os.fdopen` itself refuses a directory, so a check after it never runs and
+    # the caller gets a bare `IsADirectoryError` instead of an answer it can act
+    # on. `os.close` is not needed on the refusal path because `fdopen` owns the
+    # descriptor only when it succeeds.
+    info = os.fstat(handle_raw)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(handle_raw)
+        raise ValueError(
+            f"read_file: {path.name} is not a regular file "
+            f"({_kind(info.st_mode)}); only files can be read"
+            + (" — use list_dir for a directory" if stat.S_ISDIR(info.st_mode) else "")
+        )
+    with os.fdopen(handle_raw, "rb") as handle:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(
+                f"read_file: {path.name} is not a regular file "
+                f"({_kind(info.st_mode)}); only files can be read"
+                + (" — use list_dir for a directory" if stat.S_ISDIR(info.st_mode) else "")
+            )
         line_no = 0
         while True:
             raw = handle.readline(read_size)
@@ -134,6 +171,23 @@ def read_window_streaming(
         footer += f"; read on with offset={last + 1}"
     footer += "]"
     return body + footer
+
+
+def _kind(mode: int) -> str:
+    """The kind of thing at a path, for the refusal message."""
+    if stat.S_ISFIFO(mode):
+        return "a named pipe"
+    if stat.S_ISDIR(mode):
+        return "a directory"
+    if stat.S_ISCHR(mode):
+        return "a character device"
+    if stat.S_ISBLK(mode):
+        return "a block device"
+    if stat.S_ISSOCK(mode):
+        return "a socket"
+    if stat.S_ISLNK(mode):
+        return "a symlink"
+    return "not a regular file"
 
 
 def _skip_line(handle: object, read_size: int) -> bool:

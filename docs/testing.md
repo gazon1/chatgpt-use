@@ -55,8 +55,10 @@ never happen. `docs/contract/failure-corpus.json` is that file as data, and
 Every case says who decides it, and `tests/python/test_failure_corpus.py`
 checks that the name is real:
 
-- a case a test decides names that test — the Rust reference (`test`) or the
-  Python tree (`python_test`, the way pytest addresses it: `file.py::test_name`);
+- a case a test decides names that test (`python_test`, the way pytest
+  addresses it: `file.py::test_name`). The `test` field held the Rust
+  reference's address while the reference existed; nothing uses it now, and a
+  case that sets only it fails the corpus check;
 - a case nobody decides yet names the issue that owns it (`owner`), and that
   issue is one the migration plan knows;
 - a case may never claim to be automated without a test that exists.
@@ -79,10 +81,10 @@ by its module name (`*recovery*`, `*reattach*` → #32; `*reduction*`,
 `*oversized*` → #33), so an implementation that lands under one of those
 names cannot slip through.
 
-Two cases are decided by the Python tree today: 3.1 (an ambiguous submit is
-typed and never resent) and 5.1 (two sessions serialize globally). The rest of
-the decidable ones are still decided by the Rust reference; the turn state
-machine takes them over with #15, which is the parity gate P6.
+All 30 decidable cases are decided by the Python tree. They used to be split
+between the two implementations — the turn state machine took the last of them
+over with #15, which was the parity gate P6 — and with the reference gone the
+split is not a thing the corpus can express any more.
 
 ## The protocol layer
 

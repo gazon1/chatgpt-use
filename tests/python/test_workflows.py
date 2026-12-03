@@ -513,22 +513,45 @@ def test_work_loop_stops_at_max_turns() -> None:
     assert len(turn.sent) == 3
 
 
-def test_a_thin_report_is_nudged_in_the_same_conversation() -> None:
-    turn = FakeTurn(["I can do that, just point me at the file", "real: $ ls\n" + "y" * 40])
-    asyncio.run(
+def test_a_thin_report_is_never_re_sent() -> None:
+    """Issue #62: a thin summary does not prove the tools did not run.
+
+    The old behaviour re-sent the task in the same conversation when the reply
+    looked thin. But the tool calls happen on the far side of the connector: a
+    bad summary is compatible with files already changed, a commit already
+    made, a build already run. Re-sending on that guess is how one task becomes
+    two, so the guarantee is that the task is sent exactly once.
+    """
+    turn = FakeTurn(["I can do that, just point me at the file"])
+    outcome = asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t", retries=3),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert len(turn.sent) == 1, "the task was sent again"
+    # And the run is not called complete: nothing shows the work happened.
+    assert outcome.status is RequestStatus.incomplete
+
+
+def test_a_report_with_evidence_is_complete() -> None:
+    turn = FakeTurn(["real: $ ls\n" + "y" * 40])
+    outcome = asyncio.run(
         workflows.run_work(
             WorkRequest(task="t", retries=1),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
             say=lambda _line: None,
         )
     )
-    assert len(turn.sent) == 2
-    assert "did not show any actual tool output" in turn.sent[1]
+    assert len(turn.sent) == 1
+    assert outcome.status is RequestStatus.completed
 
 
-def test_no_retries_means_no_nudge() -> None:
+def test_no_retries_trusts_any_reply() -> None:
+    """--retries 0 keeps its old meaning: do not judge the report."""
     turn = FakeTurn(["I can do that"])
-    asyncio.run(
+    outcome = asyncio.run(
         workflows.run_work(
             WorkRequest(task="t", retries=0),
             channel_factory=_factory(FakeChannel(FakeSession(turn))),
@@ -536,6 +559,8 @@ def test_no_retries_means_no_nudge() -> None:
         )
     )
     assert len(turn.sent) == 1
+    # Not judged at all, so it is reported as complete rather than unfinished.
+    assert outcome.status is RequestStatus.completed
 
 
 @pytest.mark.parametrize(
