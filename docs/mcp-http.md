@@ -49,6 +49,30 @@ This decision was taken deliberately (2026-12-02): the issue asks for the
 official SDK transport, and the contract's tool surface is what a ChatGPT
 connector actually depends on. Recorded here rather than silently diverging.
 
+## Why neither server is built on the declarative tool API
+
+The SDK ships one (`mcp.server.mcpserver.MCPServer` — renamed from FastMCP in
+`mcp` 2.x), and this project uses the parts of it that fit. It owns the
+transport (`streamable_http_app`), the handshake and session management, the
+bearer middleware and the request-body size (`max_request_body_size`).
+
+It cannot own the **tool registration**, for two reasons measured against
+`contract.json`:
+
+| What the contract needs | What the declarative API does |
+|---|---|
+| `{"code": -32602, "message": "invalid arguments for ask: unknown argument \"promptx\""}` — a JSON-RPC error for bad arguments | raises `ToolError` from its signature validation, which becomes a tool-level `isError` result. A client branching on `-32602` never sees it. |
+| the exact `inputSchema` spelling the contract fixes | publishes the JSON Schema Pydantic derives from the signature, with no supported way to substitute one |
+
+Both are decided by `tests/python/test_mcp_declarative.py`, so the reasoning
+cannot rot into a comment.
+
+What the review DID get, and is done: the schemas are no longer a second,
+hand-written description. `agent-mcp`'s catalog is generated from its Pydantic
+argument models — the same models the request is validated with — and
+`test_mcp_protocol.py` compares that generated catalog with `contract.json`,
+so the contract is the test's expectation rather than a parallel implementation.
+
 ## `agent-mcp`: the stdio framing shim
 
 `adapters/mcp/server.py` keeps a small custom framing layer around the SDK's

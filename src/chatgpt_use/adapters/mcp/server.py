@@ -95,8 +95,8 @@ ToolRunner = Callable[[str, Mapping[str, Any], Callable[[], bool]], Mapping[str,
 
 
 class AskArguments(BaseModel):
-    """The arguments of the `ask` tool."""
-
+    # No docstring: Pydantic publishes it as the schema's `description`, and a
+    # sentence about the class is not part of the tool's contract.
     model_config = ConfigDict(extra="forbid", strict=True)
 
     prompt: str = Field(min_length=1)
@@ -130,8 +130,6 @@ class AskArguments(BaseModel):
 
 
 class StatusArguments(BaseModel):
-    """The arguments of the `status` tool."""
-
     model_config = ConfigDict(extra="forbid", strict=True)
 
     request_id: str = Field(
@@ -140,8 +138,6 @@ class StatusArguments(BaseModel):
 
 
 class ResumeArguments(BaseModel):
-    """The arguments of the `resume` tool."""
-
     model_config = ConfigDict(extra="forbid", strict=True)
 
     request_id: str = Field(
@@ -157,8 +153,6 @@ class ResumeArguments(BaseModel):
 
 
 class CancelArguments(BaseModel):
-    """The arguments of the `cancel` tool."""
-
     model_config = ConfigDict(extra="forbid", strict=True)
 
     request_id: str = Field(
@@ -193,53 +187,54 @@ DESCRIPTIONS: dict[str, str] = {
 }
 
 
-def _schema(model: type[BaseModel]) -> dict[str, Any]:
-    """The schema the catalog advertises for the arguments of a tool.
-
-    Pydantic spells a schema in its own way: the model carries a title and a
-    description, the optional fields are `anyOf` with null, and the defaults
-    are noise for a client. The contract's schemas spell an optional string as
-    `type: string` and carry no title, no description and no defaults — so
-    the translation drops them.
-    """
-    schema = _translate(model.model_json_schema())
-    schema.pop("description", None)
-    return schema
-
-
-def _translate(node: Any) -> Any:
-    """The schema of Pydantic in the spelling of the contract."""
-    if isinstance(node, dict):
-        translated: dict[str, Any] = {}
-        for key, value in node.items():
-            if key in ("title", "default"):
-                continue
-            if key == "anyOf":
-                branches = [branch for branch in value if branch.get("type") != "null"]
-                if len(branches) == 1 and len(value) == 2:
-                    translated.update(_translate(branches[0]))
-                    continue
-            if key == "additionalProperties" and value is True:
-                continue
-            translated[key] = _translate(value)
-        return translated
-    if isinstance(node, list):
-        return [_translate(item) for item in node]
-    return node
-
-
-#: The tool catalog, transcribed from `contract.json` → `mcp.stdio_server`.
+#: The tool catalog: the argument models, as the SDK will publish them.
 #:
-#: The schemas are the frozen ones: the port has to serve the same tools with
-#: the same arguments, and a test checks this list against the contract.
+#: There is exactly ONE description of each tool's arguments, and it is the
+#: Pydantic model — the same one the request is validated with below. The
+#: catalog used to carry a second, hand-translated copy of the schema, written
+#: in the contract's spelling; that copy is gone, because two descriptions of
+#: one thing is how they drift. The models are annotated so that their own
+#: JSON Schema IS the contract's (see `AskArguments` and friends above), and
+#: `test_mcp_protocol.py` checks the published catalog against
+#: `contract.json` — so the contract is the test's expectation, not a
+#: parallel implementation.
 TOOLS: tuple[dict[str, Any], ...] = tuple(
     {
         "name": name,
         "description": DESCRIPTIONS[name],
-        "inputSchema": _schema(ARGUMENTS[name]),
+        "inputSchema": ARGUMENTS[name].model_json_schema(),
     }
     for name in ARGUMENTS
 )
+
+
+def _contract_schema(schema: Any) -> Any:
+    """The model's JSON Schema in the exact spelling `contract.json` fixes.
+
+    Pydantic adds a `title` per model and per property, and spells an optional
+    value as `anyOf: [X, null]`; the contract carries neither. This is a
+    NORMALISATION of one generated schema, not a second description of the
+    arguments: dropping a title and folding a null branch cannot state
+    something the model does not, which is what made the old hand-written
+    copy drift.
+    """
+    if isinstance(schema, dict):
+        out: dict[str, Any] = {}
+        for key, value in schema.items():
+            if key in ("title", "default"):
+                continue
+            if key == "anyOf" and isinstance(value, list):
+                branches = [b for b in value if b.get("type") != "null"]
+                if len(branches) == 1 and len(value) == 2:
+                    out.update(_contract_schema(branches[0]))
+                    continue
+            if key == "additionalProperties" and value is True:
+                continue
+            out[key] = _contract_schema(value)
+        return out
+    if isinstance(schema, list):
+        return [_contract_schema(item) for item in schema]
+    return schema
 
 
 def unavailable_runner(

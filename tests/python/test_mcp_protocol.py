@@ -42,6 +42,7 @@ from chatgpt_use.adapters.mcp.server import (
     PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
     TOOLS,
+    _contract_schema,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -318,8 +319,28 @@ def test_the_sdk_client_pings_the_server() -> None:
 
 
 def test_the_tool_catalog_is_the_catalog_of_the_contract() -> None:
-    """The adapter serves the tools the contract fixes, with their schemas."""
-    assert tuple(STDIO_CONTRACT["methods"]["tools/list"]) == TOOLS
+    """The adapter serves the tools the contract fixes, with their schemas.
+
+    The schemas are now GENERATED from the argument models — the same models
+    the request is validated with — rather than hand-written beside them. This
+    test is what keeps the generated answer honest: the contract is the
+    expectation, and a model that states something the contract does not fails
+    here instead of shipping a second, drifting description.
+    """
+    served = {
+        tool["name"]: {
+            "description": tool["description"],
+            "inputSchema": _contract_schema(tool["inputSchema"]),
+        }
+        for tool in TOOLS
+    }
+    wanted = {entry["name"]: entry for entry in STDIO_CONTRACT["methods"]["tools/list"]}
+    assert set(served) == set(wanted)
+    for name, want in wanted.items():
+        assert served[name] == {
+            "description": want["description"],
+            "inputSchema": want["inputSchema"],
+        }, name
 
 
 def test_the_protocol_versions_are_the_ones_the_contract_fixes() -> None:

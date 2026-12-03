@@ -132,6 +132,35 @@ class ToolExecutorPort(Protocol):
     def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult: ...
 
 
+#: What this module keeps, and why the declarative server does not replace it.
+#:
+#: The review proposed moving both servers onto the SDK's declarative API
+#: (FastMCP, renamed `MCPServer` in `mcp` 2.x). That was tried and rejected
+#: for TWO reasons, each measured against the frozen contract rather than
+#: argued:
+#:
+#: 1. **The tool CATALOG cannot be declared this way.** A declarative tool
+#:    publishes the JSON Schema Pydantic derives from its signature, and there
+#:    is no supported way to substitute one. The contract fixes the exact
+#:    spelling, so the published schema would have to become a generated one and
+#:    `contract.json` rewritten to match — a change to the frozen wire for no
+#:    behaviour. (The stdio server's catalog IS now generated from its argument
+#:    models, with the contract as the test's expectation; see `server.py`.)
+#: 2. **It cannot answer `-32602` for invalid arguments.** The declarative
+#:    path raises `ToolError` from its signature validation, which becomes a
+#:    TOOL-level error rather than a JSON-RPC `invalid params` error
+#:    (`contract.json` → `mcp.stdio_server.methods.tools/call.error`,
+#:    `invalid arguments for ask: unknown argument "promptx"`). Measured: the
+#:    declarative server answers with a result, not with the contract's error.
+#:
+#: What the SDK DOES own here is already the SDK's: the transport
+#: (`streamable_http_app`), the handshake and session management, the bearer
+#: middleware, and now the request-body size (`max_request_body_size`). The
+#: pieces below are the ones no SDK hook covers: the contract's token gate
+#: (including its `?token=` form), the concurrency of BODY buffering, the read
+#: deadline, and the contract's result shape.
+
+
 @dataclass(frozen=True, slots=True)
 class ToolCatalog:
     """The tools this server exposes, and the executor behind them.
@@ -280,6 +309,11 @@ def serve_http(
         streamable_http_path="/",
         json_response=True,
         stateless_http=True,
+        # The SDK's own request-body limit, in bytes. `BodyLimit` below still
+        # exists, but not for this: the SDK has the size, and has no hook for
+        # the CONCURRENCY of buffering or for the read deadline — which is what
+        # the rest of this middleware is about.
+        max_request_body_size=MAX_BODY_BYTES,
         auth=auth,
         token_verifier=verifier,
         host=host,
