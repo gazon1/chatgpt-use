@@ -105,9 +105,9 @@ def test_every_contract_path_is_the_path_the_tool_uses(env: pytest.MonkeyPatch) 
     assert str(paths.throttle_file) == under_home(contract["throttle"])
     assert str(paths.surface_lock) == under_home(contract["surface_lock"])
     assert str(paths.receipt("req-1")) == under_home(contract["receipts"]).replace("<id>", "req-1")
-    assert str(paths.conversation("review")) == under_home(
-        contract["conversations"]
-    ).replace("<name>", "review")
+    assert str(paths.conversation("review")) == under_home(contract["conversations"]).replace(
+        "<name>", "review"
+    )
     assert str(paths.update_check_cache) == under_home(
         contract["update_check_cache"].replace("${XDG_CACHE_HOME:-~/.cache}", "~/.cache")
     )

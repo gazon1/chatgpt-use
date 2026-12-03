@@ -61,9 +61,7 @@ class ConversationStore:
         return self.paths.conversation(name)
 
     @contextmanager
-    def locked(
-        self, name: str, *, timeout: float | None = None
-    ) -> Iterator["LockedConversation"]:
+    def locked(self, name: str, *, timeout: float | None = None) -> Iterator[LockedConversation]:
         """Hold the name lock for the whole named-request lifecycle.
 
         All reads and writes of this name inside the block share the same
@@ -83,7 +81,8 @@ class ConversationStore:
                 yield LockedConversation(name=name, path=path)
         except LockTimeoutError as exc:
             raise ConversationStoreBusyError(
-                f"conversation {name!r} is busy; another ask with the same --conversation is running"
+                f"conversation {name!r} is busy; another ask with the same "
+                "--conversation is running"
             ) from exc
 
     def load(self, name: str) -> ConversationRecord | None:
@@ -93,15 +92,14 @@ class ConversationStore:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            raise ConversationStoreError(
-                f"could not read the conversation {name}: {exc}"
-            ) from exc
+            raise ConversationStoreError(f"could not read the conversation {name}: {exc}") from exc
         try:
             with file_lock(path):
                 return _load_locked(path, name)
         except LockTimeoutError as exc:
             raise ConversationStoreBusyError(
-                f"conversation {name!r} is busy; another ask with the same --conversation is running"
+                f"conversation {name!r} is busy; another ask with the same "
+                "--conversation is running"
             ) from exc
 
 

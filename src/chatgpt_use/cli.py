@@ -222,7 +222,7 @@ def _conversation_name(value: str | None) -> str | None:
         validate(value)
     except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=1) from None
     return value
 
 

@@ -35,10 +35,10 @@ __all__ = [
     "owner_holds",
     "recoverable",
     "reported_state",
-    "validate_conversation_id",
-    "validate_conversation_name",
     "valid_conversation_name",
     "valid_request_id",
+    "validate_conversation_id",
+    "validate_conversation_name",
 ]
 
 
@@ -79,23 +79,28 @@ def validate_conversation_name(name: str) -> None:
             f"invalid conversation name {name!r}: use letters, digits, '.', '_' or '-' (up to 128)"
         )
     if name.upper() in _WINDOWS_RESERVED:
-        raise ValueError(
-            f"invalid conversation name {name!r}: reserved file name on Windows"
-        )
+        raise ValueError(f"invalid conversation name {name!r}: reserved file name on Windows")
 
 
-def validate_conversation_id(conversation_id: str) -> str:
+def validate_conversation_id(conversation_id: object) -> str:
     """Validate a persisted ChatGPT conversation id before using it in a URL.
 
     The id comes from local state (and the browser) and is interpolated into a
     `/c/<id>` path. It must be a conservative single path segment.
+
+    The parameter is `object`, not `str`, because the value comes from a JSON
+    file: the `isinstance` check below IS the validation, and typing it `str`
+    only told the caller — and the type checker — something that is not true
+    until this function has run.
     """
     if not isinstance(conversation_id, str):
         raise ConversationStoreError("conversation id must be a non-empty string")
     cleaned = conversation_id.strip()
     if not cleaned or len(cleaned) > 128:
         raise ConversationStoreError("conversation id must be a non-empty string")
-    if any(ch in cleaned for ch in "/?#\\") or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+    if any(ch in cleaned for ch in "/?#\\") or any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in cleaned
+    ):
         raise ConversationStoreError("conversation id contains unsafe URL characters")
     # ChatGPT ids are UUID-like today, but accept the conservative path-segment
     # alphabet to avoid coupling persistence to one opaque format.
