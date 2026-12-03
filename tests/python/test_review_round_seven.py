@@ -109,6 +109,59 @@ def test_a_cancelled_prepare_passes_the_flag_to_git(
         worktree.cleanup_workspace(ws)
 
 
+def test_a_failure_right_after_the_directory_is_made_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`prune` ran OUTSIDE the cleanup boundary (review R9).
+
+    `_fresh_directory` had already put a directory on disk, so an error or a
+    cancellation in `worktree prune` raised past `_cleanup_located` and left an
+    empty `chatgpt-use-review-*` behind for ever — invisible to git, because no
+    worktree had been registered yet. A cancellation there is the likely case:
+    it is the first command after the copy starts.
+    """
+    import subprocess
+
+    from chatgpt_use.adapters.git.command import GitError
+    from chatgpt_use.adapters.tools import worktree
+
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
+    for key, value in (("user.email", "t@example.com"), ("user.name", "T")):
+        subprocess.run(["git", "config", key, value], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "a.txt").write_text("one\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "first"], cwd=tmp_path, check=True, capture_output=True)
+
+    made: list[Path] = []
+    real_mkdtemp = worktree.tempfile.mkdtemp
+
+    def spy_mkdtemp(**kwargs: Any) -> str:
+        path = real_mkdtemp(**kwargs)
+        made.append(Path(path))
+        return path
+
+    monkeypatch.setattr(worktree.tempfile, "mkdtemp", spy_mkdtemp)
+
+    real_run = worktree.GitFacade.run
+
+    def run(self: Any, *args: str, **kwargs: Any) -> Any:
+        if args[:2] == ("worktree", "prune"):
+            raise GitError("git worktree prune was cancelled")
+        return real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(worktree.GitFacade, "run", run)
+
+    with pytest.raises(GitError):
+        worktree.prepare_workspace(tmp_path, "main")
+
+    # Only the REVIEW directories: the module also makes a temp dir for its
+    # no-hooks config, once per process, and that one is not this call's.
+    review_dirs = [path for path in made if path.name.startswith("chatgpt-use-review-")]
+    assert review_dirs, "the test never saw the review directory being made"
+    leftovers = [path for path in review_dirs if path.exists()]
+    assert not leftovers, f"a cancelled prepare left {leftovers} behind"
+
+
 def test_wait_bounded_reports_the_cap_and_not_a_full_result() -> None:
     import subprocess
 

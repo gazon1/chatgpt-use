@@ -74,10 +74,16 @@ def prepare_workspace(
     repo = git.root
     merge_base = git.merge_base(base, cancelled=cancelled)
     worktree = _fresh_directory(repo)
-    # Drop registrations of worktrees whose directories are gone (a run that a
-    # SIGKILL ended before it could clean up), so `add` is never refused for one.
-    git.run("worktree", "prune", check=False, cancelled=cancelled)
+    # EVERYTHING after the directory exists is inside the `try` (review R9).
+    # `prune` used to run before it: the directory was already on disk, so a
+    # cancellation there — or any error — raised past the cleanup and left an
+    # empty `chatgpt-use-review-*` in the temp directory for ever, invisible to
+    # git's registry because no worktree had been added yet.
     try:
+        # Drop registrations of worktrees whose directories are gone (a run
+        # that a SIGKILL ended before it could clean up), so `add` is never
+        # refused for one.
+        git.run("worktree", "prune", check=False, cancelled=cancelled)
         git.run("worktree", "add", "--detach", str(worktree), "HEAD", cancelled=cancelled)
         excluded = _copy_changes(git, worktree, cancelled=cancelled)
         # `-z` and a NUL split: a git path may contain a newline, so
