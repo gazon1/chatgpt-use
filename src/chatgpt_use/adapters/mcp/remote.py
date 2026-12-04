@@ -91,7 +91,7 @@ MAX_BODY_BYTES = 1_000_000
 #: waits for a slot rather than failing: the caller asked for real work.
 MAX_CONCURRENT_TOOL_CALLS = 8
 
-#: How many request BODIES may be buffered at once.
+#: How many requests may hold a BODY at once.
 #:
 #: A different limit from the one above, and it has to exist separately: the
 #: tool-call cap is applied inside the handler, which is reached only after
@@ -99,15 +99,22 @@ MAX_CONCURRENT_TOOL_CALLS = 8
 #: hold up to `MAX_BODY_BYTES` of memory while waiting their turn, and the
 #: "8 concurrent calls" number would say nothing about it.
 #:
-#: This is the ASGI-level limit: a request that cannot get a slot while reading
-#: its body is refused with `429` and a JSON-RPC `-32000` body, rather than
-#: queued — queueing here would keep exactly the memory the limit exists to
-#: bound. Eight is one per tool-call slot, so a client whose request was
-#: accepted is never refused for lack of a slot it will never get.
+#: This is the ASGI-level limit, and the slot is taken BEFORE the body is read
+#: and given back when the response is sent. A request that waits for a slot
+#: has not read its body yet, so it holds no memory: a slot exists exactly
+#: while its body is alive, and the number of bodies in the server is the
+#: number of slots — not the number of requests that happen to be waiting.
+#: (The slot used to be released as soon as the body was read, while the body
+#: stayed alive until the request was answered: the bound was then the number
+#: of WAITING requests, which is not a bound at all.)
 #:
-#: The slot is held while the body is BUFFERED, and released as soon as it
-#: is read: the memory this limit bounds is the body, and a request that
-#: waits for a tool call holds none of it.
+#: A request that cannot get a slot waits for one rather than being refused:
+#: it asked for real work, and a short wait is better than an error it cannot
+#: act on. The queue of waiting requests is bounded too — past twice this
+#: number the request is refused with `429` and a JSON-RPC `-32000` body, so
+#: the server answers instead of queueing without end. Eight is one per
+#: tool-call slot, so a client whose request was accepted is never refused for
+#: lack of a slot it will never get.
 MAX_CONCURRENT_BODIES = 8
 
 #: How long a shutdown waits for the tool threads to finish, in seconds.
@@ -752,7 +759,8 @@ def _install_token_redaction(token: str | None) -> None:
 
 
 class BodyLimit:
-    """Refuse a request body over `max_bytes` while it is still streaming.
+    """Bound the request bodies the server holds, and refuse a body over
+    `max_bytes` while it is still streaming.
 
     `Content-Length` is not evidence: a client may send a chunked body with no
     length at all, or declare a small one and keep writing. The only honest
@@ -764,7 +772,11 @@ class BodyLimit:
     app: an ASGI application consumes `receive` until it sees `more_body:
     False`, so handing it a finished body is a body it would have read anyway.
     Buffering at most `max_bytes` is exactly the memory this middleware exists
-    to bound.
+    to bound — as long as the body is not kept longer than the slot that let
+    it in. The slot is taken BEFORE the body is read and given back when the
+    response is sent, so a slot exists exactly while its body is alive, and a
+    request that waits for a slot has not read its body yet: it holds no
+    memory while it waits.
 
     The refusal is the contract's `limits.body_too_large`: `400` and a JSON-RPC
     `-32600` body — the request is unparseable as sent, not forbidden.
@@ -783,9 +795,9 @@ class BodyLimit:
         },
     }
 
-    #: The refusal when every body slot is taken: `429`, and the same
-    #: `-32000` shape the token gate uses, because it is the same class of
-    #: answer — the request is understood and refused.
+    #: The refusal when the queue of waiting requests is full: `429`, and the
+    #: same `-32000` shape the token gate uses, because it is the same class
+    #: of answer — the request is understood and refused.
     #: The refusal when the body did not arrive in time: `408`, same shape.
     TOO_SLOW: ClassVar[dict[str, Any]] = {
         "jsonrpc": "2.0",
@@ -801,8 +813,8 @@ class BodyLimit:
         "id": None,
         "error": {
             "code": -32000,
-            "message": "too many requests: the server is already reading "
-            f"{MAX_CONCURRENT_BODIES} request bodies",
+            "message": "too many requests: the server is already handling "
+            f"{MAX_CONCURRENT_BODIES} requests and its queue is full",
         },
     }
 
@@ -818,35 +830,40 @@ class BodyLimit:
         self.max_bytes = max_bytes
         self.max_concurrent = max_concurrent
         self.read_timeout = read_timeout
-        # Counted in the ASGI loop, not with a lock: `__call__` runs on the one
-        # event loop, and the read below `await`s. The counter is the number of
-        # bodies being buffered RIGHT NOW.
-        self._reading = 0
+        # A capacity limiter, not a counter: a request that cannot get a slot
+        # waits for one, in the order it asked. `borrowed_tokens` is how the
+        # tests see whether a slot came back.
+        self._slots = anyio.CapacityLimiter(max_concurrent)
+        # The requests this middleware is holding: the ones that have a slot
+        # and the ones waiting for one. The waiters hold no body — they have
+        # not read it — but they are connections the server owes an answer to,
+        # so the queue is bounded as well.
+        self._pending = 0
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http" or scope.get("method") != "POST":
             await self.app(scope, receive, send)  # type: ignore[operator]
             return
 
-        if self._reading >= self.max_concurrent:
-            # Refused, not queued: queueing is what would hold the memory this
-            # limit exists to bound.
+        if self._pending >= 2 * self.max_concurrent:
+            # Refused, not queued: the queue of waiting requests is bounded,
+            # and an answer the client can act on beats waiting without end.
             await self._refuse(send, self.TOO_MANY, 429)
             return
-        self._reading += 1
+        self._pending += 1
         try:
-            body = await self._read_body(receive, send)
+            # The slot is taken BEFORE the body is read. A request that waits
+            # for one has not read its body, so it holds no memory while it
+            # waits: that is what makes this limit a bound on the bodies the
+            # server holds, and not a bound on the number of callers waiting.
+            async with self._slots:
+                body = await self._read_body(receive, send)
+                if body is None:
+                    # Refused while reading (too large, too slow, disconnected).
+                    return
+                await self._serve(scope, receive, send, body)
         finally:
-            # The slot is released as soon as the body is READ — not when the
-            # request is answered. This limit bounds the memory a request
-            # holds, and a request waiting for a tool call holds none of it:
-            # counting the whole call made eight long calls take both limits
-            # at once, and the ninth was refused instead of queued.
-            self._reading -= 1
-        if body is None:
-            # Refused while reading (too large, too slow, disconnected).
-            return
-        await self._serve(scope, receive, send, body)
+            self._pending -= 1
 
     async def _read_body(self, receive: Any, send: Any) -> bytes | None:
         """Buffer the body. None when the request was refused or dropped."""

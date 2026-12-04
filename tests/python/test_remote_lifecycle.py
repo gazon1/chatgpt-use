@@ -5,9 +5,9 @@ tool surface:
 
 - the contract publishes TWO URLs (`POST /` and `POST /mcp`) and both reach
   the same server;
-- the body slot is released once the body is READ, so a request that waits for
-  a tool call holds no body memory — eight long calls and a ninth must queue,
-  not be refused;
+- the body slot is taken BEFORE the body is read and given back when the
+  request is answered, so a request that waits for a slot holds no body
+  memory — eight long calls and a ninth must queue, not be refused;
 - a signal stops the server, its calls and their children.
 
 The signal test runs the server in a SEPARATE PROCESS, because the defect it
@@ -222,12 +222,14 @@ def test_a_call_without_a_name_is_the_contract_error(tmp_path: Path) -> None:
 # -- the body slot and the call slot ----------------------------------------
 
 
-def test_the_body_slot_is_released_once_the_body_is_read() -> None:
-    """The slot bounds the MEMORY a request holds, not the request's life.
+def test_the_body_slot_is_held_until_the_request_is_answered() -> None:
+    """A slot exists exactly while its body is alive.
 
-    The slot used to be held until the app answered, so eight long tool calls
-    took eight body slots with them and the ninth request was refused with
-    `429` — for a body it had already read and released.
+    The slot used to be released as soon as the body was READ, while the body
+    stayed in memory until the request was answered — so the number of bodies
+    in the server was the number of WAITING requests, not the number of
+    slots (review round 4). The slot is taken before the read and given back
+    after the answer, and a request that waits for one holds no body at all.
     """
     served: list[str] = []
     release = threading.Event()
@@ -253,10 +255,12 @@ def test_the_body_slot_is_released_once_the_body_is_read() -> None:
         limit = remote.BodyLimit(app, max_concurrent=1)
         first = asyncio.create_task(limit({"type": "http", "method": "POST"}, receive, send))
         await asyncio.sleep(0.05)
-        # The first request is inside the app: its body is read and its slot
-        # is gone. The second one may have its slot.
+        # The first request is inside the app: its body is alive, so its slot
+        # is still taken. The second one waits for it.
+        assert limit._slots.borrowed_tokens == 1
         second = asyncio.create_task(limit({"type": "http", "method": "POST"}, receive, send))
         await asyncio.sleep(0.05)
+        assert served == ["served"]
         release.set()
         await asyncio.gather(first, second)
 
@@ -267,8 +271,9 @@ def test_the_body_slot_is_released_once_the_body_is_read() -> None:
 def test_a_ninth_call_queues_instead_of_being_refused(tmp_path: Path) -> None:
     """Eight long calls and a ninth: the ninth WAITS, it is not refused.
 
-    The call cap queues; the body cap refuses. A request that got past the
-    body must not then be told `429` for a slot it will eventually get.
+    The call cap queues, and so does the body cap: a request that waits for
+    a slot must not be told `429` for a slot it will eventually get. While it
+    waits it holds no body, because the body is not read until it has a slot.
     """
     (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
     executor = _BlockingExecutor()

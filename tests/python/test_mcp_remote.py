@@ -646,32 +646,97 @@ def test_the_redaction_filter_covers_only_this_process() -> None:
 # hold a body and wait.
 
 
-def test_a_body_over_the_concurrent_limit_is_refused_without_being_read() -> None:
-    """Refused, not queued: queueing is the memory the limit exists to bound."""
+def test_a_request_that_waits_for_a_slot_never_reads_its_body() -> None:
+    """A waiting request holds no body: it has not read it.
+
+    The slot is taken BEFORE the body is read, so a request that waits for one
+    keeps nothing in memory. That is what makes the limit a bound on the
+    bodies the server holds, and not a bound on the number of callers waiting
+    (review round 4).
+    """
+    reads: list[str] = []
     served: list[str] = []
+    release = anyio.Event()
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, send
+        while True:
+            message = await receive()
+            if not message.get("more_body"):
+                break
+        served.append("served")
+        await release.wait()
+
+    async def receive() -> dict[str, Any]:
+        reads.append("read")
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        del message
+
+    async def both() -> None:
+        limit = remote.BodyLimit(app, max_concurrent=1)
+        scope = {"type": "http", "method": "POST"}
+        async with anyio.create_task_group() as group:
+            group.start_soon(limit, scope, receive, send)
+            await anyio.sleep(0.05)
+            # The first request is inside the app and holds the only slot.
+            assert reads == ["read"]
+            group.start_soon(limit, scope, receive, send)
+            await anyio.sleep(0.05)
+            # The second one waits for the slot, so its body was never read.
+            assert reads == ["read"]
+            release.set()
+
+    anyio.run(both)
+    assert served == ["served", "served"]
+
+
+def test_the_queue_of_waiting_requests_is_bounded() -> None:
+    """Past the bound the server answers instead of queueing without end."""
     sent: list[dict[str, Any]] = []
+    release = anyio.Event()
 
     async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         del scope, receive, send
-        served.append("served")
+        await release.wait()
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"{}", "more_body": False}
 
     async def send(message: dict[str, Any]) -> None:
         sent.append(message)
 
-    async def receive() -> dict[str, Any]:
-        raise AssertionError("a saturated server must not read the body")
+    async def both() -> None:
+        limit = remote.BodyLimit(app, max_concurrent=1)
+        scope = {"type": "http", "method": "POST"}
+        async with anyio.create_task_group() as group:
+            group.start_soon(limit, scope, receive, send)
+            await anyio.sleep(0.05)
+            group.start_soon(limit, scope, receive, send)
+            await anyio.sleep(0.05)
+            # One request holds the slot, one waits for it: the queue is full.
+            group.start_soon(limit, scope, receive, send)
+            await anyio.sleep(0.05)
+            release.set()
 
-    limit = remote.BodyLimit(app, max_concurrent=2)
-    limit._reading = 2  # every slot taken
-    anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
+    anyio.run(both)
+    refusals = [
+        index
+        for index, message in enumerate(sent)
+        if message["type"] == "http.response.start" and message["status"] == 429
+    ]
+    assert len(refusals) == 1, sent
+    body = json.loads(sent[refusals[0] + 1]["body"])
+    assert body["error"]["code"] == -32000
 
-    assert served == []
-    assert sent[0]["status"] == 429
-    assert json.loads(sent[1]["body"])["error"]["code"] == -32000
 
+def test_a_finished_request_releases_its_slot() -> None:
+    """The slot is what the limit is checked against, so it must come back.
 
-def test_a_finished_body_releases_its_slot() -> None:
-    """The counter is what the limit is checked against, so it must come back."""
+    It comes back when the request is ANSWERED, not when the body is read:
+    the body is alive until then, and the slot is what bounds the bodies.
+    """
     sent: list[dict[str, Any]] = []
 
     async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -691,7 +756,7 @@ def test_a_finished_body_releases_its_slot() -> None:
 
     limit = remote.BodyLimit(app, max_concurrent=1)
     anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
-    assert limit._reading == 0
+    assert limit._slots.borrowed_tokens == 0
 
 
 def test_a_failing_body_read_still_releases_its_slot() -> None:
@@ -710,7 +775,7 @@ def test_a_failing_body_read_still_releases_its_slot() -> None:
 
     limit = remote.BodyLimit(app, max_concurrent=1)
     anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
-    assert limit._reading == 0
+    assert limit._slots.borrowed_tokens == 0
     assert sent == []
 
 
@@ -843,7 +908,7 @@ def test_a_disconnect_mid_body_answers_nothing_and_frees_the_slot() -> None:
     anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
     assert served == []
     assert sent == []
-    assert limit._reading == 0, "a disconnect leaked its body slot"
+    assert limit._slots.borrowed_tokens == 0, "a disconnect leaked its body slot"
 
 
 def test_a_replayed_body_reports_a_later_disconnect_rather_than_ending() -> None:
@@ -871,4 +936,4 @@ def test_a_replayed_body_reports_a_later_disconnect_rather_than_ending() -> None
 
     anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
     assert seen == ["http.request", "http.disconnect"]
-    assert limit._reading == 0
+    assert limit._slots.borrowed_tokens == 0

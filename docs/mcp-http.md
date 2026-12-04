@@ -165,7 +165,7 @@ not claim the token is safe to put in a URL, because it is not.
 | Limit | Value | Where |
 |---|---|---|
 | `max_body_bytes` | 1 MB | `BodyLimit`, outermost ASGI layer. Counts bytes as they stream, so a chunked body with no `Content-Length` is caught too. Over the limit: `400` and a JSON-RPC `-32600` body — the request is unparseable as sent. |
-| `max_concurrent_bodies` | 8 | `BodyLimit` as well, but counting requests whose body is being **buffered right now** — the slot is released as soon as the body is read, not when the request is answered. A POST that cannot get a slot is refused with `429` and a `-32000` body. |
+| `max_concurrent_bodies` | 8 | `BodyLimit` as well: the slot is taken **before** the body is read and given back when the response is sent, so a slot exists exactly while its body is alive. A POST that cannot get a slot **waits** for one — and waits with its body unread, so it holds no memory; only a POST that finds the queue of waiting requests full is refused with `429` and a `-32000` body. |
 | `max_concurrent_tool_calls` | 8 | One `anyio.CapacityLimiter` per server. A call over the cap **waits** for a slot; it is queued, not refused. |
 | argument size | per tool | `maxLength` in the advertised schema (`catalog.ARG_LIMITS`), enforced by the same table. A string over its ceiling is refused before the tool runs. |
 | `write_file` content | 150 000 chars / 600 000 bytes | `catalog.WRITE_MAX_CHARS` (the schema) and `catalog.WRITE_MAX_BYTES` (the executor, which counts the UTF-8 bytes it writes). `contract.json` → `tools.limits` publishes both. |
@@ -179,22 +179,30 @@ and "8 concurrent calls" would still be true.
 
 So the body cap is on the ASGI layer and the call cap is on the work:
 
-- the body cap **refuses**, because queueing a body is exactly the memory the
-  limit exists to bound;
-- the call cap **queues**, because a caller that got this far asked for real
-  work and a short wait is better than an error it cannot act on.
+- the body cap bounds the **bodies the server holds**: the slot is taken
+  before the body is read and given back when the response is sent, so a slot
+  exists exactly while its body is alive;
+- the call cap bounds the **calls that run**: a caller that got this far asked
+  for real work, and a short wait is better than an error it cannot act on.
+
+Both wait rather than refuse, and that is what makes the body cap a bound: a
+request that waits for a slot has not read its body yet, so it holds no
+memory while it waits. The queue of waiting requests is bounded as well — past
+twice the limit the request is refused with `429`, so the server answers
+instead of queueing without end.
 
 The body cap is at least as large as the call cap, so a request that was
 accepted is never starved of a slot it will never get. A disconnect while
 reading releases the slot: the buffer goes out of scope with the frame.
 
-**The body slot is released when the body is READ.** The limit bounds the
-memory a request holds, and a request that is waiting for a tool call holds
-none of it. The slot used to be held until the request was answered, so eight
-long tool calls took eight body slots with them and the ninth request was
-refused with `429` — for a body it had already read and released. Now the ninth
-request is read, and then it QUEUES on the call cap, which is the right
-answer: the caller asked for real work, and the work is what is scarce.
+**The body slot is taken before the body is READ.** The limit bounds the
+memory the server holds, so a slot has to last exactly as long as the body it
+let in: taken before the read, given back when the response is sent. It used
+to be the other way round — released as soon as the body was read, while the
+body stayed in memory until the request was answered — so the number of bodies
+in the server was the number of requests WAITING, and eight long tool calls
+held eight bodies with them. Now the ninth request waits for a slot with its
+body unread, and it is admitted — and answered — as soon as one is free.
 
 The body limit is on the parse, which is the part that costs memory before any
 validation could refuse the call: a schema bound is only reached once the JSON

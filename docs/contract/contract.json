@@ -2007,7 +2007,7 @@
       },
       "limits": {
         "argument_size": "the tool schemas bound every string argument (maxLength), so a call that passes the schema cannot carry more than the tool accepts; write_file's content is bounded three times over — tools.limits.write_file_content_chars characters in the schema, tools.limits.write_file_content_bytes UTF-8 bytes in the executor, and max_body_bytes for the whole request body — and the three agree, so a schema-valid call is never refused by the executor or by the transport",
-        "body_concurrency": "at most max_concurrent_bodies request bodies are buffered at once; a POST that cannot get a slot is refused with 429 and a JSON-RPC -32000 body rather than queued, because queueing is the memory the limit bounds",
+        "body_concurrency": "at most max_concurrent_bodies request bodies are held at once: the slot is taken before the body is read and given back when the response is sent, so a slot exists exactly while its body is alive and a request that waits for a slot holds no body; a POST that cannot get a slot waits for one, and the queue of waiting requests is bounded too — past twice the limit the request is refused with 429 and a JSON-RPC -32000 body",
         "body_too_large": "a request body over max_body_bytes is refused with 400 and a JSON-RPC -32600 body, while it streams: it is never buffered to find out",
         "concurrency": "at most max_concurrent_tool_calls calls run at once; a call over the cap waits for a free slot instead of failing",
         "max_body_bytes": 1000000,
