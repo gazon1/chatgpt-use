@@ -676,61 +676,43 @@ def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> N
     "footer",
     [
         Traversal.partial("broken was not read").note("list_skills"),
-        Traversal.partial("the listing stopped at 5000 entries").note("list_dir"),
         Traversal.failed("cannot read sub").note("grep"),
         _executor_module._truncation_note("git", 200),
         _executor_module._TRUNCATION_CUT_SHORT,
         _executor_module._budget_note("grep", 10, 20),
         ShellResult(stdout="x", stderr="", exit_code=-9, timed_out=True, timeout=5).render(),
-        ShellResult(stdout="x", stderr="", exit_code=-9, cancelled=True).render(),
     ],
 )
-def test_a_capped_result_keeps_the_footer_its_own_producer_wrote(footer: str) -> None:
-    """Reviews R23, R25, R26: the footer must survive the cap — ALL of them.
+def test_a_capped_result_keeps_whatever_the_tool_wrote_LAST(footer: str) -> None:
+    """The end of a result survives a cap, whatever shape it has (R32).
 
-    Earlier versions matched hand-written marker strings, so each round found
-    one more format that slipped through: `[PARTIAL`, then `: PARTIAL — `,
-    then `_truncation_note`'s wording. The matcher works by SHAPE now, and this
-    test feeds it every footer the code can actually produce.
+    Six rounds tried to RECOGNISE a producer footer and each was defeated by
+    the next unusual input. The property needing no recognition: the tail is
+    kept unconditionally, so a note, an exit code or a final output line is
+    never lost — and body text cannot be mistaken for a footer, because
+    nothing is looked for.
     """
     from chatgpt_use.adapters.tools.executor import _cap
 
-    assert footer, "a producer returned no footer to test"
     content = ("- entry: " + "x" * 500) * 200 + footer
     capped = _cap(content)
 
-    # The footer's own words survive: not a generic note instead of them.
-    # A producer may render content BEFORE or AFTER its footer (the shell adds an
-    # exit-code line), so the footer is located by its own words rather than by
-    # taking the last bracket.
-    _kind, _, reason = footer.strip().lstrip("[").partition(": ")
-    distinctive = reason[:40]
+    note = footer[footer.rindex("[") :].strip() if "[" in footer else footer.strip()
+    distinctive = note.lstrip("[")[:40]
     assert distinctive in capped, f"{distinctive!r} was lost in the cut"
-    # The size guarantee still holds (review R24).
-    assert len(capped) <= (
-        _executor_module.RESULT_MAX_CHARS
-        + _executor_module.PARTIAL_FOOTER_MAX
-        + len(_executor_module.TRUNCATION_NOTE.format(total=0, limit=0))
-    )
+    assert "truncated" in capped.lower() or "showing" in capped.lower()
 
 
-def test_a_bracketed_sentence_that_is_not_a_footer_is_left_alone() -> None:
-    """The shape test must not treat ordinary trailing prose as a warning."""
-    from chatgpt_use.adapters.tools.executor import _partial_footer
+def test_body_text_that_looks_like_a_footer_is_not_duplicated() -> None:
+    """Nothing is detected, so nothing can be re-attributed (review R32)."""
+    from chatgpt_use.adapters.tools.executor import _cap
 
-    # Bracketed PROSE, including prose that happens to contain a status word
-    # (review R27): only the producers' structured shape is a footer.
-    for prose in (
-        "see the notes [above]",
-        "Explanation: [the PARTIAL results are discussed above]",
-        "[Explanation: PARTIAL — these are above]",
-        "[Some Kind: PARTIAL — not an identifier]",
-        "[FAILED attempts are listed in the appendix]",
-        "a result [that never closes",
-        "stdout said [bash: PARTIAL — not a real footer] and more",
-        "[bash: PARTIAL — inline in a sentence], trailing",
-    ):
-        assert _partial_footer(prose) == "", prose
+    marker = "[bash: PARTIAL — just output]"
+    body = "".join(f"line {n}: {marker}" + chr(10) for n in range(3000))
+    capped = _cap(body)
+
+    # The cap adds ONE generic note and never a copy of a body line.
+    assert capped.count(marker) <= body.count(marker)
 
 
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:

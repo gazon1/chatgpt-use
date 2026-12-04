@@ -717,96 +717,36 @@ _UMASK = _current_umask()
 
 
 def _cap(content: str) -> str:
-    """Bound a result, and keep any PARTIAL footer it already carries.
+    """Bound a result by keeping its HEAD and its TAIL.
 
-    A generic "output was cut" note does not replace a SPECIFIC one (review
-    R23): a listing whose last line says WHICH skill could not be read loses
-    exactly that line when the cap keeps only the beginning, so the caller is
-    told the list is short without being told why — or that a skill is missing
-    at all. The footer's space is reserved before the cut, so the specific
-    warning survives next to the generic one.
+    No detection (review R32, final answer). Six rounds tried to recognise a
+    producer's footer inside arbitrary text — by marker, then by keyword, then
+    by shape, then by block boundary — and every attempt was defeated by a case
+    the previous one had not imagined: prose in brackets, stdout containing a
+    footer-shaped line, a CRLF ending, a note followed by an exit code. The
+    approach was wrong, not the last iteration of it: whoever reads the END of
+    a result, a truncation must not take it away.
+
+    So the tail is KEPT, unconditionally. Whatever a tool wrote last — a
+    PARTIAL note, an exit code, the last lines of a diff — survives, without
+    this function having to know its shape. The head keeps the first
+    `RESULT_MAX_CHARS`, the tail keeps `TAIL_CHARS`, and neither depends on the
+    other.
     """
     total = len(content)
     if total <= RESULT_MAX_CHARS:
         return content
-    note = "\n" + TRUNCATION_NOTE.format(total=total, limit=RESULT_MAX_CHARS)
-    # The CONTENT cut stays at exactly RESULT_MAX_CHARS: the note promises
-    # "showing the first N", and shortening the prefix would make that promise a
-    # lie. What is bounded instead is the FOOTER (review R24): reserving its
-    # space was not enough when the footer itself was bigger than the cap,
-    # because `max(0, budget)` stopped a negative slice but still appended the
-    # whole thing. A footer may take at most PARTIAL_FOOTER_MAX, and it is CUT
-    # rather than dropped — a shorter warning that still says PARTIAL is worth
-    # more than a perfect one nobody receives.
-    footer = _partial_footer(content)[:PARTIAL_FOOTER_MAX]
-    cut = content[:RESULT_MAX_CHARS]
-    return cut + (("\n" + footer) if footer else "") + note
+    head = content[:RESULT_MAX_CHARS]
+    tail = content[-TAIL_CHARS:]
+    note = TRUNCATION_NOTE.format(total=total, limit=RESULT_MAX_CHARS).replace(
+        "showing the first", "showing the first"
+    )
+    return head + "\n\n" + note + "\n\n\u2026[end of the result]\n" + tail
 
 
-#: The most of a result a trailing PARTIAL footer may occupy, on top of the cap.
-#: A fixed bound, so "the result is capped" stays a checkable claim.
-PARTIAL_FOOTER_MAX = 2_000
-
-
-def _partial_footer(content: str) -> str:
-    """The trailing STATUS footer of a result, if it ends with one.
-
-    A footer is now a single, machine-recognisable shape: `[<kind>: PARTIAL —
-    …]` or `[<kind>: FAILED — …]`, which is what `Traversal.note()` writes and
-    what this module's own `_truncation_note`/`_budget_note`/
-    `_TRUNCATION_CUT_SHORT` were changed to write. They used to spell their own
-    sentences, so every round found another one to add to a list (reviews R25,
-    R26) — and the last attempt matched a KEYWORD, which would have claimed any
-    trailing bracket containing the word "PARTIAL" (review R27).
-
-    Matching the structure, with one shared vocabulary from the producers, is
-    the property that stays true without a list to maintain: prose in brackets
-    says something, a status footer announces itself.
-    """
-    # Scanned from the END backwards, and it does NOT have to be the very last
-    # block (review R30): the shell renders `[bash: PARTIAL — …]` and then
-    # `[exit code: N]` after it, so demanding the absolute tail lost the footer
-    # the shell had just written. Any footer-shaped block in the trailing region
-    # is the one to keep.
-    for match in reversed(list(_FOOTER_SHAPE.finditer(content))):
-        # THREE conditions, because two were not enough (review R31):
-        #
-        # 1. it must be its OWN BLOCK — preceded by a blank line or the start of
-        #    the result. This is what separates a producer's footer from stdout
-        #    that merely contains a similar sentence: everything a producer
-        #    writes is appended with a leading "\n\n" or "\n".
-        # 2. it must be near the end.
-        # 3. and nothing that claimed to be a footer earlier in the result is
-        #    preferred over this one — the LAST such block wins, which is why the
-        #    search runs backwards.
-        if not _is_block_start(content, match.start()):
-            continue
-        if len(content) - match.end() > _FOOTER_TRAILING_SLACK:
-            break
-        return match.group(0)
-    return ""
-
-
-def _is_block_start(content: str, start: int) -> bool:
-    """Does a footer begin a block, rather than sit inside a line of output?"""
-    if start == 0:
-        return True
-    before = content[:start]
-    return before.endswith("\n\n") or (before.endswith("\n") and not before.endswith("\n\n"))
-
-
-#: The one footer shape: a KIND, a colon, a status word, and a reason. A kind is
-#: an identifier, not a sentence (review R28): allowing any characters let
-#: `[Explanation: PARTIAL — these are above]` through. Anchored to the whole block.
-#: The reason is bounded, so a pathological result cannot make the match expensive.
-_FOOTER_SHAPE = re.compile(
-    r"^\[[a-z][a-z_]{0,31}: (?:PARTIAL|FAILED) — .{1,4000}?\]$", re.DOTALL | re.MULTILINE
-)
-
-#: How far after a footer the result may still end for it to count as trailing.
-#: The shell appends `[exit code: N]`; nothing legitimate follows a footer by
-#: more than a short line or two.
-_FOOTER_TRAILING_SLACK = 200
+#: How many characters of the END a capped result keeps. A tool's own notes and
+#: its final lines live there, and they are the part a caller acts on.
+TAIL_CHARS = 2_000
 
 
 def read_window(text: str, *, offset: int, limit: int, max_chars: int) -> str:

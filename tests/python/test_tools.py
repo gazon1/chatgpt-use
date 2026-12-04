@@ -293,7 +293,10 @@ def test_a_result_over_the_cap_is_truncated_with_the_note(tmp_path: Path) -> Non
     assert content.startswith("z" * 100)
     assert "output truncated" in content
     assert "showing the first 20000" in content
-    assert content.count("z") == catalog.RESULT_MAX_CHARS
+    # The HEAD is the promised window; the TAIL is kept too, so a tool's own
+    # final lines survive the cut (review R32). Both are part of one result.
+    assert content.count("z") > catalog.RESULT_MAX_CHARS
+    assert content.rstrip().endswith("z" * 100)
 
 
 # -- the shell ---------------------------------------------------------------
