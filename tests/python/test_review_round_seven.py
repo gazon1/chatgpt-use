@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import threading
 import time
 from pathlib import Path
@@ -821,6 +822,28 @@ def test_the_no_openat2_fallback_refuses_dotdot_and_symlinked_parents(
         assert (root / "sub" / "ok.txt").exists()
     finally:
         os.close(root_fd)
+
+
+def test_openat2_is_actually_USED_for_directory_opens(tmp_path: Path) -> None:
+    """Review R52: `mode` was non-zero without `O_CREAT`, so the kernel answered
+    `EINVAL` — which the code read as "no openat2" and quietly fell back for
+    every parent resolution, keeping the weaker guarantee while documenting the
+    stronger one.
+    """
+    from chatgpt_use.adapters.tools import filesystem
+
+    if not filesystem._OPENAT2_NR.get(platform.machine()):
+        pytest.skip("openat2 is not available on this platform")
+
+    root = tmp_path / "root"
+    (root / "sub").mkdir(parents=True)
+    fd = filesystem.open_beneath(root)
+    try:
+        # Would raise EINVAL before the fix, because `mode` was 0o644 here.
+        opened = filesystem.open_in_tree(fd, "sub", os.O_RDONLY | os.O_DIRECTORY)
+        os.close(opened)
+    finally:
+        os.close(fd)
 
 
 def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> None:

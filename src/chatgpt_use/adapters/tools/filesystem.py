@@ -120,7 +120,16 @@ def open_in_tree(root_fd: int, relative: str, flags: int, mode: int = 0o644) -> 
     number = _OPENAT2_NR.get(platform.machine())
     if number is not None:
         try:
-            how = _OpenHow(flags=flags, mode=mode, resolve=_RESOLVE_BENEATH | _RESOLVE_NO_SYMLINKS)
+            # `mode` must be 0 unless the call CREATES something: the kernel
+            # rejects a non-zero mode without `O_CREAT`/`O_TMPFILE` with `EINVAL`,
+            # which this function would have read as "no openat2 here" and taken
+            # the WEAKER fallback for every parent resolution (review R52).
+            created = bool(flags & (os.O_CREAT | getattr(os, "O_TMPFILE", 0)))
+            how = _OpenHow(
+                flags=flags,
+                mode=mode if created else 0,
+                resolve=_RESOLVE_BENEATH | _RESOLVE_NO_SYMLINKS,
+            )
             result = ctypes.CDLL(None, use_errno=True).syscall(
                 number,
                 root_fd,
