@@ -11,8 +11,10 @@ from typing import Any
 import pytest
 
 from chatgpt_use.adapters.process.output import DRAIN_GRACE, End, wait_bounded
+from chatgpt_use.adapters.tools import executor as _executor_module
 from chatgpt_use.adapters.tools import skills
 from chatgpt_use.adapters.tools.executor import ToolExecutor
+from chatgpt_use.adapters.tools.traversal import Traversal
 from chatgpt_use.domain.enums import PermissionMode
 
 # -- P1.2: the shell must not wait for an EOF a grandchild never sends -------
@@ -669,32 +671,50 @@ def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> N
     assert "broken" in listing, listing
 
 
-def test_a_capped_listing_keeps_the_REAL_partial_footer() -> None:
-    """Review R23 and R25: the footer must survive the cap AND be recognised.
+@pytest.mark.parametrize(
+    "footer",
+    [
+        Traversal.partial("broken was not read").note("list_skills"),
+        Traversal.partial("the listing stopped at 5000 entries").note("list_dir"),
+        Traversal.failed("cannot read sub").note("grep"),
+        _executor_module._truncation_note("git", 200),
+        _executor_module._TRUNCATION_CUT_SHORT,
+        _executor_module._budget_note("grep", 10, 20),
+    ],
+)
+def test_a_capped_result_keeps_the_footer_its_own_producer_wrote(footer: str) -> None:
+    """Reviews R23, R25, R26: the footer must survive the cap — ALL of them.
 
-    The first version of this test built `[PARTIAL: …]` by hand. The real
-    footer comes from `Traversal.note()` and reads `[list_skills: PARTIAL —
-    …]`, so `_partial_footer` did not recognise it and the test proved nothing
-    about the output a caller actually gets. This one uses the real note.
+    Earlier versions matched hand-written marker strings, so each round found
+    one more format that slipped through: `[PARTIAL`, then `: PARTIAL — `,
+    then `_truncation_note`'s wording. The matcher works by SHAPE now, and this
+    test feeds it every footer the code can actually produce.
     """
-    from chatgpt_use.adapters.tools import executor as executor_module
     from chatgpt_use.adapters.tools.executor import _cap
-    from chatgpt_use.adapters.tools.traversal import Traversal
 
-    footer = Traversal.partial("broken was not read: I/O error").note("list_skills")
-    content = ("- skill: " + "x" * 500) * 200 + footer
+    assert footer, "a producer returned no footer to test"
+    content = ("- entry: " + "x" * 500) * 200 + footer
     capped = _cap(content)
 
-    assert "broken was not read" in capped, "the specific warning was lost in the cut"
-    assert "PARTIAL" in capped
-    # The generic note is there too: the caller is told it was cut, and why.
-    assert "truncated" in capped.lower() or "showing" in capped.lower()
-    # And the size guarantee still holds (review R24).
+    # The footer's own words survive: not a generic note instead of them.
+    distinctive = footer.strip().lstrip("[")[:40]
+    assert distinctive in capped, f"{distinctive!r} was lost in the cut"
+    # The size guarantee still holds (review R24).
     assert len(capped) <= (
-        executor_module.RESULT_MAX_CHARS
-        + executor_module.PARTIAL_FOOTER_MAX
-        + len(executor_module.TRUNCATION_NOTE.format(total=0, limit=0))
+        _executor_module.RESULT_MAX_CHARS
+        + _executor_module.PARTIAL_FOOTER_MAX
+        + len(_executor_module.TRUNCATION_NOTE.format(total=0, limit=0))
     )
+
+
+def test_a_bracketed_sentence_that_is_not_a_footer_is_left_alone() -> None:
+    """The shape test must not treat ordinary trailing prose as a warning."""
+    from chatgpt_use.adapters.tools.executor import _partial_footer
+
+    prose = "see the notes [above]"
+    assert _partial_footer(prose) == ""
+    # Unterminated brackets are prose too.
+    assert _partial_footer("a result [that never closes") == ""
 
 
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:

@@ -749,29 +749,35 @@ PARTIAL_FOOTER_MAX = 2_000
 
 
 def _partial_footer(content: str) -> str:
-    """The trailing status footer of a result, if it ends with one.
+    """The trailing note of a result that already says it is incomplete.
 
-    The REAL formats come from `Traversal.note()` and are `[<kind>: PARTIAL —
-    ...]` and `[<kind>: FAILED — ...]` (review R25). Matching `[PARTIAL` was
-    wrong twice over: it never found a traversal footer, and the test that
-    covered it built a synthetic string in that wrong shape, so it proved
-    nothing about the real output. `[PARTIAL:` is kept for the notes the
-    executor writes itself.
+    Recognised by SHAPE, not by an enumeration of the strings this module and
+    `Traversal.note()` happen to produce (reviews R25, R26). Two rounds were
+    spent adding markers and still missing one — `_truncation_note` writes
+    `[git output stopped at …; the result is PARTIAL. …]`, which matched none
+    of them. A footer is a bracketed block that REACHES THE END of the result
+    and admits some form of incompleteness; that is the property that matters,
+    and it does not need updating when a new message is written.
+
+    It also has to CLOSE: an unterminated `[` near the end is prose, not a
+    footer, and treating it as one would duplicate a fragment of the result.
     """
-    for marker in (": PARTIAL — ", ": FAILED — ", "[PARTIAL"):
-        start = content.rfind(marker)
-        if start == -1:
-            continue
-        # Back up to the opening bracket of that footer, then keep it only if
-        # it reaches the END of the result.
-        opened = content.rfind("[", 0, start)
-        if opened == -1:
-            continue
-        tail = content[opened:]
-        if "\n\n" in tail.strip():
-            continue
-        return tail.strip()
-    return ""
+    text = content.rstrip()
+    if not text.endswith("]"):
+        return ""
+    opened = text.rfind("[")
+    if opened == -1:
+        return ""
+    tail = text[opened:]
+    # One block, not the last of several: a blank line inside means the bracket
+    # is somewhere in the body.
+    if "\n\n" in tail:
+        return ""
+    # And it must SAY it is incomplete, in one of the words these messages use,
+    # so an ordinary sentence in brackets at the end is left alone.
+    if not any(word in tail for word in ("PARTIAL", "FAILED", "truncated", "cut short")):
+        return ""
+    return tail
 
 
 def read_window(text: str, *, offset: int, limit: int, max_chars: int) -> str:
