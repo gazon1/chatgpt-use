@@ -227,11 +227,14 @@ def read_skill(roots: SkillRoots, name: str) -> str:
     files_block = "\n".join(f"- {item}" for item in files)
     notes: list[str] = []
     if instructions_cut:
+        # The unified footer shape (review R28): every producer writes
+        # `[<kind>: PARTIAL — …]`, so `_cap` recognises this one too and the
+        # warning survives a result that has to be cut.
         notes.append(
-            f"[PARTIAL: SKILL.md is longer than {SKILL_MD_MAX_CHARS} characters; "
-            "these are its first ones.]"
+            f"[read_skill: PARTIAL — SKILL.md is longer than {SKILL_MD_MAX_CHARS} "
+            "characters; these are its first ones.]"
         )
-    listing_note = files_state.note("files in this skill")
+    listing_note = files_state.note("read_skill")
     if listing_note:
         notes.append(listing_note.strip())
     tail = ("\n\n" + "\n".join(notes)) if notes else ""

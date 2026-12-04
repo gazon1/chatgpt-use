@@ -778,9 +778,11 @@ def _partial_footer(content: str) -> str:
     return tail
 
 
-#: The one footer shape: a kind, a colon, a status word, and a reason. Anchored
-#: to the whole block, so ordinary bracketed prose never matches.
-_FOOTER_SHAPE = re.compile(r"^\[[^\[\]]{1,80}: (?:PARTIAL|FAILED) — .+\]$", re.DOTALL)
+#: The one footer shape: a KIND, a colon, a status word, and a reason. A kind is
+#: an identifier, not a sentence (review R28): allowing any characters let
+#: `[Explanation: PARTIAL — these are above]` through. Anchored to the whole block.
+#: The reason is bounded, so a pathological result cannot make the match expensive.
+_FOOTER_SHAPE = re.compile(r"^\[[a-z][a-z_]{0,31}: (?:PARTIAL|FAILED) — .{1,4000}\]$", re.DOTALL)
 
 
 def read_window(text: str, *, offset: int, limit: int, max_chars: int) -> str:
