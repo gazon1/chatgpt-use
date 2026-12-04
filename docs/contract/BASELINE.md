@@ -22,6 +22,25 @@ itself a release is `7e97684171c241ec74537b355dd04b494ed63eb5`
 ("chore(release): v0.1.0", 2026-11-19). It is an ancestor of the pinned commit,
 and it is **not** what the contract describes — see *Deviations* below.
 
+### The Rust reference
+
+**The Rust tree is gone from this tree**, and with it the generators — but it
+is not gone from the history, and that is deliberate. The reference is pinned
+at the commit that was `main`'s tip before the port branch:
+
+| What | Value |
+|---|---|
+| The Rust baseline commit | `decf84581bac0c05dfb45b68c74f0af40f14bfe2` |
+| What it holds | the whole crate: `Cargo.toml`, `Cargo.lock`, `build.rs`, the 37 Rust sources and the `contract.json` the crate generated |
+| How to get it back | `git worktree add ../rust-reference decf84581bac0c05dfb45b68c74f0af40f14bfe2` |
+
+So a behavior that turns out to be wrong after the merge can still be compared
+with the reference that decided it, or restored from it — a checkout, not a
+reconstruction. `tests/python/test_no_rust_crate.py` holds the pin: it fails
+if the commit is not reachable, and it fails if the crate's own CI job comes
+back. The one place where the port deliberately differs from that reference is
+the OAuth mode, and it is in the deviations table below.
+
 ### Regenerating
 
 **The Rust tree is gone**, and with it the generators. `contract.json` and
@@ -154,8 +173,9 @@ the packaged file is the same content the copy came from.
 
 The Rust binary's own self-upgrade path is retired with the binary: #7 removed
 `install.sh` and `install.ps1`, so PyPI is the only release channel. The Rust
-sources stay as the reference implementation until #20 removes them; they are
-not shipped.
+sources were the reference implementation until #20 removed them from this
+tree; they are not shipped, and they stay reachable at the pinned baseline
+commit above.
 
 ## What is deliberately frozen as observed
 

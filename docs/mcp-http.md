@@ -129,6 +129,12 @@ the tests that decide it are in `tests/python/test_mcp_protocol.py`.
   The state is **process-local**: clients and codes do not survive a restart
   (the contract says so). A code lives ten minutes, an access token an hour.
 
+  A **refresh token is single-use**: the exchange spends it and issues a new
+  access token together with a new refresh token. A token that was already
+  spent — including one that two requests present at the same time — is
+  refused with `invalid_grant`, so a replay never yields a second set of
+  credentials.
+
   The mode **needs the shared secret**: without one the server refuses to
   start — one `error:` line on stderr, exit 1, and no port bound. An
   authorization form with an empty password would be an open door, so the

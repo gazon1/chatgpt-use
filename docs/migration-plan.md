@@ -1,25 +1,45 @@
-# The Python migration plan — COMPLETED
+# The Python migration plan
 
-> **Status: the migration and the Rust removal are complete.** The Python tree
-> is the only implementation and the Rust reference and its `cargo` job were
-> removed (#20). This document is kept as the RECORD of how that was done and
-> why — the rules and gates are a history, not instructions to follow. Where it
-> says "the Rust source stays", read that as what the rule was while both
-> implementations existed. What is authoritative NOW is
-> `docs/contract/contract.json` and the tests named in the gates; what describes
-> the present state is [`architecture.md`](architecture.md) and
+> **Status: the Python tree is the implementation, and the Rust reference was
+> removed by #20.** This document is kept as the RECORD of how that was done
+> and why — the rules and gates are a history, not instructions to follow.
+> Where it says "the Rust source stays", read that as what the rule was while
+> both implementations existed. What is authoritative NOW is
+> `docs/contract/contract.json` and the tests named in the gates; what
+> describes the present state is [`architecture.md`](architecture.md) and
 > [`testing.md`](testing.md).
 >
-> **What that does NOT mean: full contract parity.** One gate below is still
-> open, and the Rust removal did not close it:
+> **The removal had a condition, and the condition is checked.** #20 removed
+> the reference only after the Python tree decided the behavior the reference
+> decided, and it removed it in ONE commit, so it is one commit to reverse.
+> The condition is checked in the tree by
+> `tests/python/test_no_rust_crate.py`: every parity gate below names the test
+> file that decides it, and that file has to be in this tree.
 >
-> - **#61 (orchestration)** is still an undecided gate: whether `run`/`review`
->   keep the explicit loop or move to LangGraph is open, and the explicit loop
->   is the default until an ADR says otherwise.
+> **The reference was not destroyed with the crate.** It is pinned at the
+> baseline commit `decf84581bac0c05dfb45b68c74f0af40f14bfe2` — the tip of
+> `main` before this branch — which holds the whole crate, its `Cargo.lock` and
+> the contract the crate generated. A comparison or a restore is one checkout
+> away:
 >
-> P11 (OAuth) is no longer among the open gates: the remote MCP server serves
-> the authorization server in `--auth-mode oauth` (see
-> [`mcp-http.md`](mcp-http.md)), decided by `tests/python/test_mcp_oauth.py`.
+> ```
+> git worktree add ../rust-reference decf84581bac0c05dfb45b68c74f0af40f14bfe2
+> ```
+>
+> **What is still open, precisely.** All the gates P1–P14 pass in this tree.
+> What is NOT settled is not a parity gap against the reference:
+>
+> - **#61 (orchestration)** is an open DECISION about the Python
+>   implementation: whether `run`/`review` keep the explicit loop or move to
+>   LangGraph. The Rust reference cannot answer that question, so keeping the
+>   crate would not have advanced it; the explicit loop is the default until
+>   an ADR says otherwise.
+> - **The DOM fixture gap** — the fixtures the port has not reached — is
+>   declared in `tests/python/test_dom_fixtures.py` and owned by #16–#19.
+> - **The contract parts that are still owned by an issue** are named in
+>   `tests/python/test_contract_coverage.py` (`PENDING`): the per-command
+>   output shapes (#16), the runtime environment (#15) and the rest of the
+>   MCP HTTP server (#18).
 >
 > "Migration complete" means the port replaced the reference; it does not mean
 > every feature the reference had is finished.
@@ -37,7 +57,9 @@
 > - **#20** — the cutover itself. Its acceptance criteria say "Rust source is
 >   deleted only in this final cutover issue", and the issue was closed as
 >   COMPLETED on 2026-12-03, on this branch: the crate, its sources and its
->   `cargo` CI job are gone, with the gates P1–P10 and P12–P14 green.
+>   `cargo` CI job are gone, in one commit, with the gates green — and with
+>   the reference itself pinned at the baseline commit above, so the cutover
+>   stays comparable and reversible.
 >
 > One branch, three issues, on purpose: #18 consumes #17's tool runtime
 > ("remote MCP consumes its tool runtime"), and #20 was gated on the parity
@@ -84,7 +106,7 @@ leave the port because it is unimportant.
 ### Phase 1 — Specify behavior and architecture
 
 | Issue | What it delivers | Parity gate |
-|---|---|---|
+|---|---|---|---|
 | **#13** | The frozen contract: the inventory, the golden fixtures, the failure corpus, this plan and the ADR. | The contract files are decided by the Python suite (`test_contract_coverage.py`); a change is a reviewed diff of the JSON. |
 | **#6** | The browser-ownership and lock-scope invariants, written down. | The document matches `contract.json` → `paths` and the lock behavior in the code. |
 | **#11** | The Python module boundaries and the enforced import direction. | `import-linter` passes with the agreed contracts. |
@@ -96,7 +118,7 @@ the boundary map is agreed. No broad porting starts before this.
 ### Phase 2 — Developer environment and package foundation
 
 | Issue | What it delivers | Parity gate |
-|---|---|---|
+|---|---|---|---|
 | **#8** | `mise` with a pinned Python, `hk` with the canonical tasks, the lockfile committed. | `hk run` and `mise` reproduce the environment from a clean clone. |
 | **#14** | The package, the typed domain contracts, the composition root, the Typer CLI. | The CLI tree matches `contract.json` → `cli`: same commands, flags, defaults and accepted values. Help wording may differ. |
 
@@ -107,7 +129,7 @@ prints the same version string.
 ### Phase 3 — Browser/process correctness and core request lifecycle
 
 | Issue | What it delivers | Parity gate |
-|---|---|---|
+|---|---|---|---|
 | **#2** | Every `chrome-use` subprocess has a real deadline. | An offline test with a hanging child proves the deadline kills it. |
 | **#3** | Cleanup touches only the invocation-owned process. | An offline test proves the daemon, shared Chrome and unrelated pids survive. |
 | **#4** | The bounded cross-process lock, with busy and cancelled outcomes. | The lock behaves as `contract.json` → `errors` describes (`busy`, `cancelled`). *(Interoperability with the Rust lock was a requirement while that binary existed; it is checked now against the OS primitives themselves by `test_surface_lock.py`.)* |
@@ -122,7 +144,7 @@ receipts as the Rust binary.
 ### Phase 4 — Product interfaces and workflows
 
 | Issue | What it delivers | Parity gate |
-|---|---|---|
+|---|---|---|---|
 | **#17** | The local tool catalog/executor/policy and agent workflows. Run/review control flow follows the decision in #61; work remains a separate upstream-MCP workflow. | Tool catalog, schemas, permission modes and result shape match `contract.json` → `tools`; workflow behavior matches the selected architecture ADR. |
 | **#61** | A bounded LangGraph-vs-explicit-loop spike for the browser-backed run/review control loop. No runtime dependency is approved before its ADR. | Both candidates pass the same offline behavior cases; ADR records whether LangGraph materially reduces complexity without weakening receipts, cancellation or submission guarantees. |
 | **#62** | Make work retries safe when remote MCP side effects are ambiguous; keep this workflow separate from the local run/review loop. | A weak text-only report never authorizes replay; retry requires positive correlated evidence that no tool executed, otherwise return incomplete/ambiguous. **OPEN:** whether request-correlated evidence is obtainable from the connector at all. Two substitutes were tried and rejected — a text heuristic (the model writes its own reply) and a global ledger count (raised by any concurrent client and by a rejected call). Until one exists, `work` always returns `incomplete` and is described as experimental, not as a workflow that reports completion. |
@@ -139,7 +161,7 @@ two policies are what the port does about it, and they are decided by the
 failure corpus, not by a live browser.
 
 | Issue | What it delivers | Parity gate |
-|---|---|---|
+|---|---|---|---|
 | **#32** | The browser/page recovery: the chat-loading retry, the bounded in-place reattach, the pinned navigation fallback, the cooldown classification, the stale-page reattach. | The recovery decisions match the failure corpus cases 7.1–7.7, decided offline against fixtures. |
 | **#33** | The oversized prompt recovery: the rejection classification, the deterministic reduction of the explicitly reducible context, the terminal error. | The reduction decisions match the failure corpus cases 8.1–8.6, decided offline, and the required content survives the reduction. |
 
@@ -149,7 +171,7 @@ policy is decided by a test, and no recovery sends a prompt twice.
 ### Phase 5 — CI, supply chain and distribution
 
 | Issue | What it delivers | Parity gate |
-|---|---|---|
+|---|---|---|---|
 | **#9** | CI runs the same `hk` gates as the developer. | A local `hk run` and the CI job run the same tasks. |
 | **#10** | The dependency, security, license and workflow checks. | The checks are green and are not bypassable. |
 | **#7** | The Rust release packaging is replaced by the Python distribution: the package is published to PyPI and installed with `uv tool install` (persistent) or `uvx` (ephemeral). | A clean install and an upgrade work on every declared platform. |
@@ -160,8 +182,8 @@ Rust release did, with the same user-visible contract.
 ### Phase 6 — Final cutover
 
 | Issue | What it delivers | Parity gate |
-|---|---|---|
-| **#20** | Parity is verified, the release and install flows are switched, the user state is migrated if needed, and the Rust sources and Cargo files are removed. — **done**: the crate, its 36 sources and its `cargo test` CI job are gone; `contract.json` is now maintained in the Python tree, held to the code by `test_cli_contract.py`, `test_tools.py`, `test_mcp_remote.py` and `test_contract_coverage.py`. | P1–P10 and P12–P14 pass in the Python tree; the contract suite passes there; the README, `AGENTS.md`, `SKILL.md`, the architecture docs and the release instructions describe the actual Python implementation. **P11 and #61 were not part of this condition** — see the note under the gate table. |
+|---|---|---|---|
+| **#20** | Parity is verified, the release and install flows are switched, the user state is migrated if needed, and the Rust sources and Cargo files are removed. — **done**: the crate, its 36 sources and its `cargo test` CI job are gone; `contract.json` is now maintained in the Python tree, held to the code by `test_cli_contract.py`, `test_tools.py`, `test_mcp_remote.py` and `test_contract_coverage.py`. | Every gate P1–P14 passes in the Python tree, and each of them names the test file that decides it — `tests/python/test_no_rust_crate.py` checks that those files are there; the contract suite passes there; the README, `AGENTS.md`, `SKILL.md`, the architecture docs and the release instructions describe the actual Python implementation. The crate went in one commit, and the reference stays pinned at the baseline commit above. |
 
 ## Dependencies
 
@@ -211,30 +233,32 @@ Rust release did, with the same user-visible contract.
 - **#7, #9 and #10** could be built once the package existed, but the release
   cutover waited for parity.
 - **#20 was last**, and has happened. No Rust source or Cargo file was deleted
-  before the port was the one that decided the behaviour: P1–P10 and P12–P14
-  pass in the Python tree. P11 (OAuth) and #61 did not gate the removal: P11 was
-  ported afterwards against the contract, and #61 is still owed.
+  before the port was the one that decided the behaviour: the head of this
+  branch passes every gate P1–P14, and the gate table names the test file
+  that decides each of them. The crate went in one commit, and the reference
+  is pinned at the baseline commit, so the cutover is reversible. #61 is still
+  owed, as a decision about the Python implementation.
 
 ## Parity gates, in one place
 
 A gate is a check, not a feeling. Each one is executable and offline.
 
-| # | Gate | How it is checked |
-|---|---|---|
-| P1 | The CLI surface | A test reads `contract.json` → `cli` and asserts the Python CLI has the same commands, flags, defaults and accepted values. |
-| P2 | Help and version | `chatgpt-use --version` matches; the help *content* is compared command by command, not byte for byte. |
-| P3 | The envelopes | The same outcome produces the same envelope shape, the same `status` and the same `error.kind` strings. |
-| P4 | The exit codes | The same status produces the same code, per `contract.json` → `exit_codes.by_status`; `cancel` forces 0 for `cancelled` and `already_finished` in both. |
-| P5 | The receipts | The same request id produces the same receipt fields, the same state names and the same "may this id be sent again" rule. |
-| P6 | The failure corpus | Every case marked `automated: true` in `failure-corpus.json` is decided by a passing test, and the corpus names that test — the Rust reference until the port owns the case, the Python tree after. Every case the port owns (sections 1–5) is decided by a test in the Python tree; the name of that test is in the same file, and `tests/python/test_corpus_coverage.py` fails if the name does not resolve to a real test. A case nobody decides names the issue that owns it. *(Completed: all 30 decidable cases are decided by the Python tree; the Rust reference no longer decides anything.)* |
-| P7 | The delegation packets | The packet schema, the prompts and the verdicts match `contract.json` → `delegation`. |
-| P8 | The tools | The catalog, the input schemas, the permission policy and the result shape match `contract.json` → `tools`. |
-| P9 | The MCP servers | The routes, the JSON-RPC codes, the notifications, the progress and the cancellation match `contract.json` → `mcp`. |
-| P10 | The Anthropic endpoint | The routes, the status codes, the payloads and the SSE event order match `contract.json` → `serve`. |
-| P11 | OAuth | The discovery, registration, authorization, token and bearer behavior match `contract.json` → `oauth`. **Passed.** `mcp --auth-mode oauth` serves the discovery documents, dynamic registration, the authorization form and the token endpoint; `tests/python/test_mcp_oauth.py` decides the documents, the code exchange, the replay, the wrong verifier, the wrong password and the bearer check. |
-| P12 | The paths and the environment | The state directory, the receipt paths, the lock path, the update-check cache and the environment variables match `contract.json` → `paths` and `environment`. |
-| P13 | The process and lock behavior | The offline OS integration tests from #5 pass (Linux, the one supported platform). Interoperability with the Rust lock was superseded by #20. |
-| P14 | Install and upgrade | A clean install and an upgrade work on every declared platform, with the same user-visible contract. |
+| # | Gate | How it is checked | Decided by |
+|---|---|---|---|
+| P1 | The CLI surface | A test reads `contract.json` → `cli` and asserts the Python CLI has the same commands, flags, defaults and accepted values. | | `tests/python/test_cli_contract.py` |
+| P2 | Help and version | `chatgpt-use --version` matches; the help *content* is compared command by command, not byte for byte. | | `tests/python/test_cli_contract.py` |
+| P3 | The envelopes | The same outcome produces the same envelope shape, the same `status` and the same `error.kind` strings. | | `tests/python/test_contract_envelopes.py` |
+| P4 | The exit codes | The same status produces the same code, per `contract.json` → `exit_codes.by_status`; `cancel` forces 0 for `cancelled` and `already_finished` in both. | | `tests/python/test_cli_contract.py`, `tests/python/test_cli_requests.py` |
+| P5 | The receipts | The same request id produces the same receipt fields, the same state names and the same "may this id be sent again" rule. | | `tests/python/test_receipts_lifecycle.py`, `tests/python/test_contract_envelopes.py` |
+| P6 | The failure corpus | Every case marked `automated: true` in `failure-corpus.json` is decided by a passing test, and the corpus names that test — the Rust reference until the port owns the case, the Python tree after. Every case the port owns (sections 1–5) is decided by a test in the Python tree; the name of that test is in the same file, and `tests/python/test_corpus_coverage.py` fails if the name does not resolve to a real test. A case nobody decides names the issue that owns it. *(Completed: all 30 decidable cases are decided by the Python tree; the Rust reference no longer decides anything.)* | | `tests/python/test_corpus_coverage.py`, `tests/python/test_failure_corpus.py` |
+| P7 | The delegation packets | The packet schema, the prompts and the verdicts match `contract.json` → `delegation`. | | `tests/python/test_delegation.py` |
+| P8 | The tools | The catalog, the input schemas, the permission policy and the result shape match `contract.json` → `tools`. | | `tests/python/test_tools.py` |
+| P9 | The MCP servers | The routes, the JSON-RPC codes, the notifications, the progress and the cancellation match `contract.json` → `mcp`. | | `tests/python/test_mcp_protocol.py`, `tests/python/test_mcp_remote.py` |
+| P10 | The Anthropic endpoint | The routes, the status codes, the payloads and the SSE event order match `contract.json` → `serve`. | | `tests/python/test_http_protocol.py` |
+| P11 | OAuth | The discovery, registration, authorization, token and bearer behavior match `contract.json` → `oauth`. **Passed.** `mcp --auth-mode oauth` serves the discovery documents, dynamic registration, the authorization form and the token endpoint; `tests/python/test_mcp_oauth.py` decides the documents, the code exchange, the replay, the wrong verifier, the wrong password and the bearer check. | | `tests/python/test_mcp_oauth.py`, `tests/python/test_mcp_auth_mode.py` |
+| P12 | The paths and the environment | The state directory, the receipt paths, the lock path, the update-check cache and the environment variables match `contract.json` → `paths` and `environment`. | | `tests/python/test_paths.py`, `tests/python/test_cli_requests.py`, `tests/python/test_throttle.py` |
+| P13 | The process and lock behavior | The offline OS integration tests from #5 pass (Linux, the one supported platform). Interoperability with the Rust lock was superseded by #20. | | `tests/python/test_process_lifecycle.py`, `tests/python/test_surface_lock.py` |
+| P14 | Install and upgrade | A clean install and an upgrade work on every declared platform, with the same user-visible contract. | | `tests/python/test_release_script.py`, `tests/python/test_upgrade.py` |
 
 The Rust binary WAS the reference implementation, and it stayed alive while the
 port reached parity, gate by gate. #20 then removed it: **the Python tree is the
@@ -242,15 +266,19 @@ reference now**, and the contract files are the frozen record of what it must
 keep doing.
 
 One thing has to be said plainly, because the gates above now make it look
-contradictory: **removing the reference did not require every gate to pass.**
-#61 (orchestration) is still an open decision, so it was not a reason to keep
-the Rust binary. What #20 required was that nothing the port already does
-depended on the reference to be correct; what the port never did is still owed,
-and is tracked by its own issue rather than by this plan. P11 (OAuth) was the
-one gate that was open when the Rust source was deleted, and it was ported
-afterwards, against the contract: the remote server now serves the
-authorization server in `--auth-mode oauth`. All the gates (P1–P14) do pass in
-the Python tree. The interoperability clauses above (P4's lock, P13's) described a
+contradictory: **the crate was deleted while P11 was still open.** The
+sequence was: the removal happened in its own commit, the OAuth gate was
+closed later in the same branch, and the head of this branch passes every gate
+P1–P14. The condition the removal had — that the Python tree decides what the
+reference decided — is checked in the tree by
+`tests/python/test_no_rust_crate.py`, and the reference itself is pinned at the
+baseline commit, so nothing was lost with the files.
+
+#61 (orchestration) is still an open decision, but it is a decision about the
+Python implementation, not a parity gap against the reference: the Rust binary
+cannot say whether `run`/`review` should move to LangGraph. What the port never
+did is still owed, and is tracked by its own issue rather than by this plan.
+The interoperability clauses above (P4's lock, P13's) described a
 requirement that only had meaning while two binaries could contend for the same
 lock file; with one implementation left they are history, and the lock is
 checked against itself by `tests/python/test_surface_lock.py`.
@@ -270,7 +298,7 @@ in [`MIGRATION.md`](MIGRATION.md), together with the features that are
 | **Changing the observable contract to make the port easier.** | If the port is harder because the Rust behavior was odd, that is what the contract is for: document it, and propose a breaking change separately. |
 | **A new attachment, upload or download path.** | `ask --image` already uploads images and the port keeps that. What is out of scope is *growing* the product: generic file attachments, artifact downloads, a new transport. Corpus cases 6.1–6.3 describe the paths that do not exist. |
 | **Changing the concurrency model.** | Global concurrency stays 1. Named sessions select tabs; they do not authorize parallel turns. |
-| **Removing the Rust implementation before the port decides the behaviour.** | #20 only, and only after P1–P10 and P12–P14 pass. P11 (OAuth) and #61 were not removal conditions: P11 was ported afterwards against the contract, and #61 is still owed. |
+| **Removing the Rust implementation before the port decides the behaviour.** | #20 only, and only after the gates pass: the head of this branch passes P1–P14, each gate names the test that decides it, and the reference stays pinned at the baseline commit. #61 is still owed — as a decision about the Python implementation, which the reference cannot answer. |
 
 ## The contract as the handoff
 

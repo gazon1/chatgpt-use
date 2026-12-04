@@ -2369,6 +2369,10 @@
         "mcp"
       ]
     },
+    "refresh_token": {
+      "note": "A refresh token is single-use: the exchange spends it and issues a new access token together with a new refresh token. A token that was already spent — including one that two requests present at the same time — is refused with `invalid_grant`, so a replay never yields a second set of credentials.",
+      "rotation": "every exchange issues a new refresh token"
+    },
     "registration": {
       "client_id": "<uuid4>",
       "client_secret": "<opaque>",

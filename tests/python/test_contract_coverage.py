@@ -100,6 +100,8 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_mcp_oauth.py::test_the_wrong_verifier_is_refused",
         "test_mcp_oauth.py::test_the_wrong_password_is_refused",
         "test_mcp_oauth.py::test_the_refresh_token_issues_a_new_access_token",
+        "test_oauth_refresh_rotation.py::test_a_refresh_token_cannot_be_spent_by_two_requests_at_once",
+        "test_oauth_refresh_rotation.py::test_a_refresh_token_is_not_reissued_when_it_is_replayed",
         "test_mcp_oauth.py::test_the_client_registers",
         "test_mcp_oauth.py::test_the_authorization_form_is_served",
         "test_mcp_oauth.py::test_the_form_submission_redirects_with_a_code",

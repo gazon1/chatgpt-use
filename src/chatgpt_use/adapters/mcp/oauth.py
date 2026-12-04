@@ -179,11 +179,11 @@ class McpOAuthProvider(
         """The code is consumed by the exchange: a second attempt fails."""
         with self._lock:
             code = self._codes.pop(authorization_code.code, None)
-        if code is None:
-            raise TokenError(
-                error="invalid_grant", error_description="authorization code does not exist"
-            )
-        return self._issue(code.scopes, code.client_id, code.resource)
+            if code is None:
+                raise TokenError(
+                    error="invalid_grant", error_description="authorization code does not exist"
+                )
+            return self._issue_locked(code.scopes, code.client_id, code.resource)
 
     async def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
@@ -197,10 +197,20 @@ class McpOAuthProvider(
         refresh_token: RefreshToken,
         scopes: list[str],
     ) -> OAuthToken:
-        """The refresh token is rotated: the old one stops working."""
+        """The refresh token is rotated: the old one stops working.
+
+        The rotation is ONE critical section: the check, the removal and the
+        issuance happen under the same lock. A token that is not there any
+        more is a replay, and a replay gets nothing — two requests that
+        present the same refresh token cannot both be served.
+        """
         with self._lock:
-            self._refresh_tokens.pop(refresh_token.token, None)
-        return self._issue(scopes, refresh_token.client_id, refresh_token.resource)
+            stored = self._refresh_tokens.pop(refresh_token.token, None)
+            if stored is None:
+                raise TokenError(
+                    error="invalid_grant", error_description="refresh token does not exist"
+                )
+            return self._issue_locked(scopes, refresh_token.client_id, refresh_token.resource)
 
     # -- the tokens -------------------------------------------------------
 
@@ -228,27 +238,30 @@ class McpOAuthProvider(
 
     # -- the state --------------------------------------------------------
 
-    def _issue(self, scopes: list[str], client_id: str, resource: str | None) -> OAuthToken:
-        """A fresh access token and a fresh refresh token."""
+    def _issue_locked(self, scopes: list[str], client_id: str, resource: str | None) -> OAuthToken:
+        """A fresh access token and a fresh refresh token.
+
+        The caller holds the lock: the issuance is part of the rotation, and
+        a rotation that is not atomic is a replay.
+        """
         access_token = secrets.token_urlsafe(32)
         refresh_token = secrets.token_urlsafe(32)
         now = time.time()
-        with self._lock:
-            self._prune_tokens()
-            self._tokens[access_token] = AccessToken(
-                token=access_token,
-                client_id=client_id,
-                scopes=scopes,
-                expires_at=int(now + self._token_ttl),
-                resource=resource,
-            )
-            self._refresh_tokens[refresh_token] = RefreshToken(
-                token=refresh_token,
-                client_id=client_id,
-                scopes=scopes,
-                expires_at=int(now + self._refresh_ttl),
-                resource=resource,
-            )
+        self._prune_tokens()
+        self._tokens[access_token] = AccessToken(
+            token=access_token,
+            client_id=client_id,
+            scopes=scopes,
+            expires_at=int(now + self._token_ttl),
+            resource=resource,
+        )
+        self._refresh_tokens[refresh_token] = RefreshToken(
+            token=refresh_token,
+            client_id=client_id,
+            scopes=scopes,
+            expires_at=int(now + self._refresh_ttl),
+            resource=resource,
+        )
         return OAuthToken(
             access_token=access_token,
             expires_in=self._token_ttl,
