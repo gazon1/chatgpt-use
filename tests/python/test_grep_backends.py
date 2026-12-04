@@ -1,10 +1,16 @@
-"""`grep` on ripgrep, and the fallback when it is absent.
+"""`grep` on ripgrep.
 
-The review that asked for ripgrep also named the condition: check the semantics
-against the existing contract first. These tests are that check. ripgrep's
-defaults differ from the Rust reference in three ways that matter — it respects
-`.gitignore`, skips hidden paths, and skips binary files — so the flags that
-restore parity are asserted, not assumed.
+ripgrep is a REQUIREMENT, not an optimisation: the Python walk that used to
+stand in for it searched by PATH — it checked a name, then opened it, and a
+symlink swapped in between the two was followed. A search tool must not have
+that shape, so the fallback is gone and a missing ripgrep is an error that
+says what is missing.
+
+The review that asked for ripgrep also named the condition: check the
+semantics against the existing contract first. These tests are that check.
+ripgrep's defaults differ from the Rust reference in three ways that matter —
+it respects `.gitignore`, skips hidden paths, and skips binary files — so the
+flags that restore parity are asserted, not assumed.
 """
 
 from __future__ import annotations
@@ -15,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from chatgpt_use.adapters.process.output import End
-from chatgpt_use.adapters.tools import search, search_python
+from chatgpt_use.adapters.tools import search
 from chatgpt_use.adapters.tools.executor import ToolExecutor
 from chatgpt_use.domain.enums import PermissionMode
 
@@ -31,18 +37,23 @@ def _executor(root: Path) -> ToolExecutor:
 # -- backend selection -------------------------------------------------------
 
 
-def test_ripgrep_is_optional_not_required() -> None:
-    """`rg` is a speed-up, not a dependency.
+def test_a_missing_ripgrep_is_a_clear_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No fallback: the absence of ripgrep is said, not papered over."""
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    monkeypatch.setenv(search.RG_ENV, "/nonexistent/rg")
+    with pytest.raises(ValueError, match="ripgrep is required"):
+        search.grep("alpha", tmp_path, tmp_path)
 
-    CI does not install it, and neither does a fresh machine. The tool must work
-    without it — the Python walk is the fallback — so this asserts the shape of
-    the answer, not that ripgrep is present.
-    """
-    found = search.rg_available()
-    if found is not None:
-        assert Path(found).is_file()
-    else:
-        assert HAS_RG is False
+
+def test_the_tool_refuses_a_search_when_ripgrep_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(search.RG_ENV, "/nonexistent/rg")
+    result = _executor(tmp_path).execute("grep", {"pattern": "alpha", "path": "."})
+    assert result.ok is False
+    assert "ripgrep is required" in result.content
 
 
 def test_the_override_variable_names_the_binary(
@@ -133,6 +144,12 @@ def test_an_invalid_regex_keeps_the_reference_wording(tmp_path: Path) -> None:
 
 
 @requires_rg
+def test_an_invalid_regex_is_refused_by_the_backend(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="invalid regex"):
+        search.grep("(", tmp_path, tmp_path)
+
+
+@requires_rg
 def test_a_symlinked_file_out_of_the_workspace_is_not_searched(tmp_path: Path) -> None:
     outside = tmp_path.parent / f"{tmp_path.name}-secret.txt"
     outside.write_text("LEAK-VALUE\n", encoding="utf-8")
@@ -179,45 +196,19 @@ def test_a_very_long_matching_line_is_cut(tmp_path: Path) -> None:
     assert len(content) < 1000
 
 
-# -- the fallback ------------------------------------------------------------
+@requires_rg
+def test_a_file_larger_than_any_budget_is_searched_completely(tmp_path: Path) -> None:
+    """ripgrep streams: a big file is not cut, so the answer IS complete.
 
-
-def test_the_fallback_is_used_when_rg_is_absent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
-    monkeypatch.setenv(search.RG_ENV, "/nonexistent/rg")
-    content = _executor(tmp_path).execute("grep", {"pattern": "alpha", "path": "."}).content
-    assert content == "a.txt:1: alpha"
-
-
-def test_the_fallback_also_refuses_a_symlink(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    outside = tmp_path.parent / f"{tmp_path.name}-fb-secret.txt"
-    outside.write_text("FBLEAKVALUE\n", encoding="utf-8")
-    (tmp_path / "link.txt").symlink_to(outside)
-    monkeypatch.setenv(search.RG_ENV, "/nonexistent/rg")
-    content = _executor(tmp_path).execute("grep", {"pattern": "FBLEAK", "path": "."}).content
-    assert "FBLEAKVALUE" not in content, "the fallback read through a symlink"
-    assert "no matches" in content
-
-
-def test_the_fallback_reports_an_invalid_regex() -> None:
-    import tempfile
-
-    with pytest.raises(ValueError, match="invalid regex"):
-        search_python.grep("(", Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp()))
-
-
-def test_both_backends_agree_on_a_simple_search(tmp_path: Path) -> None:
-    (tmp_path / "a.txt").write_text("one\nalpha\n", encoding="utf-8")
-    (tmp_path / "b.txt").write_text("alpha\n", encoding="utf-8")
-    python_result = search_python.grep("alpha", tmp_path, tmp_path).render("alpha")
-    if not HAS_RG:
-        pytest.skip("ripgrep is not installed; nothing to compare")
-    ripgrep_result = search.grep("alpha", tmp_path, tmp_path).render("alpha")
-    assert sorted(ripgrep_result.splitlines()) == sorted(python_result.splitlines())
+    The Python walk read a file up to a byte budget, and a file that ENDED
+    there and a file that was CUT there looked identical — the cut was
+    reported as "no matches", a confident wrong answer. There is no such
+    budget here, and the needle past it is still found.
+    """
+    (tmp_path / "big.txt").write_text("x" * 2_000_000 + "\nneedle\n", encoding="utf-8")
+    result = search.grep("needle", tmp_path, tmp_path)
+    assert result.matches == ["big.txt:2: needle"]
+    assert result.stopped is None
 
 
 def test_the_json_stream_is_the_source_of_the_path(tmp_path: Path) -> None:
@@ -316,52 +307,3 @@ def test_json_parsing_ignores_non_match_events(tmp_path: Path) -> None:
     )
     matches = [json.loads(line) for line in raw.splitlines() if json.loads(line)["type"] == "match"]
     assert matches == []
-
-
-# -- fourth review: a truncated FILE is not a complete answer (R2-9) --------
-#
-# `_read_text` read exactly GREP_MAX_FILE_BYTES. A file that ENDED there and a
-# file that was CUT there look identical from that read, so the cut was
-# reported as "no matches" — a confident wrong answer.
-
-
-def test_a_file_larger_than_the_budget_is_reported_as_partial(tmp_path: Path) -> None:
-    from chatgpt_use.adapters.tools import search_python
-
-    big = tmp_path / "big.txt"
-    budget = search_python.GREP_MAX_FILE_BYTES
-    # The needle is PAST the budget: a complete search would not find it, and
-    # an unchecked truncation would call that "no matches".
-    with big.open("wb") as stream:
-        stream.write(b"x" * (budget + 10))
-        stream.write(b"\nneedle\n")
-
-    result = search_python.grep("needle", tmp_path, tmp_path)
-    assert result.matches == []
-    assert result.stopped is not None, "a truncated file was reported as complete"
-    assert "larger than" in result.stopped
-    assert "PARTIAL" in result.render("needle")
-
-
-def test_a_file_exactly_at_the_budget_is_not_partial(tmp_path: Path) -> None:
-    from chatgpt_use.adapters.tools import search_python
-
-    budget = search_python.GREP_MAX_FILE_BYTES
-    exact = tmp_path / "exact.txt"
-    with exact.open("wb") as stream:
-        stream.write(b"needle\n")
-        stream.write(b"x" * (budget - len("needle\n")))
-
-    result = search_python.grep("needle", tmp_path, tmp_path)
-    assert result.stopped is None, result.stopped
-    assert result.matches
-
-
-def test_a_binary_file_is_skipped_without_being_called_truncated(tmp_path: Path) -> None:
-    """Not text is not the same as cut, and neither is an error."""
-    from chatgpt_use.adapters.tools import search_python
-
-    (tmp_path / "bin.dat").write_bytes(b"\xff\xfe\x00\x01binary")
-    result = search_python.grep("binary", tmp_path, tmp_path)
-    assert result.matches == []
-    assert result.stopped is None

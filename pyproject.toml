@@ -37,18 +37,15 @@ dependencies = [
     # that inherited the pid. psutil reads it on every platform, so the
     # project does not hand-roll `/proc` and `tasklist` (PR #48 review).
     "psutil>=5.9,<8",
-    # A bounded regex engine for the `grep` fallback. Python's `re` cannot stop
-    # a pathological pattern, and the fallback has to promise the same bound
-    # ripgrep gives; `regex` is API-compatible and accepts a timeout.
-    "regex>=2024.5,<2027",
 ]
-# Unix-only, and only the Python version CI actually runs is claimed. The
-# classifiers used to list Windows and 3.12–3.15 while the test job ran 3.12 on
-# Linux alone; promising a platform and a version nobody tests is the kind of
-# claim that only fails on a user's machine.
+# Linux-only, and only the Python version CI actually runs is claimed. The
+# classifiers used to list Windows, macOS and 3.12–3.15 while the test job ran
+# 3.12 on Linux alone; promising a platform and a version nobody tests is the
+# kind of claim that only fails on a user's machine. macOS is NOT supported:
+# the shell tool is POSIX `sh`, and the process-group handling the tools rely
+# on is Linux's.
 classifiers = [
     "Environment :: Console",
-    "Operating System :: MacOS :: MacOS X",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3.12",
 ]

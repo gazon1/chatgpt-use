@@ -22,7 +22,7 @@ from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.packets import DelegationPacket, DelegationVerdict
 from . import delegation
-from .agent_loop import AgentPorts, Send, run_agent_loop
+from .agent_loop import REVIEW_EVIDENCE, RUN_EVIDENCE, AgentPorts, Send, run_agent_loop
 from .ports import ProcessRunner, ReviewWorkspace, ReviewWorkspacePort
 
 __all__ = [
@@ -114,6 +114,7 @@ async def run_run(
                     execute=execute,
                     max_steps=request.max_steps,
                     say=say,
+                    evidence=RUN_EVIDENCE,
                 ),
             )
     except Exception as exc:
@@ -189,6 +190,7 @@ async def run_review(
                     execute=_threaded(executor),
                     max_steps=request.max_steps,
                     say=say,
+                    evidence=REVIEW_EVIDENCE,
                 ),
             )
     except Exception as exc:

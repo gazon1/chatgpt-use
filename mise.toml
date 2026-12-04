@@ -13,6 +13,10 @@ osv-scanner = "2.7.1"
 # node runs the DOM fixture harness (scripts/check-dom.sh). It is not needed
 # by the Python gate; it is needed by the harness that CI runs.
 node = "26.13.0"
+# `grep` shells out to ripgrep. It is a RUNTIME requirement now, not an
+# optimisation: the Python fallback it replaced walked paths and re-opened them
+# by name, which is a TOCTOU a search tool must not have.
+ripgrep = "16.0.0"
 
 # The Python packages (pytest, basedpyright, import-linter) are pinned by
 # `uv.lock` instead: they have no mise backend, and the lockfile is the

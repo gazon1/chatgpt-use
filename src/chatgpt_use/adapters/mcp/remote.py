@@ -29,11 +29,15 @@ tools. Nothing in this module is reachable from it.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hmac
 import json
+import signal
 import sys
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Protocol
@@ -41,6 +45,7 @@ from typing import Any, ClassVar, Protocol
 import anyio
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.lowlevel import Server
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CallToolResult,
     ListToolsResult,
@@ -56,9 +61,14 @@ __all__ = [
     "MAX_BODY_BYTES",
     "MAX_CONCURRENT_TOOL_CALLS",
     "READ_ONLY_REFUSAL",
+    "ActiveCalls",
     "BearerVerifier",
     "BodyLimit",
+    "CallRegistryPort",
+    "PathAlias",
     "ToolCatalog",
+    "build_app",
+    "build_server",
     "create_server",
     "run",
     "serve_http",
@@ -93,7 +103,26 @@ MAX_CONCURRENT_TOOL_CALLS = 8
 #: queued — queueing here would keep exactly the memory the limit exists to
 #: bound. Eight is one per tool-call slot, so a client whose request was
 #: accepted is never refused for lack of a slot it will never get.
+#:
+#: The slot is held while the body is BUFFERED, and released as soon as it
+#: is read: the memory this limit bounds is the body, and a request that
+#: waits for a tool call holds none of it.
 MAX_CONCURRENT_BODIES = 8
+
+#: How long a shutdown waits for the tool threads to finish, in seconds.
+#:
+#: A call in flight runs a child process; the cancel flag stops it, and the
+#: thread that started it comes back a moment later. This bounds that wait.
+#: A thread that is still running after it has been given this long is left
+#: alone — the child was already killed, so the worst case is a thread that
+#: never returns, not an orphan process.
+CALL_DRAIN_TIMEOUT = 10.0
+
+#: How long uvicorn waits for in-flight responses before it stops waiting.
+#:
+#: Uvicorn's own default is no limit at all, which turns a client that keeps
+#: a connection open into a shutdown that never finishes.
+GRACEFUL_SHUTDOWN_TIMEOUT = 5
 
 #: How long ONE request body may take to arrive, in seconds.
 #:
@@ -148,6 +177,112 @@ class ToolExecutorPort(Protocol):
     ) -> ToolResult:
         """Run one tool. `cancelled` is set when the caller stops waiting."""
         ...
+
+
+class CallRegistryPort(Protocol):
+    """What the process lifecycle has to know about a call in flight.
+
+    The protocol adapters may not import the infrastructure layer (the
+    architecture map keeps them apart), so the composition root passes this
+    port in and wires it to the lifecycle coordinator.
+    """
+
+    def register(self, task: asyncio.Task[Any] | None) -> None:
+        """Say that `task` owns a child, so a signal reaches it."""
+        ...
+
+    def unregister(self, task: asyncio.Task[Any] | None) -> None:
+        """Say that `task` is done with its child."""
+        ...
+
+
+class ActiveCalls:
+    """The tool calls in flight, so a shutdown can stop them.
+
+    A remote call can run `bash` for minutes, and the server can be asked to
+    stop while it does. Stopping a call takes two things, and one of them
+    alone is not enough:
+
+    - the FLAG stops the CHILD: the shell, git and grep poll it and kill
+      their process groups, so nothing is left running after the server is
+      gone;
+    - the TASK cancellation stops the WAITING: the client is answered, and
+      the thread that runs the tool is abandoned.
+
+    The registry is what a shutdown iterates over. A call removes ITSELF when
+    the thread that ran it is done, because that is the moment the child was
+    reaped — so a drain that waits for the registry to empty waits for the
+    children, not for the requests.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._calls: dict[int, tuple[threading.Event, asyncio.Task[Any] | None]] = {}
+        self._next = 0
+        self._stopping = False
+
+    def add(self, cancelled: threading.Event, task: asyncio.Task[Any] | None) -> int:
+        """Register a call that is RUNNING, and return the key that removes it.
+
+        Called by the tool thread, before the tool starts: a call that is still
+        waiting for a slot has no child yet, and a child nobody waits for is
+        the thing this registry exists to prevent.
+        """
+        with self._lock:
+            self._next += 1
+            key = self._next
+            self._calls[key] = (cancelled, task)
+            stopping = self._stopping
+        if stopping:
+            # A shutdown is already under way: this call must not start a
+            # child, and the cancel flag is what says so.
+            cancelled.set()
+        return key
+
+    def remove(self, key: int) -> None:
+        """The call is over: its child is reaped."""
+        with self._lock:
+            self._calls.pop(key, None)
+
+    def pending(self) -> int:
+        """How many calls are in flight right now."""
+        with self._lock:
+            return len(self._calls)
+
+    def cancel_all(self) -> None:
+        """Stop every call in flight: set the flag, cancel the task.
+
+        The registry is stopped for good: a call that starts afterwards gets
+        its flag set as it registers, so a shutdown cannot be raced by a
+        request that arrives while it runs.
+        """
+        with self._lock:
+            self._stopping = True
+            calls = list(self._calls.values())
+        for cancelled, task in calls:
+            cancelled.set()
+            if task is not None:
+                task.cancel()
+
+    async def drain(self, timeout: float) -> bool:
+        """Wait, bounded, for the calls to finish. True when they did.
+
+        `shortcut:` a call whose thread never returns keeps the registry
+        non-empty forever, and this gives up rather than hang. The child was
+        already killed by the cancel flag, so what is left is a thread, not an
+        orphan process.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            if not self.pending():
+                # A thread that has not registered yet would be a child
+                # nobody waits for: one more beat to see it arrive.
+                await asyncio.sleep(0.05)
+                if not self.pending():
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.02)
 
 
 #: What this module keeps, and why the declarative server does not replace it.
@@ -208,17 +343,25 @@ def create_server(
     name: str = "chatgpt-use",
     version: str = "0.0.1",
     max_concurrent_calls: int = MAX_CONCURRENT_TOOL_CALLS,
+    active: ActiveCalls | None = None,
+    lifecycle: CallRegistryPort | None = None,
 ) -> Server[Any]:
     """The SDK server, with the contract's tool surface.
 
     The SDK owns the protocol; the catalog, the read-only refusal and the shape
     of a result are the contract's.
+
+    `active` is the registry of the calls in flight and `lifecycle` the port
+    that tells the process lifecycle about them; both are optional, so a server
+    that is not part of a process with a lifecycle (a test, an embedding) works
+    without them.
     """
     exposed = {spec.name for spec in catalog.specs}
     # One limiter for the whole server: the cap is on the machine's work, not
     # on one client's share of it. Created here rather than per call so two
     # concurrent calls actually see each other.
-    calls = anyio.CapacityLimiter(max_concurrent_calls)
+    limiter = anyio.CapacityLimiter(max_concurrent_calls)
+    registry = active if active is not None else ActiveCalls()
 
     async def list_tools(_ctx: Any, _params: ListToolsParams) -> ListToolsResult:
         return ListToolsResult(
@@ -235,7 +378,10 @@ def create_server(
     async def call_tool(_ctx: Any, params: ToolCallParams) -> CallToolResult:
         name = params.name
         if not isinstance(name, str) or not name:
-            raise ValueError("tools/call: missing required param 'name'")
+            # The contract's `-32602`: the request is wrong, not the server.
+            # A plain exception would become `-32603`, which says the server
+            # broke — and the SDK is what turns one into the other.
+            raise MCPError(-32602, "tools/call: missing required param 'name'")
         if name not in exposed:
             # A tool the read-only profile withholds answers with the
             # contract's refusal rather than "unknown tool": the model asked
@@ -255,6 +401,12 @@ def create_server(
         # for it (review P1.3): the thread cannot be killed, so the executor
         # polls this and kills its own process group.
         cancelled = threading.Event()
+        # The task that runs this call. The lifecycle cancels it when the
+        # process is asked to stop, and the registry holds it so the shutdown
+        # can reach the call itself.
+        task = asyncio.current_task()
+        if lifecycle is not None and task is not None:
+            lifecycle.register(task)
         try:
             # The limiter waits instead of raising: a call over the cap is
             # queued, and the caller reads a result a little later rather than
@@ -265,9 +417,19 @@ def create_server(
             # still running. With the wait held (the default), the flag would
             # be set only after the tool had already finished — the defect the
             # local agent loop had, in the same shape.
+            def _run() -> ToolResult:
+                key = registry.add(cancelled, task)
+                try:
+                    return catalog.executor.execute(name, dict(arguments), cancelled=cancelled)
+                finally:
+                    # Removed from the tool THREAD: the child is reaped by
+                    # then, so a drain that waits for the registry waits for
+                    # the children, not for the requests.
+                    registry.remove(key)
+
             result = await anyio.to_thread.run_sync(
-                lambda: catalog.executor.execute(name, dict(arguments), cancelled=cancelled),
-                limiter=calls,
+                _run,
+                limiter=limiter,
                 abandon_on_cancel=True,
             )
         except BaseException:
@@ -277,6 +439,12 @@ def create_server(
             # is what a cancelled request is.
             cancelled.set()
             raise
+        finally:
+            # The lifecycle is told in the frame that OWNS the request: this
+            # one runs in the main thread, and the coordinator's shutdown
+            # must not re-enter the signal handler from anywhere else.
+            if lifecycle is not None and task is not None:
+                lifecycle.unregister(task)
         return _result(result.content, is_error=not result.ok)
 
     server: Server[Any] = Server(name, version=version)
@@ -328,26 +496,63 @@ class StaticTokenVerifier:
         return None
 
 
-def serve_http(
+@contextlib.contextmanager
+def _no_signal_handling() -> Iterator[None]:
+    """Uvicorn's signal handling, turned off.
+
+    Uvicorn installs a handler for SIGINT and one for SIGTERM when it serves,
+    and it does it with `signal.signal` — which only works in the main
+    thread. This server runs in the main thread but does NOT own the signals:
+    SIGTERM belongs to the lifecycle coordinator, which cancels the runs that
+    own children and then lets the process die of the signal; SIGINT belongs
+    to the server itself. Two owners for one signal means the other one is
+    never heard.
+    """
+    yield
+
+
+class PathAlias:
+    """One ASGI app, served under a second URL as well.
+
+    The SDK's Streamable HTTP app mounts ONE route, and the contract
+    publishes two URLs for it: `POST /` and `POST /mcp`. The alias rewrites
+    the second path to the first, so a client that was told `/mcp` reaches
+    the same server a client that was told `/` reaches — instead of the
+    contract promising an endpoint nothing serves.
+    """
+
+    def __init__(self, app: object, alias: str = "/mcp", target: str = "/") -> None:
+        self.app = app
+        self.alias = alias
+        self.target = target
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("path") == self.alias:
+            scope = {**scope, "path": self.target, "raw_path": self.target.encode()}
+        await self.app(scope, receive, send)  # type: ignore[operator]
+
+
+def build_app(
     catalog: ToolCatalog,
     *,
-    host: str,
-    port: int,
+    host: str = "127.0.0.1",
+    port: int = 0,
     verifier: TokenVerifier | None = None,
     resource_url: str | None = None,
     issuer_url: str | None = None,
     token: str | None = None,
-) -> None:
-    """Serve the tools over the SDK's Streamable HTTP transport.
+    active: ActiveCalls | None = None,
+    lifecycle: CallRegistryPort | None = None,
+) -> Any:
+    """The ASGI app the server serves: the SDK's transport behind the contract.
 
-    Without `verifier`, the server is open (the contract's "no token
-    configured" case). With one, the SDK's bearer middleware gates every
-    request, including the OAuth-issued access tokens.
+    Split out of `serve_http` so the app can be served — and driven by a real
+    MCP client — without the process-level half of the server.
     """
-    import uvicorn
     from mcp.server.auth.settings import AuthSettings
 
-    server = create_server(catalog)
+    registry = active if active is not None else ActiveCalls()
+    server = create_server(catalog, active=registry, lifecycle=lifecycle)
     auth = None
     if verifier is not None and resource_url is not None and issuer_url is not None:
         from pydantic import AnyHttpUrl
@@ -383,9 +588,25 @@ def serve_http(
         # the OAuth path (`?token=` is not part of it), and the contract fixes
         # both the header and the query form plus the -32000 body.
         app = TokenGate(app, BearerVerifier(token))
-    _install_token_redaction(token)
-    uvicorn.run(
-        app,
+    # The contract publishes two URLs for the one route the SDK mounts. The
+    # alias is OUTERMOST, so both of them reach the same server — and the
+    # token gate still sees the request before any body is read.
+    app = PathAlias(app)
+    return app
+
+
+def build_server(app: object, *, host: str, port: int) -> Any:
+    """The uvicorn server for `app`, with this process's signal ownership.
+
+    Uvicorn installs handlers for SIGINT and SIGTERM in `capture_signals`. This
+    process has its own owners — SIGTERM belongs to the lifecycle coordinator,
+    SIGINT to the server — and two owners for one signal means one of them
+    never fires.
+    """
+    import uvicorn
+
+    config = uvicorn.Config(
+        app,  # type: ignore[arg-type]
         host=host,
         port=port,
         log_level="warning",
@@ -397,7 +618,82 @@ def serve_http(
         # `docs/mcp-http.md` states the risk plainly: prefer the bearer header,
         # and scrub the query string in the tunnel's own log.
         access_log=False,
+        # Uvicorn's own default is to wait forever for the responses in
+        # flight, which turns one client that keeps a connection open into a
+        # shutdown that never finishes.
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT,
     )
+    server = uvicorn.Server(config)
+    server.capture_signals = _no_signal_handling  # type: ignore[method-assign]
+    return server
+
+
+async def serve_http(
+    catalog: ToolCatalog,
+    *,
+    host: str,
+    port: int,
+    verifier: TokenVerifier | None = None,
+    resource_url: str | None = None,
+    issuer_url: str | None = None,
+    token: str | None = None,
+    lifecycle: CallRegistryPort | None = None,
+) -> None:
+    """Serve the tools over the SDK's Streamable HTTP transport.
+
+    Without `verifier`, the server is open (the contract's "no token
+    configured" case). With one, the SDK's bearer middleware gates every
+    request, including the OAuth-issued access tokens.
+
+    Async on purpose: the server runs INSIDE the CLI's event loop, so the
+    lifecycle that owns the process's SIGTERM also owns this server's task,
+    and a signal that arrives cancels the calls in flight before the process
+    goes away. A blocking server in a worker thread could do neither.
+    """
+    active = ActiveCalls()
+    app = build_app(
+        catalog,
+        host=host,
+        port=port,
+        verifier=verifier,
+        resource_url=resource_url,
+        issuer_url=issuer_url,
+        token=token,
+        active=active,
+        lifecycle=lifecycle,
+    )
+    _install_token_redaction(token)
+    server = build_server(app, host=host, port=port)
+
+    def _on_sigint() -> None:
+        """SIGINT: stop the calls in flight, then let uvicorn shut down."""
+        active.cancel_all()
+        server.should_exit = True
+
+    loop = asyncio.get_running_loop()
+    try:
+        loop.add_signal_handler(signal.SIGINT, _on_sigint)
+    except NotImplementedError:
+        # Windows has no `add_signal_handler`: the handler runs in the main
+        # thread between bytecodes instead.
+        signal.signal(signal.SIGINT, lambda *_: _on_sigint())
+
+    task = asyncio.current_task()
+    if lifecycle is not None and task is not None:
+        # The server task is registered with the lifecycle, so a SIGTERM
+        # reaches it: the coordinator cancels it, and the cleanup below runs.
+        lifecycle.register(task)
+    try:
+        await server.serve()
+    finally:
+        # Whatever stopped the server, the calls in flight stop with it: the
+        # flag kills their children, and the drain waits for the children to
+        # be reaped before the process is allowed to go.
+        active.cancel_all()
+        with contextlib.suppress(asyncio.CancelledError):
+            await active.drain(CALL_DRAIN_TIMEOUT)
+        if lifecycle is not None and task is not None:
+            lifecycle.unregister(task)
 
 
 def _install_token_redaction(token: str | None) -> None:
@@ -513,11 +809,21 @@ class BodyLimit:
             return
         self._reading += 1
         try:
-            await self._read_and_serve(scope, receive, send)
+            body = await self._read_body(receive, send)
         finally:
+            # The slot is released as soon as the body is READ — not when the
+            # request is answered. This limit bounds the memory a request
+            # holds, and a request waiting for a tool call holds none of it:
+            # counting the whole call made eight long calls take both limits
+            # at once, and the ninth was refused instead of queued.
             self._reading -= 1
+        if body is None:
+            # Refused while reading (too large, too slow, disconnected).
+            return
+        await self._serve(scope, receive, send, body)
 
-    async def _read_and_serve(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def _read_body(self, receive: Any, send: Any) -> bytes | None:
+        """Buffer the body. None when the request was refused or dropped."""
         chunks: list[bytes] = []
         size = 0
         finished = False
@@ -531,21 +837,23 @@ class BodyLimit:
                     # A disconnect before the body ended: nothing to answer, and
                     # nothing more to hold either — the buffer goes out of scope
                     # with this frame, and the slot is released by the caller.
-                    return
+                    return None
                 chunk = message.get("body", b"")
                 size += len(chunk)
                 if size > self.max_bytes:
                     await self._refuse(send, self.TOO_LARGE, 400)
-                    return
+                    return None
                 chunks.append(chunk)
                 finished = not message.get("more_body", False)
         if deadline.cancelled_caught or not finished:
             # Late, and only part of it: 408, because the request was not wrong,
             # it never arrived.
             await self._refuse(send, self.TOO_SLOW, 408)
-            return
+            return None
+        return b"".join(chunks)
 
-        body = {"type": "http.request", "body": b"".join(chunks), "more_body": False}
+    async def _serve(self, scope: dict[str, Any], receive: Any, send: Any, body: bytes) -> None:
+        """Hand the buffered body to the app, as if it had just arrived."""
         replayed = False
 
         async def replay() -> dict[str, Any]:
@@ -554,7 +862,7 @@ class BodyLimit:
                 # The body is spent; only a disconnect can follow it.
                 return await receive()
             replayed = True
-            return body
+            return {"type": "http.request", "body": body, "more_body": False}
 
         await self.app(scope, replay, send)  # type: ignore[operator]
 
@@ -635,7 +943,7 @@ def _presented(scope: Mapping[str, Any]) -> str | None:
     return values[0] if values else None
 
 
-def run(
+async def run(
     catalog: ToolCatalog,
     *,
     host: str,
@@ -646,10 +954,11 @@ def run(
     token: str | None,
     skills_label: str,
     bash_timeout: int,
+    lifecycle: CallRegistryPort | None = None,
 ) -> None:
     """`chatgpt-use mcp`: announce, then serve until stopped."""
     _announce(host, port, cwd, profile, permission_mode, token, skills_label, bash_timeout)
-    serve_http(catalog, host=host, port=port, token=token)
+    await serve_http(catalog, host=host, port=port, token=token, lifecycle=lifecycle)
 
 
 def _announce(

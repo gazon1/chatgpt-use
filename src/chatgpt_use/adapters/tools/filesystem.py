@@ -54,6 +54,11 @@ READ_MAX_CHARS = 30_000
 #: The smallest single read `read_file` will do, so a tiny window still gets
 #: whole lines; and the ceiling past which one line is reported as cut.
 _LINE_READ_FLOOR = 64_000
+#: How many bytes the reader may spend SKIPPING the rest of a line that is
+#: longer than one read. shortcut: a line longer than this cannot be paged
+#: past - the scan stops inside it and says so, because the alternative is
+#: reading the whole line, which is gigabytes for a file with one huge line.
+_SKIP_BYTE_BUDGET = 1 * 1024 * 1024
 
 #: How many entries `list_dir` will name.
 LIST_MAX_ENTRIES = 5_000
@@ -383,6 +388,12 @@ def read_window_streaming(
     file with no newline in it is ONE line: 200 MB went straight into `raw`.
     `readline(size)` caps how much a single read can return, so an oversized
     line costs the budget and nothing more.
+
+    A capped read can return PART of a line, so a fragment is not a line: the
+    count advances only when a real line end was consumed (a newline, or the
+    end of the file), and a line read in pieces is ONE line. The bytes spent
+    on the lines BEFORE the window are budgeted, so a line longer than the
+    budget cannot be paged past: the scan stops inside it and says so.
     """
     if offset < 1:
         offset = 1
@@ -429,26 +440,43 @@ def read_window_streaming(
                 + (" — use list_dir for a directory" if stat.S_ISDIR(info.st_mode) else "")
             )
         line_no = 0
+        # The bytes the scan may still spend on the lines it does NOT show.
+        skip_budget = _SKIP_BYTE_BUDGET
+        # The line the scan stopped INSIDE, if the budget ran out: the file
+        # goes on, but the next line was never reached.
+        cut_line = 0
         while True:
             raw = handle.readline(read_size)
             if not raw:
                 break
-            line_no += 1
-            if line_no < offset:
-                continue
-            if shown_lines >= limit:
-                total_unknown = True
-                break
             ended = raw.endswith(b"\n")
+            oversized = False
             if not ended:
                 # The read hit its ceiling: the line continues, or the file
                 # ended without a newline. Tell them apart without allocating.
                 probe = handle.peek(1) if hasattr(handle, "peek") else b""
                 oversized = bool(probe)
+            next_line = line_no + 1
+            if next_line < offset:
+                # A line before the window has to be skipped WHOLE: a
+                # fragment of it is not a line, and the next read must start
+                # at the next line, or every line number after it is off by
+                # one. The skip is what the budget bounds.
+                line_no = next_line
                 if oversized:
-                    rest = _skip_line(handle, read_size)
-                    total_unknown = total_unknown or rest
-                raw = raw + (b"\n" if not oversized else b"")
+                    reached, spent = _skip_line(handle, read_size, skip_budget)
+                    skip_budget -= spent
+                    if not reached:
+                        cut_line = next_line
+                        break
+                continue
+            if shown_lines >= limit:
+                total_unknown = True
+                break
+            line_no = next_line
+            if not ended and not oversized:
+                # The last line of a file that ends without a newline.
+                raw = raw + b"\n"
             line = raw.decode("utf-8", errors="replace")
             if chars + len(line) > max_chars and shown_lines > 0:
                 total_unknown = True
@@ -475,6 +503,11 @@ def read_window_streaming(
         # in the caller rather than as an empty file.)
         if line_no == 0 and offset == 1:
             return ""
+        if cut_line:
+            # The file goes on: the scan stopped INSIDE a line too long to
+            # skip, so the requested line was never reached. That is not the
+            # end of the file, and saying it was would be a lie.
+            return f"[read_file: the scan budget ran out before line {offset} was reached]"
         raise ValueError(f"read_file: offset {offset} is past the end of the file")
 
     body = "".join(out)
@@ -511,14 +544,26 @@ def _kind(mode: int) -> str:
     return "not a regular file"
 
 
-def _skip_line(handle: object, read_size: int) -> bool:
-    """Consume the rest of an oversized line. Returns True when one was cut."""
+def _skip_line(handle: object, read_size: int, budget: int) -> tuple[bool, int]:
+    """Consume the rest of an oversized line, within a byte budget.
+
+    Returns whether the line's end was reached and how many bytes were spent.
+    A budget that runs out leaves the file position INSIDE the line, so the
+    caller cannot promise where the next line starts.
+    """
+    if budget <= 0:
+        return False, 0
+    spent = 0
     while True:
         chunk = handle.readline(read_size)  # type: ignore[attr-defined]
         if not chunk:
-            return True
+            # The end of the file: the line ends here.
+            return True, spent
+        spent += len(chunk)
         if chunk.endswith(b"\n"):
-            return True
+            return True, spent
+        if spent >= budget:
+            return False, spent
 
 
 def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[list[str], Traversal]:

@@ -156,7 +156,7 @@ def persistent_shell(
 def _shell_argv(command: str) -> list[str]:
     """The argv of one shell command: POSIX `sh`, always.
 
-    Unix-only is a stated platform model (README), so there is no PowerShell
+    Linux-only is a stated platform model (README), so there is no PowerShell
     branch to keep in step with this one.
     """
     return ["sh", "-c", command]

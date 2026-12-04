@@ -84,12 +84,17 @@ def _ports(
     )
 
 
-def test_a_plain_reply_ends_the_loop() -> None:
-    """The first reply is prose, so it costs one nudge; the next reply is the
-    answer (the reference behaviour)."""
+def test_a_prose_reply_with_no_tool_call_is_not_completed() -> None:
+    """The first reply is prose, so it costs one nudge; the next reply is prose
+    too, and no tool ever ran.
+
+    The model writes its own text, so a text reply is the model TALKING, not
+    the model reporting work it did. Answering "completed" here made a run
+    that touched nothing look finished (review P1).
+    """
     channel = ScriptedChannel(["prose", "the answer after the nudge"])
     outcome = asyncio.run(run_agent_loop("task", SPECS, _ports(channel, RecordingExecutor())))
-    assert outcome.status is RequestStatus.completed
+    assert outcome.status is RequestStatus.incomplete
     assert outcome.text == "the answer after the nudge"
     assert len(channel.sent) == 2, "the seed and the one-shot nudge"
 

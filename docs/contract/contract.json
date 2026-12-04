@@ -2006,7 +2006,7 @@
         "-32700": "parse error — the body is not JSON"
       },
       "limits": {
-        "argument_size": "the tool schemas bound every string argument (maxLength), so a call that passes the schema cannot carry more than the tool accepts",
+        "argument_size": "the tool schemas bound every string argument (maxLength), so a call that passes the schema cannot carry more than the tool accepts; write_file's content is bounded three times over — tools.limits.write_file_content_chars characters in the schema, tools.limits.write_file_content_bytes UTF-8 bytes in the executor, and max_body_bytes for the whole request body — and the three agree, so a schema-valid call is never refused by the executor or by the transport",
         "body_concurrency": "at most max_concurrent_bodies request bodies are buffered at once; a POST that cannot get a slot is refused with 429 and a JSON-RPC -32000 body rather than queued, because queueing is the memory the limit bounds",
         "body_too_large": "a request body over max_body_bytes is refused with 400 and a JSON-RPC -32600 body, while it streams: it is never buffered to find out",
         "concurrency": "at most max_concurrent_tool_calls calls run at once; a call over the cap waits for a free slot instead of failing",
@@ -2826,7 +2826,7 @@
             "content": {
               "description": "The content to write into the file.",
               "type": "string",
-              "maxLength": 4000000
+              "maxLength": 150000
             },
             "path": {
               "description": "Path to the file to write (relative or absolute).",
@@ -3038,6 +3038,11 @@
         "read_only": true
       }
     ],
+    "limits": {
+      "note": "write_file's content is bounded three times over: the schema's maxLength counts CHARACTERS, the executor counts the UTF-8 BYTES it writes, and the transport counts the bytes of the whole request body. The three numbers agree, so a call that passes the schema is never refused by the executor or by the transport.",
+      "write_file_content_bytes": 600000,
+      "write_file_content_chars": 150000
+    },
     "mcp_result": {
       "shape": {
         "content": [

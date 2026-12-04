@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any
 import pytest
 
 from chatgpt_use.adapters.git.command import GitError, GitFacade, _configured_filters
-from chatgpt_use.adapters.tools import search_python, skills
+from chatgpt_use.adapters.tools import search, skills
 from chatgpt_use.adapters.tools.traversal import Traversal, TraversalState
 
 
@@ -145,43 +146,69 @@ def test_a_directory_outside_a_repository_is_still_refused(tmp_path: Path) -> No
 # -- P1-8: the walk budget is the WALK's fact -------------------------------
 
 
-def test_a_visit_budget_on_directories_alone_reports_partial(
+def test_a_search_that_could_not_read_the_whole_tree_is_partial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A tree of empty directories used to look like a complete search."""
-    from chatgpt_use.adapters.tools import search_python as module
+    """ripgrep exits 2 when part of the tree could not be read.
 
-    monkeypatch.setattr(module, "GREP_MAX_VISITED", 3)
-    for index in range(10):
-        (tmp_path / f"d{index}").mkdir()
-    (tmp_path / "d9" / "a.txt").write_text("needle\n", encoding="utf-8")
+    The matches it did find are real, but the tree was NOT searched, so the
+    answer is PARTIAL: read as a complete one, it would say the thing is not
+    there.
+    """
+    from chatgpt_use.adapters.process.output import End, ProcessResult
 
-    result = search_python.grep("needle", tmp_path, tmp_path)
+    rg = search.rg_available()
+    if rg is None:
+        pytest.skip("ripgrep is not installed")
+
+    event = json.dumps(
+        {
+            "type": "match",
+            "data": {
+                "path": {"text": str(tmp_path / "a.txt")},
+                "line_number": 1,
+                "lines": {"text": "needle\n"},
+            },
+        }
+    )
+
+    def _incomplete(*_args: object, **_kwargs: object) -> ProcessResult:
+        return ProcessResult(
+            returncode=2,
+            stdout=event + "\n",
+            stderr="Permission denied (os error 13)",
+            end=End.exited,
+        )
+
+    monkeypatch.setattr(search, "run_bounded", _incomplete)
+    result = search._grep_with_rg(rg, "needle", tmp_path, tmp_path)
     assert result.complete is False
     assert result.traversal.state is TraversalState.partial
-    assert "entries visited" in result.traversal.reason
+    assert "incomplete" in result.traversal.reason
     assert "PARTIAL" in result.render("needle")
 
 
-def test_an_unreadable_directory_is_a_failure_not_a_partial(
+def test_a_search_that_read_nothing_is_an_error_not_a_partial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An error is not a budget: nothing can be concluded from it."""
-    (tmp_path / "sub").mkdir()
-    (tmp_path / "sub" / "a.txt").write_text("needle\n", encoding="utf-8")
-    (tmp_path / "locked").mkdir()
+    from chatgpt_use.adapters.process.output import End, ProcessResult
 
-    real_scandir = os.scandir
+    rg = search.rg_available()
+    if rg is None:
+        pytest.skip("ripgrep is not installed")
 
-    def _scandir(path: Any) -> Any:
-        if str(path).endswith("locked"):
-            raise PermissionError(13, "Permission denied")
-        return real_scandir(path)
+    def _nothing(*_args: object, **_kwargs: object) -> ProcessResult:
+        return ProcessResult(
+            returncode=2,
+            stdout="",
+            stderr="Permission denied (os error 13)",
+            end=End.exited,
+        )
 
-    monkeypatch.setattr(search_python.os, "scandir", _scandir)
-    result = search_python.grep("needle", tmp_path, tmp_path)
-    assert result.traversal.state is TraversalState.failed
-    assert "FAILED" in result.render("needle")
+    monkeypatch.setattr(search, "run_bounded", _nothing)
+    with pytest.raises(ValueError, match="ripgrep failed"):
+        search._grep_with_rg(rg, "needle", tmp_path, tmp_path)
 
 
 # -- P1-9: an unreadable skill directory is not a complete listing ----------

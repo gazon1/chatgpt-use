@@ -21,12 +21,20 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from ..domain.errors import AppError, ErrorKind, RequestStatus
-from ..domain.models import CommandOutcome
+from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
+from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.packets import ToolResult
 from .tool_protocol import parse_reply, render_results, system_prompt
 
-__all__ = ["MAX_CALLS_PER_RESPONSE", "MAX_CALLS_PER_RUN", "AgentPorts", "run_agent_loop"]
+__all__ = [
+    "MAX_CALLS_PER_RESPONSE",
+    "MAX_CALLS_PER_RUN",
+    "REVIEW_EVIDENCE",
+    "RUN_EVIDENCE",
+    "AgentPorts",
+    "Evidence",
+    "run_agent_loop",
+]
 
 #: The one-shot nudge for a model that opens with prose instead of a call.
 #:
@@ -78,18 +86,49 @@ class Send(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class Evidence:
+    """What a `completed` answer must rest on.
+
+    The model writes its own text, so text is never evidence: an answer with
+    no tool call behind it is the model talking, not the model reporting what
+    it found. The criteria are per workflow and are checked against THIS run's
+    calls only — never against a server-wide count, which another client's call
+    would raise (and which cannot tell a rejected call from a real one).
+    """
+
+    #: At least one tool call must have SUCCEEDED.
+    successful_call: bool = True
+    #: Every one of these tools must have succeeded at least once.
+    required: tuple[str, ...] = ()
+    #: At least one of these tools must have succeeded at least once.
+    required_any: tuple[str, ...] = ()
+
+
+#: What `run` must have done before its answer may be `completed`.
+RUN_EVIDENCE = Evidence()
+#: What `review` must have done: the diff, and the code behind it. A review
+#: that never fetched the diff, or never read a source file, is a review of
+#: nothing — the model's own summary of a diff it did not fetch is a guess.
+REVIEW_EVIDENCE = Evidence(required=("git_diff",), required_any=("read_file", "grep"))
+
+
+@dataclass(frozen=True, slots=True)
 class AgentPorts:
     """What the loop needs: one way to send, one way to run a tool.
 
     `execute` runs a blocking tool OFF the event loop. It is a callable rather
     than the runner itself so this layer does not import `anyio`: the
     composition root supplies the thread-offloading plumbing.
+
+    `evidence` is what this run has to have done before its answer counts as
+    `completed`; it is the workflow's, and it is local to this run.
     """
 
     send: Send
     execute: Execute
     max_steps: int
     say: Callable[[str], None]
+    evidence: Evidence = RUN_EVIDENCE
 
 
 async def run_agent_loop(
@@ -113,6 +152,11 @@ async def run_agent_loop(
     step = 0
     spent = 0
     invalid = 0
+    # The evidence THIS run produced: the tools that succeeded, and how many
+    # calls did. Local state, per run — a server-wide count would be raised by
+    # another client's call and could not tell a real one from a rejected one.
+    succeeded: set[str] = set()
+    successful_calls = 0
     while True:
         reply = parse_reply(reply_text)
         if reply.is_error:
@@ -134,6 +178,24 @@ async def run_agent_loop(
             reply_text = await ports.send(_BAD_ENVELOPE.format(reason=reply.error))
             continue
         if reply.is_text:
+            missing = _missing_evidence(ports.evidence, successful_calls, succeeded)
+            if missing:
+                # The model answered without the work the answer claims to be
+                # about. Reporting `completed` here would make the transcript
+                # look like a finished run; `incomplete` says what is true.
+                ports.say(f"[step {step}] not completed: {missing}")
+                return CommandOutcome(
+                    status=RequestStatus.incomplete,
+                    text=reply.text or "",
+                    error=ErrorInfo(
+                        kind=ErrorKind.incomplete,
+                        message=(
+                            "the answer is not backed by the work this workflow requires: "
+                            + missing
+                        ),
+                        submitted=Submitted.unknown,
+                    ),
+                )
             return CommandOutcome(status=RequestStatus.completed, text=reply.text or "")
         step += 1
         if step > ports.max_steps:
@@ -161,8 +223,29 @@ async def run_agent_loop(
         for call in reply.tool_calls:
             ports.say(f"[step {step}] tool: {call.name}")
         results = [await _one_call(call, allowed, ports.execute) for call in reply.tool_calls]
+        for call, result in zip(reply.tool_calls, results, strict=True):
+            if result.ok:
+                succeeded.add(call.name)
+                successful_calls += 1
         spent += len(reply.tool_calls)
         reply_text = await ports.send(render_results(results))
+
+
+def _missing_evidence(evidence: Evidence, successful_calls: int, succeeded: set[str]) -> str | None:
+    """What this run is missing before its answer may be `completed`.
+
+    `None` means the evidence is there. The wording names the gap, because an
+    `incomplete` result that says only "incomplete" leaves the user with
+    nothing to act on.
+    """
+    if evidence.successful_call and successful_calls == 0:
+        return "no tool call succeeded"
+    missing = [name for name in evidence.required if name not in succeeded]
+    if missing:
+        return "no successful call to " + ", ".join(missing)
+    if evidence.required_any and not any(name in succeeded for name in evidence.required_any):
+        return "no successful call to any of " + ", ".join(evidence.required_any)
+    return None
 
 
 async def _one_call(call: Any, allowed: set[str], execute: Execute) -> ToolResult:

@@ -234,9 +234,11 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget, root: Path) 
     BOTH sides are descriptor-verified (reviews R20, P1, R50/R51). The history
     is worth keeping in view: first the source was path-based (three walks, and a
     swap copied a secret); then the source was fixed and the destination was
-    still `mkdir(parents=True)` + `dst.open("wb")`; now both go through
-    `create_in_tree`, which refuses `..` and every symlinked component in the
-    syscall that creates the object.
+    still `mkdir(parents=True)` + `dst.open("wb")`; then the destination was
+    created through `create_in_tree` and RE-OPENED BY PATH, so a swap of the
+    worktree's parent between the two sent the copy outside the tree. Now both
+    sides are relative to the PINNED ROOT descriptor, and the copy is written
+    through a descriptor opened from that root.
 
     RESIDUAL, deliberately not claimed away: a directory RENAMED out of the
     worktree after it was opened still receives writes through the descriptor,
@@ -252,8 +254,8 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget, root: Path) 
     root_fd = filesystem.open_beneath(root)
     try:
         if src.is_symlink():
-            target = os.readlink(src)
-            if not _link_stays_inside(repo.resolve(), src, target):
+            target = _link_text(repo.resolve(), root, dst, src)
+            if target is None:
                 return False
             try:
                 filesystem.create_in_tree(root_fd, relative, symlink_to=target)
@@ -283,7 +285,13 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget, root: Path) 
         # descriptor, so no `copymode` path walk is needed either.
         root_fd = filesystem.open_beneath(root)
         filesystem.create_in_tree(root_fd, relative, mode=stat.S_IMODE(info.st_mode) or 0o644)
-        writer = filesystem.open_file_beneath(dst, os.O_WRONLY | os.O_TRUNC)
+        # Re-opened RELATIVE TO THE PINNED ROOT, never by path: the destination
+        # was reopened through `dst` (an absolute path), so a swap of the
+        # worktree's parent between the create and the write sent the copy
+        # outside the tree the root descriptor had pinned (review P1).
+        writer = filesystem.open_in_tree(
+            root_fd, relative, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW
+        )
         with reader, os.fdopen(writer, "wb") as out:
             shutil.copyfileobj(reader, out, 1 << 20)
     except (OSError, ValueError):
@@ -299,8 +307,8 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget, root: Path) 
     return True
 
 
-def _link_stays_inside(repo: Path, link: Path, target: str) -> bool:
-    """Would `link` stay inside `repo`, if it resolved at all?
+def _link_text(repo: Path, root: Path, dst: Path, link: Path) -> str | None:
+    """The link text to create inside the worktree, or `None` to skip it.
 
     A BROKEN link is kept: it points at nothing to leak, and a reviewer should
     see the tree as it really is. A link whose target resolves outside the
@@ -308,9 +316,16 @@ def _link_stays_inside(repo: Path, link: Path, target: str) -> bool:
     file through it, and copying what it points at would copy the secret
     outright.
 
+    An ABSOLUTE link that stays inside the repository is REDIRECTED. Its text
+    names the user's own checkout, so keeping it would leave the worktree
+    reading files that are not the ones under review — and the reviewer would
+    see a path outside its workspace. The redirected text names the same path
+    inside the worktree, so the link keeps its meaning and stays contained.
+
     The target is checked lexically first, so a link that does not resolve is
     still judged by where its text points.
     """
+    target = os.readlink(link)
     candidate = Path(target)
     if not candidate.is_absolute():
         candidate = link.parent / candidate
@@ -319,7 +334,12 @@ def _link_stays_inside(repo: Path, link: Path, target: str) -> bool:
     except (OSError, RuntimeError):
         # Nothing to resolve: broken or a link loop. Judge the written path.
         resolved = candidate.resolve(strict=False)
-    return resolved.is_relative_to(repo)
+    if not resolved.is_relative_to(repo):
+        return None
+    if not Path(target).is_absolute():
+        # A relative link keeps its meaning: the worktree mirrors the tree.
+        return target
+    return os.path.relpath(root / resolved.relative_to(repo), dst.parent)
 
 
 def cleanup_workspace(ws: ReviewWorkspace) -> None:

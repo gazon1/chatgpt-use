@@ -19,9 +19,11 @@ What this module owns is the part ripgrep cannot decide for us:
 `--json` is used instead of the default text output because the text format
 would have to be parsed back apart — and a path may contain a colon.
 
-Without `rg` on the machine, `search_python.py` is the fallback: a bounded,
-symlink-free `scandir` walk. It is slower and its regex has no time limit, which
-is exactly why ripgrep is the default.
+Ripgrep is a REQUIREMENT, not an optimisation. The Python walk that used to
+stand in for it searched by PATH: it checked a name, then opened it, and a
+symlink swapped in between the two was followed. A search tool must not have
+that shape, so the fallback is gone and `grep` says what is missing when
+ripgrep is not installed.
 """
 
 from __future__ import annotations
@@ -96,9 +98,11 @@ def grep(
     """
     rg = rg_available()
     if rg is None:
-        from . import search_python
-
-        return search_python.grep(pattern, search, workspace, cancelled=cancelled)
+        raise ValueError(
+            "grep: ripgrep is required and was not found. Install it "
+            "(https://github.com/BurntSushi/ripgrep#installing) or point "
+            f"{RG_ENV} at the executable."
+        )
     return _grep_with_rg(rg, pattern, search, workspace, cancelled=cancelled)
 
 

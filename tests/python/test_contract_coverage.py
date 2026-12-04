@@ -138,6 +138,11 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_tools.py::test_the_catalog_is_the_contract_catalog",
         "test_tools.py::test_a_copied_spec_cannot_mutate_the_catalog",
     ),
+    "tools.limits": (
+        "test_tools.py::test_write_file_refuses_content_over_the_character_limit",
+        "test_tools.py::test_write_file_accepts_multibyte_content_at_the_byte_limit",
+        "test_tools.py::test_write_file_refuses_content_over_the_byte_limit",
+    ),
     "tools.permission_modes": (
         "test_tools.py::test_dangerous_patterns_are_blocked_in_every_gated_mode",
         "test_tools.py::test_a_plain_command_passes_every_mode",

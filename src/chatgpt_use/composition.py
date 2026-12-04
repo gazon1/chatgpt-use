@@ -11,14 +11,13 @@ and the other infrastructure services arrive with the port that uses them
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-import anyio
 
 from .adapters.auth.token_store import FileTokenStore
 from .adapters.browser.chrome_use import find_binary
@@ -42,6 +41,7 @@ from .domain.errors import AppError, ErrorKind, RequestStatus
 from .domain.models import CommandOutcome
 from .domain.turn import SendOptions
 from .infrastructure.conversations import ConversationStore
+from .infrastructure.lifecycle import coordinator
 from .infrastructure.paths import Paths
 from .infrastructure.receipts import ReceiptStore
 from .infrastructure.surface_lock import SurfaceLock
@@ -210,6 +210,21 @@ def build_runtime() -> Runtime:
     )
 
 
+class _LifecycleCalls:
+    """What the remote MCP server tells the process lifecycle about.
+
+    The protocol adapters may not import the infrastructure layer, so the
+    composition root passes this port in: a SIGTERM has to reach the server
+    and the calls it is serving, or the children they started stay behind.
+    """
+
+    def register(self, task: asyncio.Task[Any] | None) -> None:
+        coordinator.register(task)
+
+    def unregister(self, task: asyncio.Task[Any] | None) -> None:
+        coordinator.unregister(task)
+
+
 async def _server(request: CommandRequest, paths: Paths) -> CommandOutcome:
     """`mcp` (remote HTTP) and `agent-mcp` (stdio): the two servers.
 
@@ -243,18 +258,21 @@ async def _server(request: CommandRequest, paths: Paths) -> CommandOutcome:
             read_only=request.profile is McpProfile.read_only,
             all_tool_names=frozenset(spec.name for spec in catalog_for_profile("full")),
         )
-        await anyio.to_thread.run_sync(
-            lambda: remote.run(
-                catalog,
-                host=request.host,
-                port=request.port,
-                cwd=cwd,
-                profile=profile,
-                permission_mode=request.permission_mode,
-                token=token,
-                skills_label=_skills_label(skills),
-                bash_timeout=request.bash_timeout,
-            )
+        # The server runs IN this event loop, not in a worker thread: the
+        # lifecycle that owns the process's SIGTERM has to reach the server
+        # and the calls it is serving, and a thread cannot be cancelled into
+        # doing that.
+        await remote.run(
+            catalog,
+            host=request.host,
+            port=request.port,
+            cwd=cwd,
+            profile=profile,
+            permission_mode=request.permission_mode,
+            token=token,
+            skills_label=_skills_label(skills),
+            bash_timeout=request.bash_timeout,
+            lifecycle=_LifecycleCalls(),
         )
         return CommandOutcome(status=RequestStatus.completed)
     await stdio.serve_stdio()

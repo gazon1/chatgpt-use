@@ -31,7 +31,7 @@ client tolerates both:
 | A notification (no `id`) | `204`, no body | `202`, no body | Both are "accepted, no response". 202 is the more literal reading of HTTP. |
 | A body that is not JSON | `200` with a JSON-RPC `-32700` body | `400` | The SDK's request-body validation answers a malformed *HTTP request* as a bad request. A client that cares about JSON-RPC error codes still gets one for a well-formed body with an unknown method. |
 | `initialize` protocol version | always `2024-11-05` | negotiated from the SDK's set | The SDK owns negotiation; the client and server agree on a version both speak. |
-| Endpoint path | `POST /` and `POST /mcp` | `POST /` (configured) | `streamable_http_path="/"`. |
+| Endpoint path | `POST /` and `POST /mcp` | `POST /` (mounted) and `POST /mcp` (alias) | The SDK mounts one route (`streamable_http_path="/"`); an ASGI alias rewrites `/mcp` to `/`, so BOTH published URLs reach the same server. |
 
 Token mode keeps the contract's gate exactly: a small ASGI `TokenGate` wraps
 the SDK app, accepts `Authorization: Bearer <token>` and `?token=<token>`, and
@@ -165,9 +165,10 @@ not claim the token is safe to put in a URL, because it is not.
 | Limit | Value | Where |
 |---|---|---|
 | `max_body_bytes` | 1 MB | `BodyLimit`, outermost ASGI layer. Counts bytes as they stream, so a chunked body with no `Content-Length` is caught too. Over the limit: `400` and a JSON-RPC `-32600` body — the request is unparseable as sent. |
-| `max_concurrent_bodies` | 8 | `BodyLimit` as well, but counting requests whose body is being **buffered right now**. A POST that cannot get a slot is refused with `429` and a `-32000` body. |
+| `max_concurrent_bodies` | 8 | `BodyLimit` as well, but counting requests whose body is being **buffered right now** — the slot is released as soon as the body is read, not when the request is answered. A POST that cannot get a slot is refused with `429` and a `-32000` body. |
 | `max_concurrent_tool_calls` | 8 | One `anyio.CapacityLimiter` per server. A call over the cap **waits** for a slot; it is queued, not refused. |
 | argument size | per tool | `maxLength` in the advertised schema (`catalog.ARG_LIMITS`), enforced by the same table. A string over its ceiling is refused before the tool runs. |
+| `write_file` content | 150 000 chars / 600 000 bytes | `catalog.WRITE_MAX_CHARS` (the schema) and `catalog.WRITE_MAX_BYTES` (the executor, which counts the UTF-8 bytes it writes). `contract.json` → `tools.limits` publishes both. |
 
 **Why there are two concurrency numbers.** They answer different questions, and
 confusing them was a real defect. `max_concurrent_tool_calls` is applied inside
@@ -187,6 +188,14 @@ The body cap is at least as large as the call cap, so a request that was
 accepted is never starved of a slot it will never get. A disconnect while
 reading releases the slot: the buffer goes out of scope with the frame.
 
+**The body slot is released when the body is READ.** The limit bounds the
+memory a request holds, and a request that is waiting for a tool call holds
+none of it. The slot used to be held until the request was answered, so eight
+long tool calls took eight body slots with them and the ninth request was
+refused with `429` — for a body it had already read and released. Now the ninth
+request is read, and then it QUEUES on the call cap, which is the right
+answer: the caller asked for real work, and the work is what is scarce.
+
 The body limit is on the parse, which is the part that costs memory before any
 validation could refuse the call: a schema bound is only reached once the JSON
 exists.
@@ -198,4 +207,38 @@ the shell kills its process group, `git` is killed by the runner, and both grep
 backends stop walking. This matters most for `review`, which removes its
 worktree in `finally`: a `git` still running against that directory would be
 racing the removal.
+
+### A signal stops the server, and its children with it
+
+The server runs INSIDE the CLI's event loop (`remote.serve_http` is async, and
+the composition root awaits it), so the lifecycle that owns the process's
+SIGTERM also owns the server's task, and the calls in flight.
+
+**One owner per signal.** Uvicorn installs handlers for SIGINT and SIGTERM
+when it serves; this process has owners of its own, and two owners for one
+signal means one of them is never heard:
+
+| Signal | Owner | What it does |
+|---|---|---|
+| SIGTERM | the lifecycle coordinator (`infrastructure/lifecycle.py`) | cancels the server task and every call in flight; when the last one is done, the process dies of the signal (exit 143). |
+| SIGINT | the server itself | cancels the calls in flight and asks uvicorn to shut down. |
+
+Uvicorn's own signal handling is switched off (`build_server` replaces
+`capture_signals` with a no-op), so it never competes for either one.
+
+**Stopping a call takes two things**, and one of them alone is not enough:
+
+- the FLAG stops the CHILD: the shell, git and grep poll it and kill their
+  process groups, so nothing is left running after the server is gone;
+- the TASK cancellation stops the WAITING: the client is answered, and the
+  thread that runs the tool is abandoned.
+
+The calls in flight are registered with the lifecycle (the composition root
+passes the coordinator in through a port, because the protocol adapters may not
+import the infrastructure layer), and the shutdown waits — bounded — for the
+children to be reaped before the process is allowed to go.
+
+`tests/python/test_remote_lifecycle.py` decides this in a SEPARATE PROCESS:
+with a long `bash` call in flight, a SIGINT and a SIGTERM each stop the server,
+and the child the call started is gone when the server is.
 

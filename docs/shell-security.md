@@ -85,28 +85,41 @@ So:
 The server prints its effective profile at startup so the operator can see what
 it is actually offering.
 
-## `grep` runs ripgrep
+## `grep` runs ripgrep, and ripgrep is required
 
-The `grep` tool shells out to `ripgrep` when it is installed, because it is
-faster, streams instead of loading files whole, and bounds a pathological
-regex with a deadline where Python's `re` would not.
+The `grep` tool shells out to `ripgrep`: it is faster, streams instead of
+loading files whole, and bounds a pathological regex with a deadline where
+Python's `re` would not.
 
 It is invoked with `--no-ignore --hidden --text` so it matches what the Rust
 reference does: `rg` by default skips `.gitignore`d paths, hidden files and
 binaries, and a port that quietly stopped searching `.venv` or `build/` would be
-a different tool. Without `rg` on the machine, a bounded Python walk is used
-instead — correct, link-free, but with an unbounded regex, which is why it is
-the fallback.
+a different tool.
+
+There is no second implementation. A bounded Python walk used to stand in for
+a missing `rg`, but it searched by PATH — it checked a name, then opened it,
+and a symlink swapped in between the two was followed. A search tool must not
+have that shape, so the fallback is gone.
+
+**ripgrep is a REQUIRED dependency** (pinned in `mise.toml`). When it is
+missing, `grep` does not quietly search less: the call fails with an error
+that says what is missing —
+
+    grep: ripgrep is required and was not found. Install it
+    (https://github.com/BurntSushi/ripgrep#installing) or point CHATGPT_USE_RG
+    at the executable.
+
+`CHATGPT_USE_RG` names the executable, for a machine where `rg` is not on
+`PATH`.
 
 This does not change the isolation story: the search is still confined to the
-workspace, and a symlink out of it is not followed by either backend. `grep` is
-a read-only tool and never a way to execute anything.
+workspace, and a symlink out of it is not followed. `grep` is a read-only tool
+and never a way to execute anything.
 
 ## What would make it a sandbox
 
 Real isolation is an OS concern, not a string-matching one: `bubblewrap` on
-Linux (`sandbox-exec` on macOS) with a filesystem allowlist and a network
-policy. That is not implemented. Until it is, this document is the honest
+Linux with a filesystem allowlist and a network policy. That is not implemented. Until it is, this document is the honest
 statement of the boundary, and the modes above are UX and approval, not
 containment.
 

@@ -304,7 +304,7 @@ def kill_tree(proc: subprocess.Popen[Any]) -> None:
     """Kill the child and everything it started, then reap it.
 
     `start_new_session` made the child a group leader, so its pid is the id of
-    the group holding every descendant. Unix-only: there is no `taskkill`
+    the group holding every descendant. Linux-only: there is no `taskkill`
     branch to keep in step.
     """
     try:

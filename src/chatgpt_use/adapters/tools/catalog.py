@@ -39,7 +39,24 @@ TRUNCATION_NOTE = (
 #: enforce the same ones — a tool cannot accept what its schema refuses, or
 #: the other way round.
 PATH_MAX_CHARS = 4_096
-WRITE_MAX_BYTES = 4_000_000
+#: `write_file`'s content, in CHARACTERS — the schema's `maxLength`.
+#:
+#: There are THREE ceilings here and they are three different things: the
+#: schema counts the characters of the argument, the executor counts the UTF-8
+#: bytes it writes, and the transport counts the bytes of the whole request.
+#: The schema's is the smallest, and it is sized so that a schema-valid call
+#: also fits the transport: a character is 4 bytes in UTF-8 at worst, and 6 in
+#: a JSON body (a non-ASCII character escapes to \uXXXX), so 150 000
+#: characters is 900 000 bytes of body — inside the 1 MB the HTTP transport
+#: accepts. A schema-valid call is therefore never refused by the transport.
+WRITE_MAX_CHARS = 150_000
+#: The same content in UTF-8 BYTES — the size of the file that lands on disk.
+#:
+#: Exactly the worst case of the character ceiling (4 bytes per character), so
+#: a call the schema accepts is never refused here for being multibyte. That
+#: inconsistency — a schema check in characters and an executor check in bytes
+#: with different numbers — was the defect.
+WRITE_MAX_BYTES = 4 * WRITE_MAX_CHARS
 EDIT_MAX_PATTERN_CHARS = 200_000
 PATTERN_MAX_CHARS = 100_000
 COMMAND_MAX_CHARS = 100_000
@@ -50,9 +67,9 @@ SKILL_NAME_MAX_CHARS = 200
 ARG_LIMITS: dict[tuple[str, str], int] = {
     ("read_file", "path"): PATH_MAX_CHARS,
     ("write_file", "path"): PATH_MAX_CHARS,
-    # `write_file` takes the CONTENT as a string argument, so the file ceiling
-    # is also the argument ceiling.
-    ("write_file", "content"): WRITE_MAX_BYTES,
+    # `write_file` takes the CONTENT as a string argument, so the character
+    # ceiling is also the argument ceiling.
+    ("write_file", "content"): WRITE_MAX_CHARS,
     ("list_dir", "path"): PATH_MAX_CHARS,
     ("grep", "pattern"): PATTERN_MAX_CHARS,
     ("grep", "path"): PATH_MAX_CHARS,

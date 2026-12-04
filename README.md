@@ -210,7 +210,7 @@ others hostage. Three rules keep that true:
   stopped. The tree of the child is only walked while the child is confirmed to be ours: a handle
   that does not answer says neither that the child is alive nor that it is gone, so the identity
   is looked at instead — and an identity that cannot be confirmed never authorises the walk, since
-  a tree that belongs to somebody else must not be killed. This is a Unix-only program: the process
+  a tree that belongs to somebody else must not be killed. This is a Linux-only program: the process
   group is the mechanism, and there is no second platform path.
 - **The wait for the window is bounded.** A queued request waits at most its `--timeout` budget
   and then gives up with `busy`; when the holder's process ends — normally, by timeout, or killed
@@ -611,7 +611,7 @@ This is a clever hack on a surface that was never meant to be an API. We're upfr
   logged-in ChatGPT (esp. Pro) as a high-quality planner/reviewer in a local coding workflow; execution
   stays with Codex / Claude Code / local tools."* Stay within your plan's terms; this is a personal
   productivity bridge, not a resale/automation-at-scale tool.
-- **macOS first** (matches `chrome-use` / `cookie-use`); other platforms follow `chrome-use`.
+- **Linux first** — the platform the classifiers claim; other platforms follow `chrome-use`.
 
 ---
 
@@ -835,7 +835,7 @@ Two requirements:
 - **The skill's CLI must be on the server's `PATH`.** Skills are mostly thin wrappers over a CLI
   (`chrome-use`, `mailbox`, `imagegen`, the `lark-*` tools). If the server can't find the binary you'll
   see `command not found` — add its dir (e.g. `~/.local/bin`, `~/.bun/bin`) to the server's `PATH`
-  (in the launchd plist's `EnvironmentVariables`, or the shell that launches `mcp`).
+  (in the service unit's `Environment`, or the shell that launches `mcp`).
 
 `--skills-dir <dir>` points discovery at a different root; `--skills-dir ""` disables it. Note: skills
 written purely for the Claude Code harness (those that say "use the Read/Edit tool") won't translate —
@@ -855,18 +855,15 @@ chatgpt-use work "port every callsite of send() to send_with(), run cargo test a
   --loop --max-turns 12 --retries 2
 ```
 
-**Scheduled / recurring work** — drive `work` from `launchd` (macOS) or `cron`. The job needs the
+**Scheduled / recurring work** — drive `work` from `cron` (or a systemd timer). The job needs the
 user's Chrome running and logged into ChatGPT (chrome-use relays through the live browser), and the
-`mcp` server + tunnel up. A ready template lives at [`examples/work-nightly.plist`](examples/work-nightly.plist):
+`mcp` server + tunnel up. A crontab line is enough:
 
 ```bash
 # nightly "smoke" report at 03:00 — edit the task + path, then:
-cp examples/work-nightly.plist ~/Library/LaunchAgents/com.you.chatgpt-use-nightly.plist
-launchctl load ~/Library/LaunchAgents/com.you.chatgpt-use-nightly.plist
+0 3 * * *  /home/you/.local/bin/chatgpt-use work "run the test suite and summarize failures" >> ~/.chatgpt-use/nightly.log 2>&1
 # every result is appended to ~/.chatgpt-use/ledger.jsonl (kind:"work")
 ```
-
-cron equivalent: `0 3 * * *  /Users/you/.local/bin/chatgpt-use work "run the test suite and summarize failures" >> ~/.chatgpt-use/nightly.log 2>&1`
 
 ---
 
@@ -888,7 +885,8 @@ actionlint, zizmor, osv-scanner, basedpyright, pytest and import-linter. `hk` al
 installs the git hooks (`pre-commit` fast, `pre-push` full), so the same gates run
 before a commit. CI runs that identical command on every pull request and on pushes to
 `main`, plus pytest on Linux against Python 3.12 — the versions and platforms the
-classifiers claim are exactly what CI runs. The program is Unix-only (Linux and macOS).
+classifiers claim are exactly what CI runs. The program is Linux-only: **macOS is not supported**
+(the shell tool is POSIX `sh`, and the process-group handling the tools rely on is Linux's).
 
 The Rust reference has been removed: this package is the implementation, not a port
 alongside one. Its behaviour is fixed by `docs/contract/contract.json`, by the
@@ -936,7 +934,7 @@ in `docs/architecture.md`, the test suite in `docs/testing.md`.
   active-tool detection that never matches the reply's own prose; a hard idle ceiling so a finished
   reply's DOM re-render can't wedge the wait; ≥1200s per-turn budget; heartbeat logs `msgs`/`len`),
   retries a thin/hedging report (`--retries`), and spans many tool steps via a `STATUS: DONE|CONTINUE`
-  sentinel (`--loop`/`--max-turns`). Scheduling recipe + `examples/work-nightly.plist` for cron/launchd.
+  sentinel (`--loop`/`--max-turns`). Scheduling recipe (cron) in the README.
   **Live-verified**: a single `work` turn returned the 3 real latest commit subjects + `pyproject.toml`
   version `0.0.1`; `--loop` advanced turn 1 → "continue" → turn 2 against live ChatGPT-Instant.
 - [x] **Persistent terminal** — under `--profile full`, `bash` is a real shell session: cwd + exported

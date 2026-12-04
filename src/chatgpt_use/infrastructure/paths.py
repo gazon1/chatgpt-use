@@ -101,7 +101,7 @@ def _home() -> Path:
 def _home_env() -> str | None:
     """The home directory the contract asks for.
 
-    `HOME`, because this is a Unix-only program. The platform model is stated
+    `HOME`, because this is a Linux-only program. The platform model is stated
     in the README, so there is no second resolution order to keep in step.
     """
     return os.environ.get("HOME") or None

@@ -214,7 +214,9 @@ def test_review_reads_an_isolated_worktree_and_cleans_it_up(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(repo)
-    turn = FakeTurn(["the review"])
+    # A review that fetched the diff and read a source file: the evidence
+    # a completed review needs.
+    turn = FakeTurn([_calls("git_diff"), _calls("read_file", path="a.txt"), "the review"])
     executor = RecordingExecutor()
     saw_cwd: list[Path] = []
 
@@ -255,7 +257,9 @@ def test_review_keeps_the_worktree_with_keep(repo: Path, monkeypatch: pytest.Mon
     outcome = asyncio.run(
         workflows.run_review(
             ReviewRequest(base="main", keep=True),
-            channel_factory=_factory(FakeChannel(FakeSession(FakeTurn(["r"])))),
+            channel_factory=_factory(
+                FakeChannel(FakeSession(FakeTurn([_calls("git_diff"), _calls("read_file"), "r"])))
+            ),
             tool_executor=_executor,
             specs_for_profile=lambda profile: SPECS,
             workspace=worktree.GitWorktree(),

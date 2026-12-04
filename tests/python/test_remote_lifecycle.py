@@ -1,0 +1,419 @@
+"""The remote MCP server: the paths it serves, the limits it keeps, how it stops.
+
+The three things this file decides are the ones a client cannot see from the
+tool surface:
+
+- the contract publishes TWO URLs (`POST /` and `POST /mcp`) and both reach
+  the same server;
+- the body slot is released once the body is READ, so a request that waits for
+  a tool call holds no body memory — eight long calls and a ninth must queue,
+  not be refused;
+- a signal stops the server, its calls and their children.
+
+The signal test runs the server in a SEPARATE PROCESS, because the defect it
+guards against is about process ownership: a server that handles its own
+shutdown in-process cannot show that nothing is left behind.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psutil
+import pytest
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp.types import TextContent
+
+from chatgpt_use.adapters.mcp import remote
+from chatgpt_use.adapters.mcp.remote import ToolCatalog
+from chatgpt_use.adapters.tools.catalog import catalog_for_profile
+from chatgpt_use.adapters.tools.executor import ToolExecutor
+from chatgpt_use.domain.enums import PermissionMode
+from chatgpt_use.domain.packets import ToolResult
+
+ROOT = Path(__file__).resolve().parents[2]
+CONTRACT = json.loads((ROOT / "docs" / "contract" / "contract.json").read_text(encoding="utf-8"))
+HTTP_SERVER = CONTRACT["mcp"]["http_server"]
+
+#: A number no other process on the machine has in its command line, so the
+#: test can look for the child the tool call started and for its absence
+#: afterwards.
+MARKER = "918273645"
+
+
+def _catalog(tmp_path: Path, profile: str = "read-only") -> ToolCatalog:
+    return ToolCatalog(
+        specs=tuple(catalog_for_profile(profile)),
+        executor=ToolExecutor(cwd=tmp_path, permission_mode=PermissionMode.safe, auto_approve=True),
+        read_only=profile == "read-only",
+        all_tool_names=frozenset(spec.name for spec in catalog_for_profile("full")),
+    )
+
+
+class _BlockingExecutor:
+    """A tool executor whose calls block until they are released.
+
+    The concurrency limits are about how many calls RUN at once, so the test
+    needs calls that stay running: a stub that returns immediately would let
+    the ninth call find a free slot for the wrong reason.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = 0
+        self.max_running = 0
+        self.released = threading.Event()
+
+    def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        call_id: str = "",
+        cancelled: threading.Event | None = None,
+    ) -> ToolResult:
+        del name, arguments, cancelled
+        with self._lock:
+            self._running += 1
+            self.max_running = max(self.max_running, self._running)
+        try:
+            self.released.wait(30)
+            return ToolResult(id=call_id, ok=True, content="ok")
+        finally:
+            with self._lock:
+                self._running -= 1
+
+    def running(self) -> int:
+        with self._lock:
+            return self._running
+
+
+def _call(name: str) -> dict[str, Any]:
+    """A `tools/call` request for `name`."""
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": {"path": "a.txt"}},
+    }
+
+
+async def _serve(catalog: ToolCatalog):
+    """The app on a loopback port; yields the base URL."""
+    app = remote.build_app(catalog, host="127.0.0.1", port=0)
+    server = remote.build_server(app, host="127.0.0.1", port=0)
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.02)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    return f"http://127.0.0.1:{port}", server, task
+
+
+# -- the paths the contract publishes ---------------------------------------
+
+
+def test_the_alias_path_serves_the_same_server_over_a_real_client(tmp_path: Path) -> None:
+    """`POST /mcp` is published in the contract, so it has to be served.
+
+    The official SDK client is pointed at the alias: a client that was told
+    `/mcp` has to reach the same tools a client that was told `/` reaches.
+    """
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+
+    async def body() -> None:
+        base, server, task = await _serve(_catalog(tmp_path))
+        try:
+            url = f"{base}/mcp"
+            async with (
+                streamable_http_client(url) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                listed = await session.list_tools()
+                assert [tool.name for tool in listed.tools] == [
+                    spec.name for spec in catalog_for_profile("read-only")
+                ]
+                result = await session.call_tool("read_file", {"path": "a.txt"})
+                assert result.is_error is False
+                content = result.content[0]
+                assert isinstance(content, TextContent)
+                assert content.text.strip() == "alpha"
+        finally:
+            server.should_exit = True
+            await task
+
+    asyncio.run(body())
+
+
+def test_both_published_urls_answer_the_same_json_rpc(tmp_path: Path) -> None:
+    """`contract.json` -> `mcp.http_server.endpoints` names `/` and `/mcp`."""
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+
+    async def body() -> None:
+        base, server, task = await _serve(_catalog(tmp_path))
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                answers = []
+                for path in ("/", "/mcp"):
+                    response = await client.post(base + path, json=_call("read_file"))
+                    assert response.status_code == 200, path
+                    answers.append(response.json())
+            assert answers[0] == answers[1]
+            assert answers[0]["result"]["isError"] is False
+        finally:
+            server.should_exit = True
+            await task
+
+    asyncio.run(body())
+
+
+def test_a_call_without_a_name_is_the_contract_error(tmp_path: Path) -> None:
+    """The contract's `-32602` for a missing `name`, over HTTP.
+
+    `contract.json` -> `mcp.http_server.methods.tools/call.missing_name` is
+    the whole body, so the answer is compared to it byte for byte.
+    """
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+
+    async def body() -> None:
+        base, server, task = await _serve(_catalog(tmp_path))
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                empty = await client.post(
+                    base + "/",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": ""},
+                    },
+                )
+                assert empty.status_code == 200
+                assert empty.json() == HTTP_SERVER["methods"]["tools/call"]["missing_name"]
+                # A name that is not there at all is refused with the SAME
+                # code. The SDK's own validation answers first, and it says
+                # `Invalid request parameters` — the code is the contract's,
+                # the wording is the SDK's.
+                absent = await client.post(
+                    base + "/",
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}},
+                )
+                assert absent.status_code == 200
+                assert absent.json()["error"]["code"] == -32602
+        finally:
+            server.should_exit = True
+            await task
+
+    asyncio.run(body())
+
+
+# -- the body slot and the call slot ----------------------------------------
+
+
+def test_the_body_slot_is_released_once_the_body_is_read() -> None:
+    """The slot bounds the MEMORY a request holds, not the request's life.
+
+    The slot used to be held until the app answered, so eight long tool calls
+    took eight body slots with them and the ninth request was refused with
+    `429` — for a body it had already read and released.
+    """
+    served: list[str] = []
+    release = threading.Event()
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, send
+        while True:
+            message = await receive()
+            if not message.get("more_body"):
+                break
+        served.append("served")
+        # The app is still busy: this is where a long tool call would be.
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        del message
+
+    async def both() -> None:
+        limit = remote.BodyLimit(app, max_concurrent=1)
+        first = asyncio.create_task(limit({"type": "http", "method": "POST"}, receive, send))
+        await asyncio.sleep(0.05)
+        # The first request is inside the app: its body is read and its slot
+        # is gone. The second one may have its slot.
+        second = asyncio.create_task(limit({"type": "http", "method": "POST"}, receive, send))
+        await asyncio.sleep(0.05)
+        release.set()
+        await asyncio.gather(first, second)
+
+    asyncio.run(both())
+    assert served == ["served", "served"]
+
+
+def test_a_ninth_call_queues_instead_of_being_refused(tmp_path: Path) -> None:
+    """Eight long calls and a ninth: the ninth WAITS, it is not refused.
+
+    The call cap queues; the body cap refuses. A request that got past the
+    body must not then be told `429` for a slot it will eventually get.
+    """
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    executor = _BlockingExecutor()
+    catalog = ToolCatalog(
+        specs=tuple(catalog_for_profile("read-only")),
+        executor=executor,
+        read_only=True,
+        all_tool_names=frozenset(spec.name for spec in catalog_for_profile("full")),
+    )
+
+    async def body() -> None:
+        base, server, task = await _serve(catalog)
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                calls = [
+                    asyncio.create_task(client.post(base + "/", json=_call("read_file")))
+                    for _ in range(9)
+                ]
+                for _ in range(300):
+                    if executor.running() >= remote.MAX_CONCURRENT_TOOL_CALLS:
+                        break
+                    await asyncio.sleep(0.02)
+                assert executor.running() == remote.MAX_CONCURRENT_TOOL_CALLS
+                # Nothing has answered yet: the ninth call is queued.
+                assert not any(call.done() for call in calls)
+                executor.released.set()
+                responses = await asyncio.gather(*calls)
+            statuses = {response.status_code for response in responses}
+            assert statuses == {200}, statuses
+        finally:
+            executor.released.set()
+            server.should_exit = True
+            await task
+
+    asyncio.run(body())
+    # The ninth call waited for a slot: eight ran at once, never nine.
+    assert executor.max_running == remote.MAX_CONCURRENT_TOOL_CALLS
+
+
+# -- the signal ---------------------------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _processes_with(marker: str) -> list[int]:
+    """The pids of the processes whose command line carries `marker`."""
+    found = []
+    for process in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            cmdline = process.info.get("cmdline") or []
+        except psutil.Error:  # pragma: no cover - the process died mid-scan
+            continue
+        if any(marker in part for part in cmdline):
+            found.append(int(process.info["pid"]))
+    return found
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_stops_the_server_and_leaves_no_child(
+    signum: signal.Signals, tmp_path: Path
+) -> None:
+    """The server stops on SIGINT and on SIGTERM, and takes its children with it.
+
+    A SEPARATE PROCESS, because the question is about ownership: the tool call
+    runs a child, the signal arrives, and the child has to be gone when the
+    server is.
+    """
+    port = _free_port()
+    env = dict(os.environ)
+    # The state directory follows HOME, so the run leaves nothing in the
+    # caller's home and finds no token of its own.
+    env["HOME"] = str(tmp_path)
+    server = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "chatgpt_use.cli",
+            "mcp",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--cwd",
+            str(tmp_path),
+            "--profile",
+            "full",
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                assert server.poll() is None, "the server exited before it was reachable"
+                time.sleep(0.05)
+        else:  # pragma: no cover - the server never came up
+            pytest.fail("the server did not start")
+
+        answer: dict[str, Any] = {}
+
+        def call() -> None:
+            try:
+                response = httpx.post(
+                    f"http://127.0.0.1:{port}/",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "bash",
+                            "arguments": {"command": f"sleep {MARKER}"},
+                        },
+                    },
+                    timeout=60,
+                )
+                answer["status"] = response.status_code
+            except Exception as exc:  # pragma: no cover - the shutdown closes it
+                answer["error"] = repr(exc)
+
+        caller = threading.Thread(target=call, daemon=True)
+        caller.start()
+        # The child exists: the call really is running when the signal lands.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not _processes_with(MARKER):
+            time.sleep(0.05)
+        assert _processes_with(MARKER), "the tool call never started its child"
+
+        os.kill(server.pid, signum)
+        server.wait(timeout=60)
+
+        # The child is gone: not killed a moment later, GONE.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and _processes_with(MARKER):
+            time.sleep(0.05)
+        assert not _processes_with(MARKER), "the server left its child behind"
+    finally:
+        if server.poll() is None:  # pragma: no cover - only on a failure
+            server.kill()
+            server.wait(timeout=10)

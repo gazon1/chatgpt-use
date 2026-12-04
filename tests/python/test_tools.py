@@ -786,18 +786,57 @@ def test_the_persistent_shell_lock_serializes_the_whole_cycle(tmp_path: Path) ->
 # -- P2-13: write_file and edit_file are bounded, and write atomically --------
 
 
-def test_write_file_refuses_content_over_the_limit(tmp_path: Path) -> None:
+def test_write_file_refuses_content_over_the_character_limit(tmp_path: Path) -> None:
+    """The schema counts CHARACTERS, and that is the first ceiling."""
     executor = _executor(tmp_path)
-    limit = catalog.WRITE_MAX_BYTES
-    result = executor.execute("write_file", {"path": "big.bin", "content": "x" * 1})
-    assert result.ok is True
-    # The ceiling is the schema's, so the refusal happens before any I/O.
+    limit = catalog.WRITE_MAX_CHARS
     assert catalog.ARG_LIMITS[("write_file", "content")] == limit
-    over = executor.execute("write_file", {"path": "big.bin", "content": "x" * (limit + 1)})
+    assert TOOLS["limits"]["write_file_content_chars"] == limit
+    at = executor.execute("write_file", {"path": "at.txt", "content": "x" * limit})
+    assert at.ok is True
+    assert (tmp_path / "at.txt").stat().st_size == limit
+    over = executor.execute("write_file", {"path": "over.txt", "content": "x" * (limit + 1)})
     assert over.ok is False
     assert str(limit) in over.content
     # The file it would have written was never created.
-    assert not (tmp_path / "big.bin").exists() or (tmp_path / "big.bin").stat().st_size == 1
+    assert not (tmp_path / "over.txt").exists()
+
+
+def test_write_file_accepts_multibyte_content_at_the_byte_limit(tmp_path: Path) -> None:
+    """A character is up to 4 bytes: the byte ceiling is the schema's worst case.
+
+    Content that passes the schema must also fit the executor's byte limit,
+    so the worst case — every character four bytes long — has to be ACCEPTED
+    at exactly the byte ceiling and not one byte over it.
+    """
+    executor = _executor(tmp_path)
+    chars = catalog.WRITE_MAX_CHARS
+    assert TOOLS["limits"]["write_file_content_bytes"] == catalog.WRITE_MAX_BYTES
+    under = "\U0001f600" * (chars - 1) + "x"
+    assert len(under.encode("utf-8")) == catalog.WRITE_MAX_BYTES - 3
+    result = executor.execute("write_file", {"path": "under.txt", "content": under})
+    assert result.ok is True
+    assert (tmp_path / "under.txt").stat().st_size == catalog.WRITE_MAX_BYTES - 3
+
+    at = "\U0001f600" * chars
+    assert len(at.encode("utf-8")) == catalog.WRITE_MAX_BYTES
+    result = executor.execute("write_file", {"path": "at.txt", "content": at})
+    assert result.ok is True
+    assert (tmp_path / "at.txt").stat().st_size == catalog.WRITE_MAX_BYTES
+
+
+def test_write_file_refuses_content_over_the_byte_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The executor counts the BYTES it writes, not the characters it was given."""
+    from chatgpt_use.adapters.tools import executor as executor_module
+
+    monkeypatch.setattr(executor_module, "WRITE_MAX_BYTES", 10)
+    executor = _executor(tmp_path)
+    result = executor.execute("write_file", {"path": "big.txt", "content": "x" * 11})
+    assert result.ok is False
+    assert "10 byte limit" in result.content
+    assert not (tmp_path / "big.txt").exists()
 
 
 def test_edit_file_refuses_a_file_over_the_limit(tmp_path: Path) -> None:
@@ -1034,19 +1073,6 @@ def test_a_cancelled_grep_stops_the_search(tmp_path: Path) -> None:
     # which is why the assertion is about the shape of a match, not the word.
     assert "a.txt:1" not in out, "a cancelled search still reported matches"
     assert "PARTIAL" in out
-
-
-def test_the_python_fallback_grep_honours_the_cancel(tmp_path: Path) -> None:
-    import threading
-
-    from chatgpt_use.adapters.tools import search_python
-
-    (tmp_path / "a.txt").write_text("needle\n", encoding="utf-8")
-    flag = threading.Event()
-    flag.set()
-    result = search_python.grep("needle", tmp_path, tmp_path, cancelled=flag)
-    assert result.matches == []
-    assert result.stopped == "the search was cancelled"
 
 
 # -- fourth review: a capped git result must say it is capped (R2-13) ------
