@@ -31,7 +31,9 @@ from chatgpt_use.adapters.browser.page import (
     JS_STATE,
     JS_TAG_UPLOAD,
     JS_USER_TURNS,
+    js_connector_pill,
     js_insert_text,
+    js_mention_menu,
     js_upload_state,
 )
 
@@ -54,6 +56,9 @@ PROBES: dict[str, str] = {
     "tag_upload": JS_TAG_UPLOAD,
     "upload_state": js_upload_state(["login-failed.png"]),
     "rejection": JS_REJECTION,
+    # The connector flow: the `@`-mention menu, and the pill it leaves.
+    "mention_menu": js_mention_menu("chatgpt-use"),
+    "connector_pill": js_connector_pill("chatgpt-use"),
 }
 
 

@@ -31,7 +31,7 @@ version cost more time than it found.
 | Unit | The parsers, the schema validation, the request defaults, the error taxonomy, the path rules, the receipt lifecycle rules. | `test_domain.py`, `test_request_defaults.py`, `test_paths.py` |
 | Property | The invariants that must hold for every value: a request id is a file name, a kind is a status and an exit code, a receipt keeps its own fields, a protocol payload survives the JSON round trip and a malformed one is refused, and no submitted request is ever sent again. | `test_property_domain.py` |
 | Adapter | The `chrome-use` subprocess against a fake executable, the temporary profiles and receipt directories. | `test_process_lifecycle.py`, `test_dom_probes.py` |
-| DOM fixtures | The page probes really run against the DOM fixtures of each known renderer (68 assertions, node + jsdom, in CI as its own job). | `scripts/check-dom.sh` (`mise run test-dom`) |
+| DOM fixtures | The page probes really run against the DOM fixtures of each known renderer (78 assertions, node + jsdom, in CI as its own job). | `scripts/check-dom.sh` (`mise run test-dom`) |
 | Process integration | Real child processes, a real cross-process lock, the timeout, the cancellation and the reaping. | `test_process_lifecycle.py`, `test_surface_lock.py` |
 | Protocol | The wire itself: the MCP server is driven by the official SDK client over stdio, the Anthropic-compatible endpoint by a real HTTP client. The shapes, the codes, the tool results, the message and the SSE event order are the contract's. | `test_mcp_protocol.py`, `test_http_protocol.py`, `test_protocol_contract.py`, `test_protocol_gate.py` |
 | Failure corpus | Every case of the corpus says who decides it, and the name is real. | `test_failure_corpus.py` |
@@ -219,7 +219,7 @@ mise run test-dom
 
 The harness is **not** part of `mise run check` — it needs node, and the
 Python gate must stay runnable without it. It is a CI job of its own
-(`dom-fixtures`), so the 68 fixture assertions protect the merge: a probe
+(`dom-fixtures`), so the 78 fixture assertions protect the merge: a probe
 that breaks its behavior fails CI, not just a local run.
 
 The dependencies are pinned: `scripts/dom/package.json` and
@@ -240,8 +240,8 @@ Rust tree; the port's probes live in `src/chatgpt_use/adapters/browser/`, and
 
 `tests/python/test_dom_fixtures.py` is the Python side of the same gate: the
 port's probes must be the baseline's, byte for byte, and the probes the port
-does not have yet are a declared list — the model picker, the upload tiles and
-the `@`-mention menu — so the gap cannot grow or be forgotten by accident.
+does not have yet are a declared list — the file and model pickers and the
+upload tiles — so the gap cannot grow or be forgotten by accident.
 With no generator behind the baseline any more, this comparison is the only
 thing stopping a probe being rewritten "for clarity" and quietly changing what
 the browser does.
@@ -305,6 +305,11 @@ equivalent mutant, not a hole in the tests.
   than it has to, and a Retry that is checked again right before it is
   pressed (a panel that changed in between is not pressed) are all proven by
   the counts.
+- The connector flow — type the mention, find the menu, choose the app,
+  see the pill — is proven against the jsdom fixtures and over a fake page.
+  The live page is not: the menu's and the pill's markup are the reference's
+  probes, byte for byte, so what is proven here is that the port reads the
+  menu and the pill the way the reference did.
 - The oversized-prompt recovery of #33 is specified, not implemented: its
   corpus cases are owned, not decided, until the policy lands.
 - The DOM harness proves the probes against the fixtures of the renderers it

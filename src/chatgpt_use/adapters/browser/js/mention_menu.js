@@ -1,9 +1,9 @@
 (() => {
   const name = __CGU_NAME__;
   const shown = (r) => !r.closest('[hidden], [aria-hidden="true"]') && getComputedStyle(r).display !== 'none';
-  // `.__menu-item` is also the sidebar's class ("New chat", "Search", the chat
-  // history — seen live), so a row only counts inside an open popup, never
-  // inside navigation.
+  // `.__menu-item` is also the sidebar's class ("New chat", "Search", the
+  // chat history — seen live), so a row only counts inside an open popup,
+  // never inside navigation.
   const POPUP = '[data-mention-list-scroll-area], [role="listbox"], [role="menu"], [data-radix-popper-content-wrapper]';
   const rows = [...document.querySelectorAll(
     '.__menu-item[tabindex="0"], [data-mention-list-scroll-area] button[data-list-navigation-item="true"]')]

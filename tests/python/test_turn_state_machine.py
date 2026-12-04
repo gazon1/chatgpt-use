@@ -473,6 +473,10 @@ class FakePage:
             # The page swallowed the key: the press worked, but no user turn
             # appeared (corpus case 3.2).
             return
+        if not self.text:
+            # An Enter with an empty composer submits nothing: in the
+            # connector flow it chooses the app in the mention menu.
+            return
         self._submit()
 
     async def type_text(self, text: str, timeout: float) -> None:
@@ -2092,3 +2096,29 @@ def test_a_cancellation_after_enter_is_never_reported_as_not_submitted() -> None
         asyncio.run(runner.run("hello", budget=5))
 
     assert caught.value.submitted is not Submitted.no
+
+
+def test_the_connector_flow_mentions_the_app_before_the_message() -> None:
+    """`ask --connector` mentions the app first, and only then the message."""
+    page = FakePage()
+    runner = _runner(page, connector="chatgpt-use")
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    assert page.typed == ["@chatgpt-use"], "the mention is typed, not the message"
+    assert page.text == "hello"
+    assert page.prompts_sent == 1, "the mention's Enter did not send a prompt"
+
+
+def test_a_connector_that_leaves_no_pill_fails_the_turn() -> None:
+    """The app was chosen, but no pill appeared: the turn fails unsent."""
+    page = FakePage()
+    page.pill_present = False
+    runner = _runner(page, connector="chatgpt-use")
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert "no pill" in str(caught.value)
+    assert page.prompts_sent == 0, "nothing was sent"

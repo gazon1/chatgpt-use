@@ -210,35 +210,39 @@ table behaves like the reference.
 | A request body that never arrives | The body is read to the end with no deadline (`read_to_end`), so a client that opens a connection and never finishes its body holds the server's thread for as long as it likes | The read has a deadline of its own (`BODY_READ_TIMEOUT`): a body that does not arrive in time is a 408 `invalid_request_error` and the turn never starts, so the slot is free again | The size limit bounds what ONE body costs; it says nothing about how long a client may take to send it. The concurrency slots are few, so a few such clients keep every other caller out of the endpoint without any of them ever reaching the browser |
 | The budget of the reused tab | The in-place switch gets a fixed 15 seconds and the composer wait a fresh 20-second deadline — both of them outside the caller's budget, so the reuse could take about 35 seconds longer than the timeout it was given | Both spend the caller's deadline: the switch gets what is left of it, and the composer wait gets the remainder | A budget of its own let the connection outlive the timeout the caller gave it, and hand back a browser the caller had already given up on |
 | The budget of the probe and the retry | The probe for the signed-out page gets a fresh 10 seconds (`page_probe` → `ab_eval(…, 10.0)`), and the close and the three-second pause before the retry are not bounded at all — the connect can run past the timeout it was given | The probe gets what is left of the caller's deadline, the close is given the remainder and honours it (the port's close used to run on a fixed 15 seconds of its own), and the pause is cut to the remainder; a budget that is spent when the page was never ready is a typed `timeout` instead of a probe on a fresh budget | A budget of its own let the connection outlive the timeout the caller gave it — and a probe of a page that was never ready is not evidence that the profile is signed out |
-| The DOM probe fixtures | 68 fixtures, all passing | 40 of the same 68 fixtures pass; **28 are skipped** | Tracked, not parity — see below |
+| The DOM probe fixtures | 78 fixtures: 69 pass, 9 are skipped (the `rejection` probe is the port's own) | 63 of the same 78 fixtures pass; **15 are skipped** | Tracked, not parity — see below |
 
-### The 28 skipped DOM fixtures
+### The 15 skipped DOM fixtures
 
 `scripts/check-dom.sh` runs the same fixtures (`scripts/dom-fixtures.mjs`)
 over both probe sets: the Rust reference's and the port's. The reference
-passes 68 of 68; the port passes 40 of 68 and skips the other 28.
+passes 69 of the 78 and skips 9 (the `rejection` probe is the port's own);
+the port passes 63 of the 78 and skips the other 15.
 
 The skipped cases are the ones whose probes the port does not have yet:
-`find_picker` (8), `picker_menu` (5), `tag_upload` (5), `upload_state` (4),
-`mention_menu` (3), `click_radio_latest` (1), `upload_state_short` (1) and
-`connector_pill` (1). They cover the file picker, the upload tiles, the
-`@`-mention menu and the connector pill — features the browser channel port
-has not brought over yet.
+`find_picker` (8), `picker_menu` (5), `click_radio_latest` (1) and
+`upload_state_short` (1). They cover the file picker, the model picker and
+the upload tiles — features the browser channel port has not brought over
+yet.
 
 This is a **coverage gap that is tracked, not a parity claim**: the port's
 probes are byte-for-byte the reference's probes for everything it does have
-(`tests/python/test_dom_fixtures.py`), and the 40 passing fixtures are the
-same 40 the reference passes. The 28 are owed, and they are owed as fixtures
-the port passes — not as fixtures it skips.
+(`tests/python/test_dom_fixtures.py`), and the 54 fixtures the two sets
+have in common pass for both of them. The 15 are owed, and they are owed as
+fixtures the port passes — not as fixtures it skips.
 
-The gap is **declared, not silent**: the eight probes behind the 28 skipped
+The gap is **declared, not silent**: the four probes behind the 15 skipped
 fixtures are named in `tests/python/test_dom_fixtures.py` (`NOT_PORTED_YET`),
 together with the port's own probe set (`PORT_PROBES`). A probe that goes
 missing without being declared there, or one that is ported without being
 taken off the list, fails that test — so the gap cannot grow by accident and
 cannot be forgotten. The probes belong to features the port has not reached yet
-(#16–#19): the file picker, the upload tiles, the model picker, the
-`@`-mention menu and the connector pill.
+(#16–#19): the file picker, the model picker and the upload tiles.
+
+The `@`-mention menu and the connector pill are ported: the flow they belong
+to — type the mention, find the menu, choose the app, see the pill — is one
+of the fixtures, and it runs for the port's probes as well as the
+reference's.
 
 ## Related
 

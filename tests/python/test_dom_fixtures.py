@@ -40,9 +40,11 @@ PORT_PROBES = frozenset(
         "click_stop.js",
         "composer.js",
         "composer_fingerprint.js",
+        "connector_pill.js",
         "dismiss_dialog.js",
         "insert_hello.js",
         "last_assistant.js",
+        "mention_menu.js",
         "rejection.js",  # the port's probe; the baseline has no such path
         "state.js",
         "tag_upload.js",
@@ -59,8 +61,8 @@ PORT_PROBES = frozenset(
 PORT_ONLY = frozenset({"chat_loading.js", "click_retry.js"})
 
 #: The baseline probes the port does not have yet, and the reason for each:
-#: the file picker, the model picker and the `@`-mention menu belong to
-#: features that are still Rust-only (#17-#19).
+#: the file picker and the model picker belong to features that are still
+#: Rust-only (#17-#19).
 #:
 #: This is a **declared** gap, not a silent one. The tests below pin both
 #: sides of it exactly: a probe that goes missing without being listed here,
@@ -69,9 +71,7 @@ PORT_ONLY = frozenset({"chat_loading.js", "click_retry.js"})
 NOT_PORTED_YET = frozenset(
     {
         "click_radio_latest.js",  # the model picker
-        "connector_pill.js",  # the connector pill
         "find_picker.js",  # the file picker
-        "mention_menu.js",  # the `@`-mention menu
         "picker_menu.js",  # the file picker
         # `tag_upload.js`, `upload_state.js` are ported with `ask --image` (#16).
         "upload_state_short.js",  # the upload tiles
@@ -85,7 +85,7 @@ def jsdom() -> Path:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed; run scripts/check-dom.sh for the DOM fixtures")
-    deps = REPO / "target" / "dom-check" / "node_modules" / "jsdom"
+    deps = REPO / "build" / "dom-check" / "node_modules" / "jsdom"
     if not deps.is_dir():
         pytest.skip("jsdom is not installed; run scripts/check-dom.sh to install it")
     return deps.parent
@@ -171,9 +171,9 @@ def test_the_probes_are_the_baseline_probes_byte_for_byte(tmp_path: Path) -> Non
 def test_the_port_has_exactly_the_probes_it_declares(tmp_path: Path) -> None:
     """The port's probe set is the one it declares, to the probe.
 
-    The port does not have every probe of the reference — the picker, the
-    upload and the `@`-mention probes belong to features that are still
-    Rust-only (#16-#19). That gap is stated as a list, so it cannot grow by
+    The port does not have every probe of the reference — the picker and the
+    upload probes belong to features that are still Rust-only (#16-#19).
+    That gap is stated as a list, so it cannot grow by
     accident and cannot be forgotten: a probe that goes missing without
     being declared, or one that is ported without being taken off the list,
     fails this test.

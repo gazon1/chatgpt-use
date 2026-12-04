@@ -33,7 +33,7 @@ jobs:
 
   # The DOM fixture harness: the page probes are checked in, so the harness
   # runs them against the fixtures offline — node and jsdom, never
-  # chatgpt.com and never Chrome. The 54 fixture assertions protect the
+  # chatgpt.com and never Chrome. The 78 fixture assertions protect the
   # merge: a probe that breaks its behavior fails here.
   dom-fixtures:
     runs-on: ubuntu-latest
