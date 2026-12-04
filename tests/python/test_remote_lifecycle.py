@@ -110,9 +110,9 @@ def _call(name: str) -> dict[str, Any]:
     }
 
 
-async def _serve(catalog: ToolCatalog):
+async def _serve(catalog: ToolCatalog, active: remote.ActiveCalls | None = None):
     """The app on a loopback port; yields the base URL."""
-    app = remote.build_app(catalog, host="127.0.0.1", port=0)
+    app = remote.build_app(catalog, host="127.0.0.1", port=0, active=active)
     server = remote.build_server(app, host="127.0.0.1", port=0)
     task = asyncio.create_task(server.serve())
     while not server.started:
@@ -306,6 +306,45 @@ def test_a_ninth_call_queues_instead_of_being_refused(tmp_path: Path) -> None:
     asyncio.run(body())
     # The ninth call waited for a slot: eight ran at once, never nine.
     assert executor.max_running == remote.MAX_CONCURRENT_TOOL_CALLS
+
+
+def test_a_call_that_arrives_after_the_shutdown_is_refused(tmp_path: Path) -> None:
+    """A shutdown a request can overtake is not a shutdown (review round 2).
+
+    The registry refuses a call that registers once the shutdown began, so the
+    tool does not run at all: the file is not written, and the client is told
+    the server is going away. Setting the cancel flag was not enough — the
+    file write polls nothing, so it would have changed the project.
+    """
+    registry = remote.ActiveCalls()
+
+    async def body() -> None:
+        base, server, task = await _serve(_catalog(tmp_path, profile="full"), active=registry)
+        try:
+            registry.cancel_all()
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.post(
+                    base + "/",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "write_file",
+                            "arguments": {"path": "new.txt", "content": "changed"},
+                        },
+                    },
+                )
+            assert response.status_code == 200
+            result = response.json()["result"]
+            assert result["isError"] is True
+            assert result["content"][0]["text"] == remote.SHUTDOWN_REFUSAL
+        finally:
+            server.should_exit = True
+            await task
+
+    asyncio.run(body())
+    assert not (tmp_path / "new.txt").exists(), "the tool ran after the shutdown"
 
 
 # -- the signal ---------------------------------------------------------------

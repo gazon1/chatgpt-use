@@ -21,6 +21,27 @@
 >
 > "Migration complete" means the port replaced the reference; it does not mean
 > every feature the reference had is finished.
+>
+> **Which branch carries which issue.** PR #52 is the migration branch, and it
+> carries three of the issues above at once, because they are one unit of
+> work and each one names the others as its dependency:
+>
+> - **#17** — the local tool catalog, the executor and the agent workflows.
+> - **#18** — the remote MCP server, as far as it is implemented (Streamable
+>   HTTP, the token gate, the body and call limits, the shutdown lifecycle).
+>   #18's own audit lists that server as "already implemented in PR #52", and
+>   #18 stays OPEN for the rest: OAuth (#65), the SDK/FastMCP decision
+>   (#63/#64) and the raw-wire coverage (#66).
+> - **#20** — the cutover itself. Its acceptance criteria say "Rust source is
+>   deleted only in this final cutover issue", and the issue was closed as
+>   COMPLETED on 2026-12-03, on this branch: the crate, its sources and its
+>   `cargo` CI job are gone, with the gates P1–P10 and P12–P14 green.
+>
+> One branch, three issues, on purpose: #18 consumes #17's tool runtime
+> ("remote MCP consumes its tool runtime"), and #20 was gated on the parity
+> gates of the work above it. Splitting them would have meant shipping a
+> remote server without a runtime to serve, or deleting the reference before
+> the port that replaces it was verified.
 
 How `chatgpt-use` became a Python implementation without losing behavior, and
 without a period where the two disagreed about what the tool does.

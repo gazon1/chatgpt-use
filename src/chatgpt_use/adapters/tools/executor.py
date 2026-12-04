@@ -226,6 +226,18 @@ class ToolExecutor:
     ) -> Path:
         return resolve_path(self.cwd, raw, must_exist=must_exist, allow_absolute=allow_absolute)
 
+    def _refuse_if_cancelled(self, name: str) -> None:
+        """A cancelled call does no work — and above all, changes no file.
+
+        The flag is the caller's "stop". The tools that spawn a child poll it,
+        but a file write has no child to poll: without this check a request
+        that arrived while a shutdown ran would still change the project
+        after the caller was told the call was cancelled.
+        """
+        cancel = self._cancel
+        if cancel is not None and cancel.is_set():
+            raise ValueError(f"{name} was cancelled")
+
     def _approve(self, description: str) -> None:
         if self.auto_approve:
             return
@@ -259,6 +271,7 @@ class ToolExecutor:
                 f"write_file: {len(data)} bytes is over the {WRITE_MAX_BYTES} byte limit"
             )
         self._approve(f"write_file: overwrite/create {str(path)!r} ({len(data)} bytes)")
+        self._refuse_if_cancelled("write_file")
         # Component by component, relative to verified descriptors: a
         # `mkdir(parents=True)` walks the PATH, so a component swapped for a
         # symlink after `resolve_path` would create the directory OUTSIDE the
@@ -289,6 +302,7 @@ class ToolExecutor:
                 "context to make it unique"
             )
         self._approve(f"edit_file: 1 replacement in {str(path)!r}")
+        self._refuse_if_cancelled("edit_file")
         # The IDENTITY the text was read from travels with the write (review
         # R14): reading and replacing are two opens of the same NAME, so
         # without this the edit computed from file A could be renamed over a

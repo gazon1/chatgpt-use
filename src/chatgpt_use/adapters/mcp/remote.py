@@ -61,6 +61,7 @@ __all__ = [
     "MAX_BODY_BYTES",
     "MAX_CONCURRENT_TOOL_CALLS",
     "READ_ONLY_REFUSAL",
+    "SHUTDOWN_REFUSAL",
     "ActiveCalls",
     "BearerVerifier",
     "BodyLimit",
@@ -139,6 +140,19 @@ READ_ONLY_REFUSAL = (
     "(read_file/list_dir/grep only). Restart with --profile full on a trusted, "
     "non-exposed setup to enable write_file/bash."
 )
+
+#: The answer a call gets when the server is already stopping.
+#:
+#: The refusal is a TOOL error, not a protocol error: the request was well
+#: formed, and the server is telling the client that it is going away.
+SHUTDOWN_REFUSAL = "tools/call: the server is shutting down"
+
+
+class _ServerStopping(Exception):
+    """Raised in the tool thread when the shutdown beat the call.
+
+    The call is REFUSED, not failed: nothing ran, so nothing has to be undone.
+    """
 
 
 class ToolCallParams(RequestParams):
@@ -221,22 +235,26 @@ class ActiveCalls:
         self._next = 0
         self._stopping = False
 
-    def add(self, cancelled: threading.Event, task: asyncio.Task[Any] | None) -> int:
+    def add(self, cancelled: threading.Event, task: asyncio.Task[Any] | None) -> int | None:
         """Register a call that is RUNNING, and return the key that removes it.
 
         Called by the tool thread, before the tool starts: a call that is still
         waiting for a slot has no child yet, and a child nobody waits for is
         the thing this registry exists to prevent.
+
+        `None` means the registry is STOPPING, and the call must not start at
+        all. Setting the cancel flag was not enough: the flag is polled by the
+        tools that poll it, and a file write does not poll anything, so a
+        request that arrived while the shutdown ran could still change the
+        project afterwards. A shutdown a request can overtake is not a
+        shutdown.
         """
         with self._lock:
+            if self._stopping:
+                return None
             self._next += 1
             key = self._next
             self._calls[key] = (cancelled, task)
-            stopping = self._stopping
-        if stopping:
-            # A shutdown is already under way: this call must not start a
-            # child, and the cancel flag is what says so.
-            cancelled.set()
         return key
 
     def remove(self, key: int) -> None:
@@ -252,9 +270,9 @@ class ActiveCalls:
     def cancel_all(self) -> None:
         """Stop every call in flight: set the flag, cancel the task.
 
-        The registry is stopped for good: a call that starts afterwards gets
-        its flag set as it registers, so a shutdown cannot be raced by a
-        request that arrives while it runs.
+        The registry is stopped for good: a call that arrives afterwards is
+        REFUSED (see `add`), so a shutdown cannot be raced by a request that
+        comes in while it runs.
         """
         with self._lock:
             self._stopping = True
@@ -419,6 +437,10 @@ def create_server(
             # local agent loop had, in the same shape.
             def _run() -> ToolResult:
                 key = registry.add(cancelled, task)
+                if key is None:
+                    # A shutdown is under way: this call must not start a
+                    # child, so the tool does not run at all.
+                    raise _ServerStopping
                 try:
                     return catalog.executor.execute(name, dict(arguments), cancelled=cancelled)
                 finally:
@@ -432,6 +454,10 @@ def create_server(
                 limiter=limiter,
                 abandon_on_cancel=True,
             )
+        except _ServerStopping:
+            # The server is stopping and this call arrived too late: it is
+            # refused, and nothing ran, so there is nothing to undo.
+            return _result(SHUTDOWN_REFUSAL, is_error=True)
         except BaseException:
             # Cancelled, or the executor raised. Setting the flag turns "stop
             # waiting" into "stop the child": the shell, git and grep poll it

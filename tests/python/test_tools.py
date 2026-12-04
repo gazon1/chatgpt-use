@@ -839,6 +839,37 @@ def test_write_file_refuses_content_over_the_byte_limit(
     assert not (tmp_path / "big.txt").exists()
 
 
+def test_a_cancelled_call_changes_no_file(tmp_path: Path) -> None:
+    """A cancelled call writes nothing (review round 2).
+
+    The flag is the caller's "stop", and a file write polls nothing: without
+    this check a request that arrived while a shutdown ran would still change
+    the project after the caller was told the call was cancelled.
+    """
+    import threading
+
+    flag = threading.Event()
+    flag.set()
+    executor = _executor(tmp_path)
+    written = executor.execute(
+        "write_file", {"path": "cancelled.txt", "content": "changed"}, cancelled=flag
+    )
+    assert written.ok is False
+    assert "cancelled" in written.content
+    assert not (tmp_path / "cancelled.txt").exists()
+
+    target = tmp_path / "kept.txt"
+    target.write_text("original\n", encoding="utf-8")
+    edited = executor.execute(
+        "edit_file",
+        {"path": "kept.txt", "old_string": "original", "new_string": "changed"},
+        cancelled=flag,
+    )
+    assert edited.ok is False
+    assert "cancelled" in edited.content
+    assert target.read_text(encoding="utf-8") == "original\n"
+
+
 def test_edit_file_refuses_a_file_over_the_limit(tmp_path: Path) -> None:
     from chatgpt_use.adapters.tools.executor import EDIT_MAX_BYTES
 

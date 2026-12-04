@@ -50,6 +50,26 @@ def test_a_cancel_is_reported_as_a_cancel() -> None:
     assert result.end is End.cancelled
 
 
+def test_a_cancel_during_the_run_stops_the_child() -> None:
+    """The flag that arrives WHILE the child runs stops it (review round 2).
+
+    The other test sets the flag before the run, which proves the refusal and
+    nothing else. This one sets it while the child is alive: the run has to
+    end as a cancel, and the child has to be the one WE stopped.
+    """
+    import threading
+
+    flag = threading.Event()
+    timer = threading.Timer(0.4, flag.set)
+    timer.start()
+    try:
+        result = run_bounded(["sh", "-c", "sleep 30"], cancelled=flag)
+    finally:
+        timer.cancel()
+    assert result.end is End.cancelled
+    assert result.stopped is True, "the child was not stopped by the cancel"
+
+
 def test_the_cap_is_reported_as_a_cap_and_the_text_is_a_prefix() -> None:
     """The cap is in BYTES, and the result says the text is partial."""
     result = run_bounded(

@@ -443,6 +443,7 @@ class _Runner:
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
+        self.cwds: list[Path] = []
 
     def run(
         self, argv: Any, *, cwd: Path, timeout: float | None = None, cancelled: Any = None
@@ -450,6 +451,7 @@ class _Runner:
         from chatgpt_use.application.ports import ProcessOutcome
 
         self.calls.append(list(argv))
+        self.cwds.append(Path(cwd))
         return ProcessOutcome(returncode=0)
 
 
@@ -798,6 +800,39 @@ def test_the_executor_argv_is_explicit() -> None:
     assert workflows._executor_argv(Executor.claude_code, "x") == ["claude", "-p", "x"]
 
 
+def test_handoff_dispatches_the_executor_with_the_instruction_and_the_cwd(
+    tmp_path: Path,
+) -> None:
+    """The dry run proves the TEXT; this proves the DISPATCH (review round 2).
+
+    Three things make a handoff a handoff, and the dry-run test only showed
+    the first: the executor's OWN argv (not a shell string), the rendered
+    instruction as the argument it reads, and the directory it was told to
+    work in.
+    """
+    packet = tmp_path / "p.json"
+    packet.write_text(json.dumps(CONTRACT["delegation"]["packet"]), encoding="utf-8")
+    runner = _Runner()
+    outcome = asyncio.run(
+        workflows.run_handoff(
+            HandoffRequest(
+                packet=str(packet),
+                to=Executor.claude_code,
+                cwd=tmp_path,
+                execute=True,
+            ),
+            runner=runner,
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed, outcome.error
+    assert len(runner.calls) == 1
+    argv = runner.calls[0]
+    assert argv[:2] == ["claude", "-p"]
+    assert "GOAL" in argv[-1], "the instruction is not what the executor reads"
+    assert runner.cwds == [tmp_path], "the executor ran in the wrong directory"
+
+
 def test_the_rendered_instruction_has_the_sections_the_executor_reads() -> None:
     from chatgpt_use.application.delegation import parse_packet, render_instruction
 
@@ -849,6 +884,53 @@ def test_a_cancelled_review_removes_the_worktree(
             group.cancel_scope.cancel()
 
     anyio.run(scenario)
+    assert not saw_cwd[0].exists(), "cancellation still removes the worktree"
+
+
+def test_a_cancelled_review_task_ends_cancelled_and_removes_the_worktree(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled review is CANCELLED, not failed (review round 2).
+
+    The workflow catches `Exception` around the agent loop, and a
+    cancellation is not an `Exception`: it has to travel out as
+    `CancelledError`, or the caller would read a review that was stopped as
+    a review that failed — and only the `finally` would know the difference.
+    """
+    monkeypatch.chdir(repo)
+    saw_cwd: list[Path] = []
+    started = asyncio.Event()
+
+    def _executor(**kw: Any) -> RecordingExecutor:
+        saw_cwd.append(kw["cwd"])
+        return RecordingExecutor()
+
+    class _CancellingTurn:
+        async def run(self, message: str, *, budget: float | None = None, images: Any = ()) -> str:
+            del message, budget, images
+            started.set()
+            # Never returns: the task is cancelled while this turn waits.
+            await asyncio.sleep(3600)
+            return ""
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            workflows.run_review(
+                ReviewRequest(base="main"),
+                channel_factory=_factory(FakeChannel(FakeSession(_CancellingTurn()))),
+                tool_executor=_executor,
+                specs_for_profile=lambda profile: SPECS,
+                workspace=worktree.GitWorktree(),
+                say=lambda _line: None,
+            )
+        )
+        await started.wait()
+        assert saw_cwd[0].exists(), "the worktree exists while the review runs"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
     assert not saw_cwd[0].exists(), "cancellation still removes the worktree"
 
 
