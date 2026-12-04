@@ -75,6 +75,18 @@ def test_the_result_cap_and_its_note_are_the_contract() -> None:
     assert note == TOOLS["result"]["truncation_note"]
 
 
+def test_the_contract_states_the_real_ceiling_and_the_code_respects_it() -> None:
+    """Review R34: `max_chars` is the HEAD limit, not the rendered maximum."""
+    from chatgpt_use.adapters.tools.executor import MAX_RESULT_CHARS, _cap
+
+    assert TOOLS["result"]["max_rendered_chars"] == MAX_RESULT_CHARS
+    assert TOOLS["result"]["tail_chars"] == 2_000
+
+    # Whatever the input, a capped result stays inside the declared ceiling.
+    for size in (MAX_RESULT_CHARS, MAX_RESULT_CHARS * 3, MAX_RESULT_CHARS * 50):
+        assert len(_cap("x" * size)) <= MAX_RESULT_CHARS, size
+
+
 def test_a_copied_spec_cannot_mutate_the_catalog() -> None:
     """`tool_specs` hands out copies: a caller edits its own view."""
     first = catalog.tool_specs()

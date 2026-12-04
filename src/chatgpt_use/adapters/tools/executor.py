@@ -751,6 +751,13 @@ def _cap(content: str) -> str:
 #: its final lines live there, and they are the part a caller acts on.
 TAIL_CHARS = 2_000
 
+#: The most a CAPPED result can contain, end to end: the head, the note, the end
+#: marker and the tail. Declared rather than left to arithmetic in the contract
+#: (review R34): `max_chars` is the HEAD limit, and a consumer sizing transport
+#: or storage from it would be short by the annotation. A constant, so
+#: `_cap` can be checked against it instead of the two drifting apart.
+MAX_RESULT_CHARS = RESULT_MAX_CHARS + TAIL_CHARS + 600
+
 
 def read_window(text: str, *, offset: int, limit: int, max_chars: int) -> str:
     lines = text.splitlines(keepends=True)
