@@ -73,6 +73,8 @@ _EPERM = 1
 #: out of the tree after it was opened (review P1, R50). `RESOLVE_BENEATH`
 #: re-checks containment AT THE MOMENT OF THE CALL, inside the kernel.
 _RESOLVE_BENEATH = 0x08
+#: Refuse to follow a symlink ANYWHERE in the path, not only the last name.
+_RESOLVE_NO_SYMLINKS = 0x04
 #: `syscall(2)`'s `openat2` number, per architecture. Absent: `open_beneath`
 #: refuses to create anything rather than silently weakening the guarantee.
 _OPENAT2_NR = {"x86_64": 437, "aarch64": 437, "arm64": 437, "riscv64": 437}
@@ -89,30 +91,42 @@ class _OpenHow(ctypes.Structure):
 
 
 def open_in_tree(root_fd: int, relative: str, flags: int, mode: int = 0o644) -> int:
-    """Open `relative` under `root_fd` with `RESOLVE_BENEATH`, refusing `..` and links.
+    """Open `relative` under `root_fd`, refusing `..` and EVERY symlinked component.
 
-    It refuses a path that climbs out with `..`, and a symlinked component, in
-    the SAME syscall that opens the object — so a swapped component cannot be
-    followed.
+    Three guarantees, each with the mechanism that provides it:
 
-    **`RESOLVE_BENEATH` does NOT prevent the "renamed out of the tree" case**
-    (measured, review R50): the resolution is relative to the DESCRIPTOR, so a
-    directory renamed elsewhere keeps working through it, exactly as before. It
-    closes the `..`/symlink escapes and nothing more, and this docstring says so
-    rather than implying otherwise — the previous wording claimed a guarantee
-    the syscall does not provide, which a test caught.
+    - no `..` climbs out, and no symlink is followed anywhere in the path —
+      `openat2(RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH)` refuses both IN THE SYSCALL
+      THAT OPENS THE OBJECT, so a component swapped under us cannot be followed
+      (reviews P1, R51);
+    - the same on kernels without `openat2`, by walking component by component
+      with `O_NOFOLLOW` and rejecting `..`. The earlier fallback was a SINGLE
+      `os.open(relative, O_NOFOLLOW, dir_fd=…)`, which protected only the final
+      name — `sub/../../outside/x` and a symlinked parent both escaped, while the
+      docstring claimed otherwise (review R51);
+    - and NOT the "renamed out of the tree" case: resolution is relative to the
+      descriptor, so a directory renamed elsewhere still accepts writes through
+      it. Measured and pinned by a test; the docstring here said the opposite
+      for one round, which is exactly the kind of claim that must not drift back.
 
-    Falls back to the `O_NOFOLLOW` descriptor walk where `openat2` is missing;
-    that fallback refuses symlinked components too, but not `..`.
+    When neither mechanism is available the call is REFUSED. A silent weaker
+    guarantee is the defect, not the absence of `openat2`.
     """
     if not relative or relative.startswith("/"):
         raise OSError(f"refusing a non-relative component: {relative!r}")
+    parts = [part for part in relative.split("/") if part not in ("", ".")]
+    if not parts or ".." in parts:
+        raise OSError(f"refusing to traverse {relative!r}")
     number = _OPENAT2_NR.get(platform.machine())
     if number is not None:
         try:
-            how = _OpenHow(flags=flags, mode=mode, resolve=_RESOLVE_BENEATH)
+            how = _OpenHow(flags=flags, mode=mode, resolve=_RESOLVE_BENEATH | _RESOLVE_NO_SYMLINKS)
             result = ctypes.CDLL(None, use_errno=True).syscall(
-                number, root_fd, relative.encode(), ctypes.byref(how), ctypes.sizeof(how)
+                number,
+                root_fd,
+                "/".join(parts).encode(),
+                ctypes.byref(how),
+                ctypes.sizeof(how),
             )
         except (AttributeError, OSError):
             result = -1
@@ -121,9 +135,19 @@ def open_in_tree(root_fd: int, relative: str, flags: int, mode: int = 0o644) -> 
         errno = ctypes.get_errno()
         if errno not in (_ENOSYS, _EINVAL, _EPERM):
             raise OSError(errno, os.strerror(errno))
-    # No `openat2`: the descriptor walk, which still refuses a symlinked
-    # component and still fails closed.
-    return os.open(relative, flags | os.O_NOFOLLOW, mode, dir_fd=root_fd)
+    # No `openat2`: walk the components ourselves. The final one is opened with
+    # the caller's flags and `O_NOFOLLOW`; every directory before it, with
+    # `O_DIRECTORY | O_NOFOLLOW`.
+    fd = root_fd
+    opened: list[int] = []
+    try:
+        for part in parts[:-1]:
+            fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            opened.append(fd)
+        return os.open(parts[-1], flags | os.O_NOFOLLOW, mode, dir_fd=fd)
+    finally:
+        for opened_fd in opened:
+            os.close(opened_fd)
 
 
 def open_beneath(directory: Path) -> int:
@@ -283,14 +307,17 @@ def create_in_tree(
     symlink_to: str | None = None,
     mode: int = 0o644,
 ) -> None:
-    """Create `relative` under `root_fd`, verified by the KERNEL at this instant.
+    """Create `relative` under `root_fd`, refusing `..` and every symlink.
 
-    This is the primitive a descriptor walk cannot replace (review P1, R50). A
-    descriptor pins an INODE, and that inode can be renamed out of the tree after
-    it was opened, so "open the parent, then create" is only as good as the
-    parent still being where it was. `openat2(RESOLVE_BENEATH)` re-checks
-    containment inside the same syscall that creates the object, so a renamed
-    component makes the call FAIL rather than write elsewhere.
+    The guarantees come from `open_in_tree`, and are exactly these: no `..`
+    climbs out, no symlinked component is followed (including the final name),
+    and a path outside the root is refused. All of it happens in the syscall
+    that creates the object.
+
+    What it does NOT do (measured, review R50/R51): stop a directory that is
+    RENAMED out of the tree after it was opened. A descriptor names an inode, and
+    an inode can move. That is a documented gap with its own test, not a claim
+    this docstring makes — it made it for one round and the test caught it.
 
     `symlink_to` chooses between creating a file and creating a link; the link
     has no such syscall, so its PARENT is re-opened through the kernel check
@@ -300,7 +327,12 @@ def create_in_tree(
     parent, _, name = relative.rpartition("/")
     if not name:
         raise OSError(f"not a creatable path: {relative!r}")
-    parent_fd = open_in_tree(root_fd, parent or ".", os.O_RDONLY | os.O_DIRECTORY)
+    # A file directly under the root has NO parent component: `root_fd` is it.
+    # `open_in_tree(root_fd, ".")` would be refused there, and rightly so.
+    own_parent = bool(parent)
+    parent_fd = root_fd
+    if own_parent:
+        parent_fd = open_in_tree(root_fd, parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         if symlink_to is not None:
             with contextlib.suppress(FileExistsError):
@@ -310,7 +342,9 @@ def create_in_tree(
         handle = open_in_tree(parent_fd, name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
         os.close(handle)
     finally:
-        os.close(parent_fd)
+        if own_parent:
+            # `root_fd` belongs to the caller and must outlive this call.
+            os.close(parent_fd)
 
 
 def read_window_streaming(

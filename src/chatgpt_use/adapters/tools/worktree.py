@@ -231,14 +231,18 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget, root: Path) 
     what it points at would copy the secret outright; the review never needs
     either. A link that stays inside the repository is reproduced as a link.
 
-    BOTH sides are descriptor-verified, and the destination is created with a
-    KERNEL containment check (reviews R20, P1, R50). The history here is worth
-    keeping in view: first the source was path-based (three walks, and a swap
-    copied a secret); then the source was fixed and the destination was still
-    `mkdir(parents=True)` + `dst.open("wb")`; then both were descriptor-relative
-    — which STILL allowed a directory to be renamed out from under the tree
-    between the walk and the create. `create_in_tree` closes that by asking
-    `openat2(RESOLVE_BENEATH)` at the moment of creation.
+    BOTH sides are descriptor-verified (reviews R20, P1, R50/R51). The history
+    is worth keeping in view: first the source was path-based (three walks, and a
+    swap copied a secret); then the source was fixed and the destination was
+    still `mkdir(parents=True)` + `dst.open("wb")`; now both go through
+    `create_in_tree`, which refuses `..` and every symlinked component in the
+    syscall that creates the object.
+
+    RESIDUAL, deliberately not claimed away: a directory RENAMED out of the
+    worktree after it was opened still receives writes through the descriptor,
+    because a descriptor names an inode and an inode can move. Pinned by a test.
+    For this workflow the window is the preparation of a worktree this process
+    just created, and it closes when preparation finishes.
     """
     try:
         filesystem.ensure_directory(dst.parent)

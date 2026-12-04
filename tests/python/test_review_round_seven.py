@@ -786,6 +786,43 @@ def test_create_in_tree_still_creates_inside_the_tree(tmp_path: Path) -> None:
     assert (tmp_path / "sub" / "a.txt").stat().st_mode & 0o777 == 0o600
 
 
+def test_the_no_openat2_fallback_refuses_dotdot_and_symlinked_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review R51: the fallback was ONE `os.open`, so only the last name was
+    protected — `sub/../../outside/x` and a symlinked parent both escaped while
+    the docstring claimed otherwise. It now walks every component.
+    """
+    from chatgpt_use.adapters.tools import filesystem
+
+    # Force the fallback: no openat2 for this call.
+    monkeypatch.setattr(filesystem, "_OPENAT2_NR", {})
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "sub").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "sub" / "link").symlink_to(outside, target_is_directory=True)
+
+    root_fd = filesystem.open_beneath(root)
+    try:
+        # A symlinked PARENT component must be refused, not walked through.
+        with pytest.raises(OSError):
+            filesystem.create_in_tree(root_fd, "sub/link/escaped.txt")
+        assert not (outside / "escaped.txt").exists()
+
+        # And `..` cannot climb out.
+        with pytest.raises(OSError):
+            filesystem.create_in_tree(root_fd, "../escaped.txt")
+
+        # The ordinary case still works through the same fallback.
+        filesystem.create_in_tree(root_fd, "sub/ok.txt")
+        assert (root / "sub" / "ok.txt").exists()
+    finally:
+        os.close(root_fd)
+
+
 def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> None:
     """Review R21: the read fell outside the `try`, so one bad file aborted all.
 
