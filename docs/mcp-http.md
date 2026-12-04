@@ -109,6 +109,13 @@ the tests that decide it are in `tests/python/test_mcp_protocol.py`.
   than pretending it is decided. **The remote server is therefore token-only:
   do not read a working HTTP endpoint as "the #18 auth migration is done".**
 
+  `mcp --auth-mode oauth` is **refused at startup**: one `error:` line on
+  stderr, exit 1, and no server. The flag exists because the contract's CLI
+  surface has it, but the mode behind it is not served — and a token-only
+  server answering under an oauth flag would be a server that accepts every
+  request without authentication, which is the one thing that flag exists to
+  prevent.
+
 HTTP auth is applied only to `mcp`: `agent-mcp` runs on stdio and has no HTTP
 surface at all.
 

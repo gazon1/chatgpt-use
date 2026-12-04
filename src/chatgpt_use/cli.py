@@ -512,8 +512,8 @@ def mcp(
         AuthMode.token,
         "--auth-mode",
         help=(
-            "Authentication mode: token (default shared-secret Bearer) or oauth "
-            '(OAuth 2.1 Authorization-Code + PKCE for ChatGPT "OAuth" connector mode)'
+            "Authentication mode: token (default shared-secret Bearer). oauth is not "
+            "implemented yet (issue #18): the server refuses to start"
         ),
         metavar="AUTH_MODE",
     ),

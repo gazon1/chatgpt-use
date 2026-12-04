@@ -119,7 +119,7 @@ Note: `mcp`'s `--profile` is the **tool profile**, not the Chrome profile.
 | `--token` | the token in `~/.chatgpt-use/auth.json` | Shared secret required to call the server. |
 | `--profile` | `read-only` | `read-only` (read_file/list_dir/grep + git_*) or `full` (also write_file/edit_file/bash). |
 | `--permission-mode` | `safe` | `safe` · `trusted` · `dangerous` — how **`bash`** is gated under `--profile full`. It gates nothing else: a remote caller has nobody to ask, so `write_file` and `edit_file` are **auto-approved** on this server in every mode, and the startup banner says so. A token for `--profile full` can change files in the workspace. |
-| `--auth-mode` | `token` | `token` (shared-secret Bearer) or `oauth` (OAuth 2.1 Authorization Code + PKCE, S256). |
+| `--auth-mode` | `token` | `token` (shared-secret Bearer). `oauth` is not implemented yet (#18): the server refuses to start instead of serving requests without authentication. |
 | `--bash-timeout` | `300` | Per-command timeout for the persistent `bash` terminal; `0` means unlimited. |
 | `--skills-dir` | `~/.claude/skills` | Directory exposed to `list_skills`/`read_skill`. An empty string disables skill discovery. |
 

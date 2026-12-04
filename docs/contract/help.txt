@@ -139,7 +139,7 @@ Options:
       --permission-mode <PERMISSION_MODE>
           Command-gating level for `bash` under --profile full (safe|trusted|dangerous) [default: safe] [possible values: safe, trusted, dangerous]
       --auth-mode <AUTH_MODE>
-          Authentication mode: token (default shared-secret Bearer) or oauth (OAuth 2.1 Authorization-Code + PKCE for ChatGPT "OAuth" connector mode) [default: token] [possible values: token, oauth]
+          Authentication mode: token (default shared-secret Bearer). oauth is not implemented yet (issue #18): the server refuses to start [default: token] [possible values: token, oauth]
       --bash-timeout <BASH_TIMEOUT>
           Per-command timeout (seconds) for the persistent `bash` terminal under --profile full; 0 = unlimited. Bounds a hung command so it can't freeze the single-threaded server. The shell keeps cwd + exported env across calls [default: 300]
       --skills-dir <SKILLS_DIR>

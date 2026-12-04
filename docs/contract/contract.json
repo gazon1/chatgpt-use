@@ -746,7 +746,7 @@
             "action": "Set",
             "default": "token",
             "effective_default": null,
-            "help": "Authentication mode: token (default shared-secret Bearer) or oauth (OAuth 2.1 Authorization-Code + PKCE for ChatGPT \"OAuth\" connector mode)",
+            "help": "Authentication mode: token (default shared-secret Bearer). oauth is not implemented yet (issue #18): the server refuses to start",
             "id": "auth_mode",
             "long": "auth-mode",
             "possible_values": [
@@ -1925,11 +1925,10 @@
     "http_server": {
       "auth": {
         "modes": [
-          "token",
-          "oauth"
+          "token"
         ],
         "no_token_configured": "the server accepts every request",
-        "oauth": "Authorization: Bearer <access_token>, one hour long",
+        "oauth": "not served in this release: `mcp --auth-mode oauth` is refused at startup (issue #18). The flow it would serve is specified in the `oauth` section",
         "token_header": "Authorization: Bearer <token>",
         "token_query": "?token=<token>",
         "token_source": "--token, else the token `chatgpt-use init` wrote",
@@ -1957,37 +1956,37 @@
         },
         {
           "method": "GET",
-          "note": "oauth mode only",
+          "note": "oauth mode only, not served in this release (issue #18): answered with 404",
           "path": "/.well-known/oauth-authorization-server",
           "status": 200
         },
         {
           "method": "GET",
-          "note": "oauth mode only",
+          "note": "oauth mode only, not served in this release (issue #18): answered with 404",
           "path": "/.well-known/oauth-protected-resource",
           "status": 200
         },
         {
           "method": "POST",
-          "note": "oauth mode only",
+          "note": "oauth mode only, not served in this release (issue #18): answered with 404",
           "path": "/register",
           "status": 200
         },
         {
           "method": "GET",
-          "note": "oauth mode only, HTML form",
+          "note": "oauth mode only, HTML form, not served in this release (issue #18): answered with 404",
           "path": "/authorize",
           "status": 200
         },
         {
           "method": "POST",
-          "note": "oauth mode only, redirect",
+          "note": "oauth mode only, redirect, not served in this release (issue #18): answered with 404",
           "path": "/authorize",
           "status": 302
         },
         {
           "method": "POST",
-          "note": "oauth mode only",
+          "note": "oauth mode only, not served in this release (issue #18): answered with 404",
           "path": "/token",
           "status": 200
         },
@@ -2342,7 +2341,7 @@
       "access_token_secs": 3600,
       "authorization_code_secs": 600
     },
-    "note": "OAuth state is process-local: clients and codes do not survive a restart.",
+    "note": "OAuth state is process-local: clients and codes do not survive a restart. The mode is not served yet: `mcp --auth-mode oauth` is refused at startup (issue #18).",
     "pkce": {
       "example_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
       "example_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
