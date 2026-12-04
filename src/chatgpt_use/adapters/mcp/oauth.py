@@ -28,21 +28,28 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from mcp.server.auth.errors import stringify_pydantic_error
 from mcp.server.auth.handlers.authorize import AuthorizationHandler, AuthorizationRequest
 from mcp.server.auth.handlers.metadata import MetadataHandler, ProtectedResourceMetadataHandler
+from mcp.server.auth.handlers.register import RegistrationHandler
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
     OAuthAuthorizationServerProvider,
     RefreshToken,
+    RegistrationError,
     TokenError,
     construct_redirect_uri,
 )
-from mcp.server.auth.routes import build_metadata, cors_middleware, create_auth_routes
+from mcp.server.auth.routes import (
+    REGISTRATION_PATH,
+    build_metadata,
+    cors_middleware,
+    create_auth_routes,
+)
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
 from mcp.shared.auth import (
@@ -53,7 +60,9 @@ from mcp.shared.auth import (
     OAuthToken,
     ProtectedResourceMetadata,
 )
+from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from pydantic import AnyHttpUrl, ValidationError
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route, request_response
@@ -62,6 +71,8 @@ from starlette.types import ASGIApp
 __all__ = [
     "ACCESS_TOKEN_TTL",
     "AUTHORIZATION_CODE_TTL",
+    "CLIENT_IDLE_TTL",
+    "MAX_REGISTERED_CLIENTS",
     "REFRESH_TOKEN_TTL",
     "SCOPE",
     "McpOAuthProvider",
@@ -83,6 +94,12 @@ REFRESH_TOKEN_TTL = 30 * 24 * 3600
 
 #: The one scope this server has: `contract.json` → `oauth.discovery.scopes_supported`.
 SCOPE = "mcp"
+
+#: `contract.json` → `oauth.registration_limits.max_registered_clients`.
+MAX_REGISTERED_CLIENTS = 64
+
+#: `contract.json` → `oauth.registration_limits.client_idle_ttl_secs`.
+CLIENT_IDLE_TTL = 3600
 
 #: The path of the discovery document (RFC 8414).
 DISCOVERY_PATH = "/.well-known/oauth-authorization-server"
@@ -111,6 +128,18 @@ REGISTRATION_OPTIONS = ClientRegistrationOptions(
 )
 
 
+@dataclass
+class _RegisteredClient:
+    """A registered client, and the moment it stops being used.
+
+    A registration that nobody comes back to is not kept forever: it expires
+    after the idle time, so an abandoned registration frees its slot.
+    """
+
+    info: OAuthClientInformationFull
+    expires_at: float
+
+
 class McpOAuthProvider(
     OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]
 ):
@@ -126,12 +155,16 @@ class McpOAuthProvider(
         code_ttl: int = AUTHORIZATION_CODE_TTL,
         token_ttl: int = ACCESS_TOKEN_TTL,
         refresh_ttl: int = REFRESH_TOKEN_TTL,
+        client_ttl: int = CLIENT_IDLE_TTL,
+        max_clients: int = MAX_REGISTERED_CLIENTS,
     ) -> None:
         self._code_ttl = code_ttl
         self._token_ttl = token_ttl
         self._refresh_ttl = refresh_ttl
+        self._client_ttl = client_ttl
+        self._max_clients = max_clients
         self._lock = threading.Lock()
-        self._clients: dict[str, OAuthClientInformationFull] = {}
+        self._clients: dict[str, _RegisteredClient] = {}
         self._codes: dict[str, AuthorizationCode] = {}
         self._tokens: dict[str, AccessToken] = {}
         self._refresh_tokens: dict[str, RefreshToken] = {}
@@ -139,12 +172,49 @@ class McpOAuthProvider(
     # -- the clients ------------------------------------------------------
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        """The client of this id, if it is registered and not expired.
+
+        A client that is looked up is a client in use, so its registration
+        lives another idle period.
+        """
         with self._lock:
-            return self._clients.get(client_id)
+            self._prune_clients()
+            registered = self._clients.get(client_id)
+            if registered is None:
+                return None
+            registered.expires_at = time.time() + self._client_ttl
+            return registered.info
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        """Record a client, if there is room for one.
+
+        The registry is bounded: a registration that arrives when the
+        registry is full is refused rather than remembered, so a client that
+        can reach the endpoint cannot make the server grow without end.
+        """
         with self._lock:
-            self._clients[client_info.client_id] = client_info
+            self._prune_clients()
+            known = client_info.client_id in self._clients
+            if not known and len(self._clients) >= self._max_clients:
+                raise RegistrationError(
+                    error="invalid_client_metadata",
+                    error_description="the server holds the maximum number of registered clients",
+                )
+            self._clients[client_info.client_id] = _RegisteredClient(
+                info=client_info,
+                expires_at=time.time() + self._client_ttl,
+            )
+
+    def has_room_for_a_client(self) -> bool:
+        """Is there a slot for one more client?
+
+        The registration endpoint asks this before it mints anything, so a
+        client that arrives when the registry is full is refused with the
+        server's own answer instead of the SDK's.
+        """
+        with self._lock:
+            self._prune_clients()
+            return len(self._clients) < self._max_clients
 
     # -- the flow ---------------------------------------------------------
 
@@ -269,6 +339,14 @@ class McpOAuthProvider(
             refresh_token=refresh_token,
         )
 
+    def _prune_clients(self) -> None:
+        """The registrations nobody came back to are let go."""
+        now = time.time()
+        for client_id in [
+            client_id for client_id, entry in self._clients.items() if entry.expires_at <= now
+        ]:
+            del self._clients[client_id]
+
     def _prune_codes(self) -> None:
         now = time.time()
         for code in [c for c, e in self._codes.items() if e.expires_at < now]:
@@ -291,6 +369,31 @@ class McpOAuthProvider(
 def _registered_scopes(client: OAuthClientInformationFull) -> list[str]:
     """The scopes the client registered for, when it asked for none."""
     return client.scope.split() if client.scope else []
+
+
+@dataclass
+class CappedRegistrationHandler(RegistrationHandler):
+    """The SDK's registration handler, with the registry's capacity in front.
+
+    The SDK's refusal vocabulary has no word for "the server is full" — its
+    codes are all about the client's metadata — so the capacity is answered
+    here, with the error a server uses when it cannot take the request now.
+    """
+
+    async def handle(self, request: Request) -> Response:
+        provider = cast(McpOAuthProvider, self.provider)
+        if not provider.has_room_for_a_client():
+            return JSONResponse(
+                {
+                    "error": "temporarily_unavailable",
+                    "error_description": (
+                        "the server holds the maximum number of registered clients"
+                    ),
+                },
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        return await super().handle(request)
 
 
 @dataclass
@@ -501,8 +604,28 @@ def build_oauth_routes(provider: McpOAuthProvider, secret: str) -> list[Route]:
             _PLACEHOLDER_ISSUER,
             client_registration_options=REGISTRATION_OPTIONS,
         )
-        if route.path not in _OWNED_PATHS
+        if route.path not in (*_OWNED_PATHS, REGISTRATION_PATH)
     ]
+    # The SDK's own registration route, with the capacity check in front
+    # of it. The route is built the way the SDK builds it — CORS outermost, so
+    # the body limit's own answer carries the CORS headers — because the SDK
+    # takes the route out of its own list here.
+    routes.append(
+        Route(
+            REGISTRATION_PATH,
+            endpoint=CORSMiddleware(
+                app=_body_limited(
+                    request_response(
+                        CappedRegistrationHandler(provider, REGISTRATION_OPTIONS).handle
+                    )
+                ),
+                allow_origins="*",
+                allow_methods=["POST", "OPTIONS"],
+                allow_headers=[MCP_PROTOCOL_VERSION_HEADER],
+            ),
+            methods=["POST", "OPTIONS"],
+        )
+    )
     handler = SecretAuthorizationHandler(provider, secret)
     routes.append(
         Route(

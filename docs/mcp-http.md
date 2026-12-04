@@ -129,6 +129,14 @@ the tests that decide it are in `tests/python/test_mcp_protocol.py`.
   The state is **process-local**: clients and codes do not survive a restart
   (the contract says so). A code lives ten minutes, an access token an hour.
 
+  The **registry of registered clients is bounded**: at most 64 clients are
+  held at a time (`oauth.registration_limits.max_registered_clients`), a
+  registration that arrives when the registry is full is refused with
+  `temporarily_unavailable` and the status 503, and a registration nobody
+  comes back to for an hour expires, so an abandoned registration frees its
+  slot. The registration endpoint is reachable without the shared secret, so
+  without these bounds it would be a way to make the server grow without end.
+
   A **refresh token is single-use**: the exchange spends it and issues a new
   access token together with a new refresh token. A token that was already
   spent — including one that two requests present at the same time — is

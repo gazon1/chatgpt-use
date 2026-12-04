@@ -80,7 +80,9 @@ contracts are:
 | application depends on the domain only | `application` imports no adapter, no CLI, no composition root, no infrastructure. |
 | infrastructure depends on the domain only | `infrastructure` imports no adapter, no application layer, no CLI, no composition root. |
 | the browser adapter depends on the domain and the infrastructure only | The browser talks to the domain and to the durable state. It imports no other adapter — neither the tools nor the two servers — no application layer, no CLI, no composition root. |
-| the tool adapter depends on the domain only | The tools talk to the domain: no browser, no servers, no application layer, no durable state, no CLI, no composition root. |
+| the tool adapter depends on the domain, the ports and the git facade only | The tools talk to the domain, to the ports they implement (`application.ports`), to the git facade (`adapters.git`) and to the shared bounded capture (`adapters.process.output`): no browser, no servers, no application use case, no durable state, no CLI, no composition root. |
+| the git adapter depends on the domain only | The one place git runs is an outside thing with no project logic: it talks to the domain and to the shared bounded capture, and to nothing else — no tools, no servers, no application layer. |
+| the process and auth adapters depend on the domain and the ports only | The subprocess runner and the token store implement the application's ports: they read `application.ports` and the domain, and they know no use case and no sibling adapter. |
 | the protocol adapters depend on the application and the domain only | The MCP and the HTTP servers serve the use cases: they may import the application and the domain, never the browser, the tools or the durable state — and never each other. The two servers are separate outside things. |
 
 The composition root is private to the CLI: every layer above forbids it, and

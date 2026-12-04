@@ -21,6 +21,10 @@ from pydantic import AnyUrl
 
 from chatgpt_use.adapters.mcp.oauth import McpOAuthProvider
 
+#: How long a worker waits for the other one, and how long the test
+#: waits for the workers. A worker that dies must not hang the suite.
+TIMEOUT = 10
+
 REDIRECT_URI = "https://client.example.com/callback"
 CODE_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 SCOPE = "mcp"
@@ -77,13 +81,19 @@ def test_a_refresh_token_cannot_be_spent_by_two_requests_at_once() -> None:
         async def exchange() -> None:
             loaded = await provider.load_refresh_token(client, refresh_token)
             assert loaded is not None
-            both_loaded.wait()
             try:
-                await provider.exchange_refresh_token(client, loaded, [SCOPE])
-            except TokenError as error:
-                outcome = error.error
+                both_loaded.wait(timeout=TIMEOUT)
+            except threading.BrokenBarrierError:
+                # The other worker never came: the barrier breaks, and the
+                # outcome says so instead of the suite hanging.
+                outcome = "no-peer"
             else:
-                outcome = "issued"
+                try:
+                    await provider.exchange_refresh_token(client, loaded, [SCOPE])
+                except TokenError as error:
+                    outcome = error.error
+                else:
+                    outcome = "issued"
             with lock:
                 outcomes.append(outcome)
 
@@ -93,8 +103,9 @@ def test_a_refresh_token_cannot_be_spent_by_two_requests_at_once() -> None:
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(timeout=TIMEOUT)
 
+    assert not any(thread.is_alive() for thread in threads), "a worker did not finish"
     assert sorted(outcomes) == ["invalid_grant", "issued"], outcomes
 
 

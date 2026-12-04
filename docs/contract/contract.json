@@ -2387,6 +2387,15 @@
       "status": 201,
       "token_endpoint_auth_method": "client_secret_post"
     },
+    "registration_limits": {
+      "client_idle_ttl_secs": 3600,
+      "max_registered_clients": 64,
+      "note": "The registry of registered clients is bounded: at most `max_registered_clients` clients are held at a time, a registration that arrives when the registry is full is refused with `temporarily_unavailable` and the status 503, and a registration nobody comes back to for `client_idle_ttl_secs` expires, so an abandoned registration frees its slot.",
+      "over_capacity": {
+        "error": "temporarily_unavailable",
+        "status": 503
+      }
+    },
     "token_response": {
       "access_token": "<opaque>",
       "expires_in": 3600,
