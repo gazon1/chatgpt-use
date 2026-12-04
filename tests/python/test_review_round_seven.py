@@ -603,9 +603,7 @@ def test_a_failing_destination_does_not_close_a_reused_descriptor(tmp_path: Path
     already-closed fd, which `os.close` reports as an error the caller never
     sees. It is a guard against the bug returning, not a reproduction of it.
     """
-    from pathlib import Path as _Path
-
-    from chatgpt_use.adapters.tools import worktree
+    from chatgpt_use.adapters.tools import filesystem, worktree
 
     src = tmp_path / "a.txt"
     src.write_text("content\n", encoding="utf-8")
@@ -613,22 +611,136 @@ def test_a_failing_destination_does_not_close_a_reused_descriptor(tmp_path: Path
 
     before = len(os.listdir("/proc/self/fd"))
 
-    real_open = _Path.open
+    real_create = filesystem.create_file_beneath
 
-    def explode(self: _Path, *args: Any, **kwargs: Any) -> Any:
-        if str(self) == str(dst):
+    def explode(path: Path, mode: int = 0o644) -> int:
+        if str(path) == str(dst):
             raise OSError("no space")
-        return real_open(self, *args, **kwargs)
+        return real_create(path, mode)
 
-    _Path.open = explode  # type: ignore[assignment]
+    filesystem.create_file_beneath = explode  # type: ignore[assignment]
     try:
-        with pytest.raises(OSError):
-            worktree._materialise(tmp_path, src, dst, worktree._Budget())
+        # A destination that cannot be created is a SKIPPED entry, not a crash:
+        # the review must still see everything else.
+        assert worktree._materialise(tmp_path, src, dst, worktree._Budget()) is False
     finally:
-        _Path.open = real_open  # type: ignore[assignment]
+        filesystem.create_file_beneath = real_create  # type: ignore[assignment]
 
     after = len(os.listdir("/proc/self/fd"))
     assert after <= before, f"{after - before} descriptors leaked on a failed copy"
+
+
+def test_the_worktree_destination_cannot_be_swapped_for_a_link(tmp_path: Path) -> None:
+    """Review P1: the SOURCE was verified, the DESTINATION was still a path.
+
+    `mkdir(parents=True)` then `dst.open("wb")` re-walk every component, so a
+    directory swapped for a symlink between them wrote outside the worktree.
+    The substitution happens inside `ensure_directory`, which is exactly the
+    window the old code left open.
+    """
+    from chatgpt_use.adapters.tools import filesystem, worktree
+
+    src = tmp_path / "notes.txt"
+    src.write_text("private notes\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    work = tmp_path / "worktree"
+    work.mkdir()
+
+    real_ensure = filesystem.ensure_directory
+    swapped: list[bool] = []
+
+    def ensure_then_swap(path: Path) -> None:
+        real_ensure(path)
+        if not swapped:
+            # The directory now exists; replace it with a link pointing out.
+            swapped.append(True)
+            import shutil as _shutil
+
+            _shutil.rmtree(path)
+            path.symlink_to(outside, target_is_directory=True)
+
+    filesystem.ensure_directory = ensure_then_swap  # type: ignore[assignment]
+    try:
+        copied = worktree._materialise(
+            tmp_path, src, work / "sub" / "notes.txt", worktree._Budget()
+        )
+    finally:
+        filesystem.ensure_directory = real_ensure  # type: ignore[assignment]
+
+    assert swapped, "the test never performed the swap"
+    assert copied is False, "the entry was written through a swapped component"
+    assert not (outside / "notes.txt").exists(), "the file was written OUTSIDE the worktree"
+
+
+def test_the_remote_full_profile_auto_approves_file_writes(tmp_path: Path) -> None:
+    """Review P1: the BEHAVIOUR, not the tool list.
+
+    A remote caller has no one to prompt, so `write_file` runs without asking.
+    That is a deliberate model — and it is the opposite of what
+    `--permission-mode safe` suggests to an operator, since that flag gates
+    `bash` and nothing else. This test pins the real behaviour so a later
+    change cannot quietly alter it, and so the docs stay checkable.
+    """
+    from chatgpt_use.adapters.tools.executor import ToolExecutor
+    from chatgpt_use.domain.enums import PermissionMode
+
+    executor = ToolExecutor(
+        cwd=tmp_path,
+        permission_mode=PermissionMode.safe,
+        auto_approve=True,  # what composition._mcp_executor passes
+    )
+    written = executor.execute("write_file", {"path": "a.txt", "content": "hi\n"})
+    assert written.ok is True, written.content
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "hi\n"
+
+    edited = executor.execute(
+        "edit_file", {"path": "a.txt", "old_string": "hi", "new_string": "bye"}
+    )
+    assert edited.ok is True, edited.content
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "bye\n"
+
+
+def test_the_mcp_banner_says_file_writes_are_auto_approved(capsys: Any) -> None:
+    """A banner that mentioned only bash gating implied files were gated."""
+    from chatgpt_use.adapters.mcp import remote
+    from chatgpt_use.domain.enums import PermissionMode
+
+    remote._announce(
+        "127.0.0.1",
+        8788,
+        Path.cwd(),
+        "full",
+        PermissionMode.safe,
+        "secret",
+        "none",
+    )
+    err = capsys.readouterr().err
+    assert "AUTO-APPROVED" in err, err
+    assert "gates bash ONLY" in err, err
+
+
+def test_a_skill_directory_swapped_for_a_link_is_not_walked(tmp_path: Path) -> None:
+    """Review P2: the skill file walk used `os.scandir(path)`, re-walking each
+    component, so a subdirectory swapped for an outward symlink was entered.
+    It now shares `filesystem.walk_entries`, which opens each directory from
+    its parent's descriptor.
+    """
+    from chatgpt_use.adapters.tools import skills
+
+    root = tmp_path / "skills"
+    skill = root / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: demo\ndescription: d\n---\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "leak.txt").write_text("x", encoding="utf-8")
+
+    # A subdirectory that is a link out of the skill.
+    (skill / "sub").symlink_to(outside, target_is_directory=True)
+
+    content = skills.read_skill(skills.SkillRoots(path=root), "demo")
+    assert "leak.txt" not in content, content
 
 
 def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> None:

@@ -204,14 +204,19 @@ def test_a_skill_listing_that_hit_an_error_says_failed(
     (skill / "inner").mkdir()
     (skill / "inner" / "f.txt").write_text("x", encoding="utf-8")
 
-    from chatgpt_use.adapters.tools import skills as module
+    from chatgpt_use.adapters.tools import filesystem as module
 
     real_scandir = module.os.scandir
 
-    def _scandir(path: Any) -> Any:
-        if str(path).endswith("inner"):
+    def _scandir(target: Any, *args: Any, **kwargs: Any) -> Any:
+        # The walk now opens DIRECTORY DESCRIPTORS, so the target is an fd, not
+        # a path: it is identified through /proc/self/fd (review P2).
+        name = str(target)
+        if isinstance(target, int):
+            name = os.readlink(f"/proc/self/fd/{target}")
+        if name.endswith("inner"):
             raise PermissionError(13, "Permission denied")
-        return real_scandir(path)
+        return real_scandir(target, *args, **kwargs)
 
     monkeypatch.setattr(module.os, "scandir", _scandir)
     content = skills.read_skill(skills.SkillRoots(path=root), "broken")

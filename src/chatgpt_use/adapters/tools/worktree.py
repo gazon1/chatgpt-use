@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -238,13 +239,23 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget) -> bool:
     secret copied into the review worktree for the agent to read. The size
     for the budget comes from the same descriptor, for the same reason.
     """
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    # BOTH sides through verified descriptors (review P1). The source was fixed
+    # earlier; the DESTINATION was still path-based — `mkdir(parents=True)` then
+    # `dst.open("wb")` — so a component swapped for a symlink between them wrote
+    # outside the worktree. `ensure_directory` walks component by component and
+    # `create_file_beneath`/ `create_symlink_beneath` open relative to the
+    # verified parent, so neither side can be redirected.
+    try:
+        filesystem.ensure_directory(dst.parent)
+    except OSError:
+        return False
     if src.is_symlink():
         target = os.readlink(src)
         if not _link_stays_inside(repo.resolve(), src, target):
             return False
+        # Already there is fine: `git worktree add` may have created it.
         with contextlib.suppress(FileExistsError):
-            os.symlink(target, dst)
+            filesystem.create_symlink_beneath(target, dst)
         return True
 
     # `O_NOFOLLOW` on the file AND on every parent component. A FIFO, socket or
@@ -256,7 +267,7 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget) -> bool:
         # Not a regular file (or no longer reachable): not reviewable content.
         return False
     # Ownership moves to `fdopen` the moment it is CONSTRUCTED (review R20). It
-    # used to move inside the `with` body, so a failure in `dst.open("wb")`
+    # used to move inside the `with` body, so a failure opening the destination
     # closed the descriptor via the reader and then closed the same number again
     # in the `finally` — and by then that number can belong to something else.
     reader = os.fdopen(handle, "rb")
@@ -264,15 +275,17 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget) -> bool:
     try:
         info = os.fstat(reader.fileno())
         budget.add(info.st_size, src)
-        with reader, dst.open("wb") as writer:
+        # The destination is created relative to its verified parent. The MODE
+        # is taken from the (already verified) source DESCRIPTOR and applied to
+        # the new file, so no `copymode` path walk is needed either.
+        writer_fd = filesystem.create_file_beneath(dst, stat.S_IMODE(info.st_mode) or 0o644)
+        with reader, os.fdopen(writer_fd, "wb") as writer:
             shutil.copyfileobj(reader, writer, 1 << 20)
+    except (OSError, ValueError):
+        return False
     finally:
         if handle >= 0:
             os.close(handle)
-    with contextlib.suppress(OSError):
-        # The MODE comes from the path, which is fine: it is a permission bit,
-        # not content, and a wrong one cannot leak anything.
-        shutil.copymode(src, dst)
     return True
 
 

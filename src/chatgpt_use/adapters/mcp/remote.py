@@ -244,12 +244,12 @@ def create_server(
                 return _result(READ_ONLY_REFUSAL.format(name=name), is_error=True)
             return _result(f"tools/call: unknown tool '{name}'", is_error=True)
         arguments = params.arguments or {}
-        # RECORDED BEFORE IT RUNS, which is the point (review P1). This is the
-        # independent evidence `work` reads: it is written by the SERVER, so a
-        # model that merely says "$ pytest … all passed" adds nothing here.
-        # Before the call, not after, because a tool that changes files and
-        # then fails still changed them — and "it did something" is exactly the
-        # question a continuation must not get wrong.
+        # NO execution evidence is recorded here, and none can be: this server
+        # sees a call, but not WHICH REQUEST it belongs to, so anything it wrote
+        # would be global — raised by a concurrent client and by a call the
+        # executor rejected. That hook existed and was removed (see the note on
+        # `ToolCatalog`); `work` reports `incomplete` for the same reason.
+        #
         # The flag this call hands to the executor. A client that cancels a
         # long `bash` must stop the child, not merely stop the server waiting
         # for it (review P1.3): the thread cannot be killed, so the executor
@@ -678,6 +678,14 @@ def _announce(
     if profile == "full":
         limit = "no timeout" if bash_timeout == 0 else f"{bash_timeout}s/command timeout"
         line(f"[mcp] bash: persistent terminal (cwd + env persist; {limit})")
+        # A REMOTE caller has nobody to ask, so file writes are auto-approved
+        # (review P1). Saying so here is not decoration: `--permission-mode`
+        # gates BASH, and a banner that printed only "bash gating: safe" let an
+        # operator believe write_file and edit_file were gated too.
+        line(
+            "[mcp] files: write_file + edit_file are AUTO-APPROVED on this server — "
+            "no confirmation is possible over HTTP. --permission-mode gates bash ONLY."
+        )
         if permission_mode is PermissionMode.dangerous:
             line(
                 "[mcp] WARNING: --permission-mode dangerous → UNRESTRICTED shell. Anyone with "
@@ -686,6 +694,10 @@ def _announce(
             )
         else:
             line(f"[mcp] bash gating: --permission-mode {permission_mode.value}")
+            line(
+                "[mcp] note: that gating does NOT cover write_file/edit_file — anyone with "
+                "the URL + token can still change files in this workspace."
+            )
     line(f"[mcp] skills: {skills_label}")
     line(
         "[mcp] auth: Bearer token required"

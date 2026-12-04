@@ -159,6 +159,54 @@ def open_file_beneath(path: Path, flags: int) -> int:
     return handle
 
 
+def create_file_beneath(path: Path, mode: int = 0o644) -> int:
+    """Create or truncate `path` relative to its verified parent, no-follow.
+
+    The WRITE side of `open_file_beneath` (review P1). Writing through a path —
+    `path.open("wb")`, `shutil.copyfile(src, dst)` — re-walks every component,
+    so a directory swapped for a symlink between "where the parent is" and "open
+    the file" writes OUTSIDE the tree that was checked. Here the parent is
+    reached by descriptors with `O_NOFOLLOW`, and the final open uses
+    `O_NOFOLLOW | O_CREAT`, so neither the components nor the name can be
+    redirected.
+
+    The returned descriptor is the caller's to close (usually via `os.fdopen`).
+    """
+    normalized = Path(os.path.normpath(path))
+    name = normalized.name
+    if not name or name in (".", ".."):
+        raise ValueError(f"not a file path: {path}")
+    parent_fd = open_beneath(normalized.parent)
+    try:
+        return os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+            mode,
+            dir_fd=parent_fd,
+        )
+    finally:
+        os.close(parent_fd)
+
+
+def create_symlink_beneath(target: str, path: Path) -> None:
+    """Create `path` as a symlink pointing at `target`, relative to its parent.
+
+    The link is created with `dir_fd`, so a swapped parent component cannot
+    place it outside the checked tree (review P1). `target` is the LINK TEXT and
+    is deliberately not resolved: the caller decided that a link staying inside
+    the repository should be reproduced as a link.
+    """
+    normalized = Path(os.path.normpath(path))
+    name = normalized.name
+    if not name or name in (".", ".."):
+        raise ValueError(f"not a link path: {path}")
+    parent_fd = open_beneath(normalized.parent)
+    try:
+        os.symlink(target, name, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def read_window_streaming(
     path: Path, *, offset: int, limit: int, max_chars: int = READ_MAX_CHARS
 ) -> str:

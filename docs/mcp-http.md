@@ -148,10 +148,12 @@ every log on the path:
    a fresh one to `~/.chatgpt-use/auth.json`; `--token` takes one you chose.
    Restart the server after rotating — the value is read once at startup.
 3. **Restrict the token's reach.** It is one shared secret with no scopes and
-   no expiry. On the read-only profile it can read the workspace; on
-   `--profile full` with `--permission-mode dangerous` it is a shell on the
-   machine. Tunnel the full profile only on a host you would hand a terminal
-   to.
+   no expiry. On the read-only profile it can read the workspace. On
+   `--profile full` it can **change files** — `write_file` and `edit_file` are
+   auto-approved, because a remote caller has nobody to ask — and with
+   `--permission-mode dangerous` it is a shell on the machine. `safe` and
+   `trusted` gate `bash` only; they do not protect files. Tunnel the full
+   profile only on a host you would hand a terminal to.
 
 The startup banner says `auth: Bearer token required` or `auth: NONE`. It does
 not claim the token is safe to put in a URL, because it is not.

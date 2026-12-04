@@ -252,54 +252,36 @@ def read_skill(roots: SkillRoots, name: str) -> str:
 def _skill_files(skill_root: Path) -> tuple[list[str], Traversal]:
     """The files in one skill, and how much of the tree was actually read.
 
-    The state is the point: the caller used to get a plain list that looked
-    complete whether the walk had finished, hit `SKILL_MAX_FILES`, or failed to
-    read a directory. An unreadable directory is NOT a budget — the skill may
-    hold anything behind it, so the listing cannot be called complete.
+    ONE walker, shared with `list_dir` (review P2). This had its own loop over
+    `os.scandir(path)`, so it re-walked every component on each descent — a
+    directory swapped for an outward symlink after the checks moved the rest
+    of the walk outside the skill. `filesystem.walk_entries` opens each
+    directory from its parent's descriptor with `O_NOFOLLOW`, which is the
+    same guarantee, and it already reports a budget cut and an unreadable
+    directory as different states.
+
+    The budgets stay this module's: a skill listing has its own ceilings, and
+    they are passed through rather than copied.
     """
+    if not skill_root.is_dir():
+        return [], Traversal.complete()
+    entries, state = filesystem.walk_entries(skill_root, max_entries=SKILL_MAX_FILES)
     resolved = _resolved(skill_root)
     files: list[str] = []
-    state = Traversal.complete()
-    if not skill_root.is_dir():
-        return files, state
-    # A streamed walk with a VISIT budget, not `sorted(rglob())`: the sort
-    # materialised the whole tree, so `SKILL_MAX_FILES` bounded the answer and
-    # not the cost. Symlinks are never followed.
-    visited = 0
-    stack = [skill_root]
-    while stack and len(files) < SKILL_MAX_FILES and visited < SKILL_MAX_VISITED:
-        directory = stack.pop()
-        try:
-            with os.scandir(directory) as scanned:
-                for entry in scanned:
-                    visited += 1
-                    if visited >= SKILL_MAX_VISITED or len(files) >= SKILL_MAX_FILES:
-                        state = state.merge(
-                            Traversal.partial(
-                                f"the walk stopped at {SKILL_MAX_FILES} files / "
-                                f"{SKILL_MAX_VISITED} entries"
-                            )
-                        )
-                        break
-                    path = Path(entry.path)
-                    if entry.is_symlink():
-                        # A link that stays inside the skill is a file of the
-                        # skill; one that leaves it is not. Neither is entered.
-                        if _within(resolved, path):
-                            files.append(path.relative_to(skill_root).as_posix())
-                        continue
-                    if entry.is_dir():
-                        stack.append(path)
-                    elif _within(resolved, path):
-                        files.append(path.relative_to(skill_root).as_posix())
-        except OSError as exc:
-            # Not a budget: the skill may hold anything behind this directory.
-            state = state.merge(
-                Traversal.failed(f"cannot read {directory.name!r}: {exc.strerror or exc}")
-            )
-    if stack and not state.stopped:
-        # Entries were left to visit when the loop ended.
-        state = Traversal.partial("the walk ended with directories still unvisited")
+    for entry in entries:
+        if entry.endswith("/"):
+            # A directory is walked, not listed as a file of the skill.
+            continue
+        if entry.endswith("@"):
+            # The walker names a link and never enters it. A skill's own link is
+            # listed under its plain name; one that leaves the skill is not
+            # listed at all. This is a DISPLAY decision — the link is never
+            # followed for reading either way.
+            name = entry[:-1]
+            if _within(resolved, skill_root / name):
+                files.append(name)
+            continue
+        files.append(entry)
     return sorted(files), state
 
 

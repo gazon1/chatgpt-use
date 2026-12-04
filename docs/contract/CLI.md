@@ -118,23 +118,33 @@ Note: `mcp`'s `--profile` is the **tool profile**, not the Chrome profile.
 | `--cwd` | the current directory | Root directory the exposed tools operate in. |
 | `--token` | the token in `~/.chatgpt-use/auth.json` | Shared secret required to call the server. |
 | `--profile` | `read-only` | `read-only` (read_file/list_dir/grep + git_*) or `full` (also write_file/edit_file/bash). |
-| `--permission-mode` | `safe` | `safe` · `trusted` · `dangerous` — how `bash` is gated under `--profile full`. |
+| `--permission-mode` | `safe` | `safe` · `trusted` · `dangerous` — how **`bash`** is gated under `--profile full`. It gates nothing else: a remote caller has nobody to ask, so `write_file` and `edit_file` are **auto-approved** on this server in every mode, and the startup banner says so. A token for `--profile full` can change files in the workspace. |
 | `--auth-mode` | `token` | `token` (shared-secret Bearer) or `oauth` (OAuth 2.1 Authorization Code + PKCE, S256). |
 | `--bash-timeout` | `300` | Per-command timeout for the persistent `bash` terminal; `0` means unlimited. |
 | `--skills-dir` | `~/.claude/skills` | Directory exposed to `list_skills`/`read_skill`. An empty string disables skill discovery. |
 
 ### `work`
 
-**Always exits `incomplete`.** The connector runs the tools upstream and returns no
+**Experimental: it always exits `incomplete`.** This is a limitation, not a
+finished end-to-end workflow. The connector runs the tools upstream and returns no
 request-correlated record of what it executed, so this side cannot confirm that the
-task was carried out (#62). The transcript is the result: read it as a report, not
-as proof. A `STATUS: DONE` from the model ends the loop, it does not complete the run.
+task was carried out (#62). It sends a task and returns the report; it cannot
+say the work happened.
+
+The transcript is the result: read it as a report, not as proof. A `STATUS: DONE`
+from the model ends the loop; it does not complete the run. Neither a text
+heuristic nor a global ledger count can settle this — both were tried and
+rejected, because text is the model's own claim and the count is not correlated
+with this request. Whether a reliable correlation can be obtained from the
+connector at all is the open question in #62; if it cannot, this limitation is
+permanent and `run`/`review` (which drive their own tools) are the workflows that
+report real completion.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `TASK` (positional, required) | — | The task ChatGPT carries out on the project through its connector tools. |
 | `--retries` | `1` | Deprecated and ignored. It used to re-nudge a report that looked thin; a thin summary does not prove the tools did not run, so re-sending could repeat work. Kept so existing commands parse. |
-| `--loop` | off | Keep going across turns until ChatGPT says `STATUS: DONE` or `--max-turns` is hit. The marker only ends the loop; the run is still `incomplete`. |
+| `--loop` | off | Keep going across turns until ChatGPT says `STATUS: DONE` or `--max-turns` is hit. The marker only ends the loop; the run is still `incomplete` for the reason above. |
 | `--max-turns` | `8` | Hard cap on turns when `--loop` is set. |
 | `--connector` | `chatgpt-use` | The ChatGPT app to @-mention. Empty mentions none. |
 
