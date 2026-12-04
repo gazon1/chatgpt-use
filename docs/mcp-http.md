@@ -238,6 +238,15 @@ passes the coordinator in through a port, because the protocol adapters may not
 import the infrastructure layer), and the shutdown waits — bounded — for the
 children to be reaped before the process is allowed to go.
 
+**A call that arrives after the shutdown began is refused.** The registry that
+holds the calls in flight is stopped for good when the shutdown starts: a
+call that registers after that is not queued and not run — it is answered
+with the tool error `tools/call: the server is shutting down`. The flag
+alone was not enough: the tools that spawn a child poll it, but a
+file write polled nothing, so a request that raced the shutdown could still
+change the project after the process was told to stop. A `write_file` or an
+`edit_file` whose call was cancelled is refused before it writes anything.
+
 `tests/python/test_remote_lifecycle.py` decides this in a SEPARATE PROCESS:
 with a long `bash` call in flight, a SIGINT and a SIGTERM each stop the server,
 and the child the call started is gone when the server is.
