@@ -32,6 +32,12 @@ dependencies = [
     # rather than a transitive one.
     "litestar>=2,<3",
     "uvicorn>=0.30,<1",
+    # The MCP SDK's authorization server is a Starlette application: the
+    # discovery documents, the dynamic client registration and the token
+    # endpoint are its routes, and the OAuth mode serves them, so Starlette
+    # is imported directly rather than borrowed from the SDK's transitive
+    # dependency.
+    "starlette>=0.48,<2",
     # A receipt names the pid that owns it, and a cancel signals it: the
     # process table has to be read to tell our own process from a stranger
     # that inherited the pid. psutil reads it on every platform, so the

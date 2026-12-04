@@ -512,8 +512,8 @@ def mcp(
         AuthMode.token,
         "--auth-mode",
         help=(
-            "Authentication mode: token (default shared-secret Bearer). oauth is not "
-            "implemented yet (issue #18): the server refuses to start"
+            "Authentication mode: token (default shared-secret Bearer) or oauth "
+            "(OAuth 2.1 + PKCE; the shared secret unlocks the authorization form)"
         ),
         metavar="AUTH_MODE",
     ),

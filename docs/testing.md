@@ -274,9 +274,12 @@ equivalent mutant, not a hole in the tests.
 
 ## What the suite does not prove yet
 
-- The MCP HTTP server does not exist yet (#18), so the JSON-RPC over HTTP —
-  its routes, its token modes and its OAuth endpoints — is still unproven.
-  Only the stdio server is implemented and driven by a real client.
+- The MCP HTTP server is proven by `tests/python/test_mcp_remote.py`
+  (the routes, the token modes and the unauthorized body) and by
+  `tests/python/test_mcp_oauth.py` (the discovery documents, the registration,
+  the authorization form, the code exchange and the bearer check), both over a
+  real socket. What is still unproven is the HTTP server under a public
+  tunnel: no client has ever reached it from another machine.
 - When the stdio input ends, a call that is still running is cancelled and
   gets no answer, and the transport does not drain it. The Rust reference
   behaves the same, and the contract does not name the case; a client that

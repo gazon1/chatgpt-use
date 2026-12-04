@@ -90,6 +90,26 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_contract_coverage.py::test_the_cli_and_the_package_are_the_contract_names",
     ),
     "package.version": ("test_cli_contract.py::test_version_matches_the_contract",),
+    "oauth": (
+        "test_mcp_oauth.py::test_the_discovery_document_is_the_contract_document",
+        "test_mcp_oauth.py::test_the_protected_resource_document_is_the_contract_document",
+        "test_mcp_oauth.py::test_the_registration_is_the_contract_registration",
+        "test_mcp_oauth.py::test_the_rfc7636_vector_completes_the_flow",
+        "test_mcp_oauth.py::test_the_authorization_code_becomes_an_access_token",
+        "test_mcp_oauth.py::test_a_replayed_code_is_refused",
+        "test_mcp_oauth.py::test_the_wrong_verifier_is_refused",
+        "test_mcp_oauth.py::test_the_wrong_password_is_refused",
+        "test_mcp_oauth.py::test_the_refresh_token_issues_a_new_access_token",
+        "test_mcp_oauth.py::test_the_client_registers",
+        "test_mcp_oauth.py::test_the_authorization_form_is_served",
+        "test_mcp_oauth.py::test_the_form_submission_redirects_with_a_code",
+        "test_mcp_oauth.py::test_the_token_endpoint_issues_a_token",
+        "test_mcp_oauth.py::test_the_mcp_route_wants_an_access_token",
+        "test_mcp_oauth.py::test_the_shared_secret_is_not_a_bearer_in_oauth_mode",
+        "test_mcp_oauth.py::test_the_token_query_is_not_a_bearer_in_oauth_mode",
+        "test_mcp_oauth.py::test_the_issuer_follows_the_request",
+        "test_mcp_oauth.py::test_the_protected_resource_of_the_mcp_alias_is_served",
+    ),
     "mcp.stdio_server": (
         "test_mcp_protocol.py::test_the_sdk_client_completes_the_handshake",
         "test_mcp_protocol.py::test_the_sdk_client_reads_the_tool_catalog",
@@ -249,7 +269,6 @@ COVERED: dict[str, tuple[str, ...]] = {
 PENDING = {
     "environment": "#15 — the runtime environment",
     "mcp.http_server": "#18 — the MCP HTTP server",
-    "oauth": "#18 — the remote server's OAuth mode",
     "output": "#16 — the per-command output shapes",
 }
 

@@ -102,19 +102,37 @@ the tests that decide it are in `tests/python/test_mcp_protocol.py`.
   byte-by-byte early return is a timing oracle. No token configured means the
   server accepts every request, which is the contract's
   `auth.no_token_configured` case.
-- **OAuth mode.** Not implemented. The contract's `oauth` section describes an
-  authorization-code + PKCE provider whose state is process-local; mapping it
-  onto the SDK's `OAuthAuthorizationServerProvider` is the remaining piece, and
-  `tests/python/test_contract_coverage.py` records it as owned by #18 rather
-  than pretending it is decided. **The remote server is therefore token-only:
-  do not read a working HTTP endpoint as "the #18 auth migration is done".**
+- **OAuth mode** (`--auth-mode oauth`). The server serves the contract's
+  `oauth` section as an OAuth 2.1 authorization server with the
+  authorization-code grant and PKCE (S256 only):
 
-  `mcp --auth-mode oauth` is **refused at startup**: one `error:` line on
-  stderr, exit 1, and no server. The flag exists because the contract's CLI
-  surface has it, but the mode behind it is not served — and a token-only
-  server answering under an oauth flag would be a server that accepts every
-  request without authentication, which is the one thing that flag exists to
-  prevent.
+  | Route | What it does |
+  |---|---|
+  | `GET /.well-known/oauth-authorization-server` | the discovery document |
+  | `GET /.well-known/oauth-protected-resource` | the protected-resource metadata |
+  | `POST /register` | dynamic client registration (RFC 7591) |
+  | `GET /authorize` | the authorization form |
+  | `POST /authorize` | the form submission: a code, or `access_denied` |
+  | `POST /token` | the code for an access token |
+
+  The **shared secret is the authorization form's password**, not a bearer
+  token: the form asks for it, and the wrong one is refused. The bearer is the
+  access token the server issues (one hour long); the shared secret does not
+  open the MCP route in this mode, and `?token=` is not accepted either — a
+  token in a URL lands in every proxy log on the path.
+
+  The **issuer follows the request**: the scheme comes from
+  `X-Forwarded-Proto`, a localhost host is `http`, everything else is
+  `https`, and the host is the `Host` header. A client that follows the
+  discovery document therefore reaches the same server it asked.
+
+  The state is **process-local**: clients and codes do not survive a restart
+  (the contract says so). A code lives ten minutes, an access token an hour.
+
+  The mode **needs the shared secret**: without one the server refuses to
+  start — one `error:` line on stderr, exit 1, and no port bound. An
+  authorization form with an empty password would be an open door, so the
+  server fails closed instead.
 
 HTTP auth is applied only to `mcp`: `agent-mcp` runs on stdio and has no HTTP
 surface at all.

@@ -1,10 +1,10 @@
-"""`mcp --auth-mode oauth` is refused: the remote server is token-only (#18).
+"""
+`mcp --auth-mode oauth` reaches the server: the mode is served, not ignored.
 
-The OAuth mode of the contract is not ported, but the flag is on the CLI
-surface, so the port has to answer it. It answers by refusing to start the
-server: serving the token-only server under an oauth flag would hand the
-operator a server that answers every request without authentication, which is
-the one thing that flag exists to prevent.
+The flag exists to change the AUTHENTICATION, so the port has to honour it.
+The request carries the mode, the composition root turns it into the OAuth
+server, and the mode that cannot be served without a secret refuses to start
+instead of answering with the token-only server under an oauth flag.
 """
 
 from __future__ import annotations
@@ -16,10 +16,11 @@ import pytest
 from typer.testing import CliRunner
 
 from chatgpt_use import cli
+from chatgpt_use.adapters.mcp import remote
+from chatgpt_use.adapters.mcp.oauth import OAuthServer
 from chatgpt_use.application.requests import McpRequest
 from chatgpt_use.application.upgrade import UpgradePorts
-from chatgpt_use.application.use_cases import PendingPortError, Ports, execute
-from chatgpt_use.composition import Runtime
+from chatgpt_use.application.use_cases import Ports, execute
 from chatgpt_use.domain.enums import AuthMode
 from chatgpt_use.domain.errors import RequestStatus
 from chatgpt_use.domain.models import CommandOutcome
@@ -35,44 +36,59 @@ def _ports(server: Any) -> Ports:
     return Ports(upgrade=cast(UpgradePorts, object()), server=server)
 
 
-def test_the_oauth_mode_never_reaches_the_server() -> None:
-    """The refusal happens before the server is asked to do anything."""
+def test_the_oauth_mode_reaches_the_server() -> None:
+    """The mode is the request's, and the server is asked with it."""
     started: list[Any] = []
 
     async def serve(request: Any) -> CommandOutcome:
         started.append(request)
         return CommandOutcome(status=RequestStatus.completed)
 
-    with pytest.raises(PendingPortError) as refusal:
-        asyncio.run(
-            execute(
-                McpRequest(auth_mode=AuthMode.oauth),
-                channel=_CHANNEL,
-                ports=_ports(serve),
-            )
+    outcome = asyncio.run(
+        execute(
+            McpRequest(auth_mode=AuthMode.oauth),
+            channel=_CHANNEL,
+            ports=_ports(serve),
         )
+    )
 
-    assert started == []
-    assert "oauth" in str(refusal.value)
-    assert "#18" in str(refusal.value)
+    assert outcome.status is RequestStatus.completed
+    assert [request.auth_mode for request in started] == [AuthMode.oauth]
 
 
-def test_the_cli_refuses_the_oauth_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`chatgpt-use mcp --auth-mode oauth` exits 1 and says why."""
+def test_the_oauth_mode_serves_the_oauth_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """The composition root builds the OAuth server, not the token-only one."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CHATGPT_USE_NO_UPDATE_CHECK", "1")
+    served: dict[str, Any] = {}
+
+    async def serve(catalog: Any, **kwargs: Any) -> None:
+        served.update(kwargs)
+
+    monkeypatch.setattr(remote, "run", serve)
+    result = runner.invoke(cli.app, ["mcp", "--auth-mode", "oauth", "--token", "the-shared-secret"])
+
+    assert result.exit_code == 0, result.stderr
+    assert isinstance(served.get("oauth"), OAuthServer)
+
+
+def test_the_oauth_mode_without_a_secret_refuses_to_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """Without the shared secret the form would be unlocked by anyone."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CHATGPT_USE_NO_UPDATE_CHECK", "1")
     started: list[Any] = []
 
-    async def serve(request: Any) -> CommandOutcome:
-        started.append(request)
-        raise AssertionError("the server must not start in oauth mode")
+    async def serve(catalog: Any, **kwargs: Any) -> None:
+        started.append(kwargs)
 
-    runtime = Runtime(
-        execute=lambda request: execute(request, channel=_CHANNEL, ports=_ports(serve))
-    )
-    monkeypatch.setattr(cli, "build_runtime", lambda: runtime)
+    monkeypatch.setattr(remote, "run", serve)
     result = runner.invoke(cli.app, ["mcp", "--auth-mode", "oauth"])
 
     assert started == []
     assert result.exit_code == 1
-    assert "oauth" in result.stderr
-    assert "#18" in result.stderr
+    assert "shared secret" in result.stderr
     assert result.stdout == ""

@@ -19,7 +19,6 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from ..domain.defaults import CONNECTORS_SETTINGS_URL
-from ..domain.enums import AuthMode
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from ..domain.models import (
     CommandOutcome,
@@ -243,16 +242,6 @@ async def execute(
         # The servers are adapters: the composition root owns them.
         if ports is None or ports.server is None:
             raise PendingPortError("the server is not wired to its ports yet")
-        if isinstance(request, McpRequest) and request.auth_mode is AuthMode.oauth:
-            # OAuth mode is not implemented (#18): the server is token-only.
-            # Serving the request in token mode instead would hand the
-            # operator a server that answers every request without
-            # authentication, which is the one thing the flag prevents.
-            raise PendingPortError(
-                "the oauth auth mode is not implemented yet (issue #18): "
-                "the MCP server refuses to start instead of serving requests "
-                "without authentication"
-            )
         return await ports.server(request)
     issue = _OWNER_ISSUES.get(request.command)
     raise PendingPortError(

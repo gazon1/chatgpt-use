@@ -35,8 +35,8 @@ from .application.requests import (
     CommandRequest,
     McpRequest,
 )
-from .application.use_cases import Ports, execute
-from .domain.enums import BusyPolicy, McpProfile, PermissionMode
+from .application.use_cases import PendingPortError, Ports, execute
+from .domain.enums import AuthMode, BusyPolicy, McpProfile, PermissionMode
 from .domain.errors import AppError, ErrorKind, RequestStatus
 from .domain.models import CommandOutcome
 from .domain.turn import SendOptions
@@ -235,9 +235,22 @@ async def _server(request: CommandRequest, paths: Paths) -> CommandOutcome:
     """
     from .adapters.mcp import remote
     from .adapters.mcp import server as stdio
+    from .adapters.mcp.oauth import OAuthServer
 
     if isinstance(request, McpRequest):
         token = request.token or FileTokenStore(paths.auth_file).read()
+        oauth = None
+        if request.auth_mode is AuthMode.oauth:
+            # OAuth mode: the shared secret is the authorization PASSWORD. With
+            # no secret there is nothing to put in front of the form, and an
+            # empty one would unlock it - so the server refuses to start
+            # rather than serve an authorization that anyone can pass.
+            if not token:
+                raise PendingPortError(
+                    "the oauth auth mode needs the shared secret: run "
+                    "`chatgpt-use init` or pass --token"
+                )
+            oauth = OAuthServer(token)
         cwd = Path(request.cwd) if request.cwd is not None else Path.cwd()
         skills = (
             SkillRoots(disabled=True)
@@ -270,6 +283,7 @@ async def _server(request: CommandRequest, paths: Paths) -> CommandOutcome:
             profile=profile,
             permission_mode=request.permission_mode,
             token=token,
+            oauth=oauth,
             skills_label=_skills_label(skills),
             bash_timeout=request.bash_timeout,
             lifecycle=_LifecycleCalls(),

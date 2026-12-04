@@ -56,6 +56,7 @@ from mcp.types import (
 
 from ...domain.enums import PermissionMode
 from ...domain.packets import ToolResult, ToolSpec
+from .oauth import OAuthApp, OAuthServer, OAuthTokenVerifier
 
 __all__ = [
     "MAX_BODY_BYTES",
@@ -574,6 +575,7 @@ def build_app(
     resource_url: str | None = None,
     issuer_url: str | None = None,
     token: str | None = None,
+    oauth: OAuthServer | None = None,
     active: ActiveCalls | None = None,
     lifecycle: CallRegistryPort | None = None,
 ) -> Any:
@@ -616,7 +618,13 @@ def build_app(
     #
     # The token check reads a header, so nothing about it needs the body.
     app = BodyLimit(app)
-    if token is not None:
+    if oauth is not None:
+        # OAuth mode: the bearer is an access token this server issued. The
+        # SDK's own bearer middleware stays out of it — its 401 is not the
+        # contract's body, and the contract's gate answers both modes the
+        # same way.
+        app = TokenGate(app, OAuthTokenVerifier(oauth.provider), allow_query=False)
+    elif token is not None:
         # Token mode: the contract's own gate. The SDK's bearer middleware is
         # the OAuth path (`?token=` is not part of it), and the contract fixes
         # both the header and the query form plus the -32000 body.
@@ -625,6 +633,10 @@ def build_app(
     # alias is OUTERMOST, so both of them reach the same server — and the
     # token gate still sees the request before any body is read.
     app = PathAlias(app)
+    if oauth is not None:
+        # The OAuth endpoints are OUTERMOST: they are how a client GETS a
+        # token, so they must not sit behind the gate that asks for one.
+        app = OAuthApp(app, oauth.routes)
     return app
 
 
@@ -670,6 +682,7 @@ async def serve_http(
     resource_url: str | None = None,
     issuer_url: str | None = None,
     token: str | None = None,
+    oauth: OAuthServer | None = None,
     lifecycle: CallRegistryPort | None = None,
 ) -> None:
     """Serve the tools over the SDK's Streamable HTTP transport.
@@ -692,6 +705,7 @@ async def serve_http(
         resource_url=resource_url,
         issuer_url=issuer_url,
         token=token,
+        oauth=oauth,
         active=active,
         lifecycle=lifecycle,
     )
@@ -924,6 +938,12 @@ class BodyLimit:
         await send({"type": "http.response.body", "body": body})
 
 
+class TokenGateVerifier(Protocol):
+    """What the token gate asks: does this presented token pass?"""
+
+    def accepts(self, presented: str | None) -> bool: ...
+
+
 class TokenGate:
     """The contract's token gate, around whatever ASGI app serves the tools.
 
@@ -940,9 +960,15 @@ class TokenGate:
         "error": {"code": -32000, "message": "unauthorized: invalid or missing token"},
     }
 
-    def __init__(self, app: object, verifier: BearerVerifier) -> None:
+    def __init__(
+        self, app: object, verifier: TokenGateVerifier, *, allow_query: bool = True
+    ) -> None:
         self.app = app
         self.verifier = verifier
+        #: The `?token=` form. Token mode has it; OAuth mode does not —
+        #: there the bearer is an access token, and a URL that carries it
+        #: lands in every log between the client and the server.
+        self.allow_query = allow_query
 
     #: The methods that can read or change state on the Streamable HTTP
     #: transport: `POST` (JSON-RPC), `GET` (the server-to-client SSE stream) and
@@ -954,7 +980,7 @@ class TokenGate:
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         is_http = scope.get("type") == "http"
         guarded = is_http and scope.get("method") in self.GUARDED
-        if guarded and not self.verifier.accepts(_presented(scope)):
+        if guarded and not self.verifier.accepts(_presented(scope, self.allow_query)):
             body = json.dumps(self.UNAUTHORIZED).encode()
             await send(
                 {
@@ -971,7 +997,7 @@ class TokenGate:
         await self.app(scope, receive, send)  # type: ignore[operator]
 
 
-def _presented(scope: Mapping[str, Any]) -> str | None:
+def _presented(scope: Mapping[str, Any], allow_query: bool = True) -> str | None:
     """The token the request presents: the bearer header, else `?token=`."""
     from urllib.parse import parse_qs
 
@@ -981,6 +1007,8 @@ def _presented(scope: Mapping[str, Any]) -> str | None:
             if text.lower().startswith("bearer "):
                 return text[len("bearer ") :].strip()
             return None
+    if not allow_query:
+        return None
     query = scope.get("query_string") or b""
     values = parse_qs(query.decode("latin-1")).get("token")
     return values[0] if values else None
@@ -997,11 +1025,14 @@ async def run(
     token: str | None,
     skills_label: str,
     bash_timeout: int,
+    oauth: OAuthServer | None = None,
     lifecycle: CallRegistryPort | None = None,
 ) -> None:
     """`chatgpt-use mcp`: announce, then serve until stopped."""
-    _announce(host, port, cwd, profile, permission_mode, token, skills_label, bash_timeout)
-    await serve_http(catalog, host=host, port=port, token=token, lifecycle=lifecycle)
+    _announce(
+        host, port, cwd, profile, permission_mode, token, skills_label, bash_timeout, oauth=oauth
+    )
+    await serve_http(catalog, host=host, port=port, token=token, oauth=oauth, lifecycle=lifecycle)
 
 
 def _announce(
@@ -1013,6 +1044,7 @@ def _announce(
     token: str | None,
     skills_label: str,
     bash_timeout: int = 0,
+    oauth: OAuthServer | None = None,
 ) -> None:
     """The startup lines the reference prints, on stderr."""
 
@@ -1051,9 +1083,15 @@ def _announce(
                 "the URL + token can still change files in this workspace."
             )
     line(f"[mcp] skills: {skills_label}")
-    line(
-        "[mcp] auth: Bearer token required"
-        if token
-        else "[mcp] auth: NONE — consider --token when tunneling"
-    )
+    if oauth is not None:
+        line(
+            "[mcp] auth: OAuth 2.1 + PKCE — the authorization form asks for the "
+            "shared secret; the MCP route accepts the access token it issues"
+        )
+    else:
+        line(
+            "[mcp] auth: Bearer token required"
+            if token
+            else "[mcp] auth: NONE — consider --token when tunneling"
+        )
     line(f"[mcp] tunnel hint: expose with  cloudflared tunnel --url http://{host}:{port}")

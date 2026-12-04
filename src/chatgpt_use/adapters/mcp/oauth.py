@@ -1,0 +1,568 @@
+"""The OAuth 2.1 authorization server of the remote MCP server (oauth mode).
+
+The server is the official MCP SDK's (`mcp.server.auth`): the discovery and
+protected-resource documents, the dynamic client registration, the
+authorization-code flow with PKCE and the token endpoint are the SDK's
+handlers, models and error semantics.
+
+Two things are this project's own, and both are deliberate:
+
+- the AUTHORIZATION FORM. The SDK approves an authorization request and
+  redirects at once; here the operator has to unlock the authorization with
+  the shared secret first, so the SDK's handler is subclassed to put that step
+  in front of it. The SDK's own validation still decides whether the request
+  is a good one, and the SDK still mints the code.
+- the ISSUER. The tunnel in front of the server is the public address, and a
+  client compares the issuer in the metadata with the address it talks to, so
+  the documents are built per request, from the request's own host.
+
+The state is process-local: the clients, the codes and the tokens live in this
+process and do not survive a restart.
+"""
+
+from __future__ import annotations
+
+import hmac
+import secrets
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from mcp.server.auth.errors import stringify_pydantic_error
+from mcp.server.auth.handlers.authorize import AuthorizationHandler, AuthorizationRequest
+from mcp.server.auth.handlers.metadata import MetadataHandler, ProtectedResourceMetadataHandler
+from mcp.server.auth.provider import (
+    AccessToken,
+    AuthorizationCode,
+    AuthorizationParams,
+    OAuthAuthorizationServerProvider,
+    RefreshToken,
+    TokenError,
+    construct_redirect_uri,
+)
+from mcp.server.auth.routes import build_metadata, cors_middleware, create_auth_routes
+from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
+from mcp.shared.auth import (
+    InvalidRedirectUriError,
+    InvalidScopeError,
+    OAuthClientInformationFull,
+    OAuthMetadata,
+    OAuthToken,
+    ProtectedResourceMetadata,
+)
+from pydantic import AnyHttpUrl, ValidationError
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.routing import Route, request_response
+from starlette.types import ASGIApp
+
+__all__ = [
+    "ACCESS_TOKEN_TTL",
+    "AUTHORIZATION_CODE_TTL",
+    "REFRESH_TOKEN_TTL",
+    "SCOPE",
+    "McpOAuthProvider",
+    "OAuthApp",
+    "OAuthServer",
+    "OAuthTokenVerifier",
+    "SecretAuthorizationHandler",
+    "build_oauth_routes",
+]
+
+#: `contract.json` → `oauth.lifetimes.authorization_code_secs`.
+AUTHORIZATION_CODE_TTL = 600
+
+#: `contract.json` → `oauth.lifetimes.access_token_secs`.
+ACCESS_TOKEN_TTL = 3600
+
+#: `contract.json` → `oauth.lifetimes.refresh_token_secs`.
+REFRESH_TOKEN_TTL = 30 * 24 * 3600
+
+#: The one scope this server has: `contract.json` → `oauth.discovery.scopes_supported`.
+SCOPE = "mcp"
+
+#: The path of the discovery document (RFC 8414).
+DISCOVERY_PATH = "/.well-known/oauth-authorization-server"
+
+#: The path of the protected-resource document (RFC 9728), and the one for
+#: the `/mcp` alias of the tools route.
+PROTECTED_RESOURCE_PATH = "/.well-known/oauth-protected-resource"
+PROTECTED_RESOURCE_MCP_PATH = "/.well-known/oauth-protected-resource/mcp"
+
+#: The paths this project serves itself: the discovery document is built per
+#: request (the issuer follows the request), and the authorization step is
+#: the form in front of the SDK's handler.
+_OWNED_PATHS = (DISCOVERY_PATH, "/authorize")
+
+#: The issuer `create_auth_routes` is called with. Only the metadata it
+#: builds uses it, and that metadata is replaced by the per-request one, so
+#: this is a value the SDK accepts rather than one the server publishes.
+_PLACEHOLDER_ISSUER = AnyHttpUrl("http://localhost:8788")
+
+#: The registration options: any client may register, and the only scope
+#: there is.
+REGISTRATION_OPTIONS = ClientRegistrationOptions(
+    enabled=True,
+    valid_scopes=[SCOPE],
+    default_scopes=[SCOPE],
+)
+
+
+class McpOAuthProvider(
+    OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]
+):
+    """The authorization server's state: the clients, the codes and the tokens.
+
+    The state is in this object, so a server has its own tokens and a test
+    has its own — there is no process-wide state to leak between them.
+    """
+
+    def __init__(
+        self,
+        *,
+        code_ttl: int = AUTHORIZATION_CODE_TTL,
+        token_ttl: int = ACCESS_TOKEN_TTL,
+        refresh_ttl: int = REFRESH_TOKEN_TTL,
+    ) -> None:
+        self._code_ttl = code_ttl
+        self._token_ttl = token_ttl
+        self._refresh_ttl = refresh_ttl
+        self._lock = threading.Lock()
+        self._clients: dict[str, OAuthClientInformationFull] = {}
+        self._codes: dict[str, AuthorizationCode] = {}
+        self._tokens: dict[str, AccessToken] = {}
+        self._refresh_tokens: dict[str, RefreshToken] = {}
+
+    # -- the clients ------------------------------------------------------
+
+    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        with self._lock:
+            return self._clients.get(client_id)
+
+    async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        with self._lock:
+            self._clients[client_info.client_id] = client_info
+
+    # -- the flow ---------------------------------------------------------
+
+    async def authorize(
+        self, client: OAuthClientInformationFull, params: AuthorizationParams
+    ) -> str:
+        """Mint the authorization code and answer with the redirect."""
+        code = secrets.token_urlsafe(32)
+        with self._lock:
+            self._prune_codes()
+            self._codes[code] = AuthorizationCode(
+                code=code,
+                scopes=params.scopes or _registered_scopes(client),
+                expires_at=time.time() + self._code_ttl,
+                client_id=client.client_id,
+                code_challenge=params.code_challenge,
+                redirect_uri=params.redirect_uri,
+                redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
+                resource=params.resource,
+            )
+        return construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
+
+    async def load_authorization_code(
+        self, client: OAuthClientInformationFull, authorization_code: str
+    ) -> AuthorizationCode | None:
+        with self._lock:
+            return self._codes.get(authorization_code)
+
+    async def exchange_authorization_code(
+        self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
+    ) -> OAuthToken:
+        """The code is consumed by the exchange: a second attempt fails."""
+        with self._lock:
+            code = self._codes.pop(authorization_code.code, None)
+        if code is None:
+            raise TokenError(
+                error="invalid_grant", error_description="authorization code does not exist"
+            )
+        return self._issue(code.scopes, code.client_id, code.resource)
+
+    async def load_refresh_token(
+        self, client: OAuthClientInformationFull, refresh_token: str
+    ) -> RefreshToken | None:
+        with self._lock:
+            return self._refresh_tokens.get(refresh_token)
+
+    async def exchange_refresh_token(
+        self,
+        client: OAuthClientInformationFull,
+        refresh_token: RefreshToken,
+        scopes: list[str],
+    ) -> OAuthToken:
+        """The refresh token is rotated: the old one stops working."""
+        with self._lock:
+            self._refresh_tokens.pop(refresh_token.token, None)
+        return self._issue(scopes, refresh_token.client_id, refresh_token.resource)
+
+    # -- the tokens -------------------------------------------------------
+
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        with self._lock:
+            self._prune_tokens()
+            return self._tokens.get(token)
+
+    async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        with self._lock:
+            self._tokens.pop(token.token, None)
+            self._refresh_tokens.pop(token.token, None)
+
+    def accepts_access_token(self, token: str | None) -> bool:
+        """Is this a live access token of THIS server?
+
+        The tool route's gate asks this synchronously, so the answer comes
+        from the same state the SDK's verifier reads.
+        """
+        if token is None:
+            return False
+        with self._lock:
+            self._prune_tokens()
+            return token in self._tokens
+
+    # -- the state --------------------------------------------------------
+
+    def _issue(self, scopes: list[str], client_id: str, resource: str | None) -> OAuthToken:
+        """A fresh access token and a fresh refresh token."""
+        access_token = secrets.token_urlsafe(32)
+        refresh_token = secrets.token_urlsafe(32)
+        now = time.time()
+        with self._lock:
+            self._prune_tokens()
+            self._tokens[access_token] = AccessToken(
+                token=access_token,
+                client_id=client_id,
+                scopes=scopes,
+                expires_at=int(now + self._token_ttl),
+                resource=resource,
+            )
+            self._refresh_tokens[refresh_token] = RefreshToken(
+                token=refresh_token,
+                client_id=client_id,
+                scopes=scopes,
+                expires_at=int(now + self._refresh_ttl),
+                resource=resource,
+            )
+        return OAuthToken(
+            access_token=access_token,
+            expires_in=self._token_ttl,
+            scope=" ".join(scopes) or None,
+            refresh_token=refresh_token,
+        )
+
+    def _prune_codes(self) -> None:
+        now = time.time()
+        for code in [c for c, e in self._codes.items() if e.expires_at < now]:
+            del self._codes[code]
+
+    def _prune_tokens(self) -> None:
+        now = time.time()
+        for token in [
+            t for t, e in self._tokens.items() if e.expires_at is not None and e.expires_at < now
+        ]:
+            del self._tokens[token]
+        for token in [
+            t
+            for t, e in self._refresh_tokens.items()
+            if e.expires_at is not None and e.expires_at < now
+        ]:
+            del self._refresh_tokens[token]
+
+
+def _registered_scopes(client: OAuthClientInformationFull) -> list[str]:
+    """The scopes the client registered for, when it asked for none."""
+    return client.scope.split() if client.scope else []
+
+
+@dataclass
+class SecretAuthorizationHandler(AuthorizationHandler):
+    """The SDK's authorization handler, with the shared secret in front of it.
+
+    The SDK approves a request and redirects at once. Here the operator has to
+    unlock the authorization with the shared secret, so the GET serves a form
+    and the POST checks the secret before the SDK's own handling takes over:
+    from there on the SDK validates the request and mints the code.
+    """
+
+    secret: str = ""
+
+    async def handle(self, request: Request) -> Response:
+        if request.method != "POST":
+            return await self._form(request)
+        form = await request.form()
+        presented = form.get("password")
+        if not isinstance(presented, str) or not hmac.compare_digest(presented, self.secret):
+            fields = {name: value for name, value in form.items() if isinstance(value, str)}
+            return HTMLResponse(
+                _form_html(_hidden_fields(fields), "wrong password"),
+                status_code=400,
+            )
+        return await super().handle(request)
+
+    async def _form(self, request: Request) -> Response:
+        """The authorization form: a password field and the request it came with.
+
+        The request is checked first, with the SDK's own models: a request
+        that is not a good one gets the SDK's refusal and not a form to fill
+        in.
+        """
+        params = request.query_params
+        refusal = await self._refusal(params)
+        if refusal is not None:
+            return refusal
+        return HTMLResponse(_form_html(_hidden_fields(params)))
+
+    async def _refusal(self, params: Mapping[str, str]) -> Response | None:
+        """The SDK's refusal for a request that is not a good one."""
+        try:
+            parsed = AuthorizationRequest.model_validate(params)
+        except ValidationError as error:
+            return _error("invalid_request", stringify_pydantic_error(error))
+        client = await self.provider.get_client(parsed.client_id)
+        if client is None:
+            return _error("invalid_request", f"Client ID '{parsed.client_id}' not found")
+        try:
+            client.validate_redirect_uri(parsed.redirect_uri)
+            client.validate_scope(parsed.scope)
+        except (InvalidRedirectUriError, InvalidScopeError) as error:
+            return _error("invalid_request", error.message)
+        return None
+
+
+def _error(error: str, description: str) -> Response:
+    """An OAuth error, in the shape the SDK's handlers use."""
+    return JSONResponse(
+        {"error": error, "error_description": description},
+        status_code=400,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+#: The request's own fields, as hidden inputs the form re-posts.
+_HIDDEN_FIELDS = (
+    "client_id",
+    "redirect_uri",
+    "response_type",
+    "code_challenge",
+    "code_challenge_method",
+    "state",
+    "scope",
+    "resource",
+)
+
+
+def _hidden_fields(params: Mapping[str, str]) -> str:
+    """The OAuth parameters of the request, as hidden inputs."""
+    return "".join(
+        f'<input type="hidden" name="{_escape(name)}" value="{_escape(params[name])}">'
+        for name in _HIDDEN_FIELDS
+        if name in params
+    )
+
+
+def _escape(text: str) -> str:
+    """Escape a value for an HTML attribute."""
+    return (
+        text.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+    )
+
+
+def _form_html(hidden: str, error: str = "") -> str:
+    """The authorization form."""
+    return _AUTHORIZE_FORM.replace("@@HIDDEN@@", hidden).replace("@@ERROR@@", _error_html(error))
+
+
+def _error_html(error: str) -> str:
+    """The refusal of the form, if there is one."""
+    if not error:
+        return ""
+    return f'<p class="error">{_escape(error)}</p>'
+
+
+_AUTHORIZE_FORM = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MCP Server — Authorization</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         background:#f5f5f5; display:flex; align-items:center; justify-content:center;
+         min-height:100vh; margin:0; }
+  .card { background:#fff; border-radius:8px; padding:2rem 2.5rem;
+           box-shadow:0 2px 12px rgba(0,0,0,.1); max-width:380px; width:100%; }
+  h1 { font-size:1.2rem; margin:0 0 1.2rem; color:#111; }
+  label { display:block; font-size:.85rem; color:#555; margin-bottom:.3rem; }
+  input[type=password] { width:100%; padding:.55rem .75rem; border:1px solid #ccc;
+                          border-radius:5px; font-size:1rem; box-sizing:border-box; }
+  button { margin-top:1rem; width:100%; padding:.6rem; background:#0070f3; color:#fff;
+           border:none; border-radius:5px; font-size:1rem; cursor:pointer; }
+  button:hover { background:#0060df; }
+  p.hint { font-size:.8rem; color:#888; margin-top:.8rem; }
+  p.error { font-size:.85rem; color:#b00020; margin:0 0 .8rem; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>MCP Server Authorization</h1>
+  @@ERROR@@
+  <form method="POST" action="/authorize">
+@@HIDDEN@@
+    <label for="pw">Server password</label>
+    <input type="password" id="pw" name="password" autofocus required>
+    <button type="submit">Authorize</button>
+  </form>
+  <p class="hint">Enter the token shown at server startup.</p>
+</div>
+</body>
+</html>"""
+
+
+def _issuer(request: Request) -> str:
+    """The issuer this request came in on.
+
+    The tunnel in front of the server is the public address, so the issuer is
+    the host the client used. The scheme follows the forwarding header when
+    there is one, and a local host is plain HTTP — the reference always said
+    `https`, which a local client cannot follow.
+    """
+    host = request.headers.get("host") or "localhost"
+    proto = request.headers.get("x-forwarded-proto")
+    if proto is None:
+        local = ("localhost", "127.0.0.1", "[::1]")
+        proto = "http" if host.startswith(local) else "https"
+    return f"{proto}://{host}"
+
+
+async def _discovery(request: Request) -> Response:
+    """The authorization server metadata (RFC 8414), for THIS request's issuer."""
+    issuer = _issuer(request)
+    metadata = build_metadata(AnyHttpUrl(issuer), None, REGISTRATION_OPTIONS, RevocationOptions())
+    return await MetadataHandler(_with_issuer(metadata, issuer)).handle(request)
+
+
+def _with_issuer(metadata: OAuthMetadata, issuer: str) -> OAuthMetadata:
+    """The metadata with the issuer spelled the way the client spelled it.
+
+    A path-less issuer keeps its path-less form: RFC 8414 compares the
+    issuer as a string, and the trailing slash a URL model adds would not
+    match the address the client built the well-known path from.
+    """
+    return OAuthMetadata.model_validate({**metadata.model_dump(), "issuer": issuer})
+
+
+async def _protected_resource(request: Request) -> Response:
+    """The protected-resource metadata (RFC 9728), for THIS request's issuer."""
+    issuer = _issuer(request)
+    resource = f"{issuer}/mcp" if request.url.path.endswith("/mcp") else issuer
+    metadata = ProtectedResourceMetadata.model_validate(
+        {
+            "resource": resource,
+            "authorization_servers": [issuer],
+            "scopes_supported": [SCOPE],
+        }
+    )
+    return await ProtectedResourceMetadataHandler(metadata).handle(request)
+
+
+def _body_limited(app: ASGIApp) -> ASGIApp:
+    """The SDK's own request-body limit, in bytes."""
+    return RequestBodyLimitMiddleware(app, DEFAULT_MAX_REQUEST_BODY_SIZE)
+
+
+def build_oauth_routes(provider: McpOAuthProvider, secret: str) -> list[Route]:
+    """The OAuth endpoints: the SDK's, with the two this project owns replaced.
+
+    Everything else — the token endpoint, the dynamic registration — is the
+    SDK's own wiring, CORS and body limit included.
+    """
+    routes = [
+        route
+        for route in create_auth_routes(
+            provider,
+            _PLACEHOLDER_ISSUER,
+            client_registration_options=REGISTRATION_OPTIONS,
+        )
+        if route.path not in _OWNED_PATHS
+    ]
+    handler = SecretAuthorizationHandler(provider, secret)
+    routes.append(
+        Route(
+            DISCOVERY_PATH,
+            endpoint=cors_middleware(_discovery, ["GET", "OPTIONS"]),
+            methods=["GET", "OPTIONS"],
+        )
+    )
+    routes.append(
+        Route(
+            PROTECTED_RESOURCE_PATH,
+            endpoint=cors_middleware(_protected_resource, ["GET", "OPTIONS"]),
+            methods=["GET", "OPTIONS"],
+        )
+    )
+    routes.append(
+        Route(
+            PROTECTED_RESOURCE_MCP_PATH,
+            endpoint=cors_middleware(_protected_resource, ["GET", "OPTIONS"]),
+            methods=["GET", "OPTIONS"],
+        )
+    )
+    routes.append(
+        Route(
+            "/authorize",
+            endpoint=_body_limited(request_response(handler.handle)),
+            methods=["GET", "POST"],
+        )
+    )
+    return routes
+
+
+class OAuthApp:
+    """The OAuth endpoints, in front of the app that serves the tools.
+
+    `contract.json` → `oauth` and → `mcp.http_server.endpoints`: the
+    discovery documents, the dynamic registration, the authorization form and
+    the token endpoint. They live OUTSIDE the token gate — a client that has
+    no token yet is exactly the client that has to reach them.
+    """
+
+    def __init__(self, app: object, routes: list[Route]) -> None:
+        self.app = app
+        self._routes = {route.path: route for route in routes}
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            route = self._routes.get(str(scope.get("path", "")))
+            if route is not None and scope.get("method") in (route.methods or ()):
+                await route.handle(scope, receive, send)
+                return
+        await self.app(scope, receive, send)  # type: ignore[operator]
+
+
+class OAuthTokenVerifier:
+    """The token gate's question, in oauth mode: is this an access token?
+
+    The shared secret is the authorization PASSWORD in this mode, not a
+    bearer: it unlocks the form, and the token the form exchanges for is
+    what the MCP route accepts.
+    """
+
+    def __init__(self, provider: McpOAuthProvider) -> None:
+        self._provider = provider
+
+    def accepts(self, presented: str | None) -> bool:
+        return self._provider.accepts_access_token(presented)
+
+
+class OAuthServer:
+    """The authorization server of the remote MCP server, and its routes."""
+
+    def __init__(self, secret: str) -> None:
+        self.secret = secret
+        self.provider = McpOAuthProvider()
+        self.routes = build_oauth_routes(self.provider, secret)

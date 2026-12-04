@@ -746,7 +746,7 @@
             "action": "Set",
             "default": "token",
             "effective_default": null,
-            "help": "Authentication mode: token (default shared-secret Bearer). oauth is not implemented yet (issue #18): the server refuses to start",
+            "help": "Authentication mode: token (default shared-secret Bearer) or oauth (OAuth 2.1 + PKCE; the shared secret unlocks the authorization form)",
             "id": "auth_mode",
             "long": "auth-mode",
             "possible_values": [
@@ -1925,10 +1925,11 @@
     "http_server": {
       "auth": {
         "modes": [
-          "token"
+          "token",
+          "oauth"
         ],
         "no_token_configured": "the server accepts every request",
-        "oauth": "not served in this release: `mcp --auth-mode oauth` is refused at startup (issue #18). The flow it would serve is specified in the `oauth` section",
+        "oauth": "oauth mode only: `Authorization: Bearer <access_token>`, one hour long, issued by the SDK's OAuth flow. The shared secret is the authorization form's password, not the bearer token, and `?token=` is not accepted in this mode",
         "token_header": "Authorization: Bearer <token>",
         "token_query": "?token=<token>",
         "token_source": "--token, else the token `chatgpt-use init` wrote",
@@ -1956,37 +1957,43 @@
         },
         {
           "method": "GET",
-          "note": "oauth mode only, not served in this release (issue #18): answered with 404",
+          "note": "oauth mode only",
           "path": "/.well-known/oauth-authorization-server",
           "status": 200
         },
         {
           "method": "GET",
-          "note": "oauth mode only, not served in this release (issue #18): answered with 404",
+          "note": "oauth mode only",
           "path": "/.well-known/oauth-protected-resource",
           "status": 200
         },
         {
-          "method": "POST",
-          "note": "oauth mode only, not served in this release (issue #18): answered with 404",
-          "path": "/register",
+          "method": "GET",
+          "note": "oauth mode only",
+          "path": "/.well-known/oauth-protected-resource/mcp",
           "status": 200
         },
         {
+          "method": "POST",
+          "note": "oauth mode only",
+          "path": "/register",
+          "status": 201
+        },
+        {
           "method": "GET",
-          "note": "oauth mode only, HTML form, not served in this release (issue #18): answered with 404",
+          "note": "oauth mode only, HTML form",
           "path": "/authorize",
           "status": 200
         },
         {
           "method": "POST",
-          "note": "oauth mode only, redirect, not served in this release (issue #18): answered with 404",
+          "note": "oauth mode only, redirect",
           "path": "/authorize",
           "status": 302
         },
         {
           "method": "POST",
-          "note": "oauth mode only, not served in this release (issue #18): answered with 404",
+          "note": "oauth mode only",
           "path": "/token",
           "status": 200
         },
@@ -2322,7 +2329,8 @@
         "S256"
       ],
       "grant_types_supported": [
-        "authorization_code"
+        "authorization_code",
+        "refresh_token"
       ],
       "issuer": "http://localhost:8788",
       "registration_endpoint": "http://localhost:8788/register",
@@ -2334,14 +2342,16 @@
       ],
       "token_endpoint": "http://localhost:8788/token",
       "token_endpoint_auth_methods_supported": [
-        "none"
+        "client_secret_post",
+        "client_secret_basic"
       ]
     },
     "lifetimes": {
       "access_token_secs": 3600,
-      "authorization_code_secs": 600
+      "authorization_code_secs": 600,
+      "refresh_token_secs": 2592000
     },
-    "note": "OAuth state is process-local: clients and codes do not survive a restart. The mode is not served yet: `mcp --auth-mode oauth` is refused at startup (issue #18).",
+    "note": "OAuth state is process-local: clients, codes and tokens do not survive a restart. The mode is served by `mcp --auth-mode oauth`, which needs the shared secret: the server refuses to start without it. The authorization server is the official MCP SDK's (`mcp.server.auth`): the discovery and protected-resource documents, the dynamic registration, the token endpoint and the PKCE check are the SDK's. Two things are this project's own: the authorization form (the shared secret unlocks it) and the issuer, which follows the request because the tunnel in front of the server is the public address.",
     "pkce": {
       "example_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
       "example_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
@@ -2351,21 +2361,32 @@
       "authorization_servers": [
         "http://localhost:8788"
       ],
-      "resource": "http://localhost:8788"
+      "bearer_methods_supported": [
+        "header"
+      ],
+      "resource": "http://localhost:8788",
+      "scopes_supported": [
+        "mcp"
+      ]
     },
     "registration": {
-      "client_id": "cgu-client-<8 hex>",
+      "client_id": "<uuid4>",
+      "client_secret": "<opaque>",
       "grant_types": [
-        "authorization_code"
+        "authorization_code",
+        "refresh_token"
       ],
       "response_types": [
         "code"
       ],
-      "token_endpoint_auth_method": "none"
+      "scope": "mcp",
+      "status": 201,
+      "token_endpoint_auth_method": "client_secret_post"
     },
     "token_response": {
       "access_token": "<opaque>",
       "expires_in": 3600,
+      "refresh_token": "<opaque>",
       "scope": "mcp",
       "token_type": "Bearer"
     }

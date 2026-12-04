@@ -10,14 +10,16 @@
 > the present state is [`architecture.md`](architecture.md) and
 > [`testing.md`](testing.md).
 >
-> **What that does NOT mean: full contract parity.** Two gates below are still
-> open, and the Rust removal did not close them:
+> **What that does NOT mean: full contract parity.** One gate below is still
+> open, and the Rust removal did not close it:
 >
-> - **P11 (OAuth)** is not implemented — the remote MCP server is token-only
->   (see [`mcp-http.md`](mcp-http.md)). #18 remains open for it.
 > - **#61 (orchestration)** is still an undecided gate: whether `run`/`review`
 >   keep the explicit loop or move to LangGraph is open, and the explicit loop
 >   is the default until an ADR says otherwise.
+>
+> P11 (OAuth) is no longer among the open gates: the remote MCP server serves
+> the authorization server in `--auth-mode oauth` (see
+> [`mcp-http.md`](mcp-http.md)), decided by `tests/python/test_mcp_oauth.py`.
 >
 > "Migration complete" means the port replaced the reference; it does not mean
 > every feature the reference had is finished.
@@ -62,8 +64,9 @@ leave the port because it is unimportant.
 2. **Nothing is deleted before its replacement is proven.** *(Discharged.)* The
    Rust source stayed until the port decided the behaviour — the gates that
    describe something the reference DID (P1–P10, P12–P14). #20 removed it last,
-   which is what happened. Two gates were never about the reference and are
-   still owed: P11 (OAuth, #18) and the #61 orchestration decision.
+   which is what happened. The #61 orchestration decision was never about the
+   reference and is still owed; P11 (OAuth) was ported afterwards, against the
+   contract rather than against the Rust source.
 3. **Offline.** No test in this plan opens chatgpt.com, touches the user's
    Chrome profile, or spends the user's quota. The browser-facing behavior is
    proven against fixtures and the pure decision functions.
@@ -209,8 +212,8 @@ Rust release did, with the same user-visible contract.
   cutover waited for parity.
 - **#20 was last**, and has happened. No Rust source or Cargo file was deleted
   before the port was the one that decided the behaviour: P1–P10 and P12–P14
-  pass in the Python tree. P11 (OAuth) and #61 are not Rust behaviours, so they
-  did not gate the removal and are still owed.
+  pass in the Python tree. P11 (OAuth) and #61 did not gate the removal: P11 was
+  ported afterwards against the contract, and #61 is still owed.
 
 ## Parity gates, in one place
 
@@ -228,7 +231,7 @@ A gate is a check, not a feeling. Each one is executable and offline.
 | P8 | The tools | The catalog, the input schemas, the permission policy and the result shape match `contract.json` → `tools`. |
 | P9 | The MCP servers | The routes, the JSON-RPC codes, the notifications, the progress and the cancellation match `contract.json` → `mcp`. |
 | P10 | The Anthropic endpoint | The routes, the status codes, the payloads and the SSE event order match `contract.json` → `serve`. |
-| P11 | OAuth | The discovery, registration, authorization, token and bearer behavior match `contract.json` → `oauth`. **Not passed: not implemented.** The remote server is token-only; this stays open under #18. |
+| P11 | OAuth | The discovery, registration, authorization, token and bearer behavior match `contract.json` → `oauth`. **Passed.** `mcp --auth-mode oauth` serves the discovery documents, dynamic registration, the authorization form and the token endpoint; `tests/python/test_mcp_oauth.py` decides the documents, the code exchange, the replay, the wrong verifier, the wrong password and the bearer check. |
 | P12 | The paths and the environment | The state directory, the receipt paths, the lock path, the update-check cache and the environment variables match `contract.json` → `paths` and `environment`. |
 | P13 | The process and lock behavior | The offline OS integration tests from #5 pass (Linux, the one supported platform). Interoperability with the Rust lock was superseded by #20. |
 | P14 | Install and upgrade | A clean install and an upgrade work on every declared platform, with the same user-visible contract. |
@@ -240,12 +243,14 @@ keep doing.
 
 One thing has to be said plainly, because the gates above now make it look
 contradictory: **removing the reference did not require every gate to pass.**
-P11 (OAuth) is still not implemented, and #61 (orchestration) is still an open
-decision — neither is a behaviour the Rust binary implemented, so neither was a
-reason to keep it. What #20 required was that nothing the port already does
+#61 (orchestration) is still an open decision, so it was not a reason to keep
+the Rust binary. What #20 required was that nothing the port already does
 depended on the reference to be correct; what the port never did is still owed,
-and is tracked by its own issue (#18 for P11) rather than by this plan. The
-remaining gates (P1–P10, P12–P14) do pass in the Python tree. The interoperability clauses above (P4's lock, P13's) described a
+and is tracked by its own issue rather than by this plan. P11 (OAuth) was the
+one gate that was open when the Rust source was deleted, and it was ported
+afterwards, against the contract: the remote server now serves the
+authorization server in `--auth-mode oauth`. All the gates (P1–P14) do pass in
+the Python tree. The interoperability clauses above (P4's lock, P13's) described a
 requirement that only had meaning while two binaries could contend for the same
 lock file; with one implementation left they are history, and the lock is
 checked against itself by `tests/python/test_surface_lock.py`.
@@ -265,7 +270,7 @@ in [`MIGRATION.md`](MIGRATION.md), together with the features that are
 | **Changing the observable contract to make the port easier.** | If the port is harder because the Rust behavior was odd, that is what the contract is for: document it, and propose a breaking change separately. |
 | **A new attachment, upload or download path.** | `ask --image` already uploads images and the port keeps that. What is out of scope is *growing* the product: generic file attachments, artifact downloads, a new transport. Corpus cases 6.1–6.3 describe the paths that do not exist. |
 | **Changing the concurrency model.** | Global concurrency stays 1. Named sessions select tabs; they do not authorize parallel turns. |
-| **Removing the Rust implementation before the port decides the behaviour.** | #20 only, and only after P1–P10 and P12–P14 pass. P11 (OAuth) and #61 were never behaviours of the reference, so they were not a removal condition and are still owed. |
+| **Removing the Rust implementation before the port decides the behaviour.** | #20 only, and only after P1–P10 and P12–P14 pass. P11 (OAuth) and #61 were not removal conditions: P11 was ported afterwards against the contract, and #61 is still owed. |
 
 ## The contract as the handoff
 
