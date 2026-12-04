@@ -734,13 +734,16 @@ def _cap(content: str) -> str:
     other.
     """
     total = len(content)
-    if total <= RESULT_MAX_CHARS:
+    if total <= RESULT_MAX_CHARS + TAIL_CHARS:
         return content
+    # The two regions must NOT overlap (review R33). Slicing head and tail
+    # independently duplicated up to TAIL_CHARS-1 characters of a result that
+    # was barely over the limit, and a shorter result would have been emitted
+    # twice. The tail therefore starts after the head, always.
     head = content[:RESULT_MAX_CHARS]
-    tail = content[-TAIL_CHARS:]
-    note = TRUNCATION_NOTE.format(total=total, limit=RESULT_MAX_CHARS).replace(
-        "showing the first", "showing the first"
-    )
+    tail_start = max(RESULT_MAX_CHARS, total - TAIL_CHARS)
+    tail = content[tail_start:]
+    note = TRUNCATION_NOTE.format(total=total, limit=RESULT_MAX_CHARS, tail=len(tail))
     return head + "\n\n" + note + "\n\n\u2026[end of the result]\n" + tail
 
 

@@ -26,8 +26,9 @@ __all__ = [
 
 RESULT_MAX_CHARS = 20_000
 TRUNCATION_NOTE = (
-    "\u2026[output truncated: {total} characters, showing the first {limit}. "
-    "Narrow it: grep -n a pattern, head / tail, sed -n 'a,bp', or read_file with offset/limit.]"
+    "\u2026[output truncated: {total} characters, showing the first {limit} and the "
+    "last {tail}. Narrow it: grep -n a pattern, head / tail, sed -n 'a,bp', or "
+    "read_file with offset/limit.]"
 )
 
 #: The ceiling on a string argument, in characters, per (tool, property).

@@ -3065,7 +3065,7 @@
         "id": "string",
         "ok": "bool"
       },
-      "truncation_note": "…[output truncated: N characters, showing the first 20000. Narrow it: grep -n a pattern, head / tail, sed -n 'a,bp', or read_file with offset/limit.]"
+      "truncation_note": "…[output truncated: {total} characters, showing the first {limit} and the last {tail}. Narrow it: grep -n a pattern, head / tail, sed -n 'a,bp', or read_file with offset/limit.]"
     }
   }
 }

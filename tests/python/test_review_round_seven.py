@@ -694,13 +694,29 @@ def test_a_capped_result_keeps_whatever_the_tool_wrote_LAST(footer: str) -> None
     """
     from chatgpt_use.adapters.tools.executor import _cap
 
-    content = ("- entry: " + "x" * 500) * 200 + footer
+    content = ("- entry: " + "x" * 500) * 200 + "y" * 5000 + footer
     capped = _cap(content)
 
     note = footer[footer.rindex("[") :].strip() if "[" in footer else footer.strip()
     distinctive = note.lstrip("[")[:40]
     assert distinctive in capped, f"{distinctive!r} was lost in the cut"
     assert "truncated" in capped.lower() or "showing" in capped.lower()
+
+
+def test_head_and_tail_never_overlap() -> None:
+    """Review R33: two independent slices duplicated their overlap."""
+    from chatgpt_use.adapters.tools.executor import RESULT_MAX_CHARS, TAIL_CHARS, _cap
+
+    marker = "Z"
+    # Just over the cap: the old code emitted the last TAIL_CHARS twice.
+    content = "a" * RESULT_MAX_CHARS + marker * 10
+    capped = _cap(content)
+    assert capped.count(marker) == 10, capped.count(marker)
+    assert capped.count("a") == RESULT_MAX_CHARS, capped.count("a")
+
+    # A result within head+tail is returned UNTOUCHED, not annotated.
+    short = "b" * (RESULT_MAX_CHARS + TAIL_CHARS - 1)
+    assert _cap(short) == short
 
 
 def test_body_text_that_looks_like_a_footer_is_not_duplicated() -> None:

@@ -69,7 +69,9 @@ def test_an_unknown_profile_is_refused() -> None:
 
 def test_the_result_cap_and_its_note_are_the_contract() -> None:
     assert TOOLS["result"]["max_chars"] == catalog.RESULT_MAX_CHARS
-    note = catalog.TRUNCATION_NOTE.format(total="N", limit=TOOLS["result"]["max_chars"])
+    # The contract stores the note with its placeholders INTACT: it is the
+    # template, not a rendering. Comparing template to template is the check.
+    note = catalog.TRUNCATION_NOTE.format(total="{total}", limit="{limit}", tail="{tail}")
     assert note == TOOLS["result"]["truncation_note"]
 
 
@@ -287,7 +289,10 @@ def test_a_result_over_the_cap_is_truncated_with_the_note(tmp_path: Path) -> Non
     file's: the window already trimmed the file, and the cap trims what the
     tool produced.
     """
-    total = catalog.RESULT_MAX_CHARS + 500
+    # Over head+tail, which is where the cut happens (review R33).
+    from chatgpt_use.adapters.tools.executor import TAIL_CHARS
+
+    total = catalog.RESULT_MAX_CHARS + TAIL_CHARS + 500
     (tmp_path / "big.txt").write_text("z" * total, encoding="utf-8")
     content = _executor(tmp_path).execute("read_file", {"path": "big.txt", "limit": 1}).content
     assert content.startswith("z" * 100)
