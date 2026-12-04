@@ -769,19 +769,39 @@ def _partial_footer(content: str) -> str:
     # the shell had just written. Any footer-shaped block in the trailing region
     # is the one to keep.
     for match in reversed(list(_FOOTER_SHAPE.finditer(content))):
-        # Only near the end: a footer-shaped line in the BODY is part of the
-        # result, and re-appending it would duplicate content.
+        # THREE conditions, because two were not enough (review R31):
+        #
+        # 1. it must be its OWN BLOCK — preceded by a blank line or the start of
+        #    the result. This is what separates a producer's footer from stdout
+        #    that merely contains a similar sentence: everything a producer
+        #    writes is appended with a leading "\n\n" or "\n".
+        # 2. it must be near the end.
+        # 3. and nothing that claimed to be a footer earlier in the result is
+        #    preferred over this one — the LAST such block wins, which is why the
+        #    search runs backwards.
+        if not _is_block_start(content, match.start()):
+            continue
         if len(content) - match.end() > _FOOTER_TRAILING_SLACK:
             break
         return match.group(0)
     return ""
 
 
+def _is_block_start(content: str, start: int) -> bool:
+    """Does a footer begin a block, rather than sit inside a line of output?"""
+    if start == 0:
+        return True
+    before = content[:start]
+    return before.endswith("\n\n") or (before.endswith("\n") and not before.endswith("\n\n"))
+
+
 #: The one footer shape: a KIND, a colon, a status word, and a reason. A kind is
 #: an identifier, not a sentence (review R28): allowing any characters let
 #: `[Explanation: PARTIAL — these are above]` through. Anchored to the whole block.
 #: The reason is bounded, so a pathological result cannot make the match expensive.
-_FOOTER_SHAPE = re.compile(r"\[[a-z][a-z_]{0,31}: (?:PARTIAL|FAILED) — .{1,4000}?\]", re.DOTALL)
+_FOOTER_SHAPE = re.compile(
+    r"^\[[a-z][a-z_]{0,31}: (?:PARTIAL|FAILED) — .{1,4000}?\]$", re.DOTALL | re.MULTILINE
+)
 
 #: How far after a footer the result may still end for it to count as trailing.
 #: The shell appends `[exit code: N]`; nothing legitimate follows a footer by

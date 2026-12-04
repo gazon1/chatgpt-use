@@ -727,6 +727,8 @@ def test_a_bracketed_sentence_that_is_not_a_footer_is_left_alone() -> None:
         "[Some Kind: PARTIAL — not an identifier]",
         "[FAILED attempts are listed in the appendix]",
         "a result [that never closes",
+        "stdout said [bash: PARTIAL — not a real footer] and more",
+        "[bash: PARTIAL — inline in a sentence], trailing",
     ):
         assert _partial_footer(prose) == "", prose
 
