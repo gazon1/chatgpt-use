@@ -130,22 +130,21 @@ def open_in_tree(root_fd: int, relative: str, flags: int, mode: int = 0o644) -> 
     if number is not None:
         try:
             # `mode` must be 0 unless the call CREATES something: the kernel
-            # rejects a non-zero mode without `O_CREAT`/`O_TMPFILE` with `EINVAL`,
-            # which this function would have read as "no openat2 here" and taken
-            # the WEAKER fallback for every parent resolution (review R52).
-            # `O_TMPFILE` is a FLAG VALUE, not a bit: on Linux it is 0o20200000,
-            # which CONTAINS `O_DIRECTORY` (0o200000), so any mask test against it
-            # is true for an ordinary directory open. Twice-repeated mistake:
-            # `flags & O_TMPFILE` and `flags & O_TMPFILE`-based masks both said
-            # "this call creates" and kept `mode` non-zero, so the kernel answered
-            # EINVAL for every directory open. The test below asserts the syscall
-            # SUCCEEDS, which is what caught it.
-            created = bool(flags & os.O_CREAT) or (
-                getattr(os, "O_TMPFILE", 0) != 0 and flags == getattr(os, "O_TMPFILE", 0)
-            )
+            # rejects a non-zero mode without `O_CREAT` with `EINVAL`, which this
+            # function would read as "no openat2 here" and take the WEAKER
+            # fallback for every parent resolution (review R52).
+            #
+            # `O_CREAT` is the ONLY creating flag checked, because it is the only
+            # one this codebase passes. `O_TMPFILE` was here and made three
+            # rounds of trouble: it is a flag VALUE (0o20200000) that CONTAINS
+            # `O_DIRECTORY`, so every naïve mask said "creates" for an ordinary
+            # directory open, and the EINVAL that followed looked exactly like
+            # "no openat2" (reviews R52-R54). Nothing here opens a temporary
+            # file, so the honest fix is to remove the branch rather than to keep
+            # perfecting a case no caller has.
             how = _OpenHow(
                 flags=flags,
-                mode=mode if created else 0,
+                mode=mode if flags & os.O_CREAT else 0,
                 resolve=_RESOLVE_BENEATH | _RESOLVE_NO_SYMLINKS,
             )
             result = ctypes.CDLL(None, use_errno=True).syscall(
