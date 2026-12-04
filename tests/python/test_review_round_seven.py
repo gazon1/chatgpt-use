@@ -711,10 +711,15 @@ def test_a_bracketed_sentence_that_is_not_a_footer_is_left_alone() -> None:
     """The shape test must not treat ordinary trailing prose as a warning."""
     from chatgpt_use.adapters.tools.executor import _partial_footer
 
-    prose = "see the notes [above]"
-    assert _partial_footer(prose) == ""
-    # Unterminated brackets are prose too.
-    assert _partial_footer("a result [that never closes") == ""
+    # Bracketed PROSE, including prose that happens to contain a status word
+    # (review R27): only the producers' structured shape is a footer.
+    for prose in (
+        "see the notes [above]",
+        "Explanation: [the PARTIAL results are discussed above]",
+        "[FAILED attempts are listed in the appendix]",
+        "a result [that never closes",
+    ):
+        assert _partial_footer(prose) == "", prose
 
 
 def test_process_result_keeps_the_cap_and_a_held_pipe_apart() -> None:

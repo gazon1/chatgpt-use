@@ -1047,7 +1047,8 @@ def test_a_capped_git_result_is_reported_as_partial(git_repo: Path) -> None:
         executor_module.GIT_OUTPUT_CAP = saved
 
     assert "PARTIAL" in body, body[-300:]
-    assert "git output stopped at 200" in body
+    # One footer shape for every producer (review R27).
+    assert "[git: PARTIAL — output stopped at 200" in body
 
 
 def test_a_short_git_result_is_not_marked_partial(git_repo: Path) -> None:

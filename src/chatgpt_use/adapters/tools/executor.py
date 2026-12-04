@@ -492,16 +492,16 @@ def _why(exc: jsonschema.ValidationError) -> str:
 #: The footer of a result cut short by something OTHER than the cap — a
 #: descendant that outlived the command and kept the output pipe open.
 _TRUNCATION_CUT_SHORT = (
-    "\n\n[git output is PARTIAL: a process this command started kept the output "
-    "pipe open after it exited, so the capture stopped early. This is not a size "
-    "limit — re-run the command, or redirect its output to a file.]"
+    "\n\n[git: PARTIAL — a process this command started kept the output pipe "
+    "open after it exited, so the capture stopped early. This is not a size limit "
+    "— re-run the command, or redirect its output to a file.]"
 )
 
 
 def _truncation_note(kind: str, limit: int) -> str:
     """The honest footer of a result that was cut at the pipe."""
     return (
-        f"\n\n[{kind} output stopped at {limit} characters; the result is PARTIAL. "
+        f"\n\n[{kind}: PARTIAL — output stopped at {limit} characters. "
         "Narrow it: `git diff -- <path>`, `--stat`, or a shorter revision range.]"
     )
 
@@ -509,7 +509,7 @@ def _truncation_note(kind: str, limit: int) -> str:
 def _budget_note(kind: str, shown: int, limit: int, extra: str = "") -> str:
     """The honest footer of a bounded result."""
     return (
-        f"\n\n[{kind} stopped at {shown} (the limit is {limit}); the result is PARTIAL. "
+        f"\n\n[{kind}: PARTIAL — stopped at {shown} (the limit is {limit}). "
         f"{extra}Narrow the path or the pattern.]"
     )
 
@@ -749,18 +749,19 @@ PARTIAL_FOOTER_MAX = 2_000
 
 
 def _partial_footer(content: str) -> str:
-    """The trailing note of a result that already says it is incomplete.
+    """The trailing STATUS footer of a result, if it ends with one.
 
-    Recognised by SHAPE, not by an enumeration of the strings this module and
-    `Traversal.note()` happen to produce (reviews R25, R26). Two rounds were
-    spent adding markers and still missing one — `_truncation_note` writes
-    `[git output stopped at …; the result is PARTIAL. …]`, which matched none
-    of them. A footer is a bracketed block that REACHES THE END of the result
-    and admits some form of incompleteness; that is the property that matters,
-    and it does not need updating when a new message is written.
+    A footer is now a single, machine-recognisable shape: `[<kind>: PARTIAL —
+    …]` or `[<kind>: FAILED — …]`, which is what `Traversal.note()` writes and
+    what this module's own `_truncation_note`/`_budget_note`/
+    `_TRUNCATION_CUT_SHORT` were changed to write. They used to spell their own
+    sentences, so every round found another one to add to a list (reviews R25,
+    R26) — and the last attempt matched a KEYWORD, which would have claimed any
+    trailing bracket containing the word "PARTIAL" (review R27).
 
-    It also has to CLOSE: an unterminated `[` near the end is prose, not a
-    footer, and treating it as one would duplicate a fragment of the result.
+    Matching the structure, with one shared vocabulary from the producers, is
+    the property that stays true without a list to maintain: prose in brackets
+    says something, a status footer announces itself.
     """
     text = content.rstrip()
     if not text.endswith("]"):
@@ -769,15 +770,17 @@ def _partial_footer(content: str) -> str:
     if opened == -1:
         return ""
     tail = text[opened:]
-    # One block, not the last of several: a blank line inside means the bracket
-    # is somewhere in the body.
     if "\n\n" in tail:
         return ""
-    # And it must SAY it is incomplete, in one of the words these messages use,
-    # so an ordinary sentence in brackets at the end is left alone.
-    if not any(word in tail for word in ("PARTIAL", "FAILED", "truncated", "cut short")):
+    # `[<kind>: PARTIAL — …]` / `[<kind>: FAILED — …]`, kind being one word.
+    if _FOOTER_SHAPE.match(tail) is None:
         return ""
     return tail
+
+
+#: The one footer shape: a kind, a colon, a status word, and a reason. Anchored
+#: to the whole block, so ordinary bracketed prose never matches.
+_FOOTER_SHAPE = re.compile(r"^\[[^\[\]]{1,80}: (?:PARTIAL|FAILED) — .+\]$", re.DOTALL)
 
 
 def read_window(text: str, *, offset: int, limit: int, max_chars: int) -> str:
