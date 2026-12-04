@@ -14,6 +14,7 @@ from chatgpt_use.adapters.process.output import DRAIN_GRACE, End, wait_bounded
 from chatgpt_use.adapters.tools import executor as _executor_module
 from chatgpt_use.adapters.tools import skills
 from chatgpt_use.adapters.tools.executor import ToolExecutor
+from chatgpt_use.adapters.tools.shell import ShellResult
 from chatgpt_use.adapters.tools.traversal import Traversal
 from chatgpt_use.domain.enums import PermissionMode
 
@@ -680,6 +681,8 @@ def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> N
         _executor_module._truncation_note("git", 200),
         _executor_module._TRUNCATION_CUT_SHORT,
         _executor_module._budget_note("grep", 10, 20),
+        ShellResult(stdout="x", stderr="", exit_code=-9, timed_out=True, timeout=5).render(),
+        ShellResult(stdout="x", stderr="", exit_code=-9, cancelled=True).render(),
     ],
 )
 def test_a_capped_result_keeps_the_footer_its_own_producer_wrote(footer: str) -> None:
@@ -697,7 +700,11 @@ def test_a_capped_result_keeps_the_footer_its_own_producer_wrote(footer: str) ->
     capped = _cap(content)
 
     # The footer's own words survive: not a generic note instead of them.
-    distinctive = footer.strip().lstrip("[")[:40]
+    # A producer may render content BEFORE or AFTER its footer (the shell adds an
+    # exit-code line), so the footer is located by its own words rather than by
+    # taking the last bracket.
+    _kind, _, reason = footer.strip().lstrip("[").partition(": ")
+    distinctive = reason[:40]
     assert distinctive in capped, f"{distinctive!r} was lost in the cut"
     # The size guarantee still holds (review R24).
     assert len(capped) <= (

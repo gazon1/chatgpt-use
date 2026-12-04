@@ -763,26 +763,30 @@ def _partial_footer(content: str) -> str:
     the property that stays true without a list to maintain: prose in brackets
     says something, a status footer announces itself.
     """
-    text = content.rstrip()
-    if not text.endswith("]"):
-        return ""
-    opened = text.rfind("[")
-    if opened == -1:
-        return ""
-    tail = text[opened:]
-    if "\n\n" in tail:
-        return ""
-    # `[<kind>: PARTIAL — …]` / `[<kind>: FAILED — …]`, kind being one word.
-    if _FOOTER_SHAPE.match(tail) is None:
-        return ""
-    return tail
+    # Scanned from the END backwards, and it does NOT have to be the very last
+    # block (review R30): the shell renders `[bash: PARTIAL — …]` and then
+    # `[exit code: N]` after it, so demanding the absolute tail lost the footer
+    # the shell had just written. Any footer-shaped block in the trailing region
+    # is the one to keep.
+    for match in reversed(list(_FOOTER_SHAPE.finditer(content))):
+        # Only near the end: a footer-shaped line in the BODY is part of the
+        # result, and re-appending it would duplicate content.
+        if len(content) - match.end() > _FOOTER_TRAILING_SLACK:
+            break
+        return match.group(0)
+    return ""
 
 
 #: The one footer shape: a KIND, a colon, a status word, and a reason. A kind is
 #: an identifier, not a sentence (review R28): allowing any characters let
 #: `[Explanation: PARTIAL — these are above]` through. Anchored to the whole block.
 #: The reason is bounded, so a pathological result cannot make the match expensive.
-_FOOTER_SHAPE = re.compile(r"^\[[a-z][a-z_]{0,31}: (?:PARTIAL|FAILED) — .{1,4000}\]$", re.DOTALL)
+_FOOTER_SHAPE = re.compile(r"\[[a-z][a-z_]{0,31}: (?:PARTIAL|FAILED) — .{1,4000}?\]", re.DOTALL)
+
+#: How far after a footer the result may still end for it to count as trailing.
+#: The shell appends `[exit code: N]`; nothing legitimate follows a footer by
+#: more than a short line or two.
+_FOOTER_TRAILING_SLACK = 200
 
 
 def read_window(text: str, *, offset: int, limit: int, max_chars: int) -> str:

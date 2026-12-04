@@ -56,14 +56,20 @@ class ShellResult:
     timeout: int = 0
 
     def render(self) -> str:
-        note = None
+        # Both notes are TRAILING footers in the unified shape (review R30). The
+        # timeout one used to be PREPENDED, which also made it invisible to
+        # `_cap`: a timed-out result that had to be cut lost the sentence saying
+        # the command was killed, so the model read a short output with no idea
+        # why it was short.
+        footer = ""
         if self.cancelled:
-            note = "[cancelled — the command was stopped]"
+            footer = "\n[bash: FAILED — the command was cancelled and stopped.]"
         elif self.timed_out:
-            note = f"[timed out after {self.timeout}s — the command was killed; output is partial]"
+            footer = (
+                f"\n[bash: PARTIAL — timed out after {self.timeout}s, so the command "
+                "was killed; this is what it printed before that.]"
+            )
         out = ""
-        if note:
-            out += note + "\n"
         if self.stdout:
             out += self.stdout
         if self.stderr:
@@ -81,6 +87,7 @@ class ShellResult:
             )
         elif self.truncated:
             out += f"\n[bash: PARTIAL — output stopped at {BASH_OUTPUT_CAP} characters.]"
+        out += footer
         if self.exit_code != 0 and not self.cancelled:
             out += f"\n[exit code: {self.exit_code}]"
         return out or "(no output)"
