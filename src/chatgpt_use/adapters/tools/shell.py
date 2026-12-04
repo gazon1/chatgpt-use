@@ -73,12 +73,14 @@ class ShellResult:
         if self.pipe_held:
             # Not the cap: a process the command started outlived the shell and
             # kept stdout open, so the read stopped at the grace limit.
+            # The unified footer shape (review R29 audit): `[<kind>: PARTIAL —`
+            # `…]`, so `_cap` recognises this one too and it survives a cut.
             out += (
-                "\n[a descendant of the command held stdout open after it exited; "
-                "output is PARTIAL]"
+                "\n[bash: PARTIAL — a descendant of the command held stdout open "
+                "after it exited, so the capture stopped early.]"
             )
         elif self.truncated:
-            out += f"\n[output truncated at {BASH_OUTPUT_CAP} characters]"
+            out += f"\n[bash: PARTIAL — output stopped at {BASH_OUTPUT_CAP} characters.]"
         if self.exit_code != 0 and not self.cancelled:
             out += f"\n[exit code: {self.exit_code}]"
         return out or "(no output)"
