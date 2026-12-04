@@ -113,9 +113,61 @@ def _fresh_directory(repo: Path) -> Path:
     `mkdtemp` gives us an empty directory that is ours alone. `git worktree add`
     accepts an existing empty directory, so nothing here removes anything: a
     collision simply cannot name a path that already had contents.
+
+    The reservation is recorded next to the directory, in a marker file that
+    names the directory's identity (`dev:ino`). Cleanup reads it back before
+    it removes anything: a path that is no longer the directory we created is
+    somebody else's, and a cleanup that removes it destroys data it never
+    owned (review R10).
     """
 
-    return Path(tempfile.mkdtemp(prefix=f"chatgpt-use-review-{os.getpid()}-"))
+    path = Path(tempfile.mkdtemp(prefix=f"chatgpt-use-review-{os.getpid()}-"))
+    if any(path.iterdir()):
+        # `mkdtemp` never returns a directory with contents, so this directory
+        # is not the one it made: it was replaced between the call and the
+        # check. Refuse it, and leave it alone.
+        raise GitError(
+            f"the reserved review directory {str(path)!r} is not empty, so it is not the "
+            "directory this run reserved. Nothing was removed: the directory was left as it "
+            "is."
+        )
+    status = path.stat()
+    _owner_marker(path).write_text(f"{status.st_dev}:{status.st_ino}\n", encoding="utf-8")
+    return path
+
+
+def _owner_marker(worktree: Path) -> Path:
+    """The file next to a reserved directory that proves this run owns it."""
+    return worktree.with_name(f"{worktree.name}.owner")
+
+
+def _is_ours(worktree: Path) -> bool:
+    """Whether the path is still the directory this run reserved.
+
+    The marker names the directory's identity, not its path: a path that was
+    replaced by another directory (or removed and reused) is not ours, and
+    must not be removed by our cleanup.
+    """
+    try:
+        recorded = _owner_marker(worktree).read_text(encoding="utf-8").strip()
+        status = worktree.stat()
+    except OSError:
+        return False
+    return recorded == f"{status.st_dev}:{status.st_ino}"
+
+
+def _remove_if_ours(worktree: Path) -> None:
+    """Remove the reserved directory, but only while it is still ours.
+
+    The marker names the directory's identity, so a path that was replaced
+    after the reservation is not ours: removing it would destroy data this run
+    never owned (review R10).
+    """
+    if not _is_ours(worktree):
+        return
+    shutil.rmtree(worktree, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        _owner_marker(worktree).unlink()
 
 
 def _copy_changes(
@@ -346,14 +398,14 @@ def cleanup_workspace(ws: ReviewWorkspace) -> None:
     """Remove the worktree and its registration. Never raises."""
     repo = getattr(ws, "repo", None)
     if repo is None:
-        shutil.rmtree(ws.dir, ignore_errors=True)
+        _remove_if_ours(ws.dir)
         return
     try:
         _cleanup_located(GitFacade.discover(repo), ws.dir)
     except Exception:
         # Discovery itself can fail (the repository went away); the directory
         # we reserved is still ours to remove.
-        shutil.rmtree(ws.dir, ignore_errors=True)
+        _remove_if_ours(ws.dir)
 
 
 def _cleanup_located(git: GitFacade, worktree: Path) -> None:
@@ -362,10 +414,20 @@ def _cleanup_located(git: GitFacade, worktree: Path) -> None:
     Every `run` here leaves the flag unset: a cancellation is exactly when this
     has to finish, so passing the caller's event would let the cancel stop the
     removal and leave the directory registered on disk.
+
+    The directory is removed only when it is still the one this run reserved.
+    A path that was replaced after the reservation is somebody else's data, and
+    removing it would destroy content this run never owned (review R10).
     """
+    if not _is_ours(worktree):
+        # Not ours: the registration is left for `prune` to sort out, and the
+        # directory is left exactly as it is.
+        return
     with contextlib.suppress(Exception):
         git.run("worktree", "remove", "--force", str(worktree), check=False)
     shutil.rmtree(worktree, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        _owner_marker(worktree).unlink()
     with contextlib.suppress(Exception):
         git.run("worktree", "prune", check=False)
 

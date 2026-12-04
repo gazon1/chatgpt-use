@@ -220,7 +220,7 @@ writes to stdout.
 | `agent-mcp` | receipt and cancel marker per request; channel events; no ledger line of its own | `cmd::agent_mcp::tests::initialize_result`, `…::tool_list`, `…::tool_result`; `tests/agent_mcp_stdio.rs` |
 | `handoff` | ledger line **always**, dry-run included; with `--execute`, also spawns the executor | `cmd::handoff::tests::test_verdict_blocked_returns_err`, `…::test_verdict_revise_returns_err`, `…::test_render_instruction_proceed` |
 | `init` | creates the state dir, writes `auth.json`, mode 0600 on unix | none — the path is covered through `mcp`, which loads the file `init` writes |
-| `work` | ledger line; drives the MCP connector | `cmd::work::tests::status_done_detected_at_tail`, `…::thin_report_accepts_real_output`, `…::thin_report_flags_hedging` |
+| `work` | ledger line; drives the MCP connector | `tests/python/test_workflows.py::test_an_ambiguous_or_stale_status_marker_is_not_done`, `…::test_a_final_done_marker_is_done`, `…::test_a_thin_report_is_never_re_sent` |
 | `refresh` | opens the settings page in the browser; ledger line | none — browser-driven end to end |
 | `status` | **no request state**: creates no receipt, marker or ledger line, and never touches the browser. It does inherit the process-wide update check (below) | `receipt::tests::only_a_proven_unsent_request_frees_its_id`; `tests/contract_cli.rs::status_with_an_unknown_id_fails_the_same_way` |
 | `resume` | updates the receipt; never sends | `cmd::resume::tests::attaches_to_a_detached_request_with_a_conversation`, `…::never_attaches_under_a_live_owner`, `…::a_request_without_a_conversation_is_submission_unknown_not_resent` |

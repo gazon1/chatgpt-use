@@ -582,8 +582,10 @@ This is a clever hack on a surface that was never meant to be an API. We're upfr
   server it may not see the tools until a manual Refresh. `chatgpt-use refresh` automates that click
   (live-verified against the settings UI); the closed loop is otherwise hands-off.
 - **Instant tool-calling is run-to-run flaky.** On the connector, ChatGPT-Instant sometimes hedges
-  instead of calling a tool. `work --retries` re-nudges on a thin report, and `--loop` lets a task span
-  many tool steps — but expect the occasional turn that needs a nudge.
+  instead of calling a tool. `work` sends the task once and reports a thin or hedging reply as
+  `incomplete` — it does not send the task again on the strength of a summary, because a thin
+  summary does not prove that the tools did not run. `--loop` (with `--max-turns`) continues a task
+  across turns.
 - **One window, one turn at a time.** The web surface is concurrency-1: a single logged-in tab, and an
   account that rate-limits per account rather than per tab. Two things enforce that:
 
@@ -703,7 +705,7 @@ tags, waits for the PyPI publish, and prints the `uvx` / `uv tool` lines for the
 # Each message @-mentions the app (--connector, default chatgpt-use) so its
 # tools are offered; --model current skips the model picker.
 chatgpt-use work "<task>"
-#   --retries N    re-nudge if the report is thin / hedging (no real tool output). default 1
+#   --retries N    deprecated and ignored: accepted so existing commands still parse. default 1
 #   --loop         multi-turn: ChatGPT ends each report STATUS: DONE|CONTINUE; we auto-
 #                  send "continue" until DONE — lets ONE task span many tool steps
 #   --max-turns N  cap on loop turns (default 8)
@@ -933,8 +935,9 @@ in `docs/architecture.md`, the test suite in `docs/testing.md`.
 - [x] **Closed-loop robustness** — `work` waits through multi-minute connector turns (chip-only
   active-tool detection that never matches the reply's own prose; a hard idle ceiling so a finished
   reply's DOM re-render can't wedge the wait; ≥1200s per-turn budget; heartbeat logs `msgs`/`len`),
-  retries a thin/hedging report (`--retries`), and spans many tool steps via a `STATUS: DONE|CONTINUE`
-  sentinel (`--loop`/`--max-turns`). Scheduling recipe (cron) in the README.
+  reports a thin/hedging reply as `incomplete` without sending the task again, and spans many tool
+  steps via a `STATUS: DONE|CONTINUE` sentinel (`--loop`/`--max-turns`). Scheduling recipe (cron) in
+  the README.
   **Live-verified**: a single `work` turn returned the 3 real latest commit subjects + `pyproject.toml`
   version `0.0.1`; `--loop` advanced turn 1 → "continue" → turn 2 against live ChatGPT-Instant.
 - [x] **Persistent terminal** — under `--profile full`, `bash` is a real shell session: cwd + exported

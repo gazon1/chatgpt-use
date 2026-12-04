@@ -51,6 +51,20 @@ class FakeTurn:
 
 
 @dataclass
+class _BlockingTurn:
+    """A turn that answers never: the review can be cancelled while it runs."""
+
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+    sent: list[str] = field(default_factory=list)
+
+    async def run(self, message: str, *, budget: float | None = None, images: Any = ()) -> str:
+        self.sent.append(message)
+        self.started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+@dataclass
 class FakeSession:
     turn: Any
 
@@ -299,6 +313,45 @@ def test_review_cleans_up_when_the_channel_fails(
     )
     assert outcome.status is RequestStatus.failed
     assert not saw_cwd[0].exists(), "a failure still removes the worktree"
+
+
+def test_a_cancelled_review_keeps_the_worktree_when_asked(
+    repo: Path, git: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--keep is a promise about the workspace, and it holds on cancellation too."""
+    monkeypatch.chdir(repo)
+    turn = _BlockingTurn()
+    saw_cwd: list[Path] = []
+
+    def _executor(**kw: Any) -> RecordingExecutor:
+        saw_cwd.append(kw["cwd"])
+        return RecordingExecutor()
+
+    async def drive() -> None:
+        task = asyncio.create_task(
+            workflows.run_review(
+                ReviewRequest(base="main", keep=True),
+                channel_factory=_factory(FakeChannel(FakeSession(turn))),
+                tool_executor=_executor,
+                specs_for_profile=lambda profile: SPECS,
+                workspace=worktree.GitWorktree(),
+                say=lambda _line: None,
+            )
+        )
+        await asyncio.wait_for(turn.started.wait(), timeout=30)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(drive())
+    assert saw_cwd, "the review never reached the agent loop"
+    listed = git("worktree", "list", "--porcelain", cwd=repo)
+    try:
+        assert saw_cwd[0].exists(), "--keep must survive the cancellation"
+        assert str(saw_cwd[0]) in listed, "--keep must survive the cancellation, registration too"
+    finally:
+        git("worktree", "remove", "--force", str(saw_cwd[0]), cwd=repo)
+        git("worktree", "prune", cwd=repo)
 
 
 def test_review_refuses_outside_a_repository(
@@ -674,7 +727,21 @@ def test_no_reply_text_can_confirm_execution(reply: str) -> None:
     assert unconfirmed is True
     # And it SAYS so, rather than reporting a silent `incomplete`.
     assert said and "correlated" in said[0]
-    assert reply is not None  # the text is not consulted at all
+    # The reply itself must not change the verdict: it is handed to the
+    # workflow, and the workflow still cannot confirm that anything ran, and
+    # still does not send the task again.
+    turn = FakeTurn([reply])
+    outcome = asyncio.run(
+        workflows.run_work(
+            WorkRequest(task="t"),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.incomplete, (
+        "the reply text was read as evidence that the task ran"
+    )
+    assert len(turn.sent) == 1, "the task was sent again on the strength of the text"
 
 
 def test_a_confident_status_done_is_not_completion() -> None:
@@ -846,7 +913,7 @@ def test_the_rendered_instruction_has_the_sections_the_executor_reads() -> None:
 
 
 def test_a_cancelled_review_removes_the_worktree(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, git: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`CancelledError` is a BaseException: only `finally` cleans up for it."""
     import anyio
@@ -885,6 +952,8 @@ def test_a_cancelled_review_removes_the_worktree(
 
     anyio.run(scenario)
     assert not saw_cwd[0].exists(), "cancellation still removes the worktree"
+    listed = git("worktree", "list", "--porcelain", cwd=repo)
+    assert str(saw_cwd[0]) not in listed, "the registration of the worktree is gone too"
 
 
 def test_a_cancelled_review_task_ends_cancelled_and_removes_the_worktree(
