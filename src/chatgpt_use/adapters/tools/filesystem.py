@@ -61,11 +61,20 @@ LIST_MAX_ENTRIES = 5_000
 LIST_MAX_VISITED = 20_000
 
 
-#: `errno` values meaning "this kernel does not do `openat2` that way", so the
-#: caller may fall back. Anything ELSE is a real refusal and is raised.
-_ENOSYS = 38
-_EINVAL = 22
-_EPERM = 1
+#: `errno` values meaning "this kernel does not HAVE `openat2`", so the caller
+#: may fall back to the descriptor walk. Deliberately short (review R53):
+#:
+#: - `ENOSYS`: the syscall does not exist here.
+#: - `EINVAL`: the kernel does not accept this `open_how` — an old kernel, or a
+#:   caller-side mistake. A MISTAKE is not a reason to weaken the guarantee,
+#:   which is exactly how the `mode` bug hid itself for a round; the caller's
+#:   own tests now pin that the strong path is taken.
+#:
+#: **`EPERM` is NOT here.** It means a policy — seccomp, an LSM, a container —
+#: DENIED the call. Falling back there would trade a kernel-enforced containment
+#: guarantee for a weaker one precisely when a security layer objected, which is
+#: the one moment that must fail closed.
+_FALLBACK_ERRNOS = frozenset({38})  # ENOSYS
 
 #: `openat2`'s "the result must stay inside the directory you gave me" flag.
 #: This is the ONE guarantee a descriptor walk cannot give on its own: a
@@ -124,7 +133,16 @@ def open_in_tree(root_fd: int, relative: str, flags: int, mode: int = 0o644) -> 
             # rejects a non-zero mode without `O_CREAT`/`O_TMPFILE` with `EINVAL`,
             # which this function would have read as "no openat2 here" and taken
             # the WEAKER fallback for every parent resolution (review R52).
-            created = bool(flags & (os.O_CREAT | getattr(os, "O_TMPFILE", 0)))
+            # `O_TMPFILE` is a FLAG VALUE, not a bit: on Linux it is 0o20200000,
+            # which CONTAINS `O_DIRECTORY` (0o200000), so any mask test against it
+            # is true for an ordinary directory open. Twice-repeated mistake:
+            # `flags & O_TMPFILE` and `flags & O_TMPFILE`-based masks both said
+            # "this call creates" and kept `mode` non-zero, so the kernel answered
+            # EINVAL for every directory open. The test below asserts the syscall
+            # SUCCEEDS, which is what caught it.
+            created = bool(flags & os.O_CREAT) or (
+                getattr(os, "O_TMPFILE", 0) != 0 and flags == getattr(os, "O_TMPFILE", 0)
+            )
             how = _OpenHow(
                 flags=flags,
                 mode=mode if created else 0,
@@ -142,7 +160,7 @@ def open_in_tree(root_fd: int, relative: str, flags: int, mode: int = 0o644) -> 
         if result >= 0:
             return result
         errno = ctypes.get_errno()
-        if errno not in (_ENOSYS, _EINVAL, _EPERM):
+        if errno not in _FALLBACK_ERRNOS:
             raise OSError(errno, os.strerror(errno))
     # No `openat2`: walk the components ourselves. The final one is opened with
     # the caller's flags and `O_NOFOLLOW`; every directory before it, with

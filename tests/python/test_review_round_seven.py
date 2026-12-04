@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import platform
 import threading
@@ -824,26 +825,46 @@ def test_the_no_openat2_fallback_refuses_dotdot_and_symlinked_parents(
         os.close(root_fd)
 
 
-def test_openat2_is_actually_USED_for_directory_opens(tmp_path: Path) -> None:
-    """Review R52: `mode` was non-zero without `O_CREAT`, so the kernel answered
-    `EINVAL` — which the code read as "no openat2" and quietly fell back for
-    every parent resolution, keeping the weaker guarantee while documenting the
-    stronger one.
+def test_openat2_succeeds_for_directory_opens_and_is_not_silently_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review R53: the previous test would PASS with the broken `mode`.
+
+    It only asserted that a directory could be opened, and the broken code
+    answered EINVAL, fell back to the component walk and succeeded too. This
+    instruments the syscall call itself: it must be ATTEMPTED and must RETURN A
+    DESCRIPTOR, so a regression to a non-zero `mode` fails here.
     """
     from chatgpt_use.adapters.tools import filesystem
 
     if not filesystem._OPENAT2_NR.get(platform.machine()):
         pytest.skip("openat2 is not available on this platform")
 
+    calls: list[int] = []
+    real_call = ctypes.CDLL
+
+    class _Lib:
+        def syscall(self, number: int, *args: Any) -> int:
+            result = real_call(None, use_errno=True).syscall(number, *args)
+            calls.append(result)
+            return result
+
+        def __getattr__(self, item: str) -> Any:
+            return getattr(real_call(None, use_errno=True), item)
+
+    monkeypatch.setattr(filesystem.ctypes, "CDLL", lambda *a, **k: _Lib())
+
     root = tmp_path / "root"
     (root / "sub").mkdir(parents=True)
     fd = filesystem.open_beneath(root)
     try:
-        # Would raise EINVAL before the fix, because `mode` was 0o644 here.
         opened = filesystem.open_in_tree(fd, "sub", os.O_RDONLY | os.O_DIRECTORY)
         os.close(opened)
     finally:
         os.close(fd)
+
+    assert calls, "openat2 was never attempted"
+    assert calls[0] >= 0, f"openat2 FAILED (errno path) and the fallback ran instead: {calls}"
 
 
 def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> None:
