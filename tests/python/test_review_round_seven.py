@@ -498,7 +498,7 @@ def test_an_untracked_file_swapped_for_a_link_is_not_copied(tmp_path: Path) -> N
 
     filesystem.open_file_beneath = swap_then_open  # type: ignore[assignment]
     try:
-        copied = worktree._materialise(tmp_path, src, dst, worktree._Budget())
+        copied = worktree._materialise(tmp_path, src, dst, worktree._Budget(), tmp_path)
     finally:
         filesystem.open_file_beneath = real_open  # type: ignore[assignment]
 
@@ -611,20 +611,18 @@ def test_a_failing_destination_does_not_close_a_reused_descriptor(tmp_path: Path
 
     before = len(os.listdir("/proc/self/fd"))
 
-    real_create = filesystem.create_file_beneath
+    real_create = filesystem.create_in_tree
 
-    def explode(path: Path, mode: int = 0o644) -> int:
-        if str(path) == str(dst):
-            raise OSError("no space")
-        return real_create(path, mode)
+    def explode(root_fd: int, relative: str, **kwargs: Any) -> None:
+        raise OSError("no space")
 
-    filesystem.create_file_beneath = explode  # type: ignore[assignment]
+    filesystem.create_in_tree = explode  # type: ignore[assignment]
     try:
         # A destination that cannot be created is a SKIPPED entry, not a crash:
         # the review must still see everything else.
-        assert worktree._materialise(tmp_path, src, dst, worktree._Budget()) is False
+        assert worktree._materialise(tmp_path, src, dst, worktree._Budget(), tmp_path) is False
     finally:
-        filesystem.create_file_beneath = real_create  # type: ignore[assignment]
+        filesystem.create_in_tree = real_create  # type: ignore[assignment]
 
     after = len(os.listdir("/proc/self/fd"))
     assert after <= before, f"{after - before} descriptors leaked on a failed copy"
@@ -663,7 +661,7 @@ def test_the_worktree_destination_cannot_be_swapped_for_a_link(tmp_path: Path) -
     filesystem.ensure_directory = ensure_then_swap  # type: ignore[assignment]
     try:
         copied = worktree._materialise(
-            tmp_path, src, work / "sub" / "notes.txt", worktree._Budget()
+            tmp_path, src, work / "sub" / "notes.txt", worktree._Budget(), work
         )
     finally:
         filesystem.ensure_directory = real_ensure  # type: ignore[assignment]
@@ -741,6 +739,51 @@ def test_a_skill_directory_swapped_for_a_link_is_not_walked(tmp_path: Path) -> N
 
     content = skills.read_skill(skills.SkillRoots(path=root), "demo")
     assert "leak.txt" not in content, content
+
+
+def test_a_renamed_directory_is_a_KNOWN_gap_not_a_claim(tmp_path: Path) -> None:
+    """Review R50: `RESOLVE_BENEATH` does NOT stop a rename — recorded, not hidden.
+
+    The reviewer was right that a descriptor pins an inode, not its ancestry.
+    What this pins down is that `openat2(RESOLVE_BENEATH)` does not fix it
+    either: resolution is relative to the DESCRIPTOR, so a directory renamed
+    elsewhere still accepts writes through it. Measured, and asserted so the
+    documentation cannot drift back into claiming otherwise.
+
+    What IS guaranteed: no symlinked component is followed, `..` cannot climb
+    out, and a destination outside the worktree by PATH is refused.
+    """
+    from chatgpt_use.adapters.tools import filesystem
+
+    inside = tmp_path / "work"
+    inside.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    root_fd = filesystem.open_beneath(inside)
+    try:
+        moved = outside / "work"
+        inside.rename(moved)
+        # The known gap: the descriptor follows the directory it names.
+        filesystem.create_in_tree(root_fd, "new.txt")
+        assert (moved / "new.txt").exists()
+    finally:
+        os.close(root_fd)
+
+
+def test_create_in_tree_still_creates_inside_the_tree(tmp_path: Path) -> None:
+    """The refusal above must not have made the ordinary case impossible."""
+    from chatgpt_use.adapters.tools import filesystem
+
+    (tmp_path / "sub").mkdir()
+    root_fd = filesystem.open_beneath(tmp_path)
+    try:
+        filesystem.create_in_tree(root_fd, "sub/a.txt", mode=0o600)
+    finally:
+        os.close(root_fd)
+
+    assert (tmp_path / "sub" / "a.txt").exists()
+    assert (tmp_path / "sub" / "a.txt").stat().st_mode & 0o777 == 0o600
 
 
 def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> None:

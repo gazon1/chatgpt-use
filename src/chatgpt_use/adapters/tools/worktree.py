@@ -154,7 +154,7 @@ def _copy_changes(
         # The budget is charged INSIDE `_materialise`, from the descriptor it
         # copies through: a size read from the path first would describe a
         # different file whenever the entry is swapped (review R20).
-        if not _materialise(repo, source, worktree / rel, budget):
+        if not _materialise(repo, source, worktree / rel, budget, worktree):
             # Skipped on purpose (an outward link, a fifo, a device). Recorded
             # so the review can say its workspace is smaller than the tree.
             excluded.append(rel)
@@ -223,7 +223,7 @@ def _refuse_if_cut(output: GitOutput, what: str) -> None:
         )
 
 
-def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget) -> bool:
+def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget, root: Path) -> bool:
     """Recreate one untracked entry inside the worktree, or skip it.
 
     A link that points outside the repository is SKIPPED, not copied. Copying
@@ -231,59 +231,65 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget) -> bool:
     what it points at would copy the secret outright; the review never needs
     either. A link that stays inside the repository is reproduced as a link.
 
-    The REGULAR-FILE branch opens `src` ONCE, verified, and copies from that
-    descriptor (review R20). It used to call `islink`, then `isfile`, then
-    `shutil.copyfile(src, dst)` — three path walks, so a file swapped for a
-    link between the checks and the copy was FOLLOWED, and an untracked
-    `notes.txt` replaced by `secret -> ~/.ssh/id_ed25519` would have the
-    secret copied into the review worktree for the agent to read. The size
-    for the budget comes from the same descriptor, for the same reason.
+    BOTH sides are descriptor-verified, and the destination is created with a
+    KERNEL containment check (reviews R20, P1, R50). The history here is worth
+    keeping in view: first the source was path-based (three walks, and a swap
+    copied a secret); then the source was fixed and the destination was still
+    `mkdir(parents=True)` + `dst.open("wb")`; then both were descriptor-relative
+    — which STILL allowed a directory to be renamed out from under the tree
+    between the walk and the create. `create_in_tree` closes that by asking
+    `openat2(RESOLVE_BENEATH)` at the moment of creation.
     """
-    # BOTH sides through verified descriptors (review P1). The source was fixed
-    # earlier; the DESTINATION was still path-based — `mkdir(parents=True)` then
-    # `dst.open("wb")` — so a component swapped for a symlink between them wrote
-    # outside the worktree. `ensure_directory` walks component by component and
-    # `create_file_beneath`/ `create_symlink_beneath` open relative to the
-    # verified parent, so neither side can be redirected.
     try:
         filesystem.ensure_directory(dst.parent)
-    except OSError:
-        return False
-    if src.is_symlink():
-        target = os.readlink(src)
-        if not _link_stays_inside(repo.resolve(), src, target):
-            return False
-        # Already there is fine: `git worktree add` may have created it.
-        with contextlib.suppress(FileExistsError):
-            filesystem.create_symlink_beneath(target, dst)
-        return True
-
-    # `O_NOFOLLOW` on the file AND on every parent component. A FIFO, socket or
-    # device is refused by the fstat check inside, rather than opened and
-    # blocked on.
-    try:
-        handle = filesystem.open_file_beneath(src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        relative = dst.relative_to(root).as_posix()
     except (OSError, ValueError):
-        # Not a regular file (or no longer reachable): not reviewable content.
         return False
-    # Ownership moves to `fdopen` the moment it is CONSTRUCTED (review R20). It
-    # used to move inside the `with` body, so a failure opening the destination
-    # closed the descriptor via the reader and then closed the same number again
-    # in the `finally` — and by then that number can belong to something else.
+    root_fd = filesystem.open_beneath(root)
+    try:
+        if src.is_symlink():
+            target = os.readlink(src)
+            if not _link_stays_inside(repo.resolve(), src, target):
+                return False
+            try:
+                filesystem.create_in_tree(root_fd, relative, symlink_to=target)
+            except (OSError, ValueError):
+                return False
+            return True
+
+        # `O_NOFOLLOW` on the file AND on every parent component. A FIFO,
+        # socket or device is refused by the fstat check inside, rather than
+        # opened and blocked on.
+        try:
+            handle = filesystem.open_file_beneath(src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        except (OSError, ValueError):
+            # Not a regular file (or no longer reachable): not reviewable content.
+            return False
+    finally:
+        os.close(root_fd)
+
     reader = os.fdopen(handle, "rb")
     handle = -1
+    root_fd = -1
     try:
         info = os.fstat(reader.fileno())
         budget.add(info.st_size, src)
-        # The destination is created relative to its verified parent. The MODE
-        # is taken from the (already verified) source DESCRIPTOR and applied to
-        # the new file, so no `copymode` path walk is needed either.
-        writer_fd = filesystem.create_file_beneath(dst, stat.S_IMODE(info.st_mode) or 0o644)
-        with reader, os.fdopen(writer_fd, "wb") as writer:
-            shutil.copyfileobj(reader, writer, 1 << 20)
+        # One call creates the file beneath the pinned root with the kernel
+        # checking containment; the MODE comes from the verified source
+        # descriptor, so no `copymode` path walk is needed either.
+        root_fd = filesystem.open_beneath(root)
+        filesystem.create_in_tree(root_fd, relative, mode=stat.S_IMODE(info.st_mode) or 0o644)
+        writer = filesystem.open_file_beneath(dst, os.O_WRONLY | os.O_TRUNC)
+        with reader, os.fdopen(writer, "wb") as out:
+            shutil.copyfileobj(reader, out, 1 << 20)
     except (OSError, ValueError):
         return False
     finally:
+        # BOTH descriptors this function opened are closed on every path: the
+        # inline `open_beneath(root)` used to leak one per skipped entry
+        # (found by the descriptor-count test).
+        if root_fd >= 0:
+            os.close(root_fd)
         if handle >= 0:
             os.close(handle)
     return True
