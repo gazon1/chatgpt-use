@@ -22,6 +22,18 @@ it stays blocked). A device node has the same problem with a worse ending, and
 a directory raises an unhelpful `IsADirectoryError`. The check is the same
 `fstat`-after-open discipline the token store uses, so it also covers a path
 that is swapped between the stat and the open.
+
+THE API IS ONE HELD DESCRIPTOR. `Tree` opens the workspace root once,
+component by component, and every operation below is named RELATIVE to that
+descriptor: `read_file`, `write_file`, `edit_file` and `list_dir` go
+through it, and so does the review worktree, which holds the repository's root
+and the worktree's root the same way. A path is walked once — to find out what
+the caller's path means — and never again.
+
+The path-based helpers that remain (`open_beneath`, `open_file_beneath`) are
+the primitives the descriptor API is built from, and the skills reader — whose
+root is deliberately OUTSIDE the workspace — is the one caller that still names
+a path.
 """
 
 from __future__ import annotations
@@ -31,6 +43,7 @@ import ctypes
 import os
 import platform
 import stat
+import threading
 from pathlib import Path
 
 from .traversal import Traversal
@@ -41,8 +54,19 @@ __all__ = [
     "READ_MAX_CHARS",
     "READ_MAX_LINES",
     "READ_WINDOW_LINES",
-    "read_window_streaming",
+    "Tree",
+    "atomic_write_in_tree",
+    "create_in_tree",
+    "ensure_directory_in_tree",
+    "open_beneath",
+    "open_file_beneath",
+    "open_in_tree",
+    "open_regular_in_tree",
+    "read_verified_in_tree",
+    "read_window_in_tree",
+    "resolve_relative",
     "walk_entries",
+    "walk_entries_from",
 ]
 
 #: Lines `read_file` returns when the caller names no `limit`.
@@ -181,6 +205,405 @@ def open_in_tree(root_fd: int, relative: str, flags: int, mode: int = 0o644) -> 
             os.close(opened_fd)
 
 
+def open_regular_in_tree(root_fd: int, relative: str, flags: int) -> int:
+    """Open `relative` under `root_fd`, and insist that it is a regular file.
+
+    The type is judged from the DESCRIPTOR (`fstat`), which is the only thing
+    that cannot change under us, and the descriptor is what the caller reads
+    through — the path is never used again (review P3).
+    """
+    handle = open_in_tree(root_fd, relative, flags)
+    try:
+        info = os.fstat(handle)
+    except BaseException:
+        os.close(handle)
+        raise
+    if not stat.S_ISREG(info.st_mode):
+        os.close(handle)
+        raise ValueError(
+            f"{relative} is not a regular file ({_kind(info.st_mode)}); only files can be read"
+            + (" — use list_dir for a directory" if stat.S_ISDIR(info.st_mode) else "")
+        )
+    return handle
+
+
+def ensure_directory_in_tree(root_fd: int, relative: str) -> None:
+    """Create `relative` and any missing parents, under `root_fd`.
+
+    Every component is created relative to the descriptor of the component
+    above it, and an existing one is opened with `O_NOFOLLOW` instead of being
+    trusted, so a component swapped for a symlink stops the call before
+    anything is created through it (review P2).
+    """
+    parts = [part for part in relative.split("/") if part not in ("", ".")]
+    if not parts:
+        return
+    if ".." in parts:
+        raise OSError(f"refusing to traverse '..' in {relative}")
+    fd = root_fd
+    opened: list[int] = []
+    try:
+        for part in parts:
+            try:
+                deeper = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                # Absent: create it relative to the descriptor we verified, so
+                # the new directory cannot land through a swapped component.
+                os.mkdir(part, dir_fd=fd)
+                deeper = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            opened.append(deeper)
+            fd = deeper
+    finally:
+        for handle in opened:
+            os.close(handle)
+
+
+def resolve_relative(
+    root: Path, raw: str, *, must_exist: bool = False, allow_absolute: bool = True
+) -> str:
+    """The caller's path, as a relative path under `root`.
+
+    The confinement is the one the path-based resolver had — no `..`, no
+    absolute path out of the workspace, no symlink out of it — with the result
+    expressed RELATIVE to the root: everything after this call names the
+    object through the root's descriptor rather than through a path.
+
+    `root` must be the RESOLVED root, so that a relative name and the
+    descriptor name the same tree.
+    """
+    req = Path(raw)
+    if not allow_absolute and req.is_absolute():
+        raise ValueError(f"absolute paths are not allowed: {raw!r} — use a workspace-relative path")
+    if any(part == ".." for part in req.parts):
+        raise ValueError(f"path traversal with '..' is not allowed: {raw!r}")
+    joined = req.resolve(strict=False) if req.is_absolute() else (root / req).resolve(strict=False)
+    probe = joined
+    while True:
+        try:
+            real = probe.resolve(strict=True)
+            break
+        except FileNotFoundError:
+            if probe == probe.parent:
+                raise ValueError(f"path escapes the workspace: {raw!r}") from None
+            probe = probe.parent
+    try:
+        real.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"path escapes the workspace root: {raw!r}") from exc
+    try:
+        relative = joined.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"path escapes the workspace root: {raw!r}") from exc
+    if must_exist and not joined.exists():
+        raise FileNotFoundError(f"{joined}")
+    return relative.as_posix()
+
+
+#: The directory lock held across "verify the target, then rename onto it".
+#:
+#: Two reviews (R15, R16) took this apart: a stat and a syscall are separate, so
+#: no amount of re-checking makes an inode-conditional replace atomic. Review
+#: R17 named the two ways that fails — a writer can land between the last stat
+#: and the rename, or between the ownership stat and the unlink — and its own
+#: suggested fix was the right one: `synchronization shared by all writers`.
+#:
+#: So there is a lock instead of a cleverer syscall sequence, and the exchange
+#: and rollback machinery is GONE rather than patched again. Every write in this
+#: process takes this lock for the whole verify-and-rename, so two of our own
+#: edits can no longer interleave.
+#:
+#: WHAT THIS DOES NOT DO (review R18): an external process can still replace the
+#: target between the check and the rename, and that rename would destroy its
+#: file. The lock is a `threading.Lock`, so it means nothing to another process,
+#: and no syscall sequence available here makes an inode-conditional rename
+#: atomic. The precise claim is therefore:
+#:
+#: - no interleaving among THIS process's writes;
+#: - a conflict is DETECTED only when the other file was already in place at
+#:   verification time — a write that lands in the check-to-rename window is not
+#:   detected, and its file is lost.
+#:
+#: That residual window is real and is stated rather than papered over. Closing
+#: it needs the other writer's cooperation (an `flock` both sides honour), which
+#: is not something this tool can require of an arbitrary editor.
+#:
+#: A `threading.Lock`, not a file lock: the tools run on threads of one server
+#: (the local agent loop and the remote MCP server both), and a file lock would
+#: add a second failure mode (stale locks) to buy protection against a
+#: hypothetical other process this tool cannot cooperate with anyway.
+_WRITE_LOCK = threading.Lock()
+
+
+def _current_umask() -> int:
+    """The process umask, read without leaving it changed."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+_UMASK = _current_umask()
+
+
+def atomic_write_in_tree(
+    root_fd: int, relative: str, data: bytes, *, expect: tuple[int, int] | None = None
+) -> None:
+    """Write `data` to `relative` under `root_fd`, atomically.
+
+    Write through a temp file and rename, so a failure leaves the old file. A
+    half-written source file is worse than a refused write: the caller's next
+    read sees a file that no longer parses, and nothing says why.
+
+    The MODE of an existing file is preserved. `mkstemp` creates its file 0600
+    by design, so replacing a script or a private key silently dropped its
+    permissions: observed, a 0755 file became 0600 after one `edit_file`, and
+    the next run of it failed with "permission denied" for no visible reason. A
+    new file keeps `mkstemp`'s 0600 and is then relaxed to what `umask` would
+    have given it, so a plain `write_file` still behaves like `open()`.
+
+    Every step is DESCRIPTOR-RELATIVE and it FAILS CLOSED (reviews P2.3 and R7).
+    The caller's path was resolved to a name under `root_fd`; a process that
+    can write to the workspace can swap a component for a symlink between the
+    check and the write, and a path-based `replace` would follow it. So the
+    parent is opened relative to the root, one component at a time, with
+    `O_NOFOLLOW`, and the temp file, its mode and the rename are all named
+    relative to that final descriptor.
+
+    An earlier version caught the error from opening the parent and carried on
+    with path-based operations. That was the bug: `O_NOFOLLOW` refusing a
+    swapped-in symlink produced EXACTLY the OSError that triggered the
+    path-based fallback, so the race the hardening exists to stop silently
+    re-enabled the unsafe path. There is no fallback now — a parent that cannot
+    be opened safely is a refused write.
+    """
+    parent, _, name = relative.rpartition("/")
+    if not name:
+        raise OSError(f"not a writable path: {relative!r}")
+    dir_fd = root_fd
+    owned = False
+    if parent:
+        dir_fd = open_in_tree(root_fd, parent, os.O_RDONLY | os.O_DIRECTORY)
+        owned = True
+    try:
+        # Held from the first stat to the rename (review R17): see `_WRITE_LOCK`.
+        with _WRITE_LOCK:
+            _write_locked(dir_fd, name, relative, data, expect)
+    finally:
+        # The descriptor is closed HERE, not inside the body (review R18): a
+        # refusal during verification, or a failure before the temp file
+        # exists, would otherwise leave every failed call holding a directory
+        # descriptor until the process ran out of them.
+        if owned:
+            os.close(dir_fd)
+
+
+def _write_locked(
+    dir_fd: int, name: str, relative: str, data: bytes, expect: tuple[int, int] | None
+) -> None:
+    """The body of `atomic_write_in_tree`, with the directory descriptor open.
+
+    Split out only so the lock has a clean scope: every exit from here,
+    including a refusal, releases it.
+    """
+    mode: int | None = None
+    with contextlib.suppress(OSError):
+        # Relative to the directory just opened, so the mode that is preserved
+        # is the file the rename will actually replace.
+        current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        mode = stat.S_IMODE(current.st_mode)
+        if expect is not None and (current.st_dev, current.st_ino) != expect:
+            # Somebody put a DIFFERENT file under this name since it was read.
+            # Renaming over it would destroy a file this call never saw, so it
+            # is refused instead (review R14).
+            raise ValueError(
+                f"{relative} changed since it was read; refusing to replace a file "
+                "this edit did not see"
+            )
+    # `O_EXCL|O_CREAT` by hand rather than `mkstemp`: `mkstemp` names its
+    # file by PATH, which is the one thing this function may not do.
+    temp_name = f".cgu-write-{os.urandom(12).hex()}"
+    handle = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+    # From here the temp name is this call's alone: the lock is held, so no
+    # other write in this process can move a file onto it, and cleanup can
+    # therefore unlink it without asking whose it is (review R17).
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            # `fchmod` takes the DESCRIPTOR: the mode is set on the file
+            # that was just written, not on a name somebody may re-point.
+            os.fchmod(stream.fileno(), mode if mode is not None else 0o666 & ~_UMASK)
+            os.fsync(stream.fileno())
+        if expect is None:
+            # A plain create/overwrite: nothing was read first, so there is
+            # no identity to protect. Both names are relative to the SAME
+            # descriptor, so the rename cannot be redirected by a changed
+            # path component.
+            os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            _replace_holding_lock(temp_name, name, dir_fd, expect, relative)
+    except BaseException:
+        # The temp name is this call's alone while the lock is held, so an
+        # unconditional unlink is safe here: nobody else can have moved a
+        # file onto it.
+        with contextlib.suppress(OSError):
+            os.unlink(temp_name, dir_fd=dir_fd)
+        raise
+
+
+def _replace_holding_lock(
+    temp_name: str,
+    name: str,
+    dir_fd: int,
+    expect: tuple[int, int],
+    relative: str,
+) -> None:
+    """Rename `temp_name` onto `name` only while it is still the file `expect` names.
+
+    Called with `_WRITE_LOCK` already held, which is what makes the stat and
+    the rename one step as far as this process is concerned: no other edit here
+    can slip between them.
+    """
+    current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if (current.st_dev, current.st_ino) != expect:
+        raise ValueError(
+            f"{relative} changed since it was read; refusing to replace a file "
+            "this edit did not see"
+        )
+    os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
+def read_verified_in_tree(
+    root_fd: int, relative: str, *, limit: int, tool: str
+) -> tuple[str, tuple[int, int]]:
+    """Read `relative` through ONE verified descriptor, refusing what is too big.
+
+    The size limit and the content come from the same descriptor, so a swap
+    between the check and the read cannot make them describe different files —
+    and the descriptor was opened relative to the root, so no component of the
+    name can have been re-pointed (review P3).
+    """
+    try:
+        handle = open_regular_in_tree(root_fd, relative, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        raise ValueError(f"{tool}: cannot open {relative}: {exc.strerror or exc}") from None
+    with os.fdopen(handle, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if info.st_size > limit:
+            raise ValueError(f"{tool}: {relative} is {info.st_size} bytes, over the {limit} limit")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        # The file GREW between the fstat and the read; the limit still holds.
+        raise ValueError(f"{tool}: {relative} grew past the {limit} byte limit while being read")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{tool}: {relative} is not valid UTF-8 text") from exc
+    # (device, inode): what a later write compares against, so "the file this
+    # text came from" is a fact rather than a name that can be re-pointed.
+    return text, (info.st_dev, info.st_ino)
+
+
+class Tree:
+    """A held root descriptor, and the operations named relative to it.
+
+    The workspace is opened ONCE, component by component, and every operation
+    below names its target RELATIVE to that descriptor. A path is walked once
+    — to find out what the caller's path means — and never again.
+
+    This is not a new layer above the filesystem: it is the descriptor the
+    module already had, with the operations that use it. The functions below
+    stay the primitives; `Tree` only holds the root and calls them.
+    """
+
+    #: A closed tree answers -1 rather than raising, so a double close is
+    #: harmless and `__del__` can be a plain cleanup.
+    _fd: int = -1
+
+    def __init__(self, root: Path, fd: int) -> None:
+        self._root = root
+        self._fd = fd
+
+    @classmethod
+    def open(cls, root: Path) -> Tree:
+        """Open `root` and hold it."""
+        resolved = Path(root).resolve()
+        return cls(resolved, open_beneath(resolved))
+
+    @property
+    def root(self) -> Path:
+        """The resolved root this tree names."""
+        return self._root
+
+    @property
+    def fd(self) -> int:
+        """The held descriptor."""
+        return self._fd
+
+    def close(self) -> None:
+        """Release the descriptor. Safe to call twice."""
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+    def __enter__(self) -> Tree:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
+
+    def display(self, relative: str) -> str:
+        """The name the caller would recognise, for a message."""
+        if relative in ("", "."):
+            return str(self._root)
+        return os.path.join(str(self._root), relative)
+
+    # -- the operations ------------------------------------------------------
+
+    def resolve(self, raw: str, *, must_exist: bool = False, allow_absolute: bool = True) -> str:
+        """The caller's path, as a name relative to this tree."""
+        return resolve_relative(
+            self._root, raw, must_exist=must_exist, allow_absolute=allow_absolute
+        )
+
+    def ensure_directory(self, relative: str) -> None:
+        """Create `relative` and any missing parents, under this tree."""
+        ensure_directory_in_tree(self._fd, relative)
+
+    def read_window(
+        self, relative: str, *, offset: int, limit: int, max_chars: int = READ_MAX_CHARS
+    ) -> str:
+        """The window of `relative` from 1-based `offset`."""
+        return read_window_in_tree(
+            self._fd, relative, offset=offset, limit=limit, max_chars=max_chars
+        )
+
+    def read_verified(self, relative: str, *, limit: int, tool: str) -> tuple[str, tuple[int, int]]:
+        """Read `relative` through one verified descriptor."""
+        return read_verified_in_tree(self._fd, relative, limit=limit, tool=tool)
+
+    def write(self, relative: str, data: bytes, *, expect: tuple[int, int] | None = None) -> None:
+        """Write `data` to `relative`, atomically."""
+        atomic_write_in_tree(self._fd, relative, data, expect=expect)
+
+    def list(self, relative: str = "") -> tuple[list[str], Traversal]:
+        """The entries under `relative`, relative to it."""
+        if relative in ("", "."):
+            return walk_entries_from(self._fd)
+        fd = open_in_tree(self._fd, relative, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return walk_entries_from(fd)
+        finally:
+            os.close(fd)
+
+    def create(self, relative: str, *, symlink_to: str | None = None, mode: int = 0o644) -> None:
+        """Create `relative` under this tree, refusing `..` and every symlink."""
+        create_in_tree(self._fd, relative, symlink_to=symlink_to, mode=mode)
+
+
 def open_beneath(directory: Path) -> int:
     """A descriptor for `directory`, opened one component at a time, no-follow.
 
@@ -218,41 +641,6 @@ def open_beneath(directory: Path) -> int:
     return fd
 
 
-def ensure_directory(path: Path) -> None:
-    """Create `path` and any missing parents, one component at a time.
-
-    `mkdir(parents=True)` walks a PATH, so a component swapped for a symlink
-    between the workspace check and the call creates the directory OUTSIDE the
-    workspace — and a later refusal of the write does not undo that (review
-    P2). Here every component is created with `dir_fd`, and an existing one is
-    opened with `O_NOFOLLOW` instead of being trusted, so a swapped component
-    stops the call before anything is created through it.
-    """
-    raw = os.path.normpath(path)
-    anchor = Path(raw).anchor or "."
-    rest = Path(raw).parts[1:] if os.path.isabs(raw) else Path(raw).parts
-    fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in rest:
-            if part in ("", "."):
-                continue
-            if part == "..":
-                raise OSError(f"refusing to traverse '..' in {path}")
-            try:
-                deeper = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            except FileNotFoundError:
-                # Absent: create it relative to the descriptor we verified, so
-                # the new directory cannot land through a swapped component.
-                os.mkdir(part, dir_fd=fd)
-                deeper = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = deeper
-    except BaseException:
-        os.close(fd)
-        raise
-    os.close(fd)
-
-
 def open_file_beneath(path: Path, flags: int) -> int:
     """Open `path` relative to its verified parent, and insist it is a file.
 
@@ -280,55 +668,6 @@ def open_file_beneath(path: Path, flags: int) -> int:
             + (" — use list_dir for a directory" if stat.S_ISDIR(info.st_mode) else "")
         )
     return handle
-
-
-def create_file_beneath(path: Path, mode: int = 0o644) -> int:
-    """Create or truncate `path` relative to its verified parent, no-follow.
-
-    The WRITE side of `open_file_beneath` (review P1). Writing through a path —
-    `path.open("wb")`, `shutil.copyfile(src, dst)` — re-walks every component,
-    so a directory swapped for a symlink between "where the parent is" and "open
-    the file" writes OUTSIDE the tree that was checked. Here the parent is
-    reached by descriptors with `O_NOFOLLOW`, and the final open uses
-    `O_NOFOLLOW | O_CREAT`, so neither the components nor the name can be
-    redirected.
-
-    The returned descriptor is the caller's to close (usually via `os.fdopen`).
-    """
-    normalized = Path(os.path.normpath(path))
-    name = normalized.name
-    if not name or name in (".", ".."):
-        raise ValueError(f"not a file path: {path}")
-    parent_fd = open_beneath(normalized.parent)
-    try:
-        return open_in_tree(
-            parent_fd,
-            name,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-            mode,
-        )
-    finally:
-        os.close(parent_fd)
-
-
-def create_symlink_beneath(target: str, path: Path) -> None:
-    """Create `path` as a symlink pointing at `target`, relative to its parent.
-
-    The link is created with `dir_fd`, so a swapped parent component cannot
-    place it outside the checked tree (review P1). `target` is the LINK TEXT and
-    is deliberately not resolved: the caller decided that a link staying inside
-    the repository should be reproduced as a link.
-    """
-    normalized = Path(os.path.normpath(path))
-    name = normalized.name
-    if not name or name in (".", ".."):
-        raise ValueError(f"not a link path: {path}")
-    parent_fd = open_beneath(normalized.parent)
-    try:
-        with contextlib.suppress(FileExistsError):
-            os.symlink(target, name, dir_fd=parent_fd)
-    finally:
-        os.close(parent_fd)
 
 
 def create_in_tree(
@@ -378,10 +717,15 @@ def create_in_tree(
             os.close(parent_fd)
 
 
-def read_window_streaming(
-    path: Path, *, offset: int, limit: int, max_chars: int = READ_MAX_CHARS
+def read_window_in_tree(
+    root_fd: int,
+    relative: str,
+    *,
+    offset: int,
+    limit: int,
+    max_chars: int = READ_MAX_CHARS,
 ) -> str:
-    """The window of `path` from 1-based `offset`, reading only what it needs.
+    """The window of `relative` from 1-based `offset`, reading only what it needs.
 
     Memory is the window, not the file — and not one line of it. `for line in
     handle` would materialise a whole line before any budget applied, and a
@@ -409,36 +753,23 @@ def read_window_streaming(
     # for a writer and the tool hangs before any check can run. With it the
     # open returns at once and the `fstat` below refuses what is not a file.
     #
-    # `open_file_beneath`: the file is opened relative to a VERIFIED parent
-    # descriptor, with `O_NOFOLLOW` on both the parent components and the file
-    # itself, so a component swapped for a symlink after `resolve_path` is
-    # refused instead of followed (review P3). The descriptor is what the read
-    # uses; the path is not consulted again.
+    # The file is opened RELATIVE TO THE ROOT DESCRIPTOR, with `O_NOFOLLOW` on
+    # every component and on the file itself, so a component swapped for a
+    # symlink after the path was resolved is refused instead of followed
+    # (review P3). The descriptor is what the read uses; the path is not
+    # consulted again.
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        handle_raw = open_file_beneath(path, flags)
+        handle_raw = open_regular_in_tree(root_fd, relative, flags)
+    except ValueError as exc:
+        # The type is decided from the DESCRIPTOR, and it has to be decided
+        # HERE: `os.fdopen` itself refuses a directory, so a check after it
+        # never runs and the caller gets a bare `IsADirectoryError` instead of
+        # an answer it can act on.
+        raise ValueError(f"read_file: {exc}") from None
     except OSError as exc:
-        raise ValueError(f"read_file: cannot open {path.name}: {exc.strerror or exc}") from None
-    # The type is decided from the DESCRIPTOR, and it has to be decided HERE:
-    # `os.fdopen` itself refuses a directory, so a check after it never runs and
-    # the caller gets a bare `IsADirectoryError` instead of an answer it can act
-    # on. `os.close` is not needed on the refusal path because `fdopen` owns the
-    # descriptor only when it succeeds.
-    info = os.fstat(handle_raw)
-    if not stat.S_ISREG(info.st_mode):
-        os.close(handle_raw)
-        raise ValueError(
-            f"read_file: {path.name} is not a regular file "
-            f"({_kind(info.st_mode)}); only files can be read"
-            + (" — use list_dir for a directory" if stat.S_ISDIR(info.st_mode) else "")
-        )
+        raise ValueError(f"read_file: cannot open {relative}: {exc.strerror or exc}") from None
     with os.fdopen(handle_raw, "rb") as handle:
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(
-                f"read_file: {path.name} is not a regular file "
-                f"({_kind(info.st_mode)}); only files can be read"
-                + (" — use list_dir for a directory" if stat.S_ISDIR(info.st_mode) else "")
-            )
         line_no = 0
         # The bytes the scan may still spend on the lines it does NOT show.
         skip_budget = _SKIP_BYTE_BUDGET
@@ -566,8 +897,10 @@ def _skip_line(handle: object, read_size: int, budget: int) -> tuple[bool, int]:
             return False, spent
 
 
-def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[list[str], Traversal]:
-    """The entries under `root`, relative to it, up to a budget.
+def walk_entries_from(
+    root_fd: int, *, max_entries: int = LIST_MAX_ENTRIES
+) -> tuple[list[str], Traversal]:
+    """The entries under `root_fd`, relative to it, up to a budget.
 
     Returns the names and how much of the tree was actually read — the same
     vocabulary `grep` and the skill tools use, because the caller has to tell
@@ -576,27 +909,25 @@ def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[li
 
     Symlinks are never followed: a listing must not be a way to enumerate
     outside the workspace, and a link loop must not hang the walk.
+
+    The walk keeps DIRECTORIES OPEN rather than re-opening them by path
+    (review R14). A path-based `scandir(directory)` re-walks the components
+    every time, so an ancestor swapped for a symlink between the workspace
+    check and a LATER `scandir` moved the rest of the walk outside the tree —
+    "we skip symlinks" only ever covered the entry we were looking at. A
+    descriptor, opened relative to its parent with `O_NOFOLLOW`, cannot be
+    re-pointed.
     """
     lines: list[str] = []
     visited = 0
     state = Traversal.complete()
-    # The walk keeps DIRECTORIES OPEN rather than re-opening them by path
-    # (review R14). A path-based `scandir(directory)` re-walks the components
-    # every time, so an ancestor swapped for a symlink between the workspace
-    # check and a LATER `scandir` moved the rest of the walk outside the tree —
-    # "we skip symlinks" only ever covered the entry we were looking at. A
-    # descriptor, opened relative to its parent with `O_NOFOLLOW`, cannot be
-    # re-pointed.
-    #
-    # The root is opened the same way, so the check and the traversal name the
-    # same directory. When even that fails, nothing is claimed about the tree.
-    try:
-        stack: list[tuple[int, Path]] = [(open_beneath(root), root)]
-    except OSError as exc:
-        return [], Traversal.failed(f"cannot read {root.name!r}: {exc.strerror or exc}")
+    # (descriptor, name prefix, owned): the descriptor IS the directory, so a
+    # name swapped in after this point cannot redirect the walk. The root's
+    # descriptor belongs to the caller and is never closed here.
+    stack: list[tuple[int, str, bool]] = [(root_fd, "", False)]
     try:
         while stack:
-            fd, directory = stack.pop()
+            fd, prefix, owned = stack.pop()
             try:
                 with os.scandir(fd) as scanned:
                     for entry in scanned:
@@ -610,29 +941,47 @@ def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[li
                             )
                             lines.sort()
                             return lines, state
-                        state = _record(entry, root, lines, stack, fd, directory, state)
+                        state = _record(entry, prefix, lines, stack, fd, state)
             except OSError as exc:
                 # An unreadable directory is not a budget: the tree may hold
                 # anything, so the listing cannot be called complete.
                 state = state.merge(
-                    Traversal.failed(f"cannot read {directory.name!r}: {exc.strerror or exc}")
+                    Traversal.failed(f"cannot read {prefix or '.'!r}: {exc.strerror or exc}")
                 )
             finally:
-                os.close(fd)
+                if owned:
+                    os.close(fd)
     finally:
-        for fd, _directory in stack:
+        for fd, _prefix, _owned in stack:
             os.close(fd)
     lines.sort()
     return lines, state
 
 
+def walk_entries(root: Path, *, max_entries: int = LIST_MAX_ENTRIES) -> tuple[list[str], Traversal]:
+    """The entries under `root`, relative to it, up to a budget.
+
+    The path-based door for the ONE caller whose root is outside the
+    workspace — the skills reader. The walk itself is descriptor-relative:
+    the root is opened once, and everything under it is reached through that
+    descriptor.
+    """
+    try:
+        fd = open_beneath(root)
+    except OSError as exc:
+        return [], Traversal.failed(f"cannot read {root.name!r}: {exc.strerror or exc}")
+    try:
+        return walk_entries_from(fd, max_entries=max_entries)
+    finally:
+        os.close(fd)
+
+
 def _record(
     entry: os.DirEntry[str],
-    root: Path,
+    prefix: str,
     lines: list[str],
-    stack: list[tuple[int, Path]],
+    stack: list[tuple[int, str, bool]],
     parent_fd: int,
-    parent: Path,
     state: Traversal,
 ) -> Traversal:
     """Note one entry, queue a directory to walk, and report what was skipped.
@@ -646,16 +995,14 @@ def _record(
     omitting whatever the directory held — the one claim a listing must not
     make falsely.
     """
-    # `entry.path` is only the NAME when the directory was opened as a
-    # descriptor, so the path is built from the directory we are walking.
-    path = parent / entry.name
+    name = f"{prefix}/{entry.name}" if prefix else entry.name
     if entry.is_symlink():
         # Named, but not entered: the caller sees it exists and is not asked
         # to follow it.
-        lines.append(_relative(path, root) + "@")
+        lines.append(name + "@")
         return state
     if entry.is_dir():
-        lines.append(_relative(path, root) + "/")
+        lines.append(name + "/")
         try:
             deeper = os.open(
                 entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
@@ -663,17 +1010,8 @@ def _record(
         except OSError as exc:
             # It was named, and it is NOT entered: say so, or the listing is a
             # prefix that claims to be the whole tree.
-            return state.merge(
-                Traversal.partial(f"{_relative(path, root)} was not entered: {exc.strerror or exc}")
-            )
-        stack.append((deeper, path))
+            return state.merge(Traversal.partial(f"{name} was not entered: {exc.strerror or exc}"))
+        stack.append((deeper, name, True))
         return state
-    lines.append(_relative(path, root))
+    lines.append(name)
     return state
-
-
-def _relative(path: Path, root: Path) -> str:
-    try:
-        return path.relative_to(root).as_posix()
-    except ValueError:
-        return path.as_posix()

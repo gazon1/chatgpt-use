@@ -222,8 +222,8 @@ def test_write_file_does_not_create_directories_through_a_swapped_link(
     # A link INSIDE the workspace pointing out of it.
     (workspace / "escape").symlink_to(outside, target_is_directory=True)
 
-    with pytest.raises(OSError):
-        filesystem.ensure_directory(workspace / "escape" / "newdir")
+    with filesystem.Tree.open(workspace) as tree, pytest.raises(OSError):
+        tree.ensure_directory("escape/newdir")
 
     assert not (outside / "newdir").exists(), "a directory was created outside the workspace"
 
@@ -248,8 +248,13 @@ def test_read_file_refuses_a_symlinked_PARENT_outside_the_workspace(
     workspace.mkdir()
     (workspace / "link").symlink_to(outside, target_is_directory=True)
 
-    with pytest.raises(ValueError):
-        filesystem.read_window_streaming(workspace / "link" / "secret.txt", offset=1, limit=10)
+    with filesystem.Tree.open(workspace) as tree:
+        # The name is refused at the RESOLUTION, because the link leads out of
+        # the workspace; the read never gets a name to open.
+        with pytest.raises(ValueError, match="escapes the workspace"):
+            tree.resolve("link/secret.txt", must_exist=True)
+        with pytest.raises(ValueError, match="cannot open"):
+            tree.read_window("link/secret.txt", offset=1, limit=10)
 
 
 # -- P1: the record is written by the SERVER, where the model cannot reach --
@@ -276,7 +281,6 @@ def test_edit_file_refuses_a_target_replaced_after_it_was_read(tmp_path: Path) -
     Without it, the replacement computed from file A is renamed over whatever
     holds the name now — destroying a file this call never read.
     """
-    from chatgpt_use.adapters.tools import executor as executor_module
     from chatgpt_use.adapters.tools.executor import ToolExecutor
 
     executor = ToolExecutor(
@@ -287,23 +291,25 @@ def test_edit_file_refuses_a_target_replaced_after_it_was_read(tmp_path: Path) -
     target = tmp_path / "a.txt"
     target.write_text("hello world\n", encoding="utf-8")
 
-    real_read = executor_module._read_verified
+    from chatgpt_use.adapters.tools import filesystem
 
-    def read_then_swap(path: Path, *, limit: int, tool: str) -> Any:
-        text, identity = real_read(path, limit=limit, tool=tool)
+    real_read = filesystem.read_verified_in_tree
+
+    def read_then_swap(root_fd: int, relative: str, *, limit: int, tool: str) -> Any:
+        text, identity = real_read(root_fd, relative, limit=limit, tool=tool)
         # The name now points at a DIFFERENT file, as a concurrent writer would.
         replacement = tmp_path / "other.txt"
         replacement.write_text("SOMEONE ELSE\n", encoding="utf-8")
-        replacement.replace(path)
+        replacement.replace(tmp_path / relative)
         return text, identity
 
-    executor_module._read_verified = read_then_swap  # type: ignore[assignment]
+    filesystem.read_verified_in_tree = read_then_swap  # type: ignore[assignment]
     try:
         result = executor.execute(
             "edit_file", {"path": "a.txt", "old_string": "world", "new_string": "there"}
         )
     finally:
-        executor_module._read_verified = real_read  # type: ignore[assignment]
+        filesystem.read_verified_in_tree = real_read  # type: ignore[assignment]
 
     assert result.ok is False, "the edit replaced a file it never read"
     assert "changed" in result.content.lower()
@@ -390,7 +396,7 @@ def test_a_conflicting_target_is_never_replaced(tmp_path: Path) -> None:
     test pins the check itself: a mismatched identity is a refusal, and the
     other file survives byte for byte.
     """
-    from chatgpt_use.adapters.tools.executor import _replace_holding_lock
+    from chatgpt_use.adapters.tools.filesystem import _replace_holding_lock
 
     target = tmp_path / "target.txt"
     target.write_text("THEIRS\n", encoding="utf-8")
@@ -400,7 +406,7 @@ def test_a_conflicting_target_is_never_replaced(tmp_path: Path) -> None:
     try:
         # `expect` names a file this call never saw, which is the conflict.
         with pytest.raises(ValueError, match="changed"):
-            _replace_holding_lock(ours.name, target.name, fd, (12345, 67890), target)
+            _replace_holding_lock(ours.name, target.name, fd, (12345, 67890), target.name)
     finally:
         os.close(fd)
 
@@ -417,7 +423,7 @@ def test_the_write_lock_is_held_across_verify_and_rename(tmp_path: Path) -> None
     """
     import threading
 
-    from chatgpt_use.adapters.tools import executor as executor_module
+    from chatgpt_use.adapters.tools import filesystem
 
     target = tmp_path / "a.txt"
     target.write_text("original\n", encoding="utf-8")
@@ -426,9 +432,10 @@ def test_the_write_lock_is_held_across_verify_and_rename(tmp_path: Path) -> None
 
     def write() -> None:
         started.set()
-        executor_module._atomic_write(target, b"new\n")
+        with filesystem.Tree.open(tmp_path) as tree:
+            filesystem.atomic_write_in_tree(tree.fd, "a.txt", b"new\n")
 
-    executor_module._WRITE_LOCK.acquire()
+    filesystem._WRITE_LOCK.acquire()
     try:
         thread = threading.Thread(target=write, daemon=True)
         thread.start()
@@ -437,7 +444,7 @@ def test_the_write_lock_is_held_across_verify_and_rename(tmp_path: Path) -> None
         assert target.read_text(encoding="utf-8") == "original\n"
         assert thread.is_alive(), "the write did not wait for the lock"
     finally:
-        executor_module._WRITE_LOCK.release()
+        filesystem._WRITE_LOCK.release()
     thread.join(10)
     assert not thread.is_alive()
     assert target.read_text(encoding="utf-8") == "new\n"
@@ -450,7 +457,7 @@ def test_a_refused_write_does_not_leak_a_directory_descriptor(tmp_path: Path) ->
     every conflicting edit leaked a directory descriptor until the process ran
     out of them.
     """
-    from chatgpt_use.adapters.tools.executor import _atomic_write
+    from chatgpt_use.adapters.tools import filesystem
 
     target = tmp_path / "a.txt"
     target.write_text("original\n", encoding="utf-8")
@@ -461,9 +468,10 @@ def test_a_refused_write_does_not_leak_a_directory_descriptor(tmp_path: Path) ->
     # An identity that matches nothing: every call refuses during verification.
     wrong = (12345, 67890)
     before = open_fds()
-    for _ in range(24):
-        with pytest.raises(ValueError, match="changed"):
-            _atomic_write(target, b"new\n", expect=wrong)
+    with filesystem.Tree.open(tmp_path) as tree:
+        for _ in range(24):
+            with pytest.raises(ValueError, match="changed"):
+                filesystem.atomic_write_in_tree(tree.fd, "a.txt", b"new\n", expect=wrong)
 
     after = open_fds()
     assert after - before < 3, f"{after - before} descriptors leaked over 24 refusals"
@@ -489,20 +497,32 @@ def test_an_untracked_file_swapped_for_a_link_is_not_copied(tmp_path: Path) -> N
     src.write_text("fine\n", encoding="utf-8")
     dst = tmp_path / "out" / "notes.txt"
 
-    real_open = filesystem.open_file_beneath
+    real_open = filesystem.open_regular_in_tree
 
-    def swap_then_open(path: Path, flags: int) -> int:
+    def swap_then_open(root_fd: int, relative: str, flags: int) -> int:
         # The substitution lands exactly in the window the checks left open.
-        if path == src:
+        if relative == "notes.txt":
             src.unlink()
             src.symlink_to(secret)
-        return real_open(path, flags)
+        return real_open(root_fd, relative, flags)
 
-    filesystem.open_file_beneath = swap_then_open  # type: ignore[assignment]
+    filesystem.open_regular_in_tree = swap_then_open  # type: ignore[assignment]
     try:
-        copied = worktree._materialise(tmp_path, src, dst, worktree._Budget(), tmp_path)
+        with (
+            filesystem.Tree.open(tmp_path) as repo_tree,
+            filesystem.Tree.open(tmp_path) as work_tree,
+        ):
+            copied = worktree._materialise(
+                repo_tree,
+                work_tree,
+                tmp_path,
+                tmp_path,
+                "notes.txt",
+                "out/notes.txt",
+                worktree._Budget(),
+            )
     finally:
-        filesystem.open_file_beneath = real_open  # type: ignore[assignment]
+        filesystem.open_regular_in_tree = real_open  # type: ignore[assignment]
 
     assert copied is False, "a swapped-in link was copied"
     assert not dst.exists(), "the secret was copied into the review worktree"
@@ -609,22 +629,37 @@ def test_a_failing_destination_does_not_close_a_reused_descriptor(tmp_path: Path
 
     src = tmp_path / "a.txt"
     src.write_text("content\n", encoding="utf-8")
-    dst = tmp_path / "out" / "a.txt"
-
     before = len(os.listdir("/proc/self/fd"))
 
-    real_create = filesystem.create_in_tree
+    real_open = filesystem.open_in_tree
 
-    def explode(root_fd: int, relative: str, **kwargs: Any) -> None:
-        raise OSError("no space")
+    def explode(root_fd: int, relative: str, flags: int, mode: int = 0o644) -> int:
+        if flags & os.O_CREAT:
+            raise OSError("no space")
+        return real_open(root_fd, relative, flags, mode)
 
-    filesystem.create_in_tree = explode  # type: ignore[assignment]
+    filesystem.open_in_tree = explode  # type: ignore[assignment]
     try:
         # A destination that cannot be created is a SKIPPED entry, not a crash:
         # the review must still see everything else.
-        assert worktree._materialise(tmp_path, src, dst, worktree._Budget(), tmp_path) is False
+        with (
+            filesystem.Tree.open(tmp_path) as repo_tree,
+            filesystem.Tree.open(tmp_path) as work_tree,
+        ):
+            assert (
+                worktree._materialise(
+                    repo_tree,
+                    work_tree,
+                    tmp_path,
+                    tmp_path,
+                    "a.txt",
+                    "a.txt",
+                    worktree._Budget(),
+                )
+                is False
+            )
     finally:
-        filesystem.create_in_tree = real_create  # type: ignore[assignment]
+        filesystem.open_in_tree = real_open  # type: ignore[assignment]
 
     after = len(os.listdir("/proc/self/fd"))
     assert after <= before, f"{after - before} descriptors leaked on a failed copy"
@@ -647,26 +682,33 @@ def test_the_worktree_destination_cannot_be_swapped_for_a_link(tmp_path: Path) -
     work = tmp_path / "worktree"
     work.mkdir()
 
-    real_ensure = filesystem.ensure_directory
+    real_ensure = filesystem.ensure_directory_in_tree
     swapped: list[bool] = []
 
-    def ensure_then_swap(path: Path) -> None:
-        real_ensure(path)
+    def ensure_then_swap(root_fd: int, relative: str) -> None:
+        real_ensure(root_fd, relative)
         if not swapped:
             # The directory now exists; replace it with a link pointing out.
             swapped.append(True)
             import shutil as _shutil
 
-            _shutil.rmtree(path)
-            path.symlink_to(outside, target_is_directory=True)
+            _shutil.rmtree(work / relative)
+            (work / relative).symlink_to(outside, target_is_directory=True)
 
-    filesystem.ensure_directory = ensure_then_swap  # type: ignore[assignment]
+    filesystem.ensure_directory_in_tree = ensure_then_swap  # type: ignore[assignment]
     try:
-        copied = worktree._materialise(
-            tmp_path, src, work / "sub" / "notes.txt", worktree._Budget(), work
-        )
+        with filesystem.Tree.open(tmp_path) as repo_tree, filesystem.Tree.open(work) as work_tree:
+            copied = worktree._materialise(
+                repo_tree,
+                work_tree,
+                tmp_path,
+                work,
+                "notes.txt",
+                "sub/notes.txt",
+                worktree._Budget(),
+            )
     finally:
-        filesystem.ensure_directory = real_ensure  # type: ignore[assignment]
+        filesystem.ensure_directory_in_tree = real_ensure  # type: ignore[assignment]
 
     assert swapped, "the test never performed the swap"
     assert copied is False, "the entry was written through a swapped component"
@@ -1082,7 +1124,7 @@ def test_a_swapped_parent_component_is_refused_not_written_through(tmp_path: Pat
     refuse was precisely the input that re-enabled the unsafe path. A parent
     that cannot be opened without following a link must be a REFUSED write.
     """
-    from chatgpt_use.adapters.tools.executor import _atomic_write
+    from chatgpt_use.adapters.tools import filesystem
 
     real = tmp_path / "real"
     real.mkdir()
@@ -1095,8 +1137,8 @@ def test_a_swapped_parent_component_is_refused_not_written_through(tmp_path: Pat
     link = tmp_path / "link"
     link.symlink_to(elsewhere, target_is_directory=True)
 
-    with pytest.raises(OSError):
-        _atomic_write(link / "file.txt", b"attacker\n")
+    with filesystem.Tree.open(tmp_path) as tree, pytest.raises(OSError):
+        filesystem.atomic_write_in_tree(tree.fd, "link/file.txt", b"attacker\n")
 
     assert (elsewhere / "file.txt").read_text(encoding="utf-8") == "original\n"
     assert target.read_text(encoding="utf-8") == "original\n"
@@ -1107,11 +1149,12 @@ def test_a_swapped_parent_component_is_refused_not_written_through(tmp_path: Pat
 
 def test_the_atomic_write_keeps_the_existing_mode(tmp_path: Path) -> None:
     """`mkstemp` creates 0600; replacing a script must not drop its mode."""
-    from chatgpt_use.adapters.tools.executor import _atomic_write
+    from chatgpt_use.adapters.tools import filesystem
 
     target = tmp_path / "script.sh"
     target.write_text("#!/bin/sh\n", encoding="utf-8")
     target.chmod(0o755)
-    _atomic_write(target, b"#!/bin/sh\necho hi\n")
+    with filesystem.Tree.open(tmp_path) as tree:
+        filesystem.atomic_write_in_tree(tree.fd, "script.sh", b"#!/bin/sh\necho hi\n")
     assert target.read_text(encoding="utf-8") == "#!/bin/sh\necho hi\n"
     assert target.stat().st_mode & 0o777 == 0o755

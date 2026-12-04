@@ -35,7 +35,15 @@ from .application.requests import (
     CommandRequest,
     McpRequest,
 )
-from .application.use_cases import PendingPortError, Ports, execute
+from .application.use_cases import (
+    AgentWorkflowPorts,
+    HandoffPorts,
+    LifecyclePorts,
+    McpServerPort,
+    PendingPortError,
+    Ports,
+    execute,
+)
 from .domain.enums import AuthMode, BusyPolicy, McpProfile, PermissionMode
 from .domain.errors import AppError, ErrorKind, RequestStatus
 from .domain.models import CommandOutcome
@@ -189,18 +197,24 @@ def build_runtime() -> Runtime:
     ports = Ports(
         upgrade=SystemUpgrade(),
         serve=_ServePorts(),
-        receipts=ReceiptStore(paths),
-        say=_diagnostic,
-        tool_specs=_specs_for_profile,
-        tool_executor=_tool_executor,
-        workspace=GitWorktree(),
-        # Not `None`: a hung `codex exec` or `claude -p` must not hold the
-        # command forever. Two hours is generous for a real coding run.
-        runner=SubprocessRunner(default_timeout=EXECUTOR_TIMEOUT),
-        init=lambda request: init.run(
-            FileTokenStore(paths.auth_file), force=request.force, say=_diagnostic
+        lifecycle=LifecyclePorts(
+            receipts=ReceiptStore(paths),
+            init=lambda request: init.run(
+                FileTokenStore(paths.auth_file), force=request.force, say=_diagnostic
+            ),
         ),
-        server=lambda request: _server(request, paths),
+        agent=AgentWorkflowPorts(
+            tool_specs=_specs_for_profile,
+            tool_executor=_tool_executor,
+            workspace=GitWorktree(),
+        ),
+        handoff=HandoffPorts(
+            # Not `None`: a hung `codex exec` or `claude -p` must not hold
+            # the command forever. Two hours is generous for a real coding run.
+            runner=SubprocessRunner(default_timeout=EXECUTOR_TIMEOUT),
+        ),
+        mcp=McpServerPort(server=lambda request: _server(request, paths)),
+        say=_diagnostic,
     )
     conversations = ConversationStore(paths)
     return Runtime(

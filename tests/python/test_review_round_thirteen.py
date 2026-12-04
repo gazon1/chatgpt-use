@@ -43,26 +43,28 @@ def test_the_copy_is_written_through_the_pinned_root_not_the_path(tmp_path: Path
     src.write_text("payload\n", encoding="utf-8")
     work = tmp_path / "worktree"
     work.mkdir()
-    dst = work / "out" / "a.txt"
-
-    real_create = filesystem.create_in_tree
+    real_open = filesystem.open_in_tree
     swapped: list[bool] = []
 
-    def create_then_swap(root_fd: int, relative: str, **kwargs: object) -> None:
-        real_create(root_fd, relative, **kwargs)  # type: ignore[arg-type]
+    def open_then_swap(root_fd: int, relative: str, flags: int, mode: int = 0o644) -> int:
+        handle = real_open(root_fd, relative, flags, mode)
         if swapped:
-            return
+            return handle
         swapped.append(True)
         # The swap lands exactly in the window between create and write.
         work.rename(tmp_path / "worktree-moved")
         work.mkdir()
         (work / "out").mkdir()
+        return handle
 
-    filesystem.create_in_tree = create_then_swap  # type: ignore[assignment]
+    filesystem.open_in_tree = open_then_swap  # type: ignore[assignment]
     try:
-        copied = worktree._materialise(repo, src, dst, worktree._Budget(), work)
+        with filesystem.Tree.open(repo) as repo_tree, filesystem.Tree.open(work) as work_tree:
+            copied = worktree._materialise(
+                repo_tree, work_tree, repo, work, "a.txt", "out/a.txt", worktree._Budget()
+            )
     finally:
-        filesystem.create_in_tree = real_create  # type: ignore[assignment]
+        filesystem.open_in_tree = real_open  # type: ignore[assignment]
 
     assert swapped, "the test never performed the swap"
     assert copied is True, "the entry was skipped instead of copied"
@@ -74,7 +76,7 @@ def test_the_copy_is_written_through_the_pinned_root_not_the_path(tmp_path: Path
 
 def test_an_absolute_link_inside_the_repository_is_redirected(tmp_path: Path) -> None:
     """An absolute link kept its text, so the worktree read the ORIGINAL checkout."""
-    from chatgpt_use.adapters.tools import worktree
+    from chatgpt_use.adapters.tools import filesystem, worktree
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -85,7 +87,10 @@ def test_an_absolute_link_inside_the_repository_is_redirected(tmp_path: Path) ->
     work.mkdir()
     (work / "real.txt").write_text("payload\n", encoding="utf-8")
 
-    copied = worktree._materialise(repo, src, work / "link.txt", worktree._Budget(), work)
+    with filesystem.Tree.open(repo) as repo_tree, filesystem.Tree.open(work) as work_tree:
+        copied = worktree._materialise(
+            repo_tree, work_tree, repo, work, "link.txt", "link.txt", worktree._Budget()
+        )
 
     assert copied is True
     link = work / "link.txt"
@@ -96,7 +101,7 @@ def test_an_absolute_link_inside_the_repository_is_redirected(tmp_path: Path) ->
 
 def test_a_relative_link_inside_the_repository_stays_relative(tmp_path: Path) -> None:
     """A relative link already means the same path in the worktree."""
-    from chatgpt_use.adapters.tools import worktree
+    from chatgpt_use.adapters.tools import filesystem, worktree
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -107,7 +112,10 @@ def test_a_relative_link_inside_the_repository_stays_relative(tmp_path: Path) ->
     work.mkdir()
     (work / "real.txt").write_text("payload\n", encoding="utf-8")
 
-    copied = worktree._materialise(repo, src, work / "link.txt", worktree._Budget(), work)
+    with filesystem.Tree.open(repo) as repo_tree, filesystem.Tree.open(work) as work_tree:
+        copied = worktree._materialise(
+            repo_tree, work_tree, repo, work, "link.txt", "link.txt", worktree._Budget()
+        )
 
     assert copied is True
     assert os.readlink(work / "link.txt") == "real.txt"
@@ -115,7 +123,7 @@ def test_a_relative_link_inside_the_repository_stays_relative(tmp_path: Path) ->
 
 def test_a_link_outside_the_repository_is_not_materialised(tmp_path: Path) -> None:
     """A link that leaves the repository is skipped, not copied."""
-    from chatgpt_use.adapters.tools import worktree
+    from chatgpt_use.adapters.tools import filesystem, worktree
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -126,7 +134,10 @@ def test_a_link_outside_the_repository_is_not_materialised(tmp_path: Path) -> No
     work = tmp_path / "worktree"
     work.mkdir()
 
-    copied = worktree._materialise(repo, src, work / "link.txt", worktree._Budget(), work)
+    with filesystem.Tree.open(repo) as repo_tree, filesystem.Tree.open(work) as work_tree:
+        copied = worktree._materialise(
+            repo_tree, work_tree, repo, work, "link.txt", "link.txt", worktree._Budget()
+        )
 
     assert copied is False
     assert not (work / "link.txt").exists()

@@ -57,8 +57,12 @@ from .upgrade import UpgradePorts
 from .upgrade import run as run_upgrade
 
 __all__ = [
+    "AgentWorkflowPorts",
     "ChannelFactory",
     "ConversationRepository",
+    "HandoffPorts",
+    "LifecyclePorts",
+    "McpServerPort",
     "PendingPortError",
     "Ports",
     "execute",
@@ -136,11 +140,59 @@ class ReceiptStore(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class AgentWorkflowPorts:
+    """What `run` and `review` drive the local tools with.
+
+    The three belong together: a catalog without an executor offers the model
+    tools it cannot run, and an executor without a workspace would let
+    `review` read the user's own tree instead of the throwaway checkout. A
+    bundle is complete or absent — there is no half-wired agent workflow.
+    """
+
+    #: The local tool catalog, injected so this layer stays free of
+    #: `adapters.tools` (issue #17).
+    tool_specs: workflows.SpecsForProfile
+    tool_executor: workflows.ToolExecutorFactory
+    #: The throwaway worktree `review` reads (`ports.ReviewWorkspacePort`).
+    workspace: ReviewWorkspacePort
+
+
+@dataclass(frozen=True, slots=True)
+class HandoffPorts:
+    """What `handoff` runs the external command with."""
+
+    #: The external-command runner (`ports.ProcessRunner`).
+    runner: ProcessRunner
+
+
+@dataclass(frozen=True, slots=True)
+class McpServerPort:
+    """What `mcp` and `agent-mcp` run the servers with."""
+
+    #: The servers are adapters: the composition root owns them.
+    server: Callable[[Any], Awaitable[CommandOutcome]]
+
+
+@dataclass(frozen=True, slots=True)
+class LifecyclePorts:
+    """What `status`, `resume`, `cancel` and `init` need."""
+
+    receipts: ReceiptStore
+    #: `init`: writes the MCP auth token.
+    init: Callable[[Any], CommandOutcome]
+
+
+@dataclass(frozen=True, slots=True)
 class Ports:
     """The outside world the use cases may reach.
 
     The composition root fills it with the real adapters; a use case never
     imports the infrastructure itself.
+
+    The dependencies are grouped into bundles, one per command family, and a
+    bundle is complete or absent: a use case can no longer be handed half of
+    what it needs (a server that was never wired, a catalog without the
+    executor that runs it).
     """
 
     upgrade: UpgradePorts
@@ -149,20 +201,15 @@ class Ports:
     #: `None` means the server was not wired: a command that does not need
     #: it may still run.
     serve: ServePorts | None = None
-    receipts: ReceiptStore | None = None
+    #: `status`, `resume`, `cancel` and `init`.
+    lifecycle: LifecyclePorts | None = None
+    #: `run` and `review`: the local tools and the throwaway worktree.
+    agent: AgentWorkflowPorts | None = None
+    #: `handoff`: the external-command runner.
+    handoff: HandoffPorts | None = None
+    #: `mcp` and `agent-mcp`: the two servers.
+    mcp: McpServerPort | None = None
     say: Callable[[str], None] = field(default=print)
-    #: The local tool catalog and executor, injected so this layer stays free
-    #: of `adapters.tools` (issue #17).
-    tool_specs: workflows.SpecsForProfile | None = None
-    tool_executor: workflows.ToolExecutorFactory | None = None
-    #: The throwaway worktree `review` reads (`ports.ReviewWorkspacePort`).
-    workspace: ReviewWorkspacePort | None = None
-    #: The external-command runner `handoff` uses (`ports.ProcessRunner`).
-    runner: ProcessRunner | None = None
-    #: `init`: writes the MCP auth token.
-    init: Callable[[Any], CommandOutcome] | None = None
-    #: `mcp` and `agent-mcp`: the two servers, wired by the composition root.
-    server: Callable[[Any], Awaitable[CommandOutcome]] | None = None
 
 
 #: The issue that owns each command's behaviour (docs/migration-plan.md).
@@ -231,18 +278,18 @@ async def execute(
     if isinstance(request, (RunRequest, ReviewRequest, WorkRequest)):
         return await _agent_command(request, channel, ports)
     if isinstance(request, HandoffRequest):
-        if ports is None or ports.runner is None:
+        if ports is None or ports.handoff is None:
             raise PendingPortError("the process runner is not wired")
-        return await workflows.run_handoff(request, runner=ports.runner, say=_say(ports))
+        return await workflows.run_handoff(request, runner=ports.handoff.runner, say=_say(ports))
     if isinstance(request, InitRequest):
-        if ports is None or ports.init is None:
+        if ports is None or ports.lifecycle is None:
             raise PendingPortError("the auth store is not wired")
-        return ports.init(request)
+        return ports.lifecycle.init(request)
     if isinstance(request, (McpRequest, AgentMcpRequest)):
         # The servers are adapters: the composition root owns them.
-        if ports is None or ports.server is None:
+        if ports is None or ports.mcp is None:
             raise PendingPortError("the server is not wired to its ports yet")
-        return await ports.server(request)
+        return await ports.mcp.server(request)
     issue = _OWNER_ISSUES.get(request.command)
     raise PendingPortError(
         f"{request.command} is not ported to Python yet" + (f" (issue #{issue})" if issue else "")
@@ -250,38 +297,45 @@ async def execute(
 
 
 def _receipts(ports: Ports | None) -> lifecycle.Receipts:
-    if ports is None or ports.receipts is None:
+    if ports is None or ports.lifecycle is None:
         raise PendingPortError("the receipt store is not wired")
-    return ports.receipts  # type: ignore[return-value]
+    return ports.lifecycle.receipts  # type: ignore[return-value]
+
+
+def _receipt_store(ports: Ports | None) -> ReceiptStore | None:
+    """The receipt store, when the lifecycle bundle is wired.
+
+    `ask` runs without one: a receipt is what a caller polls afterwards, and
+    a plain ask has nothing to poll.
+    """
+    if ports is None or ports.lifecycle is None:
+        return None
+    return ports.lifecycle.receipts
 
 
 async def _agent_command(
     request: Any, channel: ChannelFactory, ports: Ports | None
 ) -> CommandOutcome:
     """`run`, `review` and `work`: the workflows that drive local tools."""
-    if (
-        ports is None
-        or ports.tool_specs is None
-        or ports.tool_executor is None
-        or ports.workspace is None
-    ):
+    if ports is None or ports.agent is None:
         raise PendingPortError("the local tools are not wired to their ports yet")
+    agent = ports.agent
     say = _say(ports)
     if isinstance(request, RunRequest):
         return await workflows.run_run(
             request,
             channel_factory=channel,
-            tool_executor=ports.tool_executor,
-            specs_for_profile=ports.tool_specs,
+            tool_executor=agent.tool_executor,
+            specs_for_profile=agent.tool_specs,
             say=say,
         )
     if isinstance(request, ReviewRequest):
         return await workflows.run_review(
             request,
             channel_factory=channel,
-            tool_executor=ports.tool_executor,
-            specs_for_profile=ports.tool_specs,
-            workspace=ports.workspace,
+            tool_executor=agent.tool_executor,
+            specs_for_profile=agent.tool_specs,
+            workspace=agent.workspace,
             say=say,
         )
     return await workflows.run_work(request, channel_factory=channel, say=say)
@@ -386,7 +440,7 @@ async def _ask(
             channel_factory=factory,
             say=_say(ports),
         )
-    store = ports.receipts if ports is not None else None
+    store = _receipt_store(ports)
     say = _say(ports)
     if request.conversation is None:
         return await _ask_once(request, factory, store, say, files, schema, None, None)

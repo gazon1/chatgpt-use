@@ -87,7 +87,11 @@ def prepare_workspace(
         # refused for one.
         git.run("worktree", "prune", check=False, cancelled=cancelled)
         git.run("worktree", "add", "--detach", str(worktree), "HEAD", cancelled=cancelled)
-        excluded = _copy_changes(git, worktree, cancelled=cancelled)
+        # The two roots are HELD for the whole copy: every file is named
+        # relative to a descriptor, so a component swapped for a symlink in the
+        # middle of the copy cannot move the copy out of the tree.
+        with filesystem.Tree.open(repo) as repo_tree, filesystem.Tree.open(worktree) as work_tree:
+            excluded = _copy_changes(git, repo, worktree, repo_tree, work_tree, cancelled=cancelled)
         # `-z` and a NUL split: a git path may contain a newline, so
         # `splitlines()` would undercount a file whose name has one.
         changed = git.run(
@@ -171,7 +175,13 @@ def _remove_if_ours(worktree: Path) -> None:
 
 
 def _copy_changes(
-    git: GitFacade, worktree: Path, *, cancelled: threading.Event | None = None
+    git: GitFacade,
+    repo: Path,
+    worktree: Path,
+    repo_tree: filesystem.Tree,
+    work_tree: filesystem.Tree,
+    *,
+    cancelled: threading.Event | None = None,
 ) -> tuple[str, ...]:
     """Apply the tracked diff, then materialise the untracked files.
 
@@ -197,16 +207,14 @@ def _copy_changes(
     # refusing it, but both are refused here with the same reason.
     _refuse_if_cut(listing, "the untracked file list")
     untracked = listing.stdout
-    repo = git.root
     budget = _Budget()
     for rel in untracked.split("\0"):
         if not rel:
             continue
-        source = repo / rel
         # The budget is charged INSIDE `_materialise`, from the descriptor it
         # copies through: a size read from the path first would describe a
         # different file whenever the entry is swapped (review R20).
-        if not _materialise(repo, source, worktree / rel, budget, worktree):
+        if not _materialise(repo_tree, work_tree, repo, worktree, rel, rel, budget):
             # Skipped on purpose (an outward link, a fifo, a device). Recorded
             # so the review can say its workspace is smaller than the tree.
             excluded.append(rel)
@@ -275,8 +283,20 @@ def _refuse_if_cut(output: GitOutput, what: str) -> None:
         )
 
 
-def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget, root: Path) -> bool:
+def _materialise(
+    repo_tree: filesystem.Tree,
+    work_tree: filesystem.Tree,
+    repo: Path,
+    worktree: Path,
+    src: str,
+    dst: str,
+    budget: _Budget,
+) -> bool:
     """Recreate one untracked entry inside the worktree, or skip it.
+
+    `src` names the entry in the REPOSITORY's tree and `dst` names it in the
+    WORKTREE's tree. Both trees are HELD descriptors, so every step below is
+    relative to a root that cannot be re-pointed.
 
     A link that points outside the repository is SKIPPED, not copied. Copying
     the link alone would still let the reviewer read through it, and copying
@@ -289,8 +309,8 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget, root: Path) 
     still `mkdir(parents=True)` + `dst.open("wb")`; then the destination was
     created through `create_in_tree` and RE-OPENED BY PATH, so a swap of the
     worktree's parent between the two sent the copy outside the tree. Now both
-    sides are relative to the PINNED ROOT descriptor, and the copy is written
-    through a descriptor opened from that root.
+    sides are relative to the PINNED ROOT descriptor, and the destination is
+    created and written through ONE open, so there is no window between them.
 
     RESIDUAL, deliberately not claimed away: a directory RENAMED out of the
     worktree after it was opened still receives writes through the descriptor,
@@ -298,68 +318,62 @@ def _materialise(repo: Path, src: Path, dst: Path, budget: _Budget, root: Path) 
     For this workflow the window is the preparation of a worktree this process
     just created, and it closes when preparation finishes.
     """
+    parent = dst.rpartition("/")[0]
     try:
-        filesystem.ensure_directory(dst.parent)
-        relative = dst.relative_to(root).as_posix()
+        if parent:
+            work_tree.ensure_directory(parent)
     except (OSError, ValueError):
         return False
-    root_fd = filesystem.open_beneath(root)
-    try:
-        if src.is_symlink():
-            target = _link_text(repo.resolve(), root, dst, src)
-            if target is None:
-                return False
-            try:
-                filesystem.create_in_tree(root_fd, relative, symlink_to=target)
-            except (OSError, ValueError):
-                return False
-            return True
 
-        # `O_NOFOLLOW` on the file AND on every parent component. A FIFO,
-        # socket or device is refused by the fstat check inside, rather than
-        # opened and blocked on.
-        try:
-            handle = filesystem.open_file_beneath(src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        except (OSError, ValueError):
-            # Not a regular file (or no longer reachable): not reviewable content.
+    try:
+        info = os.lstat(src, dir_fd=repo_tree.fd)
+    except OSError:
+        return False
+
+    if stat.S_ISLNK(info.st_mode):
+        target = _link_text(repo, worktree, src, dst, os.readlink(src, dir_fd=repo_tree.fd))
+        if target is None:
             return False
-    finally:
-        os.close(root_fd)
+        try:
+            work_tree.create(dst, symlink_to=target)
+        except (OSError, ValueError):
+            return False
+        return True
 
-    reader = os.fdopen(handle, "rb")
-    handle = -1
-    root_fd = -1
+    # `O_NOFOLLOW` on the file AND on every parent component. A FIFO,
+    # socket or device is refused by the fstat check inside, rather than
+    # opened and blocked on.
     try:
-        info = os.fstat(reader.fileno())
-        budget.add(info.st_size, src)
-        # One call creates the file beneath the pinned root with the kernel
-        # checking containment; the MODE comes from the verified source
-        # descriptor, so no `copymode` path walk is needed either.
-        root_fd = filesystem.open_beneath(root)
-        filesystem.create_in_tree(root_fd, relative, mode=stat.S_IMODE(info.st_mode) or 0o644)
-        # Re-opened RELATIVE TO THE PINNED ROOT, never by path: the destination
-        # was reopened through `dst` (an absolute path), so a swap of the
-        # worktree's parent between the create and the write sent the copy
-        # outside the tree the root descriptor had pinned (review P1).
-        writer = filesystem.open_in_tree(
-            root_fd, relative, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW
+        handle = filesystem.open_regular_in_tree(
+            repo_tree.fd, src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
         )
-        with reader, os.fdopen(writer, "wb") as out:
-            shutil.copyfileobj(reader, out, 1 << 20)
     except (OSError, ValueError):
+        # Not a regular file (or no longer reachable): not reviewable content.
         return False
-    finally:
-        # BOTH descriptors this function opened are closed on every path: the
-        # inline `open_beneath(root)` used to leak one per skipped entry
-        # (found by the descriptor-count test).
-        if root_fd >= 0:
-            os.close(root_fd)
-        if handle >= 0:
-            os.close(handle)
+
+    with os.fdopen(handle, "rb") as reader:
+        try:
+            info = os.fstat(reader.fileno())
+            budget.add(info.st_size, repo / src)
+            # ONE open creates the destination beneath the pinned root with the
+            # kernel checking containment, and writes through it: the earlier
+            # create-then-reopen left a window a rename could use (review P1).
+            # The MODE comes from the verified source descriptor, so no
+            # `copymode` path walk is needed either.
+            writer = filesystem.open_in_tree(
+                work_tree.fd,
+                dst,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                stat.S_IMODE(info.st_mode) or 0o644,
+            )
+            with os.fdopen(writer, "wb") as out:
+                shutil.copyfileobj(reader, out, 1 << 20)
+        except (OSError, ValueError):
+            return False
     return True
 
 
-def _link_text(repo: Path, root: Path, dst: Path, link: Path) -> str | None:
+def _link_text(repo: Path, worktree: Path, src: str, dst: str, target: str) -> str | None:
     """The link text to create inside the worktree, or `None` to skip it.
 
     A BROKEN link is kept: it points at nothing to leak, and a reviewer should
@@ -377,10 +391,10 @@ def _link_text(repo: Path, root: Path, dst: Path, link: Path) -> str | None:
     The target is checked lexically first, so a link that does not resolve is
     still judged by where its text points.
     """
-    target = os.readlink(link)
+    repo = repo.resolve()
     candidate = Path(target)
     if not candidate.is_absolute():
-        candidate = link.parent / candidate
+        candidate = repo / src.rpartition("/")[0] / candidate
     try:
         resolved = candidate.resolve(strict=True)
     except (OSError, RuntimeError):
@@ -391,7 +405,7 @@ def _link_text(repo: Path, root: Path, dst: Path, link: Path) -> str | None:
     if not Path(target).is_absolute():
         # A relative link keeps its meaning: the worktree mirrors the tree.
         return target
-    return os.path.relpath(root / resolved.relative_to(repo), dst.parent)
+    return os.path.relpath(worktree / resolved.relative_to(repo), worktree / dst.rpartition("/")[0])
 
 
 def cleanup_workspace(ws: ReviewWorkspace) -> None:

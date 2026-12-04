@@ -103,7 +103,15 @@ def factory(options, *, conversation_id=None, on_latch=None):
 outcome = asyncio.run(execute_request(
     AskRequest(prompt=label, conversation='shared'),
     channel=factory,
-    ports=type('P', (), {'receipts': None, 'say': lambda _s: None, 'upgrade': None})(),
+    ports=type(
+        'P',
+        (),
+        {
+            'lifecycle': type('L', (), {'receipts': None})(),
+            'say': lambda _s: None,
+            'upgrade': None,
+        },
+    )(),
     conversations=store,
 ))
 print(json.dumps({'status': str(outcome.status), 'events': events}))

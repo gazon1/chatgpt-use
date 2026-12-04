@@ -20,7 +20,7 @@ from chatgpt_use.adapters.mcp import remote
 from chatgpt_use.adapters.mcp.oauth import OAuthServer
 from chatgpt_use.application.requests import McpRequest
 from chatgpt_use.application.upgrade import UpgradePorts
-from chatgpt_use.application.use_cases import Ports, execute
+from chatgpt_use.application.use_cases import McpServerPort, Ports, execute
 from chatgpt_use.domain.enums import AuthMode
 from chatgpt_use.domain.errors import RequestStatus
 from chatgpt_use.domain.models import CommandOutcome
@@ -33,7 +33,7 @@ _CHANNEL = cast(Any, lambda _options, **_kw: None)
 
 def _ports(server: Any) -> Ports:
     """The ports of a server that is wired, and nothing else."""
-    return Ports(upgrade=cast(UpgradePorts, object()), server=server)
+    return Ports(upgrade=cast(UpgradePorts, object()), mcp=McpServerPort(server=server))
 
 
 def test_the_oauth_mode_reaches_the_server() -> None:

@@ -435,13 +435,18 @@ def test_a_symlinked_ancestor_cannot_carry_a_file_out_of_the_repository(tmp_path
 
     root = tmp_path / "worktree"
     root.mkdir()
-    carried = worktree._materialise(
-        repo,
-        repo / "escape" / "secret.txt",
-        root / "escape" / "secret.txt",
-        worktree._Budget(),
-        root,
-    )
+    from chatgpt_use.adapters.tools import filesystem
+
+    with filesystem.Tree.open(repo) as repo_tree, filesystem.Tree.open(root) as work_tree:
+        carried = worktree._materialise(
+            repo_tree,
+            work_tree,
+            repo,
+            root,
+            "escape/secret.txt",
+            "escape/secret.txt",
+            worktree._Budget(),
+        )
 
     assert carried is False, "a path under a symlinked ancestor was carried"
     leaked = [

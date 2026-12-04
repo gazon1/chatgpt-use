@@ -16,9 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import os
 import re
-import stat
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -125,6 +123,8 @@ class ToolExecutor:
     shell_timeout: int = shell_tool.DEFAULT_BASH_TIMEOUT
     _approval: Any = field(default=None, repr=False)
     _facade: Any = field(default=None, repr=False)
+    #: The workspace's held root descriptor, opened on first use.
+    _tree: Any = field(default=None, repr=False)
 
     @classmethod
     def persistent(
@@ -226,6 +226,17 @@ class ToolExecutor:
     ) -> Path:
         return resolve_path(self.cwd, raw, must_exist=must_exist, allow_absolute=allow_absolute)
 
+    def _workspace(self) -> filesystem.Tree:
+        """The workspace's held root descriptor, opened once.
+
+        The file tools name their targets RELATIVE to this descriptor, so a
+        component swapped for a symlink after the workspace check is refused
+        instead of followed, and the path is not walked a second time.
+        """
+        if self._tree is None:
+            self._tree = filesystem.Tree.open(self.cwd)
+        return self._tree
+
     def _refuse_if_cancelled(self, name: str) -> None:
         """A cancelled call does no work — and above all, changes no file.
 
@@ -251,74 +262,89 @@ class ToolExecutor:
     # -- tools ---------------------------------------------------------------
 
     def _read_file(self, args: dict[str, Any]) -> str:
-        path = self._resolve(self._require_string(args, "path"), must_exist=True)
+        tree = self._workspace()
+        relative = tree.resolve(self._require_string(args, "path"), must_exist=True)
         offset = _int_arg(args.get("offset"), default=1, minimum=1)
         limit = _int_arg(args.get("limit"), default=filesystem.READ_WINDOW_LINES, minimum=1)
         limit = min(limit, filesystem.READ_MAX_LINES)
         # Streamed: only the requested window is read, so a huge file costs the
         # window and not the file.
-        return filesystem.read_window_streaming(
-            path, offset=offset, limit=limit, max_chars=filesystem.READ_MAX_CHARS
+        return tree.read_window(
+            relative, offset=offset, limit=limit, max_chars=filesystem.READ_MAX_CHARS
         )
 
     def _write_file(self, args: dict[str, Any]) -> str:
+        tree = self._workspace()
         raw_path = self._require_string(args, "path")
         content = self._require_string(args, "content")
-        path = self._resolve(raw_path)
+        relative = tree.resolve(raw_path)
         data = content.encode("utf-8")
         if len(data) > WRITE_MAX_BYTES:
             raise ValueError(
                 f"write_file: {len(data)} bytes is over the {WRITE_MAX_BYTES} byte limit"
             )
-        self._approve(f"write_file: overwrite/create {str(path)!r} ({len(data)} bytes)")
+        self._approve(
+            f"write_file: overwrite/create {tree.display(relative)!r} ({len(data)} bytes)"
+        )
         self._refuse_if_cancelled("write_file")
         # Component by component, relative to verified descriptors: a
         # `mkdir(parents=True)` walks the PATH, so a component swapped for a
-        # symlink after `resolve_path` would create the directory OUTSIDE the
+        # symlink after the resolution would create the directory OUTSIDE the
         # workspace, and the write's later refusal would not undo it (review P2).
-        filesystem.ensure_directory(path.parent)
-        _atomic_write(path, data)
-        return f"written: {path}"
+        parent = relative.rpartition("/")[0]
+        if parent:
+            tree.ensure_directory(parent)
+        tree.write(relative, data)
+        return f"written: {tree.display(relative)}"
 
     def _edit_file(self, args: dict[str, Any]) -> str:
+        tree = self._workspace()
         plain_path = self._require_string(args, "path")
         old = self._require_string(args, "old_string")
         new = self._require_string(args, "new_string")
         # The size of the two patterns is the schema's job (`maxLength` in
         # `catalog.ARG_LIMITS`, applied by `_validate` before this runs). The
         # FILE size is not a schema question, so it is checked here.
-        path = self._resolve(plain_path, must_exist=True)
+        relative = tree.resolve(plain_path, must_exist=True)
         # Read through a VERIFIED descriptor (review P3): a `path.stat()` and a
         # `path.read_text()` are two separate path walks, so a component
         # swapped between them made the size check describe one file and the
         # read return another — possibly one outside the workspace.
-        text, identity = _read_verified(path, limit=EDIT_MAX_BYTES, tool="edit_file")
+        text, identity = filesystem.read_verified_in_tree(
+            tree.fd, relative, limit=EDIT_MAX_BYTES, tool="edit_file"
+        )
         count = text.count(old)
         if count == 0:
-            raise ValueError(f"edit_file: old_string not found in {path}")
+            raise ValueError(f"edit_file: old_string not found in {tree.display(relative)}")
         if count > 1:
             raise ValueError(
-                f"edit_file: old_string matches {count} times in {path} — include more "
-                "context to make it unique"
+                f"edit_file: old_string matches {count} times in {tree.display(relative)} — "
+                "include more context to make it unique"
             )
-        self._approve(f"edit_file: 1 replacement in {str(path)!r}")
+        self._approve(f"edit_file: 1 replacement in {tree.display(relative)!r}")
         self._refuse_if_cancelled("edit_file")
         # The IDENTITY the text was read from travels with the write (review
         # R14): reading and replacing are two opens of the same NAME, so
         # without this the edit computed from file A could be renamed over a
-        # file B that took the name in between. `_atomic_write` refuses rather
-        # than overwriting something this call did not read.
-        _atomic_write(path, text.replace(old, new, 1).encode("utf-8"), expect=identity)
-        return f"edited {path} (1 replacement)"
+        # file B that took the name in between. The write refuses rather than
+        # overwriting something this call did not read.
+        filesystem.atomic_write_in_tree(
+            tree.fd, relative, text.replace(old, new, 1).encode("utf-8"), expect=identity
+        )
+        return f"edited {tree.display(relative)} (1 replacement)"
 
     def _list_dir(self, args: dict[str, Any]) -> str:
+        tree = self._workspace()
         raw = args.get("path")
-        path = self._resolve(raw if isinstance(raw, str) and raw else ".", must_exist=True)
-        if not path.is_dir():
-            raise ValueError(f"list_dir: not a directory: {path}")
+        relative = tree.resolve(raw if isinstance(raw, str) and raw else ".", must_exist=True)
         # The budget bounds the WALK, not only the printed lines: the old
         # shape sorted the whole tree and then sliced it.
-        lines, traversal = filesystem.walk_entries(path)
+        try:
+            lines, traversal = tree.list(relative)
+        except OSError as exc:
+            raise ValueError(
+                f"list_dir: cannot list {tree.display(relative)}: {exc.strerror or exc}"
+            ) from None
         body = "\n".join(lines) if lines else "(empty directory)"
         body += traversal.note("list_dir")
         return body
@@ -534,200 +560,6 @@ def _int_arg(value: Any, *, default: int, minimum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         return default
     return max(minimum, value)
-
-
-def _atomic_write(path: Path, data: bytes, *, expect: tuple[int, int] | None = None) -> None:
-    """Write through a temp file and rename, so a failure leaves the old file.
-
-    A half-written source file is worse than a refused write: the caller's next
-    read sees a file that no longer parses, and nothing says why.
-
-    The MODE of an existing file is preserved. `mkstemp` creates its file 0600
-    by design, so replacing a script or a private key silently dropped its
-    permissions: observed, a 0755 file became 0600 after one `edit_file`, and
-    the next run of it failed with "permission denied" for no visible reason.
-    A new file keeps `mkstemp`'s 0600 and is then relaxed to what `umask`
-    would have given it, so a plain `write_file` still behaves like `open()`.
-
-    Every step is DIRFD-RELATIVE and it FAILS CLOSED (reviews P2.3 and R7).
-    `resolve_path` checks a path and returns a `Path`; a process that can
-    write to the workspace can then swap a component for a symlink between the
-    check and the write, and a path-based `replace` would follow it. So the
-    parent is reached by opening every component RELATIVE to the one above it,
-    with `O_NOFOLLOW` (`filesystem.open_beneath`), and the temp file, its mode and the
-    rename are all named relative to that final descriptor.
-
-    An earlier version caught the error from opening the parent and carried on
-    with path-based operations. That was the bug: `O_NOFOLLOW` refusing a
-    swapped-in symlink produced EXACTLY the OSError that triggered the
-    path-based fallback, so the race the hardening exists to stop silently
-    re-enabled the unsafe path. There is no fallback now — a parent that cannot
-    be opened safely is a refused write.
-    """
-    # `Path("a/.").name` is empty, and the rename needs a real name, so the
-    # path is normalised first. This is a NAME fix, not a check: the same
-    # directory, spelled so the relative operations work.
-    path = Path(os.path.normpath(path))
-    dir_fd = filesystem.open_beneath(path.parent)
-    # The descriptor is closed HERE, not inside the body (review R18): a refusal
-    # during verification, or a failure before the temp file exists, would
-    # otherwise leave every failed call holding a directory descriptor until the
-    # process ran out of them.
-    try:
-        # Held from the first stat to the rename (review R17): see `_WRITE_LOCK`.
-        with _WRITE_LOCK:
-            _write_locked(path, data, expect, dir_fd)
-    finally:
-        os.close(dir_fd)
-
-
-def _write_locked(path: Path, data: bytes, expect: tuple[int, int] | None, dir_fd: int) -> None:
-    """The body of `_atomic_write`, with the directory descriptor already open.
-
-    Split out only so the lock has a clean scope: every exit from here, including
-    a refusal, releases it. The DESCRIPTOR is the caller's to close — it is
-    opened before this function and closed in a `finally` around it, so no early
-    return or raise here can leak it.
-    """
-    mode: int | None = None
-    with contextlib.suppress(OSError):
-        # Relative to the directory just opened, so the mode that is
-        # preserved is the file the rename will actually replace.
-        current = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
-        mode = stat.S_IMODE(current.st_mode)
-        if expect is not None and (current.st_dev, current.st_ino) != expect:
-            # Somebody put a DIFFERENT file under this name since it was
-            # read. Renaming over it would destroy a file this call never
-            # saw, so it is refused instead (review R14).
-            raise ValueError(
-                f"{path} changed since it was read; refusing to replace a file "
-                "this edit did not see"
-            )
-    # `O_EXCL|O_CREAT` by hand rather than `mkstemp`: `mkstemp` names its
-    # file by PATH, which is the one thing this function may not do.
-    temp_name = f".cgu-write-{os.urandom(12).hex()}"
-    handle = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
-    # From here the temp name is this call's alone: the lock is held, so no
-    # other write in this process can move a file onto it, and cleanup can
-    # therefore unlink it without asking whose it is (review R17).
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            # `fchmod` takes the DESCRIPTOR: the mode is set on the file
-            # that was just written, not on a name somebody may re-point.
-            os.fchmod(stream.fileno(), mode if mode is not None else 0o666 & ~_UMASK)
-            os.fsync(stream.fileno())
-        if expect is None:
-            # A plain create/overwrite: nothing was read first, so there is
-            # no identity to protect. Both names are relative to the SAME
-            # descriptor, so the rename cannot be redirected by a changed
-            # path component.
-            os.rename(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        else:
-            _replace_holding_lock(temp_name, path.name, dir_fd, expect, path)
-    except BaseException:
-        # The temp name is this call's alone while the lock is held, so an
-        # unconditional unlink is safe here: nobody else can have moved a
-        # file onto it.
-        with contextlib.suppress(OSError):
-            os.unlink(temp_name, dir_fd=dir_fd)
-        raise
-
-
-#: The directory lock held across "verify the target, then rename onto it".
-#:
-#: Two reviews (R15, R16) took this apart: a stat and a syscall are separate, so
-#: no amount of re-checking makes an inode-conditional replace atomic. Review
-#: R17 named the two ways that fails — a writer can land between the last stat
-#: and the rename, or between the ownership stat and the unlink — and its own
-#: suggested fix was the right one: `synchronization shared by all writers`.
-#:
-#: So there is a lock instead of a cleverer syscall sequence, and the exchange
-#: and rollback machinery is GONE rather than patched again. Every write in this
-#: process takes this lock for the whole verify-and-rename, so two of our own
-#: edits can no longer interleave.
-#:
-#: WHAT THIS DOES NOT DO (review R18): an external process can still replace the
-#: target between the check and the rename, and that rename would destroy its
-#: file. The lock is a `threading.Lock`, so it means nothing to another process,
-#: and no syscall sequence available here makes an inode-conditional rename
-#: atomic. The precise claim is therefore:
-#:
-#: - no interleaving among THIS process's writes;
-#: - a conflict is DETECTED only when the other file was already in place at
-#:   verification time — a write that lands in the check-to-rename window is not
-#:   detected, and its file is lost.
-#:
-#: That residual window is real and is stated rather than papered over. Closing
-#: it needs the other writer's cooperation (an `flock` both sides honour), which
-#: is not something this tool can require of an arbitrary editor.
-#:
-#: A `threading.Lock`, not a file lock: the tools run on threads of one server
-#: (the local agent loop and the remote MCP server both), and a file lock would
-#: add a second failure mode (stale locks) to buy protection against a
-#: hypothetical other process this tool cannot cooperate with anyway.
-_WRITE_LOCK = threading.Lock()
-
-
-def _replace_holding_lock(
-    temp_name: str,
-    name: str,
-    dir_fd: int,
-    expect: tuple[int, int],
-    path: Path,
-) -> None:
-    """Rename `temp_name` onto `name` only while it is still the file `expect` names.
-
-    Called with `_WRITE_LOCK` already held, which is what makes the stat and
-    the rename one step as far as this process is concerned: no other edit here
-    can slip between them.
-    """
-    current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    if (current.st_dev, current.st_ino) != expect:
-        raise ValueError(
-            f"{path} changed since it was read; refusing to replace a file this edit did not see"
-        )
-    os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-
-
-def _read_verified(path: Path, *, limit: int, tool: str) -> tuple[str, tuple[int, int]]:
-    """Read a file through ONE verified descriptor, refusing what is too big.
-
-    The size limit and the content come from the same descriptor, so a swap
-    between the check and the read cannot make them describe different files —
-    and the descriptor was opened relative to a verified parent, so no
-    component of the path can have been re-pointed (review P3).
-    """
-    try:
-        handle = filesystem.open_file_beneath(path, os.O_RDONLY)
-    except OSError as exc:
-        raise ValueError(f"{tool}: cannot open {path.name}: {exc.strerror or exc}") from None
-    with os.fdopen(handle, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if info.st_size > limit:
-            raise ValueError(f"{tool}: {path} is {info.st_size} bytes, over the {limit} limit")
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        # The file GREW between the fstat and the read; the limit still holds.
-        raise ValueError(f"{tool}: {path} grew past the {limit} byte limit while being read")
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"{tool}: {path} is not valid UTF-8 text") from exc
-    # (device, inode): what a later write compares against, so "the file this
-    # text came from" is a fact rather than a name that can be re-pointed.
-    return text, (info.st_dev, info.st_ino)
-
-
-def _current_umask() -> int:
-    """The process umask, read without leaving it changed."""
-    mask = os.umask(0)
-    os.umask(mask)
-    return mask
-
-
-_UMASK = _current_umask()
 
 
 def _cap(content: str) -> str:

@@ -32,13 +32,14 @@ def _counting_reader(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     actually got.
     """
     duplicates: list[int] = []
+    real_open = filesystem.open_regular_in_tree
 
-    def _open(path: Path, _flags: int) -> int:
-        handle = os.open(path, os.O_RDONLY)
+    def _open(root_fd: int, relative: str, flags: int) -> int:
+        handle = real_open(root_fd, relative, flags)
         duplicates.append(os.dup(handle))
         return handle
 
-    monkeypatch.setattr(filesystem, "open_file_beneath", _open)
+    monkeypatch.setattr(filesystem, "open_regular_in_tree", _open)
     return duplicates
 
 
@@ -51,7 +52,8 @@ def test_a_line_longer_than_one_read_is_still_one_line(tmp_path: Path) -> None:
     path = tmp_path / "long.txt"
     path.write_bytes(b"x" * 200_000 + b"\n" + b"second\n")
 
-    window = filesystem.read_window_streaming(path, offset=2, limit=10, max_chars=1_000)
+    with filesystem.Tree.open(tmp_path) as tree:
+        window = tree.read_window("long.txt", offset=2, limit=10, max_chars=1_000)
 
     assert window.startswith("second\n"), "offset 2 is the SECOND line, not its tail"
     assert "x" not in window
@@ -62,8 +64,8 @@ def test_an_offset_past_the_end_is_still_refused(tmp_path: Path) -> None:
     path = tmp_path / "a.txt"
     path.write_bytes(b"one\ntwo\n")
 
-    with pytest.raises(ValueError, match="past the end"):
-        filesystem.read_window_streaming(path, offset=9, limit=10, max_chars=1_000)
+    with filesystem.Tree.open(tmp_path) as tree, pytest.raises(ValueError, match="past the end"):
+        tree.read_window("a.txt", offset=9, limit=10, max_chars=1_000)
 
 
 def test_a_huge_line_is_cut_without_reading_the_file(
@@ -75,7 +77,8 @@ def test_a_huge_line_is_cut_without_reading_the_file(
     duplicates = _counting_reader(monkeypatch)
 
     started = time.monotonic()
-    window = filesystem.read_window_streaming(path, offset=1, limit=10, max_chars=1_000)
+    with filesystem.Tree.open(tmp_path) as tree:
+        window = tree.read_window("giant.txt", offset=1, limit=10, max_chars=1_000)
     elapsed = time.monotonic() - started
 
     assert window.startswith("y" * 1_000)
@@ -94,7 +97,8 @@ def test_the_scan_budget_stops_a_skip_that_would_read_a_whole_line(
     duplicates = _counting_reader(monkeypatch)
 
     started = time.monotonic()
-    result = filesystem.read_window_streaming(path, offset=2, limit=10, max_chars=1_000)
+    with filesystem.Tree.open(tmp_path) as tree:
+        result = tree.read_window("giant.txt", offset=2, limit=10, max_chars=1_000)
     elapsed = time.monotonic() - started
 
     assert "the scan budget ran out before line 2 was reached" in result

@@ -55,6 +55,12 @@ from chatgpt_use.infrastructure.ledger import Ledger
 from chatgpt_use.infrastructure.paths import Paths
 from chatgpt_use.infrastructure.receipts import ReceiptStore
 
+
+def _unused_init(request: object) -> CommandOutcome:
+    """`init` is wired into the lifecycle bundle, but never reached here."""
+    raise AssertionError("init is not used by this test")
+
+
 # ---------------------------------------------------------------------------
 # Fakes
 # ---------------------------------------------------------------------------
@@ -952,7 +958,7 @@ def test_status_prints_its_object_and_a_failure_on_stderr(tmp_path: Path) -> Non
     from typer.testing import CliRunner
 
     from chatgpt_use import cli
-    from chatgpt_use.application.use_cases import Ports
+    from chatgpt_use.application.use_cases import LifecyclePorts, Ports
     from chatgpt_use.composition import Runtime
     from chatgpt_use.infrastructure.upgrade import SystemUpgrade
 
@@ -973,7 +979,10 @@ def test_status_prints_its_object_and_a_failure_on_stderr(tmp_path: Path) -> Non
         return await execute(
             request,  # type: ignore[arg-type]
             channel=lambda _options, **_kw: pytest.fail("status must not open the browser"),  # type: ignore[arg-type,return-value]
-            ports=Ports(upgrade=SystemUpgrade(), receipts=store),
+            ports=Ports(
+                upgrade=SystemUpgrade(),
+                lifecycle=LifecyclePorts(receipts=store, init=_unused_init),
+            ),
         )
 
     runner = CliRunner()
@@ -1465,7 +1474,7 @@ def test_a_bad_schema_is_a_schema_error_not_a_traceback(
     instead of a `schema_error` — and `ask` reported the same input cleanly,
     which is the inconsistency this removes.
     """
-    from chatgpt_use.application.use_cases import Ports, execute
+    from chatgpt_use.application.use_cases import LifecyclePorts, Ports, execute
     from chatgpt_use.composition import build_channel  # noqa: F401 - only for typing
     from chatgpt_use.infrastructure.upgrade import SystemUpgrade
 
@@ -1490,7 +1499,10 @@ def test_a_bad_schema_is_a_schema_error_not_a_traceback(
         execute(
             ResumeRequest(request_id="pr-1", output_schema=schema),
             channel=refuse,  # type: ignore[arg-type]
-            ports=Ports(upgrade=SystemUpgrade(), receipts=store),
+            ports=Ports(
+                upgrade=SystemUpgrade(),
+                lifecycle=LifecyclePorts(receipts=store, init=_unused_init),
+            ),
         )
     )
 
@@ -1503,7 +1515,7 @@ def test_a_bad_schema_is_a_schema_error_not_a_traceback(
 
 def test_ask_and_resume_report_a_bad_schema_the_same_way(tmp_path: Path) -> None:
     """One loader, one envelope: the two commands cannot drift."""
-    from chatgpt_use.application.use_cases import Ports, execute
+    from chatgpt_use.application.use_cases import LifecyclePorts, Ports, execute
     from chatgpt_use.infrastructure.upgrade import SystemUpgrade
 
     schema = tmp_path / "schema.json"
@@ -1514,14 +1526,20 @@ def test_ask_and_resume_report_a_bad_schema_the_same_way(tmp_path: Path) -> None
         execute(
             AskRequest(prompt="hi", output_schema=schema, json_output=True),
             channel=lambda _options, **_kw: pytest.fail("no browser"),  # type: ignore[arg-type,return-value]
-            ports=Ports(upgrade=SystemUpgrade(), receipts=store),
+            ports=Ports(
+                upgrade=SystemUpgrade(),
+                lifecycle=LifecyclePorts(receipts=store, init=_unused_init),
+            ),
         )
     )
     resumed = asyncio.run(
         execute(
             ResumeRequest(request_id="pr-1", output_schema=schema),
             channel=lambda _options, **_kw: pytest.fail("no browser"),  # type: ignore[arg-type,return-value]
-            ports=Ports(upgrade=SystemUpgrade(), receipts=store),
+            ports=Ports(
+                upgrade=SystemUpgrade(),
+                lifecycle=LifecyclePorts(receipts=store, init=_unused_init),
+            ),
         )
     )
     assert asked.status is resumed.status is RequestStatus.schema_error
