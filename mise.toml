@@ -18,7 +18,7 @@ node = "26.13.0"
 # by name, which is a TOCTOU a search tool must not have.
 ripgrep = "16.0.0"
 
-# The Python packages (pytest, basedpyright, import-linter) are pinned by
+# The Python packages (pytest, ty, import-linter) are pinned by
 # `uv.lock` instead: they have no mise backend, and the lockfile is the
 # reproducible environment the CI installs with `uv sync --locked`.
 

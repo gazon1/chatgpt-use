@@ -13,7 +13,7 @@ receipt: losing it loses the convenience name, never a submitted request.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,7 +61,7 @@ class ConversationStore:
         return self.paths.conversation(name)
 
     @contextmanager
-    def locked(self, name: str, *, timeout: float | None = None) -> Iterator[LockedConversation]:
+    def locked(self, name: str, *, timeout: float | None = None) -> Generator[LockedConversation]:
         """Hold the name lock for the whole named-request lifecycle.
 
         All reads and writes of this name inside the block share the same

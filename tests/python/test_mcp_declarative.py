@@ -56,7 +56,7 @@ def test_the_protocol_error_is_the_contracts_and_ours_to_write() -> None:
 
     async def call() -> None:
         with pytest.raises(MCPError) as caught:
-            await handler.handler(None, _Params())  # type: ignore[arg-type]
+            await handler.handler(None, _Params())  # ty: ignore[invalid-argument-type]
         assert caught.value.code == -32602
         assert "unknown argument" in caught.value.message
 

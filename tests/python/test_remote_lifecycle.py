@@ -35,6 +35,7 @@ import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import TextContent
+from starlette.types import Message, Receive, Scope, Send
 
 from chatgpt_use.adapters.mcp import remote
 from chatgpt_use.adapters.mcp.remote import ToolCatalog
@@ -234,7 +235,7 @@ def test_the_body_slot_is_held_until_the_request_is_answered() -> None:
     served: list[str] = []
     release = threading.Event()
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, send
         while True:
             message = await receive()
@@ -245,10 +246,10 @@ def test_the_body_slot_is_held_until_the_request_is_answered() -> None:
         while not release.is_set():
             await asyncio.sleep(0.01)
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return {"type": "http.request", "body": b"{}", "more_body": False}
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         del message
 
     async def both() -> None:

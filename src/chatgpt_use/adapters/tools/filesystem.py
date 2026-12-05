@@ -69,6 +69,11 @@ __all__ = [
     "walk_entries_from",
 ]
 
+#: The entries a listing returns: the names, and the traversal that read them.
+#: A module-level alias because the method is called `list`, and inside the
+#: class body that name shadows the builtin `list` an annotation would use.
+_Entries = tuple[list[str], Traversal]
+
 #: Lines `read_file` returns when the caller names no `limit`.
 READ_WINDOW_LINES = 600
 #: Most lines one `read_file` call may ask for.
@@ -589,7 +594,7 @@ class Tree:
         """Write `data` to `relative`, atomically."""
         atomic_write_in_tree(self._fd, relative, data, expect=expect)
 
-    def list(self, relative: str = "") -> tuple[list[str], Traversal]:
+    def list(self, relative: str = "") -> _Entries:
         """The entries under `relative`, relative to it."""
         if relative in ("", "."):
             return walk_entries_from(self._fd)
@@ -955,7 +960,7 @@ def _skip_line(handle: object, read_size: int, budget: int) -> tuple[bool, int]:
         return False, 0
     spent = 0
     while True:
-        chunk = handle.readline(read_size)  # type: ignore[attr-defined]
+        chunk = handle.readline(read_size)  # ty: ignore[missing-attribute]
         if not chunk:
             # The end of the file: the line ends here.
             return True, spent

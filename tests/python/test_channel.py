@@ -297,7 +297,7 @@ def test_a_finished_refresh_reports_what_it_did() -> None:
     result = asyncio.run(
         execute(
             RefreshRequest(connector="chatgpt-use"),
-            channel=lambda _options, **_kw: FakeChannel(),  # type: ignore[arg-type,return-value]
+            channel=lambda _options, **_kw: FakeChannel(),  # ty: ignore[invalid-argument-type]
         )
     )
 
@@ -316,7 +316,7 @@ def test_a_missed_refresh_says_how_to_finish_it_by_hand() -> None:
     result = asyncio.run(
         execute(
             RefreshRequest(connector="chatgpt-use"),
-            channel=lambda _options, **_kw: FakeChannel(),  # type: ignore[arg-type,return-value]
+            channel=lambda _options, **_kw: FakeChannel(),  # ty: ignore[invalid-argument-type]
         )
     )
 
@@ -369,8 +369,8 @@ class _RefusingOnceThenAccepting:
 def _holding_channel(turn: object) -> tuple[Channel, _CountingSurface]:
     surface = _CountingSurface()
     channel = Channel(
-        surface=surface,  # type: ignore[arg-type]
-        opener=FakeOpener(FakeSession(turn)),  # type: ignore[arg-type]
+        surface=surface,
+        opener=FakeOpener(FakeSession(turn)),  # ty: ignore[invalid-argument-type]
         timeout=30.0,
     )
     return channel, surface
@@ -389,7 +389,7 @@ def test_a_reduced_retry_keeps_the_surface_for_the_whole_request() -> None:
         yield "the first attempt"
         yield "the smaller attempt"
 
-    reply = asyncio.run(channel.send_attempts(attempts()))  # type: ignore[arg-type]
+    reply = asyncio.run(channel.send_attempts(attempts()))  # ty: ignore[invalid-argument-type]
 
     assert reply == "the answer"
     assert turn.messages == ["the first attempt", "the smaller attempt"]
@@ -411,14 +411,14 @@ def test_the_session_is_opened_once_for_a_reduced_retry() -> None:
     """Reopening per attempt would also cost a page load per attempt."""
     turn = _RefusingOnceThenAccepting()
     surface = _CountingSurface()
-    opener = FakeOpener(FakeSession(turn))  # type: ignore[arg-type]
-    channel = Channel(surface=surface, opener=opener, timeout=30.0)  # type: ignore[arg-type]
+    opener = FakeOpener(FakeSession(turn))  # ty: ignore[invalid-argument-type]
+    channel = Channel(surface=surface, opener=opener, timeout=30.0)
 
     async def attempts() -> object:
         yield "first"
         yield "second"
 
-    asyncio.run(channel.send_attempts(attempts()))  # type: ignore[arg-type]
+    asyncio.run(channel.send_attempts(attempts()))  # ty: ignore[invalid-argument-type]
     assert opener.opened == 1
 
 
@@ -449,7 +449,7 @@ def test_every_attempt_gets_what_is_left_of_one_budget() -> None:
     from chatgpt_use.domain.turn import Deadline
 
     turn = _SlowRefusingTurn(delay=0.2)
-    channel, _surface = _holding_channel(turn)  # type: ignore[arg-type]
+    channel, _surface = _holding_channel(turn)
     channel.timeout = 999.0  # the whole timeout must NOT be handed out per attempt
 
     async def attempts() -> object:
@@ -457,7 +457,7 @@ def test_every_attempt_gets_what_is_left_of_one_budget() -> None:
             yield f"attempt {index}"
 
     with pytest.raises(AppError) as caught:
-        asyncio.run(channel.send_attempts(attempts(), deadline=Deadline.in_seconds(0.9)))  # type: ignore[arg-type]
+        asyncio.run(channel.send_attempts(attempts(), deadline=Deadline.in_seconds(0.9)))  # ty: ignore[invalid-argument-type]
 
     assert caught.value.kind is ErrorKind.timeout
     assert len(turn.budgets) < 10, "a spent budget stops the retries"
@@ -472,14 +472,14 @@ def test_no_attempt_starts_after_the_budget_is_spent() -> None:
     from chatgpt_use.domain.turn import Deadline
 
     turn = _SlowRefusingTurn(delay=0.15)
-    channel, _surface = _holding_channel(turn)  # type: ignore[arg-type]
+    channel, _surface = _holding_channel(turn)
 
     async def attempts() -> object:
         for index in range(20):
             yield f"attempt {index}"
 
     with pytest.raises(AppError) as caught:
-        asyncio.run(channel.send_attempts(attempts(), deadline=Deadline.in_seconds(0.4)))  # type: ignore[arg-type]
+        asyncio.run(channel.send_attempts(attempts(), deadline=Deadline.in_seconds(0.4)))  # ty: ignore[invalid-argument-type]
     assert caught.value.kind is ErrorKind.timeout
     assert "no time left" in caught.value.message
 
@@ -539,10 +539,10 @@ def test_the_cooldown_is_read_again_after_waiting_for_the_surface() -> None:
     turn = FakeTurn("the reply")
     opener = FakeOpener(FakeSession(turn))
     channel = Channel(
-        surface=surface,  # type: ignore[arg-type]
-        opener=opener,  # type: ignore[arg-type]
+        surface=surface,
+        opener=opener,
         timeout=30.0,
-        pacing=pacing,  # type: ignore[arg-type]
+        pacing=pacing,
     )
 
     with pytest.raises(AppError) as caught:
@@ -560,17 +560,17 @@ def test_send_attempts_also_rechecks_the_cooldown_after_the_wait() -> None:
     turn = FakeTurn("the reply")
     opener = FakeOpener(FakeSession(turn))
     channel = Channel(
-        surface=surface,  # type: ignore[arg-type]
-        opener=opener,  # type: ignore[arg-type]
+        surface=surface,
+        opener=opener,
         timeout=30.0,
-        pacing=pacing,  # type: ignore[arg-type]
+        pacing=pacing,
     )
 
     async def attempts() -> object:
         yield "the message"
 
     with pytest.raises(AppError) as caught:
-        asyncio.run(channel.send_attempts(attempts()))  # type: ignore[arg-type]
+        asyncio.run(channel.send_attempts(attempts()))  # ty: ignore[invalid-argument-type]
     assert caught.value.kind is ErrorKind.rate_limited
     assert opener.opened == 0
 
@@ -582,10 +582,10 @@ def test_a_clear_cooldown_after_the_wait_still_opens() -> None:
     turn = FakeTurn("the reply")
     opener = FakeOpener(FakeSession(turn))
     channel = Channel(
-        surface=surface,  # type: ignore[arg-type]
-        opener=opener,  # type: ignore[arg-type]
+        surface=surface,
+        opener=opener,
         timeout=30.0,
-        pacing=pacing,  # type: ignore[arg-type]
+        pacing=pacing,
     )
     assert asyncio.run(channel.send("hello")) == "the reply"
     assert opener.opened == 1
@@ -623,10 +623,10 @@ def _channel_with(
 ) -> tuple[Channel, FakeOpener]:
     opener = FakeOpener(FakeSession(turn or FakeTurn("the reply")))
     channel = Channel(
-        surface=FakeSurface(),  # type: ignore[arg-type]
-        opener=opener,  # type: ignore[arg-type]
+        surface=FakeSurface(),
+        opener=opener,
         timeout=30.0,
-        pacing=pacing,  # type: ignore[arg-type]
+        pacing=pacing,
     )
     return channel, opener
 
@@ -686,7 +686,7 @@ def test_every_browser_open_is_counted_as_a_page_load(command: str) -> None:
             async def attempts() -> object:
                 yield "hello"
 
-            return await channel.send_attempts(attempts())  # type: ignore[arg-type]
+            return await channel.send_attempts(attempts())  # ty: ignore[invalid-argument-type]
         if command == "await_reply":
             return await channel.await_reply("c-1", budget=10.0)
         if command == "refresh":

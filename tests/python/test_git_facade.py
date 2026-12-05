@@ -282,11 +282,11 @@ def _prepare_with_failing_copy(repo: Path) -> None:
     def boom(*_args: object, **_kwargs: object) -> None:
         raise GitError("simulated failure after worktree add")
 
-    worktree_module._copy_changes = boom  # type: ignore[assignment]
+    worktree_module._copy_changes = boom  # ty: ignore[invalid-assignment]
     try:
         worktree_module.prepare_workspace(repo, "main")
     finally:
-        worktree_module._copy_changes = original  # type: ignore[assignment]
+        worktree_module._copy_changes = original
 
 
 def _worktree_list(repo: Path) -> str:

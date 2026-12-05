@@ -57,14 +57,14 @@ def test_the_copy_is_written_through_the_pinned_root_not_the_path(tmp_path: Path
         (work / "out").mkdir()
         return handle
 
-    filesystem.open_in_tree = open_then_swap  # type: ignore[assignment]
+    filesystem.open_in_tree = open_then_swap  # ty: ignore[invalid-assignment]
     try:
         with filesystem.Tree.open(repo) as repo_tree, filesystem.Tree.open(work) as work_tree:
             copied = worktree._materialise(
                 repo_tree, work_tree, repo, work, "a.txt", "out/a.txt", worktree._Budget()
             )
     finally:
-        filesystem.open_in_tree = real_open  # type: ignore[assignment]
+        filesystem.open_in_tree = real_open
 
     assert swapped, "the test never performed the swap"
     assert copied is True, "the entry was skipped instead of copied"

@@ -4,7 +4,7 @@ import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtin
 // The full gate set. `hk check --all` — what `mise run check` runs — and the
 // pre-push hook run exactly these steps, so CI and the developer agree.
 //
-// The Python tools (basedpyright, pytest, import-linter) live in the uv
+// The Python tools (ty, pytest, import-linter) live in the uv
 // environment, so they run through `mise exec -- uv run --locked`: the pinned
 // uv, the locked environment, the pinned Python. They are exclusive because
 // they share one virtualenv.
@@ -17,9 +17,9 @@ local full = new Mapping<String, Step> {
     ["actionlint"] = Builtins.actionlint
     ["zizmor"] = Builtins.zizmor
     ["osv-scanner"] = Builtins.osv_scanner
-    ["basedpyright"] {
+    ["ty"] {
         exclusive = true
-        check = "mise exec -- uv run --locked basedpyright"
+        check = "mise exec -- uv run --locked ty check"
     }
     ["pytest"] {
         exclusive = true

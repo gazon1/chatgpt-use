@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import anyio
 import httpx
@@ -63,12 +63,12 @@ def _failing_turn(message: str) -> Any:
 def _transport(app: Any) -> httpx.ASGITransport:
     """An in-process transport for the application.
 
-    The cast is for httpx: its `ASGITransport` is annotated against its own
-    private ASGI protocol, and a Litestar application satisfies ASGI without
-    satisfying that annotation. The cast is about the annotation only — the
-    object really is an ASGI callable, and the server below proves it.
+    The application is typed `Any` here: the `ASGITransport` of httpx is
+    annotated against its own private ASGI protocol, and a Litestar
+    application satisfies ASGI without satisfying that annotation. The object
+    really is an ASGI callable, and the server below proves it.
     """
-    return httpx.ASGITransport(app=cast(Any, app))
+    return httpx.ASGITransport(app=app)
 
 
 async def _call(
@@ -721,7 +721,7 @@ def test_the_streamed_claude_code_body_is_still_the_contract_stream() -> None:
 
 def _get_models(app: Any, headers: dict[str, str] | None = None) -> httpx.Response:
     async def call() -> httpx.Response:
-        transport = httpx.ASGITransport(app=cast(Any, app))
+        transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
             return await client.get("/v1/models", headers=headers or {})
 

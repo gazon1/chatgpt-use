@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import anyio
 import httpx
@@ -73,7 +73,7 @@ def _catalog(tmp_path: Path) -> remote.ToolCatalog:
 def _client(app: Any) -> httpx.AsyncClient:
     """A client that speaks to the app in this process."""
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=cast(Any, app)),
+        transport=httpx.ASGITransport(app=app),
         base_url="http://localhost:8788",
     )
 

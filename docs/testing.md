@@ -11,7 +11,7 @@ by request count. Everything below is offline, deterministic and checked in.
 
 ```bash
 mise run setup     # mise install + uv sync --locked
-mise run check     # the whole gate: ruff, basedpyright, pytest, import-linter, typos, …
+mise run check     # the whole gate: ruff, ty, pytest, import-linter, typos, …
 mise run test      # pytest only
 mise run test-os   # the OS-level process and lock tests only
 mise run mutation  # the mutation tests (opt-in, slow)

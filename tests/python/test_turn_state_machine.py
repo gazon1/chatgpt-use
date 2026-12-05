@@ -175,7 +175,7 @@ class FakePage:
         #: What the conversation record holds about the last turn.
         self.final_turn: ServerTurn | None = None
         #: What the page says back about the typed message (issue #33).
-        self.rejection_text = ""
+        self.rejection_text: str | Callable[[], str] = ""
         #: How many times each notice is on the page.
         self.rejection_counts: dict[str, int] = {}
         #: Which notices were written again since the reading before.
@@ -367,13 +367,13 @@ class FakePage:
         """What the page says back about the message just typed."""
         if self.rejection_error is not None:
             raise self.rejection_error
-        if callable(self.rejection_text):
-            return RejectionReading(text=self.rejection_text(), counts={})
-        rewrites = self.rejection_rewrites
-        if callable(rewrites):
-            rewrites = rewrites()
+        text = self.rejection_text
+        if not isinstance(text, str):
+            return RejectionReading(text=text(), counts={})
+        raw = self.rejection_rewrites
+        rewrites = dict(raw) if isinstance(raw, dict) else raw()
         return RejectionReading(
-            text=self.rejection_text,
+            text=text,
             counts=dict(self.rejection_counts),
             rewrites=dict(rewrites),
         )
@@ -569,12 +569,12 @@ def _runner(page: FakePage, **kwargs: object) -> TurnRunner:
     would starve the event loop, and the test that lets a reply arrive while
     the turn is watching would never see it.
     """
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     return TurnRunner(
-        page,  # type: ignore[arg-type]
+        page,
         conversation,
         poll_interval=0.01,
-        **kwargs,  # type: ignore[arg-type]
+        **kwargs,  # ty: ignore[invalid-argument-type]
     )
 
 
@@ -623,9 +623,9 @@ def test_a_drifted_conversation_fails_closed_before_anything_is_typed() -> None:
     # Neither the sidebar nor a navigation brings the tab back to our chat.
     page.in_place_open = False
     page.navigation_switches = False
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-A")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     with pytest.raises(AppError) as caught:
         asyncio.run(runner.run("hello", budget=30.0))
@@ -806,9 +806,9 @@ def test_a_cancel_stops_the_reply_of_our_own_conversation() -> None:
     page = FakePage(convo="chat-1")
     page.reply_on_submit = False
     page.final_turn = ServerTurn(done=True, text="half a reply", finish="interrupted")
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(  # type: ignore[arg-type]
+    runner = TurnRunner(
         page,
         conversation,
         poll_interval=0.01,
@@ -828,8 +828,8 @@ def test_a_cancel_never_stops_a_reply_that_is_not_ours() -> None:
     showing ours: the stop button is left alone."""
     page = FakePage(convo="chat-1")
     page.reply_on_submit = False
-    conversation = Conversation(page)  # type: ignore[arg-type]
-    runner = TurnRunner(  # type: ignore[arg-type]
+    conversation = Conversation(page)
+    runner = TurnRunner(
         page,
         conversation,
         poll_interval=0.01,
@@ -857,9 +857,9 @@ def test_a_cancel_on_a_drifted_tab_does_not_stop_the_other_reply() -> None:
         return PageState(convo="chat-B", user_count=1)
 
     page.after_submit = after_submit
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(  # type: ignore[arg-type]
+    runner = TurnRunner(
         page,
         conversation,
         poll_interval=0.01,
@@ -882,7 +882,7 @@ def test_a_drifted_tab_is_steered_back_through_the_sidebar() -> None:
     """The app's own link is the cheap way back: no navigation, no reload."""
     page = FakePage(convo="chat-B")
     page.in_place_open = True
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-A")
 
     asyncio.run(conversation.verify(Deadline.in_seconds(30.0)))
@@ -895,7 +895,7 @@ def test_a_drifted_tab_falls_back_to_a_navigation() -> None:
     """When the sidebar does not work, the conversation is opened by URL."""
     page = FakePage(convo="chat-B")
     page.in_place_open = False
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-A")
 
     asyncio.run(conversation.verify(Deadline.in_seconds(30.0)))
@@ -1117,9 +1117,9 @@ def test_a_busy_page_is_not_reloaded_while_the_reply_may_still_run() -> None:
     the conversation is NOT reloaded, and the turn says so."""
     page = FakePage(convo="chat-1")
     page.state_hook = lambda: PageState(convo="chat-1", stop=True)
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(  # type: ignore[arg-type]
+    runner = TurnRunner(
         page,
         conversation,
         poll_interval=0.01,
@@ -1149,9 +1149,9 @@ def test_a_busy_page_is_reloaded_once_the_server_says_the_turn_is_over() -> None
         return PageState(convo="chat-1", stop=True)
 
     page.state_hook = state
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(  # type: ignore[arg-type]
+    runner = TurnRunner(
         page,
         conversation,
         poll_interval=0.01,
@@ -1195,9 +1195,9 @@ def test_case_1_2_a_drifted_tab_is_steered_back_before_the_send() -> None:
     one and sends there, not into the other chat."""
     page = FakePage(convo="chat-B")
     page.in_place_open = True
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-A")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     reply = asyncio.run(runner.run("hello", budget=30.0))
 
@@ -1215,9 +1215,9 @@ def test_case_1_4_a_deleted_conversation_is_an_error_and_not_a_new_chat() -> Non
     page = FakePage(convo="")
     page.in_place_open = False
     page.navigation_lands_blank = True
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-A")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     with pytest.raises(AppError) as caught:
         asyncio.run(runner.run("hello", budget=30.0))
@@ -1242,9 +1242,9 @@ def test_case_2_1_a_tab_closed_mid_generation_is_reattached() -> None:
         return PageState(convo="chat-1", user_count=1, assistant_count=1, atext="the reply")
 
     page.after_submit = after_submit
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     reply = asyncio.run(runner.run("hello", budget=30.0))
 
@@ -1278,9 +1278,9 @@ def test_case_3_4_a_tab_that_dies_before_the_receipt_is_reattached() -> None:
     page = FakePage(convo="chat-1")
     page.in_place_open = True
     page.detached_user_reads = 1
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     reply = asyncio.run(runner.run("hello", budget=30.0))
 
@@ -1334,9 +1334,9 @@ def test_case_5_3_a_browser_closed_after_the_submit_is_reattached() -> None:
         return PageState(convo="chat-1", user_count=1, assistant_count=1, atext="the reply")
 
     page.after_submit = after_submit
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     reply = asyncio.run(runner.run("hello", budget=30.0))
 
@@ -1365,9 +1365,9 @@ def test_a_cancel_during_the_recovery_is_a_cancel_and_not_a_lost_tab() -> None:
     page = FakePage(convo="chat-1")
     page.detached_user_reads = 1
     page.open_error = AppError(ErrorKind.cancelled, "the run was cancelled")
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     with pytest.raises(AppError) as caught:
         asyncio.run(runner.run("hello", budget=30.0))
@@ -1384,9 +1384,9 @@ def test_a_timeout_during_the_recovery_is_a_timeout_and_not_a_lost_tab() -> None
     page = FakePage(convo="chat-1")
     page.detached_user_reads = 1
     page.open_error = AppError(ErrorKind.timeout, "chrome-use open timed out")
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     with pytest.raises(AppError) as caught:
         asyncio.run(runner.run("hello", budget=30.0))
@@ -1402,9 +1402,9 @@ def test_a_cancel_during_the_server_verdict_is_not_an_incomplete_turn() -> None:
     page = FakePage(convo="chat-1")
     page.reply_on_submit = False
     page.server_final_error = AppError(ErrorKind.cancelled, "the run was cancelled")
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(  # type: ignore[arg-type]
+    runner = TurnRunner(
         page,
         conversation,
         poll_interval=0.01,
@@ -1426,9 +1426,9 @@ def test_a_cancel_during_the_dialog_probe_is_not_an_incomplete_turn() -> None:
     page = FakePage(convo="chat-1")
     page.reply_on_submit = False
     page.blocking_dialog_error = AppError(ErrorKind.cancelled, "the run was cancelled")
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(  # type: ignore[arg-type]
+    runner = TurnRunner(
         page,
         conversation,
         poll_interval=0.01,
@@ -1450,9 +1450,9 @@ def test_a_broken_read_is_still_only_the_absence_of_a_verdict() -> None:
     page.reply_on_submit = False
     page.server_final_error = AppError(ErrorKind.error, "the record could not be read")
     page.blocking_dialog_error = AppError(ErrorKind.error, "the page could not be read")
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(  # type: ignore[arg-type]
+    runner = TurnRunner(
         page,
         conversation,
         poll_interval=0.01,
@@ -1494,10 +1494,10 @@ def test_case_7_1_the_load_limits_own_retry_is_pressed_once_and_the_chat_comes_b
     page.limit = _limited()
     page.composer_present = False
     page.retry_works = True
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
     runner = TurnRunner(
-        page,  # type: ignore[arg-type]
+        page,
         conversation,
         poll_interval=0.01,
         recovery_backoff=0.01,
@@ -1523,7 +1523,7 @@ def test_case_7_2_without_a_retry_the_page_reattaches_to_the_pinned_chat() -> No
     page.limit = _limited(retry=False)
     page.composer_present = False
     page.in_place_open = True
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
 
     def reattached() -> None:
@@ -1534,7 +1534,7 @@ def test_case_7_2_without_a_retry_the_page_reattaches_to_the_pinned_chat() -> No
 
     page.on_in_place_open = reattached
     runner = TurnRunner(
-        page,  # type: ignore[arg-type]
+        page,
         conversation,
         poll_interval=0.01,
         recovery_backoff=0.01,
@@ -1558,16 +1558,16 @@ def test_case_7_3_a_limit_that_survives_the_retry_navigates_once_back_to_the_pin
     page.limit = _limited()
     page.composer_present = False
     page.retry_works = False
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
     opened: list[str] = []
 
     async def still_limited_after_open(url: str, timeout: float, **_: object) -> None:
         opened.append(url)
 
-    page.open = still_limited_after_open  # type: ignore[method-assign]
+    page.open = still_limited_after_open
     runner = TurnRunner(
-        page,  # type: ignore[arg-type]
+        page,
         conversation,
         poll_interval=0.01,
         recovery_backoff=0.01,
@@ -1599,9 +1599,9 @@ def test_case_7_4_the_account_throttle_is_not_a_chat_loading_limit() -> None:
     page.limit = ChatLoading()  # not the chat-specific limit
     page.composer_present = False
     page.rate_limited = True
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     with pytest.raises(AppError) as caught:
         asyncio.run(runner.run("hello", budget=30.0))
@@ -1621,10 +1621,10 @@ def test_case_7_5_a_finished_turn_behind_a_stale_tab_is_recovered_from_the_recor
     page.after_submit = lambda _reads: PageState(convo="chat-1", user_count=1, stop=True)
     page.final_turn = ServerTurn(done=True, text="the record's reply", finish="stop")
     page.in_place_open = True
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
     runner = TurnRunner(
-        page,  # type: ignore[arg-type]
+        page,
         conversation,
         poll_interval=0.01,
         recovery_backoff=0.01,
@@ -1656,10 +1656,10 @@ def test_case_7_6_an_open_turn_behind_a_quiet_dom_keeps_observing() -> None:
     page.after_submit = after_submit
     # The record says the turn is open for the whole wait.
     page.final_turn = ServerTurn(done=False, text="")
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
     runner = TurnRunner(
-        page,  # type: ignore[arg-type]
+        page,
         conversation,
         poll_interval=0.01,
         recovery_backoff=0.01,
@@ -1683,9 +1683,9 @@ def test_case_7_7_a_recovered_turn_never_resubmits_the_prompt() -> None:
     page.after_submit = lambda _reads: PageState(
         convo="chat-1", user_count=1, assistant_count=1, atext="the reply"
     )
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     reply = asyncio.run(runner.run("hello", budget=30.0))
 
@@ -1715,10 +1715,10 @@ def _cancel_during(*, after: float = 0.02):
 
 
 def _limited_runner(page: FakePage, flag: list[bool]) -> TurnRunner:
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
     return TurnRunner(
-        page,  # type: ignore[arg-type]
+        page,
         conversation,
         poll_interval=0.01,
         cancelled=lambda: flag[0],
@@ -1762,10 +1762,10 @@ def test_a_cancel_during_the_reattach_backoff_is_cancelled() -> None:
     page.composer_present = False
     page.in_place_open = False
     flag, arm = _cancel_during()
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
     runner = TurnRunner(
-        page,  # type: ignore[arg-type]
+        page,
         conversation,
         poll_interval=0.01,
         cancelled=lambda: flag[0],
@@ -1804,7 +1804,7 @@ def test_a_cancel_during_a_page_probe_is_cancelled() -> None:
             raise AppError(ErrorKind.cancelled, "the run was cancelled")
         return await original(timeout)
 
-    page.state = cancelling_state  # type: ignore[method-assign]
+    page.state = cancelling_state
     runner = _limited_runner(page, [False])
 
     with pytest.raises(AppError) as caught:
@@ -1823,9 +1823,9 @@ def test_a_cancel_during_the_reattach_after_the_submit_says_the_prompt_was_sent(
     page.reply_on_submit = False
     page.detached_reads = 4  # the tab is gone, so the turn reattaches
     page.open_error = AppError(ErrorKind.cancelled, "the run was cancelled")
-    conversation = Conversation(page)  # type: ignore[arg-type]
+    conversation = Conversation(page)
     conversation.latch("chat-1")
-    runner = TurnRunner(page, conversation, poll_interval=0.01)  # type: ignore[arg-type]
+    runner = TurnRunner(page, conversation, poll_interval=0.01)
 
     with pytest.raises(AppError) as caught:
         asyncio.run(runner.run("hello", budget=30.0))
@@ -1867,7 +1867,7 @@ def test_the_reattach_hands_over_the_reading_it_already_took() -> None:
     page = FakePage()
     runner = _runner(page)
     recovery = _CountingRecovery()
-    runner.recovery = recovery  # type: ignore[assignment]
+    runner.recovery = recovery  # ty: ignore[invalid-assignment]
 
     asyncio.run(runner._reattach(Deadline.in_seconds(10.0)))
 
@@ -1911,7 +1911,7 @@ def test_a_cancel_during_the_submit_ladder_stops_the_fallbacks() -> None:
             raise AppError(ErrorKind.cancelled, "cancelled while submitting")
         return RejectionReading()
 
-    page.rejection = rejection  # type: ignore[method-assign]
+    page.rejection = rejection
     runner = _runner(page)
 
     with pytest.raises(AppError) as caught:

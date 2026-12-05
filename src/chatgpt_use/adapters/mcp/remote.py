@@ -37,7 +37,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Protocol
@@ -53,6 +53,7 @@ from mcp.types import (
     TextContent,
     Tool,
 )
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ...domain.enums import PermissionMode
 from ...domain.packets import ToolResult, ToolSpec
@@ -531,7 +532,7 @@ class StaticTokenVerifier:
 
 
 @contextlib.contextmanager
-def _no_signal_handling() -> Iterator[None]:
+def _no_signal_handling() -> Generator[None]:
     """Uvicorn's signal handling, turned off.
 
     Uvicorn installs a handler for SIGINT and one for SIGTERM when it serves,
@@ -555,15 +556,15 @@ class PathAlias:
     contract promising an endpoint nothing serves.
     """
 
-    def __init__(self, app: object, alias: str = "/mcp", target: str = "/") -> None:
+    def __init__(self, app: ASGIApp, alias: str = "/mcp", target: str = "/") -> None:
         self.app = app
         self.alias = alias
         self.target = target
 
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") == "http" and scope.get("path") == self.alias:
             scope = {**scope, "path": self.target, "raw_path": self.target.encode()}
-        await self.app(scope, receive, send)  # type: ignore[operator]
+        await self.app(scope, receive, send)
 
 
 def build_app(
@@ -578,7 +579,7 @@ def build_app(
     oauth: OAuthServer | None = None,
     active: ActiveCalls | None = None,
     lifecycle: CallRegistryPort | None = None,
-) -> Any:
+) -> ASGIApp:
     """The ASGI app the server serves: the SDK's transport behind the contract.
 
     Split out of `serve_http` so the app can be served — and driven by a real
@@ -596,7 +597,7 @@ def build_app(
             issuer_url=AnyHttpUrl(issuer_url),
             resource_server_url=AnyHttpUrl(resource_url),
         )
-    app = server.streamable_http_app(
+    app: ASGIApp = server.streamable_http_app(
         streamable_http_path="/",
         json_response=True,
         stateless_http=True,
@@ -640,7 +641,7 @@ def build_app(
     return app
 
 
-def build_server(app: object, *, host: str, port: int) -> Any:
+def build_server(app: ASGIApp, *, host: str, port: int) -> Any:
     """The uvicorn server for `app`, with this process's signal ownership.
 
     Uvicorn installs handlers for SIGINT and SIGTERM in `capture_signals`. This
@@ -651,7 +652,7 @@ def build_server(app: object, *, host: str, port: int) -> Any:
     import uvicorn
 
     config = uvicorn.Config(
-        app,  # type: ignore[arg-type]
+        app,
         host=host,
         port=port,
         log_level="warning",
@@ -677,7 +678,7 @@ def build_server(app: object, *, host: str, port: int) -> Any:
         proxy_headers=False,
     )
     server = uvicorn.Server(config)
-    server.capture_signals = _no_signal_handling  # type: ignore[method-assign]
+    server.capture_signals = _no_signal_handling
     return server
 
 
@@ -842,7 +843,7 @@ class BodyLimit:
 
     def __init__(
         self,
-        app: object,
+        app: ASGIApp,
         *,
         max_bytes: int = MAX_BODY_BYTES,
         max_concurrent: int = MAX_CONCURRENT_BODIES,
@@ -862,9 +863,9 @@ class BodyLimit:
         # so the queue is bounded as well.
         self._pending = 0
 
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http" or scope.get("method") != "POST":
-            await self.app(scope, receive, send)  # type: ignore[operator]
+            await self.app(scope, receive, send)
             return
 
         if self._pending >= 2 * self.max_concurrent:
@@ -887,7 +888,7 @@ class BodyLimit:
         finally:
             self._pending -= 1
 
-    async def _read_body(self, receive: Any, send: Any) -> bytes | None:
+    async def _read_body(self, receive: Receive, send: Send) -> bytes | None:
         """Buffer the body. None when the request was refused or dropped."""
         chunks: list[bytes] = []
         size = 0
@@ -917,11 +918,11 @@ class BodyLimit:
             return None
         return b"".join(chunks)
 
-    async def _serve(self, scope: dict[str, Any], receive: Any, send: Any, body: bytes) -> None:
+    async def _serve(self, scope: Scope, receive: Receive, send: Send, body: bytes) -> None:
         """Hand the buffered body to the app, as if it had just arrived."""
         replayed = False
 
-        async def replay() -> dict[str, Any]:
+        async def replay() -> Message:
             nonlocal replayed
             if replayed:
                 # The body is spent; only a disconnect can follow it.
@@ -929,9 +930,9 @@ class BodyLimit:
             replayed = True
             return {"type": "http.request", "body": body, "more_body": False}
 
-        await self.app(scope, replay, send)  # type: ignore[operator]
+        await self.app(scope, replay, send)
 
-    async def _refuse(self, send: Any, payload: Mapping[str, Any], status: int) -> None:
+    async def _refuse(self, send: Send, payload: Mapping[str, Any], status: int) -> None:
         body = json.dumps(payload).encode()
         await send(
             {
@@ -974,7 +975,7 @@ class TokenGate:
     }
 
     def __init__(
-        self, app: object, verifier: TokenGateVerifier, *, allow_query: bool = True
+        self, app: ASGIApp, verifier: TokenGateVerifier, *, allow_query: bool = True
     ) -> None:
         self.app = app
         self.verifier = verifier
@@ -990,7 +991,7 @@ class TokenGate:
     #: without protecting anything.
     GUARDED = frozenset({"POST", "GET", "DELETE"})
 
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         is_http = scope.get("type") == "http"
         guarded = is_http and scope.get("method") in self.GUARDED
         if guarded and not self.verifier.accepts(_presented(scope, self.allow_query), scope):
@@ -1007,7 +1008,7 @@ class TokenGate:
             )
             await send({"type": "http.response.body", "body": body})
             return
-        await self.app(scope, receive, send)  # type: ignore[operator]
+        await self.app(scope, receive, send)
 
 
 def _presented(scope: Mapping[str, Any], allow_query: bool = True) -> str | None:

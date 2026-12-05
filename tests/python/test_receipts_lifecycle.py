@@ -19,7 +19,7 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -219,7 +219,7 @@ def test_an_id_whose_prompt_may_have_landed_cannot_be_claimed_again(store: Recei
         "pr-1", status="completed", submitted=Submitted.yes, error=None, conversation_id="c-1"
     )
     assert not store.claim("pr-1"), "a submitted request must not be sent again"
-    assert store.load("pr-1").conversation_id == "c-1"  # type: ignore[union-attr]
+    assert store.load("pr-1").conversation_id == "c-1"  # ty: ignore[missing-union-attribute]
 
 
 def test_an_unsent_failure_frees_its_id_and_an_unknown_one_does_not(store: ReceiptStore) -> None:
@@ -282,7 +282,7 @@ def test_a_submission_is_never_downgraded(store: ReceiptStore) -> None:
         error=ErrorInfo(kind=ErrorKind.error, message="late"),
         conversation_id=None,
     )
-    assert store.load("pr-1").submitted is Submitted.yes  # type: ignore[union-attr]
+    assert store.load("pr-1").submitted is Submitted.yes  # ty: ignore[missing-union-attribute]
 
 
 def test_a_receipt_keeps_the_fields_it_does_not_type(store: ReceiptStore) -> None:
@@ -477,7 +477,7 @@ def test_resume_never_sends_the_prompt(store: ReceiptStore) -> None:
         )
     )
     channel = FakeChannel(reply="the answer")
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.completed
     assert channel.waited == ["c-1"]
     assert not hasattr(channel, "sent")
@@ -497,7 +497,7 @@ def test_resume_of_a_running_request_is_busy_and_attaches_to_nothing(
         )
     )
     channel = FakeChannel()
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.busy
     assert channel.waited == []
     assert outcome.request_id == "pr-1"
@@ -506,7 +506,7 @@ def test_resume_of_a_running_request_is_busy_and_attaches_to_nothing(
 def test_resume_of_a_request_that_was_never_sent_is_left_to_ask(store: ReceiptStore) -> None:
     store._save(Receipt(request_id="pr-1", state=ReceiptState.failed, submitted=Submitted.no))
     channel = FakeChannel()
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.error is not None
     assert outcome.error.kind is ErrorKind.not_submitted
     assert "send it again with ask" in outcome.error.message
@@ -524,7 +524,7 @@ def test_resume_without_a_conversation_is_submission_unknown_and_not_resent(
         )
     )
     channel = FakeChannel()
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.submission_unknown
     assert outcome.error is not None
     assert outcome.error.kind is ErrorKind.no_conversation
@@ -546,7 +546,7 @@ def test_a_failed_reread_never_undoes_a_request(store: ReceiptStore) -> None:
         async def await_reply(self, conversation_id: str, *, budget: float) -> str:
             raise AppError(ErrorKind.rate_limited, "too many requests")
 
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=Failing()))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=Failing()))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.unavailable
     receipt = store.load("pr-1")
     assert receipt is not None
@@ -572,7 +572,7 @@ def test_a_completed_request_is_reported_without_a_browser(store: ReceiptStore) 
     )
 
     channel = FakeChannel()
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.already_finished
     assert outcome.request_id == "pr-1"
     assert channel.waited == [], "a finished request must not open a browser"
@@ -600,7 +600,7 @@ def test_a_successful_resume_finishes_a_failed_request(store: ReceiptStore) -> N
     )
 
     channel = FakeChannel(reply="the answer")
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.completed
     receipt = store.load("pr-1")
     assert receipt is not None
@@ -624,7 +624,7 @@ def test_a_cancelled_request_is_not_resumed(store: ReceiptStore) -> None:
     )
 
     channel = FakeChannel(reply="the answer")
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.failed
     assert channel.waited == [], "a request that cannot be resumed opens no browser"
     receipt = store.load("pr-1")
@@ -681,7 +681,7 @@ def test_a_settled_request_is_reported_not_touched(store: ReceiptStore) -> None:
         )
     )
     channel = FakeChannel()
-    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.already_finished
     assert channel.stopped == [], "a finished conversation must not be touched"
 
@@ -697,7 +697,7 @@ def test_a_cancel_that_the_record_confirms_is_cancelled(store: ReceiptStore) -> 
         )
     )
     channel = FakeChannel(stop_error=AppError(ErrorKind.cancelled, "the record confirms it"))
-    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.cancelled
     assert channel.stopped == ["c-1"]
 
@@ -714,7 +714,7 @@ def test_a_cancel_the_record_cannot_confirm_is_cancel_requested(store: ReceiptSt
     channel = FakeChannel(
         stop_error=AppError(ErrorKind.cancel_requested, "stop pressed, not confirmed")
     )
-    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.cancel_requested
     assert outcome.status is not RequestStatus.cancelled
 
@@ -731,7 +731,7 @@ def test_a_request_without_a_conversation_and_a_dead_owner_cannot_be_stopped(
         )
     )
     channel = FakeChannel()
-    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.unknown
     assert outcome.error is not None
     assert outcome.error.kind is ErrorKind.no_conversation
@@ -739,7 +739,7 @@ def test_a_request_without_a_conversation_and_a_dead_owner_cannot_be_stopped(
 
 def test_cancel_always_carries_the_request_id(store: ReceiptStore) -> None:
     """`contract.json` → `envelopes.notes`: cancel and resume always name it."""
-    outcome = asyncio.run(lifecycle.cancel("missing", receipts=store, channel=FakeChannel()))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.cancel("missing", receipts=store, channel=FakeChannel()))  # ty: ignore[invalid-argument-type]
     assert outcome.request_id == "missing"
 
 
@@ -809,7 +809,7 @@ def test_one_cancel_does_not_stop_another_request(store: ReceiptStore) -> None:
             )
         )
     channel = FakeChannel()
-    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert channel.stopped == ["c-pr-1"]
     other = store.load("pr-2")
     assert other is not None
@@ -872,7 +872,7 @@ def test_the_cancel_without_a_conversation_envelope_is_the_contract_envelope(
             conversation_id=None,
         )
     )
-    outcome = asyncio.run(lifecycle.cancel("pr-42", receipts=store, channel=FakeChannel()))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.cancel("pr-42", receipts=store, channel=FakeChannel()))  # ty: ignore[invalid-argument-type]
     # `contract.json` → `envelopes.notes`: cancel ALWAYS carries `request_id`,
     # so the example is the envelope before the id is stamped on it.
     assert outcome.to_json() == {**expected, "request_id": "pr-42"}
@@ -918,7 +918,7 @@ def test_the_resume_envelopes_match_the_contract(store: ReceiptStore) -> None:
             conversation_id="c-1234",
         )
     )
-    outcome = asyncio.run(lifecycle.resume("pr-42", receipts=store, channel=done))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-42", receipts=store, channel=done))  # ty: ignore[invalid-argument-type]
     assert outcome.to_json() == resume["completed"]
 
 
@@ -977,8 +977,8 @@ def test_status_prints_its_object_and_a_failure_on_stderr(tmp_path: Path) -> Non
         from chatgpt_use.application.use_cases import execute
 
         return await execute(
-            request,  # type: ignore[arg-type]
-            channel=lambda _options, **_kw: pytest.fail("status must not open the browser"),  # type: ignore[arg-type,return-value]
+            request,  # ty: ignore[invalid-argument-type]
+            channel=lambda _options, **_kw: pytest.fail("status must not open the browser"),  # ty: ignore[invalid-argument-type]
             ports=Ports(
                 upgrade=SystemUpgrade(),
                 lifecycle=LifecyclePorts(receipts=store, init=_unused_init),
@@ -989,12 +989,12 @@ def test_status_prints_its_object_and_a_failure_on_stderr(tmp_path: Path) -> Non
     import chatgpt_use.cli as cli_module
 
     original = cli_module.build_runtime
-    cli_module.build_runtime = lambda: Runtime(execute=run)  # type: ignore[assignment]
+    cli_module.build_runtime = lambda: Runtime(execute=run)  # ty: ignore[invalid-assignment]
     try:
         ok = runner.invoke(cli.app, ["status", "pr-1"])
         missing = runner.invoke(cli.app, ["status", "nobody"])
     finally:
-        cli_module.build_runtime = original  # type: ignore[assignment]
+        cli_module.build_runtime = original
 
     assert ok.exit_code == 0, ok.output
     assert json.loads(ok.stdout)["state"] == "completed"
@@ -1122,7 +1122,7 @@ def test_a_resume_failure_does_not_make_a_running_request_terminal(store: Receip
         async def await_reply(self, conversation_id: str, *, budget: float) -> str:
             raise AppError(ErrorKind.timeout, "the re-read timed out")
 
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=TimingOut()))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=TimingOut()))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.failed
 
     receipt = store.load("pr-1")
@@ -1131,7 +1131,7 @@ def test_a_resume_failure_does_not_make_a_running_request_terminal(store: Receip
 
     # And cancel still tries to stop the original conversation.
     channel = FakeChannel()
-    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert channel.stopped == ["c-1"]
 
 
@@ -1146,7 +1146,7 @@ def test_a_confirmed_cancel_of_a_dead_owner_is_recorded(store: ReceiptStore) -> 
         )
     )
     channel = FakeChannel(stop_error=AppError(ErrorKind.cancelled, "the record confirms it"))
-    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.cancelled
 
     receipt = store.load("pr-1")
@@ -1170,7 +1170,7 @@ def test_an_unconfirmed_cancel_is_recorded_as_cancel_requested(store: ReceiptSto
     channel = FakeChannel(
         stop_error=AppError(ErrorKind.cancel_requested, "stop pressed, not confirmed")
     )
-    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     receipt = store.load("pr-1")
     assert receipt is not None
     assert receipt.outcome == "cancel_requested"
@@ -1254,7 +1254,7 @@ def test_ask_holds_the_surface_once_across_a_reduced_retry(tmp_path: Path) -> No
 
     turn = Turn()
     surface = Surface()
-    channel = Channel(surface=surface, opener=Opener(turn), timeout=60.0)  # type: ignore[arg-type]
+    channel = Channel(surface=surface, opener=Opener(turn), timeout=60.0)  # ty: ignore[invalid-argument-type]
 
     outcome = asyncio.run(
         run_ask(
@@ -1263,7 +1263,7 @@ def test_ask_holds_the_surface_once_across_a_reduced_retry(tmp_path: Path) -> No
                 files=(_Ctx(path="big.txt", text="x" * 6000),),
                 request_id="pr-hold",
             ),
-            Ports(prompt=channel, receipts=ReceiptStore(Paths(home=tmp_path)), say=lambda _l: None),  # type: ignore[arg-type]
+            Ports(prompt=channel, receipts=ReceiptStore(Paths(home=tmp_path)), say=lambda _l: None),
         )
     )
 
@@ -1368,7 +1368,7 @@ def test_a_resume_of_a_taken_request_reports_busy(store: ReceiptStore) -> None:
         )
     )
     channel = FakeChannel()
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.busy
     assert channel.waited == [], "the loser must not open a session on the conversation"
 
@@ -1438,7 +1438,7 @@ def test_a_resume_of_a_mismatched_receipt_attaches_to_nothing(store: ReceiptStor
     )
     channel = FakeChannel()
 
-    outcome = asyncio.run(lifecycle.resume("a", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("a", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
 
     assert channel.waited == [], "no attachment to another request's conversation"
     assert outcome.status is not RequestStatus.completed
@@ -1498,7 +1498,7 @@ def test_a_bad_schema_is_a_schema_error_not_a_traceback(
     outcome = asyncio.run(
         execute(
             ResumeRequest(request_id="pr-1", output_schema=schema),
-            channel=refuse,  # type: ignore[arg-type]
+            channel=refuse,  # ty: ignore[invalid-argument-type]
             ports=Ports(
                 upgrade=SystemUpgrade(),
                 lifecycle=LifecyclePorts(receipts=store, init=_unused_init),
@@ -1525,7 +1525,7 @@ def test_ask_and_resume_report_a_bad_schema_the_same_way(tmp_path: Path) -> None
     asked = asyncio.run(
         execute(
             AskRequest(prompt="hi", output_schema=schema, json_output=True),
-            channel=lambda _options, **_kw: pytest.fail("no browser"),  # type: ignore[arg-type,return-value]
+            channel=lambda _options, **_kw: pytest.fail("no browser"),  # ty: ignore[invalid-argument-type]
             ports=Ports(
                 upgrade=SystemUpgrade(),
                 lifecycle=LifecyclePorts(receipts=store, init=_unused_init),
@@ -1535,7 +1535,7 @@ def test_ask_and_resume_report_a_bad_schema_the_same_way(tmp_path: Path) -> None
     resumed = asyncio.run(
         execute(
             ResumeRequest(request_id="pr-1", output_schema=schema),
-            channel=lambda _options, **_kw: pytest.fail("no browser"),  # type: ignore[arg-type,return-value]
+            channel=lambda _options, **_kw: pytest.fail("no browser"),  # ty: ignore[invalid-argument-type]
             ports=Ports(
                 upgrade=SystemUpgrade(),
                 lifecycle=LifecyclePorts(receipts=store, init=_unused_init),
@@ -1609,7 +1609,7 @@ def test_a_cancel_does_not_overwrite_a_state_recorded_meanwhile(tmp_path: Path) 
     store.after_load = record_completion
     channel = FakeChannel()  # reports "nothing to stop"
 
-    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
 
     final = store.load("pr-1")
     assert final is not None
@@ -1640,14 +1640,14 @@ def test_a_resume_that_finishes_does_not_leave_its_own_pid_as_the_owner(
         async def await_reply(self, conversation_id: str, *, budget: float) -> str:
             raise AppError(ErrorKind.timeout, "the re-read timed out")
 
-    asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=TimingOut()))  # type: ignore[arg-type]
+    asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=TimingOut()))  # ty: ignore[invalid-argument-type]
     receipt = store.load("pr-1")
     assert receipt is not None
     assert receipt.pid == 999_999, "the owner is the one it was, not this process"
 
     # And a cancel therefore stops the conversation rather than signalling us.
     channel = FakeChannel()
-    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert channel.stopped == ["c-1"]
 
 
@@ -1838,7 +1838,7 @@ def test_an_illegal_transition_is_refused_by_the_store(store: ReceiptStore) -> N
     )
     assert kept is not None
     assert kept.state is ReceiptState.completed
-    assert store.load("pr-1").state is ReceiptState.completed  # type: ignore[union-attr]
+    assert store.load("pr-1").state is ReceiptState.completed  # ty: ignore[missing-union-attribute]
 
 
 def test_a_legal_transition_still_passes(store: ReceiptStore) -> None:
@@ -1907,7 +1907,7 @@ def test_a_failed_lock_is_not_reported_as_busy(
     """A lock that cannot be taken is a persistence failure, not `busy`."""
 
     @contextmanager
-    def refuse(_target: Path) -> Iterator[None]:
+    def refuse(_target: Path) -> Generator[None]:
         raise OSError("the lock file cannot be opened")
         yield
 
@@ -1993,7 +1993,7 @@ def test_a_resume_that_cannot_save_its_receipt_still_returns_the_answer(
     monkeypatch.setattr(receipts_module, "write_atomic", flaky)
     channel = FakeChannel(reply="the answer")
     outcome = asyncio.run(
-        lifecycle.resume("pr-1", receipts=store, channel=channel, say=said.append)  # type: ignore[arg-type]
+        lifecycle.resume("pr-1", receipts=store, channel=channel, say=said.append)  # ty: ignore[invalid-argument-type]
     )
     assert outcome.status is RequestStatus.completed
     assert said, "the caller has to hear that the state was not saved"
@@ -2014,7 +2014,7 @@ def test_a_resume_that_cannot_claim_the_request_is_not_busy(
     _broken_write(monkeypatch)
     channel = FakeChannel(reply="the answer")
     outcome = asyncio.run(
-        lifecycle.resume("pr-1", receipts=store, channel=channel)  # type: ignore[arg-type]
+        lifecycle.resume("pr-1", receipts=store, channel=channel)  # ty: ignore[invalid-argument-type]
     )
     assert outcome.status is RequestStatus.failed
     assert channel.waited == [], "nothing is waited for when the request cannot be claimed"
@@ -2084,7 +2084,7 @@ def test_a_resume_that_loses_the_race_reports_the_finished_request(
 
     monkeypatch.setattr(store, "load", load_then_finish)
     channel = FakeChannel()
-    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.resume("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert outcome.status is RequestStatus.already_finished
     assert channel.waited == [], "a request that finished must not open a browser"
     receipt = store.load("pr-1")
@@ -2127,7 +2127,7 @@ def test_a_claim_that_cannot_take_the_lock_is_a_persistence_failure(
     """A lock that cannot be opened is not a free id (PR #48, round ten)."""
 
     @contextmanager
-    def refuse(_target: Path) -> Iterator[None]:
+    def refuse(_target: Path) -> Generator[None]:
         raise OSError("the lock file cannot be opened")
         yield
 
