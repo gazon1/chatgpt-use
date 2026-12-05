@@ -32,8 +32,8 @@ def _rendered() -> dict[str, str]:
     probes["js_open_convo_in_place"] = page.js_open_convo_in_place("convo-1")
     probes["js_open_project_in_place"] = page.js_open_project_in_place("gizmo-1")
     probes["js_server_final"] = page.js_server_final("convo-1")
-    probes["js_file_into_project"] = page.js_file_into_project("convo-1", "gizmo-1")
-    probes["js_ensure_project"] = page.js_ensure_project("Project")
+    probes["js_project_ui"] = page.js_project_ui("lookup", "Project")
+    probes["js_chat_title"] = page.js_chat_title("set", "#3373", "convo-1")
     return probes
 
 

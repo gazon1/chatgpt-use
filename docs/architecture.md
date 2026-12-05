@@ -18,7 +18,7 @@ code lives; the contract says what it does.
 cli
  ├─► application ─────────────► domain
  ├─► adapters/browser ─────────► infrastructure ─► domain
- ├─► adapters/tools ───────────► domain, application.ports, adapters.git
+ ├─► adapters/tools ───────────► domain, application.ports, adapters.git, adapters.process.output
  ├─► adapters/git ─────────────► domain, adapters/process.output (a leaf)
  ├─► adapters/process ─────────► application.ports, domain
  └─► adapters/mcp, adapters/http ► application, domain
@@ -33,9 +33,9 @@ nothing else.
 | `domain` | The typed errors, the request and receipt states, the protocol-neutral models, the invariants. | nothing of the project |
 | `application` | The use cases: ask, run, review, work, handoff, resume, cancel — plus the ports they declare. | `domain` |
 | `adapters/browser` | The `chrome-use` subprocess adapter, the DOM probes, the conversation transport, the turn state machine. | `domain`, `infrastructure` |
-| `adapters/tools` | The tool catalog and schemas, the filesystem/shell/search implementations, the permission and approval policy, and the dispatcher the agent loop and the MCP server call. | `domain`, `application` (the ports it implements), `adapters/git` (the one place git runs), `adapters/process.output` (the shared bounded capture) |
-| `adapters/git` | The one place `git` runs: discovery and every command through the shared bounded runner, with hooks, filter drivers and redirectors neutralised. | `domain` |
-| `adapters/process` | The one bounded-capture mechanism every subprocess owner shares (`output.py`, a leaf), and the `handoff` runner over it. | `application` (the port), `domain` |
+| `adapters/tools` | The tool catalog and schemas, the filesystem/shell/search implementations, the permission and approval policy, and the dispatcher the agent loop and the MCP server call. | `domain`, `application.ports` (the interfaces it implements — never a use case), `adapters/git` (the one place git runs), `adapters/process.output` (the shared bounded capture) |
+| `adapters/git` | The one place `git` runs: discovery and every command through the shared bounded runner, with hooks, filter drivers and redirectors neutralised. | `domain`, `adapters/process.output` (the shared bounded capture) |
+| `adapters/process` | The one bounded-capture mechanism every subprocess owner shares (`output.py`, a leaf), and the `handoff` runner over it. | `application.ports` (the port it implements), `domain` |
 | `adapters/mcp`, `adapters/http` | The MCP servers and the Anthropic-compatible endpoint. | `application`, `domain` |
 | `infrastructure` | The receipt persistence, the surface lock, the paths, the update check, the process-wide SIGTERM owner (`infrastructure/lifecycle.py`, #36). | `domain` |
 | `cli` | The Typer commands and the composition root. | everything — but only to wire |
@@ -63,9 +63,11 @@ issue.
 `pyproject.toml` → `[tool.importlinter.contracts]` states the SAME permissions
 the table above grants, as `import-linter` contracts: a layer's forbidden list
 names everything it may not import, so `adapters/tools` is forbidden from
-`application.agent_loop` and the other use cases while `application.ports` and
-`adapters.git` are absent from its list — allowed, not merely unmentioned.
-`hk` runs `lint-imports` in the gate (`mise run check`, and CI).
+`application.agent_loop` and the other use cases while `application.ports`,
+`adapters.git` and `adapters.process.output` are absent from its list — allowed,
+not merely unmentioned. `application.ports` is the one part of the application
+layer the tools may import: the interfaces they implement, not the use cases
+that call them. `hk` runs `lint-imports` in the gate (`mise run check`, and CI).
 
 The two descriptions have to agree, and `tests/python/test_layer_dependencies.py`
 is what enforces that: it reads `pyproject.toml` and the real import graph and

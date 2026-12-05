@@ -260,6 +260,13 @@ change your checkout. The report lists
 verified issues with file:line, a failure scenario and a fix. Each tool round is one ChatGPT
 message; `--max-steps` (default 20) caps the cost. `--keep` leaves the worktree for a look.
 
+Two reviews of one PR can share one ChatGPT conversation: `--conversation NAME` remembers the
+conversation id under `~/.chatgpt-use/conversations/`, and `--chat-title` gives it a visible title
+(`#3373`) through the page's own UI. To see the exact first message before anything is sent, add
+`--dry-run`: it prints that message alone on stdout (diagnostics on stderr), so
+`chatgpt-use review --dry-run > prompt.txt` gives you the payload to read — no browser, no chat,
+no tool runs.
+
 ### Mode 3 · 替身 / Drop-in model — `chatgpt-use serve`
 
 ![drop-in](assets/mode3-dropin.png)
@@ -432,7 +439,7 @@ than an error message:
 |---|---|
 | the page never reports the turn finished | ask the server; take the reply from the conversation record |
 | the page wedges mid-generation and the composer locks | reload the pinned conversation to free it |
-| the project page won't render | start in a plain chat, then file the conversation into the project through the API |
+| the project page won't render | start in a plain chat, then file the conversation into the project through the page's own menu |
 | the account is throttled | back off inside the deadline (20s / 45s / 90s) and keep asking the server — a turn that finished during the throttle is returned, not lost — then hold new runs back for a cooldown (see Request economy) |
 | the tab is closed or navigated away | reattach by conversation id; before the first turn has an id, start a fresh chat |
 
@@ -573,11 +580,13 @@ This is a clever hack on a surface that was never meant to be an API. We're upfr
     and then look like a model that just won't use its tools. Run without `--model` to accept
     whatever the account is set to.
 - **A broken ChatGPT page shouldn't cost you the feature.** ChatGPT's *project* page has been observed
-  failing account-wide for hours — every project rendering only a "Try again" button — while the
-  backend API answered normally. `--project` no longer gives up when that happens: it starts the
-  conversation in a plain chat and files it into the project through the API once the conversation
-  exists (`PATCH /backend-api/conversation/<id>`). You lose only *being born* inside the project, not
-  the filing. Entering the project directly is still the preferred route and is tried first.
+  failing account-wide for hours — every project rendering only a "Try again" button — while the rest
+  of the app worked. `--project` no longer gives up when that happens: it starts the conversation in
+  a plain chat and files it into the project through the page's own menu (the chat's menu → *Move to
+  project* → the project) once the conversation exists, and it checks that the conversation really is
+  in the project before it sends anything. You lose only *being born* inside the project, not the
+  filing. Entering the project directly is still the preferred route and is tried first. A project
+  that cannot be found or created through the UI is a failure, not a quiet plain chat.
 - **Connector goes stale on `mcp` restart.** ChatGPT caches `tools/list`, so after you restart the
   server it may not see the tools until a manual Refresh. `chatgpt-use refresh` automates that click
   (live-verified against the settings UI); the closed loop is otherwise hands-off.

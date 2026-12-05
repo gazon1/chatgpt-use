@@ -276,7 +276,7 @@ async def execute(
             say=_say(ports),
         )
     if isinstance(request, (RunRequest, ReviewRequest, WorkRequest)):
-        return await _agent_command(request, channel, ports)
+        return await _agent_command(request, channel, ports, conversations)
     if isinstance(request, HandoffRequest):
         if ports is None or ports.handoff is None:
             raise PendingPortError("the process runner is not wired")
@@ -314,7 +314,10 @@ def _receipt_store(ports: Ports | None) -> ReceiptStore | None:
 
 
 async def _agent_command(
-    request: Any, channel: ChannelFactory, ports: Ports | None
+    request: Any,
+    channel: ChannelFactory,
+    ports: Ports | None,
+    conversations: ConversationRepository | None = None,
 ) -> CommandOutcome:
     """`run`, `review` and `work`: the workflows that drive local tools."""
     if ports is None or ports.agent is None:
@@ -330,15 +333,172 @@ async def _agent_command(
             say=say,
         )
     if isinstance(request, ReviewRequest):
+        return await _review_command(request, channel, agent, say, conversations)
+    return await workflows.run_work(request, channel_factory=channel, say=say)
+
+
+async def _review_command(
+    request: ReviewRequest,
+    factory: ChannelFactory,
+    agent: AgentWorkflowPorts,
+    say: Callable[[str], None],
+    conversations: ConversationRepository | None,
+) -> CommandOutcome:
+    """`review`, with or without a named conversation.
+
+    A named conversation is the contract `ask` already has: the name maps
+    to a ChatGPT conversation id under ~/.chatgpt-use/conversations/, and the
+    mapping is resolved and persisted under a lock of that name. Two reviews
+    of the same key therefore share ONE conversation instead of racing to
+    create a second one, and the id is written down as soon as ChatGPT has
+    one.
+    """
+    if request.dry_run:
+        # A preview opens nothing: no chat, no conversation, nothing persisted
+        # (issue #72). The named conversation is only used by a real run.
         return await workflows.run_review(
             request,
-            channel_factory=channel,
+            channel_factory=factory,
             tool_executor=agent.tool_executor,
             specs_for_profile=agent.tool_specs,
             workspace=agent.workspace,
             say=say,
         )
-    return await workflows.run_work(request, channel_factory=channel, say=say)
+    if request.conversation is None:
+        return await workflows.run_review(
+            request,
+            channel_factory=factory,
+            tool_executor=agent.tool_executor,
+            specs_for_profile=agent.tool_specs,
+            workspace=agent.workspace,
+            say=say,
+        )
+    name = request.conversation
+    try:
+        validate_conversation_name(name)
+    except ValueError as exc:
+        return _failure_of(exc)
+    if conversations is None:
+        return _failure_of(
+            AppError(
+                ErrorKind.error,
+                "named conversations are not wired in this runtime",
+                submitted=Submitted.no,
+            )
+        )
+    try:
+        lock = conversations.locked(name, timeout=float(request.channel.timeout))
+        with lock as convo:  # type: ignore[attr-defined]
+            record = convo.load()  # type: ignore[attr-defined]
+            conversation_id = record.conversation_id if record is not None else None
+            saved = _Saved()
+            outcome = await workflows.run_review(
+                request,
+                channel_factory=_pinned(factory, convo, conversation_id, say, saved),
+                tool_executor=agent.tool_executor,
+                specs_for_profile=agent.tool_specs,
+                workspace=agent.workspace,
+                say=say,
+            )
+            return _saved_or_failed(outcome, convo, saved, name)
+    except TimeoutError as exc:
+        return _failure_of(
+            AppError(
+                ErrorKind.busy,
+                str(exc) or f"conversation {name!r} is busy",
+                submitted=Submitted.no,
+            )
+        )
+    except (AppError, OSError, ConversationStoreError, ValueError) as exc:
+        return _failure_of(exc)
+
+
+class _Saved:
+    """What the latch did with the conversation id it found.
+
+    The id is written down as soon as ChatGPT has one, and a write that
+    fails is kept here rather than swallowed: a name that is not on disk
+    means the next run of that name creates a second conversation.
+    """
+
+    def __init__(self) -> None:
+        self.conversation_id: str | None = None
+        self.error: Exception | None = None
+
+
+def _pinned(
+    factory: ChannelFactory,
+    convo: object,
+    conversation_id: str | None,
+    say: Callable[[str], None],
+    saved: _Saved,
+) -> Callable[[Any], Any]:
+    """The channel factory, pinned to the named conversation.
+
+    The id is persisted as soon as ChatGPT has one: the latch fires the
+    first time the conversation is identified, which is when a NEW
+    conversation gets its id — so a run that dies later still leaves the
+    mapping behind, and a later run reuses that conversation.
+
+    A save that fails is kept in `saved`: the caller reports it in the
+    outcome, because a warning on stderr is not a report (issue #71).
+    """
+
+    def build(options: Any) -> Any:
+        def on_latch(cid: str) -> None:
+            saved.conversation_id = cid
+            try:
+                convo.ensure(cid)  # type: ignore[attr-defined]
+            except Exception as exc:
+                saved.error = exc
+                say(f"warning: the conversation name could not be saved: {exc}")
+
+        return factory(options, conversation_id=conversation_id, on_latch=on_latch)
+
+    return build
+
+
+def _saved_or_failed(
+    outcome: CommandOutcome,
+    convo: object,
+    saved: _Saved,
+    name: str,
+) -> CommandOutcome:
+    """The outcome of a review whose name could not be saved.
+
+    The write is tried once more: a disk that was busy for a moment is
+    not a disk that is broken. What is left is a failure of this run, and
+    it says what is true: the conversation was created, and only the local
+    binding to the name was lost — so the prompt WAS sent, and the next
+    run of this name creates another conversation.
+    """
+    if saved.error is None:
+        return outcome
+    if saved.conversation_id is not None:
+        try:
+            convo.ensure(saved.conversation_id)  # type: ignore[attr-defined]
+            return outcome
+        except Exception as exc:
+            saved.error = exc
+    message = (
+        f"the conversation name {name!r} could not be saved: {saved.error}. The "
+        "conversation was created, but the next run of this name will create "
+        "another one."
+    )
+    if outcome.error is not None:
+        message = f"{outcome.error.message}; {message}"
+    submitted = Submitted.yes
+    if outcome.status is not RequestStatus.completed:
+        # The review failed for its own reason: its own answer about the
+        # prompt is the honest one.
+        submitted = outcome.error.submitted if outcome.error is not None else Submitted.unknown
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        text=outcome.text or "",
+        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=submitted),
+        conversation_id=outcome.conversation_id,
+        request_id=outcome.request_id,
+    )
 
 
 def _say(ports: Ports | None) -> Callable[[str], None]:

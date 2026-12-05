@@ -523,6 +523,45 @@
             "required": false,
             "short": null,
             "value_name": "BUSY"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "Name of a persistent ChatGPT conversation. The first run creates one and stores its id under ~/.chatgpt-use/conversations/; later runs with the same name reopen that conversation. Omit it for a one-shot review",
+            "id": "conversation",
+            "long": "conversation",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "NAME"
+          },
+          {
+            "action": "Set",
+            "default": null,
+            "effective_default": null,
+            "help": "Visible title of the ChatGPT conversation, set through the page's own UI (for example '#3373'). Distinct from --conversation, which is the local name of the conversation",
+            "id": "chat_title",
+            "long": "chat-title",
+            "possible_values": [],
+            "required": false,
+            "short": null,
+            "value_name": "TITLE"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Print the exact first message the review would send, and nothing else: no browser, no chat, no tool runs",
+            "id": "dry_run",
+            "long": "dry-run",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "DRY_RUN"
           }
         ],
         "name": "review",
@@ -2498,8 +2537,8 @@
         ]
       },
       "review": {
-        "stderr": "progress; the kept worktree path with --keep",
-        "stdout": "the review",
+        "stderr": "progress; the kept worktree path with --keep; with --dry-run the workspace, base, merge-base, changed files, excluded paths, tool names and the payload size",
+        "stdout": "the review; with --dry-run the exact first message the review would send, byte for byte",
         "writes": [
           "ledger",
           "a throwaway git worktree, removed unless --keep"

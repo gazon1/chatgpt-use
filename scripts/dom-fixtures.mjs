@@ -28,10 +28,10 @@ const probe = (name) => {
   return fs.readFileSync(file, "utf8");
 };
 
-function page(html) {
+function page(html, url) {
   const dom = new JSDOM(`<body>${html}</body>`, {
     runScripts: "outside-only",
-    url: "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555",
+    url: url || "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555",
   });
   // jsdom has no layout, so no innerText; textContent is close enough here.
   dom.window.eval(
@@ -1101,6 +1101,275 @@ test("rejection: another notice filled again is not a refusal", async () => {
   await new Promise((resolve) => setTimeout(resolve, 0));
   const second = run("rejection");
   assert.deepEqual(second.rewrites, {}, "a notice that is not a refusal is not a rewrite");
+});
+
+
+// -- the Project operations (issue #70) ------------------------------------
+//
+// The project probe drives the page's own controls: the list of projects in
+// the sidebar, the dialog the new-project control opens, and the chat menu
+// that files a conversation into a project. The markup below is the shape
+// those controls have; no private endpoint is involved anywhere in it.
+
+// The probe reads its configuration from the page, so one dumped probe
+// serves every case.
+const project = (run, cfg) => {
+  run.window.__cguProject = cfg;
+  return run("project_ui");
+};
+
+// The conversation the fixtures talk about.
+const CHAT_CONVO = "11111111-2222-3333-4444-555555555555";
+
+test("project lookup: the exact name is found, and a similar name is a different project", () => {
+  const run = page(`<nav><a href="/g/aaa/project">chatgpt-use</a>
+    <a href="/g/bbb/project">chatgpt-use DEV</a>
+    <a href="/g/ccc/c/111">chatgpt-use</a></nav>`);
+  const found = project(run, {step: "lookup", name: "chatgpt-use"});
+  assert.equal(found.ok, true, JSON.stringify(found));
+  assert.equal(found.id, "aaa");
+  assert.equal(project(run, {step: "lookup", name: "chatgpt-use DEV"}).id, "bbb");
+  const missing = project(run, {step: "lookup", name: "chatgpt"});
+  assert.equal(missing.ok, false);
+  assert.equal(missing.count, 0);
+});
+
+test("project lookup: two projects with one name are ambiguous, not a guess", () => {
+  const run = page(`<a href="/g/a/project">chatgpt-use</a><a href="/g/b/project">chatgpt-use</a>`);
+  const found = project(run, {step: "lookup", name: "chatgpt-use"});
+  assert.equal(found.ok, false);
+  assert.equal(found.count, 2);
+});
+
+test("project create: the control opens the dialog, the name goes in, and the project appears", () => {
+  const run = page(`<nav><button aria-label="New project">+</button></nav>`);
+  run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => {
+    run.doc.body.insertAdjacentHTML("beforeend",
+      '<div role="dialog"><input placeholder="Name"/><button>Create</button></div>');
+  });
+  assert.equal(project(run, {step: "open_new", name: "chatgpt-use"}).ok, true);
+  const filled = project(run, {step: "name_field", name: "chatgpt-use"});
+  assert.equal(filled.ok, true, JSON.stringify(filled));
+  assert.equal(run.doc.querySelector("input").value, "chatgpt-use");
+  run.doc.querySelector('[role="dialog"] button').addEventListener("click", () => {
+    run.doc.body.insertAdjacentHTML("beforeend", '<a href="/g/new1/project">chatgpt-use</a>');
+  });
+  assert.equal(project(run, {step: "confirm", name: "chatgpt-use"}).ok, true);
+  assert.equal(project(run, {step: "lookup", name: "chatgpt-use"}).id, "new1");
+});
+
+test("project create: the sidebar's search box is never taken for the name field", () => {
+  const run = page(`<input placeholder="Search chats"/>`);
+  const filled = project(run, {step: "name_field", name: "chatgpt-use"});
+  assert.equal(filled.ok, false, JSON.stringify(filled));
+  assert.equal(run.doc.querySelector("input").value, "");
+});
+
+test("project create: a control that is not there is reported, not worked around", () => {
+  const run = page(`<nav></nav>`);
+  for (const step of ["open_new", "name_field", "confirm", "menu", "move", "pick"]) {
+    const answer = project(run, {step, name: "chatgpt-use"});
+    assert.equal(answer.ok, false, step);
+    assert.ok(answer.error, step);
+  }
+});
+
+test("filing: the chat menu, the move entry, the picker and the membership", () => {
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More">…</button>
+    </div></nav>
+    <div role="menu" hidden><button role="menuitem">Move to project</button></div>
+    <div role="dialog" hidden><button>chatgpt-use</button><button>chatgpt-use DEV</button></div>`);
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
+  });
+  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
+  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => {
+    run.doc.querySelector('[role="dialog"]').removeAttribute("hidden");
+  });
+  assert.equal(project(run, {step: "move"}).ok, true);
+  run.doc.querySelector('[role="dialog"] button').addEventListener("click", () => {
+    run.window.history.pushState({}, "", "/g/gizmo-1/c/" + CHAT_CONVO);
+  });
+  const picked = project(run, {step: "pick", name: "chatgpt-use"});
+  assert.equal(picked.ok, true, JSON.stringify(picked));
+  const member = project(run, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(member.member, true, JSON.stringify(member));
+});
+
+test("filing: the conversation's own menu is opened, not another one's", () => {
+  const run = page(`<nav>
+      <div class="row"><a href="/c/aaaaaaaa-1111-2222-3333-444444444444">Other chat</a>
+        <button aria-label="More">…</button></div>
+      <div class="row"><a href="/c/${CHAT_CONVO}">The chat</a>
+        <button aria-label="More">…</button></div>
+    </nav>
+    <div role="menu" hidden><button role="menuitem">Move to project</button></div>`);
+  const rows = run.doc.querySelectorAll(".row");
+  rows[0].querySelector("button").addEventListener("click", () => {
+    run.doc.body.dataset.opened = "other chat";
+  });
+  rows[1].querySelector("button").addEventListener("click", () => {
+    run.doc.body.dataset.opened = "the chat";
+    run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
+  });
+  const answer = project(run, {step: "menu", convo: CHAT_CONVO});
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(run.doc.body.dataset.opened, "the chat", "another conversation's menu was opened");
+  const missing = project(run, {step: "menu", convo: "bbbbbbbb-1111-2222-3333-444444444444"});
+  assert.equal(missing.ok, false, "a conversation the page does not show has no menu");
+});
+
+test("filing: a conversation without a menu of its own is reported", () => {
+  const run = page(`<nav><div class="row"><a href="/c/${CHAT_CONVO}">The chat</a></div></nav>`);
+  const answer = project(run, {step: "menu", convo: CHAT_CONVO});
+  assert.equal(answer.ok, false);
+  assert.ok(answer.error);
+});
+
+test("filing: the membership needs the project AND the conversation", () => {
+  // A project page without the conversation says nothing about it.
+  const projectPage = page(
+    `<a href="/g/gizmo-1/project">chatgpt-use</a>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const onProject = project(projectPage, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(onProject.member, false, JSON.stringify(onProject));
+
+  // Another conversation of the same project is not this conversation.
+  const otherChat = page(`<a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Other</a>`);
+  const other = project(otherChat, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(other.member, false, JSON.stringify(other));
+
+  // This conversation in another project is not in this project.
+  const otherProject = page(`<a href="/g/gizmo-2/c/${CHAT_CONVO}">The chat</a>`);
+  const elsewhere = project(otherProject, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(elsewhere.member, false, JSON.stringify(elsewhere));
+
+  // This conversation in this project is.
+  const inside = page(`<a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>`);
+  const member = project(inside, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(member.member, true, JSON.stringify(member));
+});
+
+test("project lookup: a list that has not rendered is not an empty list", () => {
+  const run = page(`<nav><input placeholder="Search chats"/></nav>`);
+  const answer = project(run, {step: "lookup", name: "chatgpt-use"});
+  assert.equal(answer.ok, false);
+  assert.equal(answer.ready, false, "the sidebar has not rendered yet");
+});
+
+test("project lookup: a rendered and empty list is evidence", () => {
+  const run = page(`<nav><button aria-label="New project">+</button></nav>`);
+  const answer = project(run, {step: "lookup", name: "chatgpt-use"});
+  assert.equal(answer.ok, false);
+  assert.equal(answer.ready, true, JSON.stringify(answer));
+});
+
+test("filing: a similarly named entry in the picker is not the project", () => {
+  const run = page(`<div role="dialog"><button>chatgpt-use DEV</button></div>`);
+  const picked = project(run, {step: "pick", name: "chatgpt-use"});
+  assert.equal(picked.ok, false, JSON.stringify(picked));
+  assert.equal(picked.count, 0);
+});
+
+test("filing: two entries with the project's name are ambiguous, and nothing is picked", () => {
+  const run = page(`<div role="dialog"><button>chatgpt-use</button><button>chatgpt-use</button></div>`);
+  const picked = project(run, {step: "pick", name: "chatgpt-use"});
+  assert.equal(picked.ok, false, JSON.stringify(picked));
+  assert.equal(picked.count, 2);
+});
+
+test("filing: a membership that cannot be seen is not a membership", () => {
+  const run = page(`<main>a plain chat</main>`);
+  const member = project(run, {step: "member", name: "chatgpt-use", convo: "c-1", gizmo: "gizmo-9"});
+  assert.equal(member.ok, true);
+  assert.equal(member.member, false);
+});
+
+
+// -- the visible chat title (issue #71) ------------------------------------
+//
+// The title is renamed through the page's own controls: the conversation's
+// menu, its rename entry, the name field that entry opens — and the
+// read-back that says whether the page really shows the new title.
+
+const chatTitle = (run, cfg) => {
+  run.window.__cguTitle = Object.assign({convo: CHAT_CONVO}, cfg);
+  return run("chat_title");
+};
+
+// The sidebar row of the conversation, the menu that opens its own entries,
+// and the rename that entry starts: the row's title becomes a field, and the
+// Enter in that field puts the new title back.
+const titledChat = () => {
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">Old title</a>
+      <button aria-label="More">…</button>
+    </div></nav>
+    <div role="menu" hidden><button role="menuitem">Rename</button></div>`);
+  const row = run.doc.querySelector(".row");
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
+  });
+  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => {
+    run.doc.querySelector('[role="menu"]').setAttribute("hidden", "");
+    row.innerHTML = '<input value="Old title"/>';
+    run.doc.querySelector("input").addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      const value = run.doc.querySelector("input").value;
+      row.innerHTML = `<a href="/c/${CHAT_CONVO}">${value}</a>`;
+    });
+  });
+  return run;
+};
+
+test("the rename goes through the page's own controls, and the title is read back", () => {
+  const run = titledChat();
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename"}).ok, true);
+  const filled = chatTitle(run, {step: "set", title: "#3373"});
+  assert.equal(filled.ok, true, JSON.stringify(filled));
+  assert.equal(run.doc.querySelector("input").value, "#3373");
+  assert.equal(chatTitle(run, {step: "commit", title: "#3373"}).ok, true);
+  const read = chatTitle(run, {step: "read", title: "#3373"});
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.equal(read.title, "#3373");
+});
+
+test("a rename that cannot be done is reported, not worked around", () => {
+  const run = page(`<nav><a href="/c/${CHAT_CONVO}">Old title</a></nav>`);
+  const noMenu = chatTitle(run, {step: "menu"});
+  assert.equal(noMenu.ok, false);
+  assert.ok(noMenu.error);
+  const noEntry = chatTitle(run, {step: "rename"});
+  assert.equal(noEntry.ok, false);
+  assert.ok(noEntry.error);
+});
+
+test("the sidebar's search box is never taken for the title field", () => {
+  const run = page(`<nav><input placeholder="Search chats"/><div class="row">
+      <a href="/c/${CHAT_CONVO}">Old title</a>
+      <button aria-label="More">…</button>
+    </div></nav>`);
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
+  const filled = chatTitle(run, {step: "set", title: "#3373"});
+  assert.equal(filled.ok, false, JSON.stringify(filled));
+  // The search box is untouched: it was not taken for the title field.
+  assert.equal(run.doc.querySelector("input").value, "");
+});
+
+test("the title that is read back is the one the page shows", () => {
+  const run = page(`<nav><div class="row"><a href="/c/${CHAT_CONVO}">Old title</a></div></nav>`);
+  const read = chatTitle(run, {step: "read"});
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.equal(read.title, "Old title");
 });
 
 

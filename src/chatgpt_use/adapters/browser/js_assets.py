@@ -30,6 +30,7 @@ _INCLUDES = {
     "__CGU_RETRY_PANEL__": "retry_panel.js",
     "__CGU_TURN_HELPERS__": "turn_helpers.js",
     "__CGU_COMPOSER_HELPER__": "composer_helper.js",
+    "__CGU_DOM_HELPERS__": "dom_helpers.js",
     "__CGU_TOKEN_PRELUDE__": "token_prelude.js",
 }
 
