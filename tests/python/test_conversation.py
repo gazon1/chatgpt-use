@@ -48,7 +48,7 @@ class FakePage:
 
 
 def _conversation(page: FakePage) -> Conversation:
-    return Conversation(page)  # type: ignore[arg-type]
+    return Conversation(page)  # ty: ignore[invalid-argument-type]
 
 
 def test_a_tab_that_shows_no_conversation_is_none() -> None:
@@ -110,7 +110,7 @@ def test_a_timeout_while_verifying_does_not_reconnect() -> None:
 
 def test_latch_calls_callback_only_once() -> None:
     seen: list[str] = []
-    conversation = Conversation(FakePage(), on_latch=seen.append)  # type: ignore[arg-type]
+    conversation = Conversation(FakePage(), on_latch=seen.append)  # ty: ignore[invalid-argument-type]
     conversation.latch("chat-1")
     conversation.latch("chat-1")
     assert seen == ["chat-1"]

@@ -75,7 +75,6 @@ chatgpt-use = "chatgpt_use.cli:main"
 
 [dependency-groups]
 dev = [
-    "basedpyright>=1.31",
     "grimp>=3.20",
     "httpx>=0.29.0",
     "hypothesis>=6.100",
@@ -84,6 +83,7 @@ dev = [
     "pip-audit>=2.7",
     "deptry>=0.22",
     "pytest>=8",
+    "ty>=1",
 ]
 
 [build-system]
@@ -145,10 +145,13 @@ unparseable = "unparseable"
 # `tasklist /FO CSV` — a Windows flag, not a typo.
 FO = "FO"
 
-[tool.basedpyright]
+# The type checker is Astral `ty` (issue #54). It replaced BasedPyright;
+# there is no second toolchain beside it.
+[tool.ty.src]
 include = ["src", "tests/python"]
-pythonVersion = "3.12"
-typeCheckingMode = "standard"
+
+[tool.ty.environment]
+python-version = "3.12"
 
 # Import direction from docs/adr/0001-python-migration.md and the boundary map
 # in docs/architecture.md: the layers may only import downwards, and the

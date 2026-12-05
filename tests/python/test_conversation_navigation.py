@@ -68,7 +68,7 @@ class FakePage:
 
 
 def _conversation(page: FakePage) -> Conversation:
-    return Conversation(page)  # type: ignore[arg-type]
+    return Conversation(page)  # ty: ignore[invalid-argument-type]
 
 
 def test_a_cancelled_reopen_does_not_navigate() -> None:

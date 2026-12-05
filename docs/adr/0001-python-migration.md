@@ -5,6 +5,7 @@
 - **Issue:** #13 (contract + architecture gate), parent #21
 - **Supersedes:** nothing. Adds to the target stack in #21, which was explicitly
   "subject to ADR in #13".
+- **Superseded in part by:** ADR 0003 — the type checker is `ty` (issue #54).
 
 ## Context
 
@@ -163,7 +164,7 @@ existing Rust binary is the deciding constraint.
 | Environment + task runner | `mise` |
 | Git hooks / local gates | `hk` |
 | Lint + format | `ruff` |
-| Types | `basedpyright` |
+| Types | `ty` (ADR 0003) |
 | Tests | `pytest` + `pytest-asyncio` |
 | Property tests | `hypothesis` |
 | Import direction | `import-linter` |
@@ -172,7 +173,7 @@ existing Rust binary is the deciding constraint.
 **Accepted.** The stack above. `hk` is the single entry point: the same
 commands run locally and in CI, so CI cannot drift from what a developer ran.
 **Rejected.** `pre-commit` — a second configuration language next to `hk`.
-`mypy` — `basedpyright` is stricter and faster on this codebase's shape.
+`mypy` — `ty` replaced `basedpyright` (ADR 0003) and is faster on this codebase's shape.
 
 ### Decisions at a glance
 
@@ -196,7 +197,7 @@ code and the row says what it replaces.
 | Tests | `pytest` + `pytest-asyncio` | `pytest>=8` | `unittest` | fixtures, parametrization, asyncio mode | no | #12 |
 | Property tests | `hypothesis` | `>=6.100` | hand-written generators | shrinks counterexamples for the turn state machine | no | #12 |
 | Lint/format | `ruff` | pinned by #8 | `flake8`+`black`+`isort` | one tool, one config | no | #9 |
-| Types | `basedpyright` | pinned by #8 | `mypy` | stricter, faster on this shape | no | #9 |
+| Types | `ty` | pinned by #8 | `mypy`, `basedpyright` | one checker, faster on this shape | no | #9, #54 |
 | Import direction | `import-linter` | `>=2` | review discipline alone | the ADR's layer table is enforced, not advised | no | #11 |
 | Mutation | `mutmut` | pinned by #8 | — | targeted at the turn state machine only | no | #12 |
 | Browser driver | `chrome-use` (external) | the user's install | — | another project's contract; the port depends on it as the Rust binary does | no | #15 |

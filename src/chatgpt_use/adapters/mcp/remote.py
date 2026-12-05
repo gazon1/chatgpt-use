@@ -37,7 +37,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Protocol
@@ -531,7 +531,7 @@ class StaticTokenVerifier:
 
 
 @contextlib.contextmanager
-def _no_signal_handling() -> Iterator[None]:
+def _no_signal_handling() -> Generator[None]:
     """Uvicorn's signal handling, turned off.
 
     Uvicorn installs a handler for SIGINT and one for SIGTERM when it serves,
@@ -563,7 +563,7 @@ class PathAlias:
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http" and scope.get("path") == self.alias:
             scope = {**scope, "path": self.target, "raw_path": self.target.encode()}
-        await self.app(scope, receive, send)  # type: ignore[operator]
+        await self.app(scope, receive, send)  # ty: ignore[not-callable]
 
 
 def build_app(
@@ -651,7 +651,7 @@ def build_server(app: object, *, host: str, port: int) -> Any:
     import uvicorn
 
     config = uvicorn.Config(
-        app,  # type: ignore[arg-type]
+        app,  # ty: ignore[invalid-argument-type]
         host=host,
         port=port,
         log_level="warning",
@@ -677,7 +677,7 @@ def build_server(app: object, *, host: str, port: int) -> Any:
         proxy_headers=False,
     )
     server = uvicorn.Server(config)
-    server.capture_signals = _no_signal_handling  # type: ignore[method-assign]
+    server.capture_signals = _no_signal_handling
     return server
 
 
@@ -864,7 +864,7 @@ class BodyLimit:
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http" or scope.get("method") != "POST":
-            await self.app(scope, receive, send)  # type: ignore[operator]
+            await self.app(scope, receive, send)  # ty: ignore[not-callable]
             return
 
         if self._pending >= 2 * self.max_concurrent:
@@ -929,7 +929,7 @@ class BodyLimit:
             replayed = True
             return {"type": "http.request", "body": body, "more_body": False}
 
-        await self.app(scope, replay, send)  # type: ignore[operator]
+        await self.app(scope, replay, send)  # ty: ignore[not-callable]
 
     async def _refuse(self, send: Any, payload: Mapping[str, Any], status: int) -> None:
         body = json.dumps(payload).encode()
@@ -1007,7 +1007,7 @@ class TokenGate:
             )
             await send({"type": "http.response.body", "body": body})
             return
-        await self.app(scope, receive, send)  # type: ignore[operator]
+        await self.app(scope, receive, send)  # ty: ignore[not-callable]
 
 
 def _presented(scope: Mapping[str, Any], allow_query: bool = True) -> str | None:

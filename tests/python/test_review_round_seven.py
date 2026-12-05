@@ -17,7 +17,7 @@ from chatgpt_use.adapters.tools import executor as _executor_module
 from chatgpt_use.adapters.tools import skills
 from chatgpt_use.adapters.tools.executor import ToolExecutor
 from chatgpt_use.adapters.tools.shell import ShellResult
-from chatgpt_use.adapters.tools.traversal import Traversal
+from chatgpt_use.adapters.tools.traversal import Traversal, TraversalState
 from chatgpt_use.domain.enums import PermissionMode
 
 # -- P1.2: the shell must not wait for an EOF a grandchild never sends -------
@@ -303,13 +303,13 @@ def test_edit_file_refuses_a_target_replaced_after_it_was_read(tmp_path: Path) -
         replacement.replace(tmp_path / relative)
         return text, identity
 
-    filesystem.read_verified_in_tree = read_then_swap  # type: ignore[assignment]
+    filesystem.read_verified_in_tree = read_then_swap  # ty: ignore[invalid-assignment]
     try:
         result = executor.execute(
             "edit_file", {"path": "a.txt", "old_string": "world", "new_string": "there"}
         )
     finally:
-        filesystem.read_verified_in_tree = real_read  # type: ignore[assignment]
+        filesystem.read_verified_in_tree = real_read
 
     assert result.ok is False, "the edit replaced a file it never read"
     assert "changed" in result.content.lower()
@@ -341,7 +341,7 @@ def test_the_listing_walk_does_not_re_enter_directories_by_path(tmp_path: Path) 
     lines, traversal = filesystem.walk_entries(root)
     assert not any("leak.txt" in line for line in lines), lines
     assert any("sub@" in line for line in lines), lines
-    assert traversal.complete
+    assert traversal.state is TraversalState.complete
 
 
 def test_grep_searches_a_verified_root_not_a_path(tmp_path: Path) -> None:
@@ -506,7 +506,7 @@ def test_an_untracked_file_swapped_for_a_link_is_not_copied(tmp_path: Path) -> N
             src.symlink_to(secret)
         return real_open(root_fd, relative, flags)
 
-    filesystem.open_regular_in_tree = swap_then_open  # type: ignore[assignment]
+    filesystem.open_regular_in_tree = swap_then_open  # ty: ignore[invalid-assignment]
     try:
         with (
             filesystem.Tree.open(tmp_path) as repo_tree,
@@ -522,7 +522,7 @@ def test_an_untracked_file_swapped_for_a_link_is_not_copied(tmp_path: Path) -> N
                 worktree._Budget(),
             )
     finally:
-        filesystem.open_regular_in_tree = real_open  # type: ignore[assignment]
+        filesystem.open_regular_in_tree = real_open
 
     assert copied is False, "a swapped-in link was copied"
     assert not dst.exists(), "the secret was copied into the review worktree"
@@ -547,12 +547,12 @@ def test_read_skill_does_not_read_a_swapped_skill_md(tmp_path: Path) -> None:
             path.symlink_to(outside)
         return real_open(path, flags)
 
-    filesystem.open_file_beneath = swap_then_open  # type: ignore[assignment]
+    filesystem.open_file_beneath = swap_then_open  # ty: ignore[invalid-assignment]
     try:
         with pytest.raises(ValueError):
             skills.read_skill(skills.SkillRoots(path=root), "demo")
     finally:
-        filesystem.open_file_beneath = real_open  # type: ignore[assignment]
+        filesystem.open_file_beneath = real_open
 
 
 # -- R20: the PRODUCTION wiring, not only the injected one -------------------
@@ -603,11 +603,11 @@ def test_list_skills_does_not_publish_a_swapped_frontmatter(tmp_path: Path) -> N
             path.symlink_to(secret)
         return real_open(path, flags)
 
-    filesystem.open_file_beneath = swap_then_open  # type: ignore[assignment]
+    filesystem.open_file_beneath = swap_then_open  # ty: ignore[invalid-assignment]
     try:
         listing = skills.list_skills(skills.SkillRoots(path=root))
     finally:
-        filesystem.open_file_beneath = real_open  # type: ignore[assignment]
+        filesystem.open_file_beneath = real_open
 
     assert "TOP-SECRET" not in listing, listing
     assert "no skills found" in listing, listing
@@ -638,7 +638,7 @@ def test_a_failing_destination_does_not_close_a_reused_descriptor(tmp_path: Path
             raise OSError("no space")
         return real_open(root_fd, relative, flags, mode)
 
-    filesystem.open_in_tree = explode  # type: ignore[assignment]
+    filesystem.open_in_tree = explode  # ty: ignore[invalid-assignment]
     try:
         # A destination that cannot be created is a SKIPPED entry, not a crash:
         # the review must still see everything else.
@@ -659,7 +659,7 @@ def test_a_failing_destination_does_not_close_a_reused_descriptor(tmp_path: Path
                 is False
             )
     finally:
-        filesystem.open_in_tree = real_open  # type: ignore[assignment]
+        filesystem.open_in_tree = real_open
 
     after = len(os.listdir("/proc/self/fd"))
     assert after <= before, f"{after - before} descriptors leaked on a failed copy"
@@ -695,7 +695,7 @@ def test_the_worktree_destination_cannot_be_swapped_for_a_link(tmp_path: Path) -
             _shutil.rmtree(work / relative)
             (work / relative).symlink_to(outside, target_is_directory=True)
 
-    filesystem.ensure_directory_in_tree = ensure_then_swap  # type: ignore[assignment]
+    filesystem.ensure_directory_in_tree = ensure_then_swap  # ty: ignore[invalid-assignment]
     try:
         with filesystem.Tree.open(tmp_path) as repo_tree, filesystem.Tree.open(work) as work_tree:
             copied = worktree._materialise(
@@ -708,7 +708,7 @@ def test_the_worktree_destination_cannot_be_swapped_for_a_link(tmp_path: Path) -
                 worktree._Budget(),
             )
     finally:
-        filesystem.ensure_directory_in_tree = real_ensure  # type: ignore[assignment]
+        filesystem.ensure_directory_in_tree = real_ensure
 
     assert swapped, "the test never performed the swap"
     assert copied is False, "the entry was written through a swapped component"
@@ -936,11 +936,11 @@ def test_one_unreadable_skill_file_does_not_hide_the_others(tmp_path: Path) -> N
             raise OSError("I/O error")
         return real_fdopen(fd, *args, **kwargs)
 
-    os.fdopen = read_error  # type: ignore[assignment]
+    os.fdopen = read_error  # ty: ignore[invalid-assignment]
     try:
         listing = skills.list_skills(skills.SkillRoots(path=root))
     finally:
-        os.fdopen = real_fdopen  # type: ignore[assignment]
+        os.fdopen = real_fdopen
 
     assert "good1" in listing, listing
     assert "good2" in listing, listing

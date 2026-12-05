@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -47,7 +47,7 @@ class FakePorts:
         self,
         latest: str | Exception = "0.2.0",
         current: str = "0.1.0",
-        skills=(),
+        skills: Sequence[SkillInstall] = (),
         refresh_result: tuple[bool, str] = (True, "skill [copy] /s: updated"),
     ) -> None:
         self.latest = latest
@@ -284,7 +284,7 @@ def test_the_running_package_reports_where_it_is_installed() -> None:
 def test_a_windows_uv_tool_install_upgrades_through_uv() -> None:
     calls: list[tuple[str, ...]] = []
 
-    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+    def runner(command, **_kwargs):
         calls.append(command)
         return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
@@ -304,7 +304,7 @@ def test_a_windows_uv_tool_install_upgrades_through_uv() -> None:
 def test_a_uv_tool_install_upgrades_through_uv_from_the_install_path() -> None:
     calls: list[tuple[str, ...]] = []
 
-    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+    def runner(command, **_kwargs):
         calls.append(command)
         return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
@@ -323,7 +323,7 @@ def test_a_uv_tool_install_upgrades_through_uv_from_the_install_path() -> None:
 def test_a_uv_tool_install_upgrades_through_uv() -> None:
     calls: list[tuple[str, ...]] = []
 
-    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+    def runner(command, **_kwargs):
         calls.append(command)
         return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
@@ -430,7 +430,7 @@ def test_a_git_hook_environment_cannot_make_a_refresh_pull_another_repository(
     monkeypatch.setenv("GIT_DIR", str(other / ".git"))
     calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
 
-    def runner(command, **kwargs):  # type: ignore[no-untyped-def]
+    def runner(command, **kwargs):
         calls.append((command, kwargs))
         return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
@@ -459,7 +459,7 @@ def test_the_refresh_pulls_the_checkout_the_skill_path_names(
     monkeypatch.setenv("GIT_DIR", str(other / ".git"))
     calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
 
-    def runner(command, **kwargs):  # type: ignore[no-untyped-def]
+    def runner(command, **kwargs):
         calls.append((command, kwargs))
         return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
@@ -489,7 +489,7 @@ def test_a_refresh_refuses_a_skill_that_is_not_the_top_level_of_its_checkout(
     skill.mkdir(parents=True)
     calls: list[tuple[str, ...]] = []
 
-    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+    def runner(command, **_kwargs):
         calls.append(command)
         return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 

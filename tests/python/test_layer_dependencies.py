@@ -222,16 +222,16 @@ def test_the_forbidden_lists_cover_every_layer_the_map_does_not_allow() -> None:
         sources = [
             source
             for contract in contracts
-            for source in contract["source_modules"]  # type: ignore[index]
+            for source in contract["source_modules"]  # ty: ignore[not-iterable]
             if _covers(source, path)
         ]
         assert sources, f"no contract covers {path}"
         forbidden = [
             module
             for contract in contracts
-            for source in contract["source_modules"]  # type: ignore[index]
+            for source in contract["source_modules"]  # ty: ignore[not-iterable]
             if _covers(source, path)
-            for module in contract["forbidden_modules"]  # type: ignore[index]
+            for module in contract["forbidden_modules"]  # ty: ignore[not-iterable]
         ]
         for target in TARGETS:
             if target == layer or target in allowed:

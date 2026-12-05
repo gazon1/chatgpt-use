@@ -15,6 +15,7 @@ import pytest
 
 from chatgpt_use.adapters.tools import filesystem
 from chatgpt_use.adapters.tools.executor import ToolExecutor
+from chatgpt_use.adapters.tools.traversal import TraversalState
 from chatgpt_use.domain.enums import PermissionMode
 
 
@@ -33,7 +34,7 @@ def test_every_operation_is_relative_to_the_held_descriptor(tmp_path: Path) -> N
 
         entries, traversal = tree.list()
         assert "sub/a.txt" in entries
-        assert traversal.complete
+        assert traversal.state is TraversalState.complete
 
 
 def test_a_component_swapped_for_a_link_after_the_resolution_is_refused(

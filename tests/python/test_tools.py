@@ -35,7 +35,7 @@ TOOLS = CONTRACT["tools"]
 
 
 def _executor(tmp_path: Path, **kwargs: object) -> ToolExecutor:
-    return ToolExecutor(cwd=tmp_path, **kwargs)  # type: ignore[arg-type]
+    return ToolExecutor(cwd=tmp_path, **kwargs)  # ty: ignore[invalid-argument-type]
 
 
 # -- the catalog is the contract ---------------------------------------------
@@ -791,7 +791,7 @@ def test_the_persistent_shell_lock_serializes_the_whole_cycle(tmp_path: Path) ->
         time.sleep(0.05)
         return _Noop()
 
-    shell_tool.persistent_shell = slow  # type: ignore[assignment]
+    shell_tool.persistent_shell = slow  # ty: ignore[invalid-assignment]
     try:
         threads = [
             threading.Thread(target=executor.execute, args=("bash", {"command": "true"}))
@@ -802,7 +802,7 @@ def test_the_persistent_shell_lock_serializes_the_whole_cycle(tmp_path: Path) ->
         for thread in threads:
             thread.join()
     finally:
-        shell_tool.persistent_shell = original  # type: ignore[assignment]
+        shell_tool.persistent_shell = original
 
     assert peak[0] == 1, f"the persistent cycle was not serialized (peak {peak[0]})"
 
@@ -931,11 +931,11 @@ def test_a_write_is_atomic_so_a_failure_leaves_the_old_file(tmp_path: Path) -> N
     # The rename is dirfd-relative now (review P2.3), so the fault is injected
     # at `os.rename` — the call the write actually makes.
     original = filesystem.os.rename
-    filesystem.os.rename = explode  # type: ignore[assignment]
+    filesystem.os.rename = explode  # ty: ignore[invalid-assignment]
     try:
         result = executor.execute("write_file", {"path": "keep.txt", "content": "new\n"})
     finally:
-        filesystem.os.rename = original  # type: ignore[assignment]
+        filesystem.os.rename = original
 
     assert result.ok is False
     assert target.read_text(encoding="utf-8") == "original\n"
@@ -1133,19 +1133,17 @@ def test_a_cancelled_grep_stops_the_search(tmp_path: Path) -> None:
 # -- fourth review: a capped git result must say it is capped (R2-13) ------
 
 
-def test_a_capped_git_result_is_reported_as_partial(git_repo: Path) -> None:
+def test_a_capped_git_result_is_reported_as_partial(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The facade bounds the output; the tool used to drop the flag."""
     from chatgpt_use.adapters.tools import executor as executor_module
 
     executor = _executor(git_repo)
     # A diff longer than the tool cap: one huge added file.
     (git_repo / "a.txt").write_text("".join(f"line {n}\n" for n in range(40_000)), encoding="utf-8")
-    saved = executor_module.GIT_OUTPUT_CAP
-    executor_module.GIT_OUTPUT_CAP = 200
-    try:
-        body = executor.execute("git_diff", {}).content
-    finally:
-        executor_module.GIT_OUTPUT_CAP = saved
+    monkeypatch.setattr(executor_module, "GIT_OUTPUT_CAP", 200)
+    body = executor.execute("git_diff", {}).content
 
     assert "PARTIAL" in body, body[-300:]
     # One footer shape for every producer (review R27).

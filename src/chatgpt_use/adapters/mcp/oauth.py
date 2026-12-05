@@ -1046,7 +1046,7 @@ class OAuthApp:
             if route is not None and scope.get("method") in (route.methods or ()):
                 await route.handle(scope, receive, send)
                 return
-        await self.app(scope, receive, send)  # type: ignore[operator]
+        await self.app(scope, receive, send)  # ty: ignore[not-callable]
 
 
 class OAuthTokenVerifier:

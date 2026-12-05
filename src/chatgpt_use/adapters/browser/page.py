@@ -743,7 +743,7 @@ def upload_step(state: Mapping[str, Any], want: int) -> UploadStep:
     @staticmethod
     def rejects(why: str) -> UploadStep:
         """A failed step, with the reason it is one."""
-        UploadStep.reason = why  # type: ignore[misc]
+        UploadStep.reason = why
         return UploadStep.failed
 
 

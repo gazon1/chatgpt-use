@@ -24,7 +24,7 @@ import shutil
 import socket
 import tempfile
 import tomllib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -373,7 +373,7 @@ class _Channel:
 
     def hold(self) -> Any:
         @contextlib.asynccontextmanager
-        async def _hold() -> AsyncIterator[Any]:
+        async def _hold() -> AsyncGenerator[Any]:
             yield self.session
 
         return _hold()

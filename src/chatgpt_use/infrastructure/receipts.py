@@ -21,6 +21,7 @@ import os
 import time
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -227,14 +228,12 @@ class ReceiptStore:
                         receipt=current,
                         outcome=busy(current),
                     )
-                taken = Receipt(
-                    **{
-                        **_fields(current),
-                        "state": _claimed_state(current.state),
-                        "pid": os.getpid(),
-                        "updated_at": now_secs(),
-                        "extra": _owned_extra(current.extra),
-                    }
+                taken = replace(
+                    current,
+                    state=_claimed_state(current.state),
+                    pid=os.getpid(),
+                    updated_at=now_secs(),
+                    extra=_owned_extra(current.extra),
                 )
                 self._save(taken)
                 return ResumeClaim(
@@ -270,13 +269,11 @@ class ReceiptStore:
                 return None  # the receipt changed since our claim: it is not ours to undo
             if receipt.pid != os.getpid():
                 return None  # somebody else owns it now
-            return Receipt(
-                **{
-                    **_fields(receipt),
-                    "pid": previous.pid,
-                    "state": previous.state,
-                    "extra": _released_extra(receipt.extra, previous.extra),
-                }
+            return replace(
+                receipt,
+                pid=previous.pid,
+                state=previous.state,
+                extra=_released_extra(receipt.extra, previous.extra),
             )
 
         return self._apply(request_id, change)
@@ -289,11 +286,9 @@ class ReceiptStore:
         """
 
         def change(receipt: Receipt) -> Receipt:
-            return Receipt(
-                **{
-                    **_fields(receipt),
-                    "extra": {**receipt.extra, "attempts": attempts, "omitted": omitted},
-                }
+            return replace(
+                receipt,
+                extra={**receipt.extra, "attempts": attempts, "omitted": omitted},
             )
 
         return self._apply(request_id, change)
@@ -342,15 +337,14 @@ class ReceiptStore:
                 recorded = error
             elif replied:
                 recorded = None  # the answer supersedes the failure it waited for
-            return Receipt(
-                **{
-                    **_fields(receipt),
-                    "state": target,
-                    "submitted": final,
-                    "outcome": status,
-                    "error": recorded,
-                    "conversation_id": conversation_id or receipt.conversation_id,
-                }
+            return replace(
+                receipt,
+                state=target,
+                submitted=final,
+                outcome=status,
+                error=recorded,
+                conversation_id=conversation_id or receipt.conversation_id,
+                extra=dict(receipt.extra),
             )
 
         return self._apply(request_id, change)
@@ -374,13 +368,12 @@ class ReceiptStore:
             target = ReceiptState.completed if over else ReceiptState.failed
             if not can_close(receipt, target):
                 return None
-            return Receipt(
-                **{
-                    **_fields(receipt),
-                    "state": target,
-                    "outcome": "completed" if over else status,
-                    "conversation_id": receipt.conversation_id or conversation_id,
-                }
+            return replace(
+                receipt,
+                state=target,
+                outcome="completed" if over else status,
+                conversation_id=receipt.conversation_id or conversation_id,
+                extra=dict(receipt.extra),
             )
 
         return self._apply(request_id, change)
@@ -404,7 +397,7 @@ class ReceiptStore:
                 changed = change(current)
                 if changed is None or changed == current:
                     return current
-                updated = Receipt(**{**_fields(changed), "updated_at": now_secs()})
+                updated = replace(changed, extra=dict(changed.extra), updated_at=now_secs())
                 self._save(updated)
                 return updated
         except OSError as exc:
@@ -475,22 +468,6 @@ def _claimed_state(state: ReceiptState) -> ReceiptState:
     else is in flight, which is what `submitted` says.
     """
     return ReceiptState.failed if state is ReceiptState.failed else ReceiptState.submitted
-
-
-def _fields(receipt: Receipt) -> dict[str, Any]:
-    """The constructor arguments of a receipt, without `updated_at`."""
-    return {
-        "request_id": receipt.request_id,
-        "state": receipt.state,
-        "submitted": receipt.submitted,
-        "outcome": receipt.outcome,
-        "conversation_id": receipt.conversation_id,
-        "pid": receipt.pid,
-        "error": receipt.error,
-        "created_at": receipt.created_at,
-        "updated_at": receipt.updated_at,
-        "extra": dict(receipt.extra),
-    }
 
 
 def _create_new(path: Path, receipt: Receipt) -> bool:

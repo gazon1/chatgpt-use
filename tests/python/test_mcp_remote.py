@@ -84,10 +84,10 @@ class _Host:
     async def __aenter__(self) -> str:
         import uvicorn
 
-        config = uvicorn.Config(self.app, host="127.0.0.1", port=0, log_level="error")  # type: ignore[arg-type]
+        config = uvicorn.Config(self.app, host="127.0.0.1", port=0, log_level="error")  # ty: ignore[invalid-argument-type]
         self.server = uvicorn.Server(config)
         # A test has no terminal to handle signals on.
-        self.server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        self.server.install_signal_handlers = lambda: None  # ty: ignore[missing-attribute]
         self.group = anyio.create_task_group()
         await self.group.__aenter__()
         self.group.start_soon(self.server.serve)
@@ -104,7 +104,7 @@ class _Host:
             if not self.server.started:
                 break
             await anyio.sleep(0.01)
-        await self.group.__aexit__(exc_type, exc, tb)  # type: ignore[arg-type]
+        await self.group.__aexit__(exc_type, exc, tb)  # ty: ignore[invalid-argument-type]
 
 
 def _catalog_of(profile: str):
@@ -567,7 +567,7 @@ def test_the_concurrent_calls_are_capped_and_queue_rather_than_fail(tmp_path: Pa
     cap = 2
     server_catalog = ToolCatalog(
         specs=tuple(catalog_for_profile("read-only")),
-        executor=_Counting(),  # type: ignore[arg-type]
+        executor=_Counting(),
         read_only=True,
     )
     created = remote.create_server(server_catalog, max_concurrent_calls=cap)
@@ -629,7 +629,7 @@ def test_the_redaction_filter_covers_only_this_process() -> None:
         "uvicorn.error", 30, __file__, 1, "GET /?token=super-secret-token 401", (), None
     )
     for installed in logger.filters:
-        installed.filter(record)  # type: ignore[union-attr]
+        installed.filter(record)  # ty: ignore[missing-union-attribute]
     assert "super-secret-token" not in record.getMessage()
     assert "<redacted>" in record.getMessage()
 
