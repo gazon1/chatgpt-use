@@ -295,6 +295,42 @@ def test_review_reads_an_isolated_worktree_and_cleans_it_up(
     assert "one\ntwo" not in (repo / "a.txt").read_text(encoding="utf-8").replace("one\ntwo\n", "")
 
 
+def test_a_review_that_skipped_an_entry_does_not_report_completed(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A review that covered less than the tree does not claim to be complete.
+
+    The worktree leaves an outward symlink behind on purpose: the
+    reviewer must not read through it. But a review that skipped it has
+    not reviewed the tree, so the outcome says so — the omission is in
+    the result, not only in the line the user read.
+    """
+    monkeypatch.chdir(repo)
+    outside = repo.parent / "outside.txt"
+    outside.write_text("SECRET\n", encoding="utf-8")
+    try:
+        (repo / "outward.txt").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available here")
+    turn = FakeTurn([_calls("git_diff"), _calls("read_file", path="a.txt"), "the review"])
+
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main"),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+
+    assert outcome.status is RequestStatus.incomplete
+    assert outcome.error is not None
+    assert "outward.txt" in outcome.error.message
+    assert outcome.text == "the review"
+
+
 def test_a_review_of_a_deleted_file_is_not_stuck_incomplete(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -212,7 +212,7 @@ async def run_review(
         )
         channel = channel_factory(request.channel)
         async with channel.hold() as session:
-            return await run_agent_loop(
+            outcome = await run_agent_loop(
                 _review_task(request.base, ws.merge_base, request.focus),
                 specs_for_profile("read-only"),
                 AgentPorts(
@@ -223,6 +223,7 @@ async def run_review(
                     evidence=review_evidence(_readable_paths(ws)),
                 ),
             )
+        return _with_exclusions(outcome, ws.excluded)
     except Exception as exc:
         return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
     finally:
@@ -230,6 +231,30 @@ async def run_review(
         # `asyncio.CancelledError`, which is a `BaseException` and would slip
         # past `except Exception`, leaving the worktree registered on disk.
         _cleanup([ws], request.keep, say, workspace)
+
+
+def _with_exclusions(outcome: CommandOutcome, excluded: Sequence[str]) -> CommandOutcome:
+    """A review that covered less than the tree does not claim to be complete.
+
+    The excluded entries are named in the outcome, so a caller that reads
+    the envelope sees the same omission the user was told about: a review
+    that quietly skipped a part of the tree has not reviewed the tree
+    (review R19).
+    """
+    if not excluded or outcome.status is not RequestStatus.completed:
+        return outcome
+    names = ", ".join(excluded)
+    return CommandOutcome(
+        status=RequestStatus.incomplete,
+        text=outcome.text or "",
+        error=ErrorInfo(
+            kind=ErrorKind.incomplete,
+            message=(
+                f"the review did not cover {len(excluded)} entr(y/ies) of the working tree: {names}"
+            ),
+            submitted=Submitted.unknown,
+        ),
+    )
 
 
 def _cleanup(

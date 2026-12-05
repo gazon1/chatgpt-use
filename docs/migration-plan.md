@@ -348,6 +348,13 @@ test fails in `tests/python/test_no_rust_crate.py`.
 | 53.16 | The integration tests use real temporary repositories and run offline on the supported platforms, and the platform-specific symlink cases are capability-gated with explicit reasons. | The gates use real local git and no network. **The platform scope is the project's, not the criterion's:** the package declares one supported platform and CI runs exactly that one, Windows is out of scope, and macOS is the open decision of #68 — so what is left of this criterion's platform list belongs to #68, not to this branch. The two sides are checked against each other, and a capability gate never skips without saying why. | `tests/python/test_worktree_gates.py::test_the_platform_specific_cases_are_gated_with_an_explicit_reason` |
 | 53.17 | The application port and the `ReviewWorkspace` structural contract are unchanged, and no Git object leaks across the adapter boundary. | The facade hands back the port's value type and nothing else. | `tests/python/test_git_facade.py::test_no_repo_object_escapes_the_facade` |
 
+### The two findings of the review round 19
+
+| # | Finding | Fix | Decided by |
+|---|---|---|---|
+| R19.1 | A review that skipped an entry reported `completed`: the omission was in the line the user read, not in the outcome. | The outcome names the entries the worktree did not carry, and the status is `incomplete`. | `tests/python/test_workflows.py::test_a_review_that_skipped_an_entry_does_not_report_completed` |
+| R19.2 | A reservation whose ownership marker could not be written left the temporary directory behind, where no cleanup and no pruning could see it. | The directory goes with the failure, and a half-written marker is removed with it. | `tests/python/test_worktree_gates.py::test_a_failed_marker_leaves_no_directory_behind` |
+
 ### #62 — the safe work retry policy
 
 | # | Acceptance criterion | How it is decided | Decided by |

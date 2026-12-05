@@ -144,6 +144,36 @@ def test_a_colliding_directory_is_refused_and_never_used(
     assert (existing / "precious.txt").read_text(encoding="utf-8") == "PRECIOUS\n"
 
 
+def test_a_failed_marker_leaves_no_directory_behind(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reserved directory goes with the failure that could not record it.
+
+    The marker names the directory's identity, and the cleanup reads it
+    back before it removes anything. A marker that could not be written
+    leaves a directory that no cleanup owns — so the directory goes with
+    the failure instead of staying in the temporary directory for ever.
+    """
+
+    def _boom(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("the marker could not be written")
+
+    monkeypatch.setattr(worktree, "_write_owner_marker", _boom)
+
+    def _reserved() -> set[str]:
+        return {
+            name
+            for name in os.listdir(tempfile.gettempdir())
+            if name.startswith("chatgpt-use-review-")
+        }
+
+    before = _reserved()
+    with pytest.raises(OSError):
+        worktree.prepare_workspace(repo, "main")
+
+    assert _reserved() == before, "the failed preparation left a directory behind"
+
+
 def git_worktrees(repo: Path) -> str:
     """The registrations git holds for this repository."""
     import subprocess

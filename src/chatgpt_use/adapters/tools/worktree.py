@@ -148,6 +148,15 @@ def _fresh_directory(repo: Path) -> Path:
             f"the ownership marker of the reserved review directory {str(path)!r} already "
             "exists, so the name is not this run's. Nothing was written and nothing was removed."
         ) from exc
+    except BaseException:
+        # The marker could not be written: the directory is ours (`mkdtemp`
+        # made it) and no worktree was ever registered for it, so it goes
+        # with the failure instead of leaking an empty directory that no
+        # pruning can see (review R19). Only an EMPTY directory is removed:
+        # anything that appeared in it belongs to somebody else.
+        with contextlib.suppress(OSError):
+            os.rmdir(path)
+        raise
     return path
 
 
@@ -171,10 +180,17 @@ def _write_owner_marker(worktree: Path, identity: str) -> None:
             0o600,
             dir_fd=parent_fd,
         )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(f"{identity}\n")
+        except BaseException:
+            # The marker is ours — `O_EXCL` created it — so a half-written
+            # one goes with the failure: it must not claim the directory
+            # (review R19).
+            os.unlink(marker.name, dir_fd=parent_fd)
+            raise
     finally:
         os.close(parent_fd)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(f"{identity}\n")
 
 
 def _owner_marker(worktree: Path) -> Path:
