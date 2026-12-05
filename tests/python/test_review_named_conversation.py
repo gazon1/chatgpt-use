@@ -413,6 +413,49 @@ def test_a_review_that_breaks_after_the_id_still_leaves_a_named_conversation(
     assert session.titles == ["#3373"], "the name was set before the review broke"
 
 
+def test_a_title_without_a_conversation_name_titles_the_new_conversation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A title on its own names the conversation the review creates."""
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(FakeTurn(REVIEW_REPLIES, order=order, latch_id="c-new"), order=order)
+
+    def factory(options: Any, *, conversation_id: str | None = None, on_latch: Any = None) -> Any:
+        return FakeChannel(session)
+
+    outcome = asyncio.run(
+        execute_request(
+            ReviewRequest(base="main", chat_title="#3373"),
+            channel=factory,
+            ports=_ports(),
+        )
+    )
+    assert outcome.status is RequestStatus.completed, outcome.error
+    assert session.titles == ["#3373"]
+
+
+def test_a_blank_title_is_refused_before_anything_is_opened(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A title that is only whitespace is a bad value, not a run to do."""
+    monkeypatch.chdir(repo)
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="   "),
+            channel_factory=lambda _options: pytest.fail("no channel may be built"),
+            tool_executor=lambda **_kw: pytest.fail("no tool may run"),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert outcome.error.submitted is Submitted.no
+    assert "must not be empty" in outcome.error.message
+
+
 # -- a name that could not be written ---------------------------------------
 
 

@@ -36,6 +36,7 @@ from .application.requests import (
     StatusRequest,
     UpgradeRequest,
     WorkRequest,
+    validate_chat_title,
 )
 from .application.use_cases import PendingPortError
 from .composition import Runtime, build_runtime
@@ -224,6 +225,22 @@ def _conversation_name(value: str | None) -> str | None:
         from .domain.models import validate_conversation_name as validate
 
         validate(value)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    return value
+
+
+def _chat_title(value: str | None) -> str | None:
+    """Validate `--chat-title` the same way `--conversation` is validated.
+
+    An empty title is not a title: it would be read as "no title was asked
+    for", and the run would quietly do something else than what was asked.
+    """
+    if value is None:
+        return None
+    try:
+        validate_chat_title(value)
     except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
@@ -462,7 +479,7 @@ def review(
             max_steps=max_steps,
             keep=keep,
             conversation=_conversation_name(conversation),
-            chat_title=chat_title,
+            chat_title=_chat_title(chat_title),
             dry_run=dry_run,
             channel=_channel(profile, session, project, timeout, model, busy),
         ),

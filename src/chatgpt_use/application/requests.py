@@ -56,7 +56,19 @@ __all__ = [
     "StatusRequest",
     "UpgradeRequest",
     "WorkRequest",
+    "validate_chat_title",
 ]
+
+
+def validate_chat_title(title: str) -> None:
+    """A title that is only whitespace is not a title.
+
+    `--chat-title ""` would otherwise read as "no title was asked for", and
+    the run would quietly do something else than what was asked for
+    (review P2).
+    """
+    if not title.strip():
+        raise ValueError(f"invalid chat title {title!r}: the title must not be empty")
 
 
 @dataclass(frozen=True, slots=True)

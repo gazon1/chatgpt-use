@@ -272,6 +272,26 @@ def test_the_dry_run_leaves_the_working_tree_alone(
     assert (repo / "a.txt").read_text(encoding="utf-8") == "one\ntwo\n"
 
 
+def test_a_dry_run_with_a_chat_title_changes_nothing(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preview keeps its promise: nothing is opened and nothing is renamed."""
+    monkeypatch.chdir(repo)
+    said: list[str] = []
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", dry_run=True, chat_title="#3373"),
+            channel_factory=lambda _options: pytest.fail("no channel may be built"),
+            tool_executor=lambda **_kw: pytest.fail("no tool may run"),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=said.append,
+        )
+    )
+    assert outcome.status is RequestStatus.completed, outcome.error
+    assert not _workspace_of(said).exists()
+
+
 def test_a_dry_run_never_touches_a_named_conversation(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1243,19 +1243,38 @@ test("filing: the membership needs the project AND the conversation", () => {
   assert.equal(onProject.member, false, JSON.stringify(onProject));
 
   // Another conversation of the same project is not this conversation.
-  const otherChat = page(`<a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Other</a>`);
+  const otherChat = page(`<nav><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Other</a></nav>`);
   const other = project(otherChat, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
   assert.equal(other.member, false, JSON.stringify(other));
 
   // This conversation in another project is not in this project.
-  const otherProject = page(`<a href="/g/gizmo-2/c/${CHAT_CONVO}">The chat</a>`);
+  const otherProject = page(`<nav><a href="/g/gizmo-2/c/${CHAT_CONVO}">The chat</a></nav>`);
   const elsewhere = project(otherProject, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
   assert.equal(elsewhere.member, false, JSON.stringify(elsewhere));
 
-  // This conversation in this project is.
-  const inside = page(`<a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>`);
+  // This conversation in this project is: the sidebar says so.
+  const inside = page(`<nav><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></nav>`);
   const member = project(inside, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
   assert.equal(member.member, true, JSON.stringify(member));
+
+  // And the active page says so: the page IS the conversation in the project.
+  const moved = page(
+    `<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>`,
+    "https://chatgpt.com/g/gizmo-1/c/" + CHAT_CONVO,
+  );
+  const onIt = project(moved, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(onIt.member, true, JSON.stringify(onIt));
+});
+
+test("filing: a stale link is not evidence of a move", () => {
+  // The move failed: the page stayed where it was, and the sidebar still
+  // lists the conversation on its own. A link the app left behind is not
+  // proof that the conversation is in the project.
+  const run = page(`<nav><div class="row"><a href="/c/${CHAT_CONVO}">The chat</a></div></nav>
+    <footer><a href="/g/gizmo-1/c/${CHAT_CONVO}">an old link</a></footer>
+    <div hidden><a href="/g/gizmo-1/c/${CHAT_CONVO}">another old link</a></div>`);
+  const answer = project(run, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(answer.member, false, JSON.stringify(answer));
 });
 
 test("project lookup: a list that has not rendered is not an empty list", () => {

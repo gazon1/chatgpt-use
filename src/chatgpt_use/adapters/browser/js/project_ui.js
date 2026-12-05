@@ -153,18 +153,23 @@ __CGU_DOM_HELPERS__
   }
 
   if (cfg.step === 'member') {
-    // Membership is both ids in one URL: the conversation inside the
-    // project. A project page without the conversation says nothing about
-    // it, and a conversation of another project says nothing either.
+    // Membership is the conversation IN the project, and only two things
+    // are evidence of it: the active page's own state, and the
+    // conversation's own elements in the sidebar. A project page without
+    // the conversation says nothing, a conversation of another project
+    // says nothing, and a leftover link elsewhere in the document says
+    // nothing at all -- it may be from before the move (review P2).
     if (!cfg.gizmo || !cfg.convo) return JSON.stringify({ok: true, member: false});
-    const hrefs = [location.href || ''].concat(
-      __cguAll('a[href]').map((a) => a.getAttribute('href') || ''),
-    );
-    const member = hrefs.some((href) => {
+    const inside = (href) => {
       const ids = __cguUrlIds(href);
       return ids.project === cfg.gizmo && ids.conversation === cfg.convo;
-    });
-    return JSON.stringify({ok: true, member});
+    };
+    if (inside(location.href || '')) return JSON.stringify({ok: true, member: true});
+    const sidebar = __cguSidebarConvoLinks(cfg.convo);
+    if (sidebar.some((a) => inside(a.getAttribute('href') || ''))) {
+      return JSON.stringify({ok: true, member: true});
+    }
+    return JSON.stringify({ok: true, member: false});
   }
 
   return fail('unknown project step: ' + cfg.step);

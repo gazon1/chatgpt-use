@@ -24,6 +24,7 @@ from ..domain.packets import DelegationPacket, DelegationVerdict
 from . import delegation
 from .agent_loop import RUN_EVIDENCE, AgentPorts, Send, review_evidence, run_agent_loop
 from .ports import ProcessRunner, ReviewWorkspace, ReviewWorkspacePort
+from .requests import validate_chat_title
 from .tool_protocol import system_prompt
 
 __all__ = [
@@ -157,6 +158,17 @@ async def run_review(
     below are inside the try, so a failure in one of them still cleans up
     (review P2.2).
     """
+    asked_title = getattr(request, "chat_title", None)
+    if asked_title is not None:
+        try:
+            validate_chat_title(asked_title)
+        except ValueError as exc:
+            # An empty title is a bad value, not a run to do: it is refused
+            # before a browser opens or a worktree is prepared (review P2).
+            return CommandOutcome(
+                status=RequestStatus.failed,
+                error=ErrorInfo(kind=ErrorKind.error, message=str(exc), submitted=Submitted.no),
+            )
     import anyio
 
     cancel = threading.Event()

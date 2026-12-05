@@ -17,15 +17,27 @@
       .filter(__cguVisible);
     return open.length ? open[open.length - 1] : null;
   };
-  // The sidebar entry of ONE conversation, found by its id.
-  const __cguConvoEntry = (convoId) => {
-    if (!convoId) return null;
-    const links = __cguAll('a[href*="/c/"]').filter(
+  // The visible links that point at ONE conversation.
+  const __cguConvoLinks = (convoId) => {
+    if (!convoId) return [];
+    return __cguAll('a[href*="/c/"]').filter(
       (a) => __cguVisible(a) && (a.getAttribute('href') || '').includes(convoId),
     );
-    if (!links.length) return null;
-    const inNav = links.find((a) => a.closest('nav, aside, [role="navigation"]'));
-    return inNav || links[links.length - 1];
+  };
+  // The conversation's own elements in the sidebar.
+  //
+  // The sidebar is where the app renders the conversations it knows about.
+  // A link anywhere else in the document -- a leftover from an earlier
+  // render, a hidden template, a link in the page body -- is not the
+  // conversation's place, and is no evidence of where it lives.
+  const __cguSidebarConvoLinks = (convoId) =>
+    __cguConvoLinks(convoId).filter((a) => a.closest('nav, aside, [role="navigation"]'));
+  // The sidebar entry of ONE conversation, found by its id.
+  const __cguConvoEntry = (convoId) => {
+    const sidebar = __cguSidebarConvoLinks(convoId);
+    if (sidebar.length) return sidebar[0];
+    const links = __cguConvoLinks(convoId);
+    return links.length ? links[links.length - 1] : null;
   };
   // The control that opens ONE conversation's own menu.
   //
