@@ -99,8 +99,12 @@ def test_the_json_rpc_envelopes_hold_exactly_the_three_keys() -> None:
 def test_the_initialize_result_carries_the_protocol_version_and_the_server() -> None:
     """The handshake is what the client negotiates on."""
     result = MCP["http_server"]["methods"]["initialize"]["result"]
-    assert result["protocolVersion"] == "2024-11-05"
-    assert result["capabilities"]["tools"] == {}
+    # The HTTP server NEGOTIATES the version, so the contract names a
+    # placeholder: the client's version comes back when the server speaks it,
+    # and the server's own latest otherwise. The stdio server pins one, and
+    # the contract fixes it.
+    assert result["protocolVersion"].startswith("<")
+    assert result["capabilities"]["tools"] == {"listChanged": False}
     assert result["serverInfo"]["name"] == CONTRACT["package"]["name"]
     stdio = MCP["stdio_server"]["methods"]["initialize"]
     assert stdio["protocolVersion"] == "2025-06-18"
@@ -150,8 +154,8 @@ def test_the_endpoints_are_the_ones_the_contract_lists() -> None:
 
 
 def test_a_notification_is_answered_with_no_body() -> None:
-    """A request without an id is a notification: HTTP 204, no body."""
-    assert MCP["http_server"]["status_codes"]["notification"] == 204
+    """A request without an id is a notification: HTTP 202, no body."""
+    assert MCP["http_server"]["status_codes"]["notification"] == 202
     assert MCP["http_server"]["methods"]["notifications/initialized"].startswith("no response")
 
 

@@ -1999,16 +1999,16 @@
         },
         {
           "method": "*",
-          "note": "{\"error\":\"not found\"}",
+          "note": "plain-text Not Found",
           "path": "*",
           "status": 404
         }
       ],
       "error_codes": {
         "-32000": "unauthorized",
-        "-32600": "invalid request — the method is missing",
+        "-32600": "invalid request — the request body is over max_body_bytes",
         "-32601": "method not found",
-        "-32602": "invalid params",
+        "-32602": "invalid params — the request does not match the method: bad arguments, a missing method, or a missing tool name",
         "-32700": "parse error — the body is not JSON"
       },
       "limits": {
@@ -2026,9 +2026,11 @@
           "jsonrpc": "2.0",
           "result": {
             "capabilities": {
-              "tools": {}
+              "tools": {
+                "listChanged": false
+              }
             },
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": "<the version the client asked for, when the server speaks it; otherwise the server's own latest>",
             "serverInfo": {
               "name": "chatgpt-use",
               "version": "0.0.1"
@@ -2055,7 +2057,11 @@
                   "type": "text"
                 }
               ],
-              "isError": true
+              "isError": true,
+              "structuredContent": {
+                "content": "tool 'write_file' is disabled: this MCP server runs in the read-only profile (read_file/list_dir/grep only). Restart with --profile full on a trusted, non-exposed setup to enable write_file/bash.",
+                "isError": true
+              }
             }
           },
           "success": {
@@ -2068,7 +2074,11 @@
                   "type": "text"
                 }
               ],
-              "isError": false
+              "isError": false,
+              "structuredContent": {
+                "content": "<tool output>",
+                "isError": false
+              }
             }
           },
           "tool_error": {
@@ -2081,7 +2091,11 @@
                   "type": "text"
                 }
               ],
-              "isError": true
+              "isError": true,
+              "structuredContent": {
+                "content": "<the error>",
+                "isError": true
+              }
             }
           }
         },
@@ -2101,7 +2115,8 @@
                 },
                 "path": {
                   "description": "Path to the file (relative to the working directory or absolute).",
-                  "type": "string"
+                  "type": "string",
+                  "maxLength": 4096
                 }
               },
               "required": [
@@ -2114,15 +2129,16 @@
         }
       },
       "notes": [
-        "a notification (a request without an `id`) is answered with HTTP 204 and no body",
-        "a parse error is answered with HTTP 200 and a JSON-RPC error body",
+        "a notification (a request without an `id`) is answered with HTTP 202 and no body",
+        "a parse error is answered with HTTP 400 and a JSON-RPC error body",
+        "the handshake negotiates the protocol version: the client's version when the server speaks it, and the server's own latest otherwise",
         "tool calls run with auto-approve on: there is no human in this loop"
       ],
       "status_codes": {
         "bad_request": 400,
         "body_too_large": 400,
         "not_found": 404,
-        "notification": 204,
+        "notification": 202,
         "ok": 200,
         "too_many_requests": 429,
         "unauthorized": 401

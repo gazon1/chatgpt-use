@@ -117,6 +117,34 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_mcp_oauth.py::test_a_host_nobody_allowed_is_refused",
         "test_mcp_oauth.py::test_the_protected_resource_of_the_mcp_alias_is_served",
     ),
+    "mcp.http_server": (
+        "test_mcp_http_contract.py::test_the_handshake_answers_with_the_version_the_client_asked_for",
+        "test_mcp_http_contract.py::test_the_handshake_falls_back_to_the_servers_own_version",
+        "test_mcp_http_contract.py::test_the_handshake_reports_the_server_of_the_contract",
+        "test_mcp_http_contract.py::test_the_tool_list_is_the_catalog_of_the_contract",
+        "test_mcp_http_contract.py::test_a_tool_call_answers_with_the_result_of_the_contract",
+        "test_mcp_http_contract.py::test_the_read_only_profile_refuses_a_mutating_tool",
+        "test_mcp_http_contract.py::test_a_notification_is_answered_with_no_body",
+        "test_mcp_http_contract.py::test_a_body_that_is_not_json_is_a_parse_error",
+        "test_mcp_http_contract.py::test_an_unknown_method_is_a_method_not_found",
+        "test_mcp_http_contract.py::test_a_request_without_a_method_is_an_invalid_params_error",
+        "test_mcp_http_contract.py::test_an_unknown_path_is_a_not_found",
+        "test_mcp_http_contract.py::test_a_request_without_a_token_is_refused",
+        "test_mcp_http_contract.py::test_a_body_over_the_limit_is_refused",
+        "test_mcp_remote.py::test_a_tool_result_is_the_mcp_result_of_the_contract",
+        "test_mcp_remote.py::test_a_tool_error_is_the_mcp_error_of_the_contract",
+        "test_mcp_remote.py::test_no_token_configured_accepts_everything",
+        "test_mcp_remote.py::test_the_token_gate_refuses_an_unauthenticated_post",
+        "test_mcp_remote.py::test_the_body_limit_and_the_call_cap_are_the_contract",
+        "test_mcp_remote.py::test_an_over_limit_body_is_refused_while_it_streams",
+        "test_mcp_remote.py::test_the_queue_of_waiting_requests_is_bounded",
+        "test_remote_lifecycle.py::test_a_call_without_a_name_is_the_contract_error",
+        "test_remote_lifecycle.py::test_both_published_urls_answer_the_same_json_rpc",
+        "test_mcp_oauth.py::test_the_client_registers",
+        "test_mcp_oauth.py::test_the_authorization_form_is_served",
+        "test_mcp_oauth.py::test_the_token_endpoint_issues_a_token",
+        "test_mcp_oauth.py::test_the_mcp_route_wants_an_access_token",
+    ),
     "mcp.stdio_server": (
         "test_mcp_protocol.py::test_the_sdk_client_completes_the_handshake",
         "test_mcp_protocol.py::test_the_sdk_client_reads_the_tool_catalog",
@@ -267,15 +295,14 @@ COVERED: dict[str, tuple[str, ...]] = {
 #: The parts that need a command that has not been ported yet, and the issue
 #: that owns them.
 #:
-#: The protocol layers are the split of the acceptance criteria: the stdio
-#: MCP server and the Anthropic-compatible endpoint are in the tree and are
-#: decided by their protocol tests (`test_mcp_protocol.py`,
-#: `test_http_protocol.py`), while the MCP HTTP server still arrives with
-#: #18. What is behind the protocol — the browser channel — is #15's business
-#: and is not part of the wire the contract fixes.
+#: The protocol layers are the split of the acceptance criteria: the stdio MCP
+#: server, the MCP HTTP server and the Anthropic-compatible endpoint are in
+#: the tree and are decided by their protocol tests (`test_mcp_protocol.py`,
+#: `test_mcp_http_contract.py`, `test_http_protocol.py`). What is behind
+#: the protocol — the browser channel — is #15's business and is not part of
+#: the wire the contract fixes.
 PENDING = {
     "environment": "#15 — the runtime environment",
-    "mcp.http_server": "#18 — the MCP HTTP server",
     "output": "#16 — the per-command output shapes",
 }
 

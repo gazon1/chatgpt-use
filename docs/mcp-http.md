@@ -32,6 +32,15 @@ client tolerates both:
 | A body that is not JSON | `200` with a JSON-RPC `-32700` body | `400` | The SDK's request-body validation answers a malformed *HTTP request* as a bad request. A client that cares about JSON-RPC error codes still gets one for a well-formed body with an unknown method. |
 | `initialize` protocol version | always `2024-11-05` | negotiated from the SDK's set | The SDK owns negotiation; the client and server agree on a version both speak. |
 | Endpoint path | `POST /` and `POST /mcp` | `POST /` (mounted) and `POST /mcp` (alias) | The SDK mounts one route (`streamable_http_path="/"`); an ASGI alias rewrites `/mcp` to `/`, so BOTH published URLs reach the same server. |
+| An unknown path | `404` with `{"error":"not found"}` | `404` with the SDK's plain-text `Not Found` | The status is what a client acts on, and that body was never a JSON-RPC one. |
+| A request that does not match the method | `-32600` for a missing `method` | `-32602`; the port's `-32600` is the body-too-large refusal | The SDK validates the message against its own model before a handler sees it, and `-32602` is the code it writes for a request that does not fit. It is a reserved code either way. |
+
+The contract now describes the PORT's wire: `contract.json` → `mcp.http_server`
+is what this server answers, and `tests/python/test_mcp_http_contract.py`
+decides it from outside the process — one raw POST per JSON-RPC message to a
+real socket, with no MCP client in between. The table above is the history of
+the difference; `docs/contract/BASELINE.md` records the same difference next
+to the other places where the port is not the reference.
 
 Token mode keeps the contract's gate exactly: a small ASGI `TokenGate` wraps
 the SDK app, accepts `Authorization: Bearer <token>` and `?token=<token>`, and
