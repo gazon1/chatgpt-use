@@ -391,14 +391,16 @@ async def _review_command(
         with lock as convo:  # type: ignore[attr-defined]
             record = convo.load()  # type: ignore[attr-defined]
             conversation_id = record.conversation_id if record is not None else None
-            return await workflows.run_review(
+            saved = _Saved()
+            outcome = await workflows.run_review(
                 request,
-                channel_factory=_pinned(factory, convo, conversation_id, say),
+                channel_factory=_pinned(factory, convo, conversation_id, say, saved),
                 tool_executor=agent.tool_executor,
                 specs_for_profile=agent.tool_specs,
                 workspace=agent.workspace,
                 say=say,
             )
+            return _saved_or_failed(outcome, convo, saved, name)
     except TimeoutError as exc:
         return _failure_of(
             AppError(
@@ -411,11 +413,25 @@ async def _review_command(
         return _failure_of(exc)
 
 
+class _Saved:
+    """What the latch did with the conversation id it found.
+
+    The id is written down as soon as ChatGPT has one, and a write that
+    fails is kept here rather than swallowed: a name that is not on disk
+    means the next run of that name creates a second conversation.
+    """
+
+    def __init__(self) -> None:
+        self.conversation_id: str | None = None
+        self.error: Exception | None = None
+
+
 def _pinned(
     factory: ChannelFactory,
     convo: object,
     conversation_id: str | None,
     say: Callable[[str], None],
+    saved: _Saved,
 ) -> Callable[[Any], Any]:
     """The channel factory, pinned to the named conversation.
 
@@ -423,18 +439,66 @@ def _pinned(
     first time the conversation is identified, which is when a NEW
     conversation gets its id — so a run that dies later still leaves the
     mapping behind, and a later run reuses that conversation.
+
+    A save that fails is kept in `saved`: the caller reports it in the
+    outcome, because a warning on stderr is not a report (issue #71).
     """
 
     def build(options: Any) -> Any:
         def on_latch(cid: str) -> None:
+            saved.conversation_id = cid
             try:
                 convo.ensure(cid)  # type: ignore[attr-defined]
             except Exception as exc:
+                saved.error = exc
                 say(f"warning: the conversation name could not be saved: {exc}")
 
         return factory(options, conversation_id=conversation_id, on_latch=on_latch)
 
     return build
+
+
+def _saved_or_failed(
+    outcome: CommandOutcome,
+    convo: object,
+    saved: _Saved,
+    name: str,
+) -> CommandOutcome:
+    """The outcome of a review whose name could not be saved.
+
+    The write is tried once more: a disk that was busy for a moment is
+    not a disk that is broken. What is left is a failure of this run, and
+    it says what is true: the conversation was created, and only the local
+    binding to the name was lost — so the prompt WAS sent, and the next
+    run of this name creates another conversation.
+    """
+    if saved.error is None:
+        return outcome
+    if saved.conversation_id is not None:
+        try:
+            convo.ensure(saved.conversation_id)  # type: ignore[attr-defined]
+            return outcome
+        except Exception as exc:
+            saved.error = exc
+    message = (
+        f"the conversation name {name!r} could not be saved: {saved.error}. The "
+        "conversation was created, but the next run of this name will create "
+        "another one."
+    )
+    if outcome.error is not None:
+        message = f"{outcome.error.message}; {message}"
+    submitted = Submitted.yes
+    if outcome.status is not RequestStatus.completed:
+        # The review failed for its own reason: its own answer about the
+        # prompt is the honest one.
+        submitted = outcome.error.submitted if outcome.error is not None else Submitted.unknown
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        text=outcome.text or "",
+        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=submitted),
+        conversation_id=outcome.conversation_id,
+        request_id=outcome.request_id,
+    )
 
 
 def _say(ports: Ports | None) -> Callable[[str], None]:

@@ -243,6 +243,23 @@ class TurnRunner:
         #: thing — comparing a truncated text against full keys would invent a
         #: refusal that never happened.
         self._rejection_before: RejectionReading | None = None
+        #: The hooks that run when the conversation id first appears.
+        self._latch_hooks: list[Callable[[str], Awaitable[None]]] = []
+
+    def on_latch(self, hook: Callable[[str], Awaitable[None]]) -> None:
+        """A hook that runs when the conversation id first appears.
+
+        The id appears when ChatGPT has persisted the first turn: that is
+        the first moment a new conversation can be named (issue #71). The
+        hook runs inside the turn, so it must be quick, and a failure in it
+        is the caller's to report.
+        """
+        self._latch_hooks.append(hook)
+
+    async def _fire_latch(self, convo_id: str) -> None:
+        """Run the latch hooks, one after the other."""
+        for hook in self._latch_hooks:
+            await hook(convo_id)
 
     @property
     def conversation_id(self) -> str | None:
@@ -895,6 +912,7 @@ class TurnRunner:
             if self.conversation.convo_id is None and seen_convo is not None:
                 self.progress(f"pinned to conversation {seen_convo}")
                 self.conversation.latch(seen_convo)
+                await self._fire_latch(seen_convo)
                 lost_polls = 0
             elif (
                 self.conversation.convo_id is not None and seen_convo == self.conversation.convo_id
@@ -1183,6 +1201,7 @@ class TurnRunner:
             if found is not None:
                 self.progress(f"pinned to conversation {found}")
                 self.conversation.latch(found)
+                await self._fire_latch(found)
         return reply_text
 
     async def await_record(self, budget: float) -> str:

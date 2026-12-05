@@ -215,6 +215,30 @@ def test_the_dry_run_removes_its_workspace(repo: Path, monkeypatch: pytest.Monke
     assert not _workspace_of(said).exists()
 
 
+def test_a_dry_run_that_fails_removes_its_workspace(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preview that breaks leaves nothing behind."""
+    monkeypatch.chdir(repo)
+    said: list[str] = []
+
+    def boom(profile: str) -> list[dict[str, Any]]:
+        raise RuntimeError("the catalog is gone")
+
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", dry_run=True),
+            channel_factory=lambda _options: pytest.fail("no channel may be built"),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=boom,
+            workspace=worktree.GitWorktree(),
+            say=said.append,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert not _workspace_of(said).exists()
+
+
 def test_the_dry_run_keeps_the_workspace_with_keep(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

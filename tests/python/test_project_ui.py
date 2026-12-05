@@ -48,7 +48,6 @@ class FakeChrome:
 def _no_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
     """The flow waits for the page; the tests do not."""
     monkeypatch.setattr(page_module, "_UI_STEP_WAIT", 0.0)
-    monkeypatch.setattr(page_module, "_PROJECT_LOOKUP_GRACE", 0.0)
 
 
 def test_an_existing_project_is_reused_and_nothing_is_created() -> None:
@@ -66,7 +65,7 @@ def test_a_missing_project_is_created_and_read_back() -> None:
     chrome = FakeChrome(
         {
             "lookup": [
-                {"ok": False, "error": "no project", "count": 0},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
             ],
             "open_new": [{"ok": True}],
@@ -97,7 +96,7 @@ def test_two_projects_with_one_name_are_ambiguous_and_not_a_project() -> None:
 def test_a_creation_that_cannot_happen_is_a_failure() -> None:
     chrome = FakeChrome(
         {
-            "lookup": [{"ok": False, "error": "no project", "count": 0}],
+            "lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}],
             "open_new": [{"ok": False, "error": "the page has no new-project control"}],
         }
     )
@@ -107,6 +106,48 @@ def test_a_creation_that_cannot_happen_is_a_failure() -> None:
     )
 
     assert resolved is None
+
+
+def test_a_list_that_has_not_rendered_creates_nothing() -> None:
+    """The absence of the name is evidence only in a list that is there."""
+    chrome = FakeChrome({"lookup": [{"ok": False, "error": "no project", "count": 0}]})
+
+    resolved = asyncio.run(
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.01)  # type: ignore[arg-type]
+    )
+
+    assert resolved is None
+    assert "open_new" not in chrome.steps, "a list that never rendered proves nothing"
+
+
+def test_the_lookup_waits_for_the_list_to_render() -> None:
+    """A sidebar that renders late is waited for, not taken for an empty list."""
+    chrome = FakeChrome(
+        {
+            "lookup": [
+                {"ok": False, "error": "no project", "count": 0},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ],
+            "open_new": [{"ok": True}],
+            "name_field": [{"ok": True, "value": "chatgpt-use"}],
+            "confirm": [{"ok": True}],
+        }
+    )
+
+    resolved = asyncio.run(
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+    )
+
+    assert resolved == ("gizmo-2", True)
+    assert chrome.steps == [
+        "lookup",
+        "lookup",
+        "open_new",
+        "name_field",
+        "confirm",
+        "lookup",
+    ]
 
 
 def test_a_filing_counts_only_when_the_membership_can_be_seen() -> None:

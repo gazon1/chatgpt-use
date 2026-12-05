@@ -193,6 +193,8 @@ async def run_review(
             error=ErrorInfo(kind=ErrorKind.error, message="the review workspace was not prepared"),
         )
     ws = prepared[0]
+    #: What the title of the conversation is doing.
+    title_state = _Title()
     try:
         say(
             f"reviewing {ws.changed_files} change(s) since {request.base} "
@@ -224,7 +226,6 @@ async def run_review(
         channel = channel_factory(request.channel)
         async with channel.hold() as session:
             title = request.chat_title
-            titled = False
             if title and _conversation_id(session) is not None:
                 # A REUSED conversation already exists, so it can be named
                 # before the review starts: the chat the reviewer fills is
@@ -240,7 +241,13 @@ async def run_review(
                             submitted=Submitted.no,
                         ),
                     )
-                titled = True
+                title_state.titled = True
+            elif title:
+                # A NEW conversation gets its id with its first turn, and
+                # the title is set the moment that id appears — the turn's
+                # own latch says when. The review is not repeated and the
+                # prompt is not sent again.
+                _title_on_first_id(session, title, request, title_state)
             outcome = await run_agent_loop(
                 _review_task(request.base, ws.merge_base, request.focus),
                 specs_for_profile("read-only"),
@@ -252,25 +259,23 @@ async def run_review(
                     evidence=review_evidence(_readable_paths(ws)),
                 ),
             )
-            if title and not titled:
-                # A NEW conversation only gets its id with its first turn,
-                # so this is the earliest the title can be set. The review
-                # has happened by now: it is not resent, and no second
-                # conversation is created.
+            if title and not title_state.titled and title_state.error is None:
+                # The latch never fired: the title is set now, so that a
+                # title that was asked for is a title that is there.
                 ok, detail = await _set_title(session, title, request)
-                if not ok:
-                    return CommandOutcome(
-                        status=RequestStatus.failed,
-                        text=outcome.text or "",
-                        error=ErrorInfo(
-                            kind=ErrorKind.error,
-                            message=f"the chat title could not be set: {detail}",
-                            submitted=Submitted.yes,
-                        ),
-                    )
-        return _with_exclusions(outcome, ws.excluded)
+                if ok:
+                    title_state.titled = True
+                else:
+                    title_state.error = detail
+        outcome = _with_exclusions(outcome, ws.excluded)
+        if title_state.error is not None:
+            return _title_failure(outcome, title_state.error)
+        return outcome
     except Exception as exc:
-        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+        outcome = CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+        if title_state.error is not None:
+            return _title_failure(outcome, title_state.error)
+        return outcome
     finally:
         # `finally`, not an except arm: a cancelled run raises
         # `asyncio.CancelledError`, which is a `BaseException` and would slip
@@ -327,6 +332,67 @@ async def _set_title(session: Any, title: str, request: Any) -> tuple[bool, str]
     if ok:
         return True, ""
     return False, f"the page did not show the title {title!r} after the rename"
+
+
+class _Title:
+    """What the title of the conversation is doing.
+
+    A title that was asked for is either there or it is a failure of the
+    run: a chat the caller cannot find by name is not the chat it asked
+    for (issue #71).
+    """
+
+    def __init__(self) -> None:
+        self.titled = False
+        self.error: str | None = None
+
+
+def _title_on_first_id(
+    session: Any,
+    title: str,
+    request: Any,
+    state: _Title,
+) -> None:
+    """Set the title the moment the conversation gets its id.
+
+    A new conversation has no id until ChatGPT has persisted its first
+    turn, and that is the first moment it can be named. The turn's own
+    latch says when that happened (issue #71), so the title is set there
+    and not after the whole review: a review that fails later still leaves
+    a named conversation behind.
+    """
+    turn = getattr(session, "turn", None)
+    register = getattr(turn, "on_latch", None)
+    if register is None:
+        return
+
+    async def fire(_convo_id: str) -> None:
+        ok, detail = await _set_title(session, title, request)
+        if ok:
+            state.titled = True
+        else:
+            state.error = detail
+
+    register(fire)
+
+
+def _title_failure(outcome: CommandOutcome, detail: str) -> CommandOutcome:
+    """A title that did not stick: the review is reported, and so is the title.
+
+    The conversation existed when the rename was tried, so the prompt had
+    already been sent: the failure says `submitted`, not "nothing
+    happened".
+    """
+    message = f"the chat title could not be set: {detail}"
+    if outcome.error is not None:
+        message = f"{outcome.error.message}; {message}"
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        text=outcome.text or "",
+        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=Submitted.yes),
+        conversation_id=outcome.conversation_id,
+        request_id=outcome.request_id,
+    )
 
 
 def _with_exclusions(outcome: CommandOutcome, excluded: Sequence[str]) -> CommandOutcome:

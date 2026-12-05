@@ -19,6 +19,7 @@
 // `window.__cguProject` overrides it — that is how the offline DOM
 // fixtures drive one probe through many cases.
 (() => {
+__CGU_DOM_HELPERS__
   const cfg = Object.assign(
     {
       step: __CGU_STEP__,
@@ -30,45 +31,43 @@
   );
 
   const CLICKABLE = 'button, [role="button"], [role="menuitem"], [role="option"], a';
-  const fail = (error, count) => JSON.stringify({ok: false, error, count: count || 0});
-  const text = (n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
-  const label = (n) => (n.getAttribute('aria-label') || '').trim();
-  const all = (sel, root) => [...(root || document).querySelectorAll(sel)];
-  const visible = (n) => {
-    if (!n || !n.getAttribute) return false;
-    if (n.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
-    for (let p = n.parentElement; p; p = p.parentElement) {
-      if (getComputedStyle(p).display === 'none') return false;
-    }
-    return true;
-  };
-  // The open popup, if the page has one: a menu, a picker or a dialog.
-  const popup = () => {
-    const open = all('[role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"]')
-      .filter(visible);
-    return open.length ? open[open.length - 1] : null;
+  const fail = (error, count, ready) =>
+    JSON.stringify({ok: false, error, count: count || 0, ready: !!ready});
+  // Has the page's own list of projects rendered?
+  //
+  // A sidebar that has not rendered yet says nothing about the name asked
+  // for; a rendered one does. The list shows either a project or the
+  // control that creates one.
+  const list_rendered = () => {
+    if (__cguAll('a[href*="/g/"]').some(__cguVisible)) return true;
+    return __cguAll(CLICKABLE).some(
+      (n) =>
+        __cguVisible(n) && /^(new|create)\s+project$/i.test(__cguLabel(n) || __cguText(n)),
+    );
   };
 
   if (cfg.step === 'lookup') {
-    const entries = all('a[href*="/g/"]')
-      .filter((a) => visible(a) && /\/g\/([^/]+)\/project\/?$/.test(a.getAttribute('href') || ''))
+    const entries = __cguAll('a[href*="/g/"]')
+      .filter((a) => __cguVisible(a) && /\/g\/([^/]+)\/project\/?$/.test(a.getAttribute('href') || ''))
       .map((a) => ({
         id: a.getAttribute('href').match(/\/g\/([^/]+)\/project/)[1],
-        name: text(a),
+        name: __cguText(a),
       }));
     const hits = entries.filter((e) => e.name === cfg.name);
     if (hits.length === 1) {
-      return JSON.stringify({ok: true, id: hits[0].id, count: 1});
+      return JSON.stringify({ok: true, id: hits[0].id, count: 1, ready: true});
     }
-    if (hits.length === 0) {
-      return fail('no project is named ' + JSON.stringify(cfg.name), 0);
+    if (hits.length > 1) {
+      return fail(hits.length + ' projects are named ' + JSON.stringify(cfg.name), hits.length, true);
     }
-    return fail(hits.length + ' projects are named ' + JSON.stringify(cfg.name), hits.length);
+    // The list may still be rendering: the absence of the name is evidence
+    // only when the list is there and does not hold it.
+    return fail('no project is named ' + JSON.stringify(cfg.name), 0, list_rendered());
   }
 
   if (cfg.step === 'open_new') {
-    const btn = all(CLICKABLE).find(
-      (n) => visible(n) && /^(new|create)\s+project$/i.test(label(n) || text(n)),
+    const btn = __cguAll(CLICKABLE).find(
+      (n) => __cguVisible(n) && /^(new|create)\s+project$/i.test(__cguLabel(n) || __cguText(n)),
     );
     if (!btn) return fail('the page has no new-project control');
     btn.click();
@@ -76,13 +75,13 @@
   }
 
   if (cfg.step === 'name_field') {
-    const dialog = popup();
+    const dialog = __cguPopup();
     const scope = dialog || document;
-    const fields = all('input, textarea', scope).filter(
-      (n) => visible(n) && !n.disabled && !n.readOnly,
+    const fields = __cguAll('input, textarea', scope).filter(
+      (n) => __cguVisible(n) && !n.disabled && !n.readOnly,
     );
     const named = fields.filter(
-      (n) => /name/i.test(n.getAttribute('placeholder') || '') || /name/i.test(label(n)),
+      (n) => /name/i.test(n.getAttribute('placeholder') || '') || /name/i.test(__cguLabel(n)),
     );
     // Without a dialog only a field that says it is a name field is used:
     // the sidebar's own search box must not be taken for it.
@@ -103,9 +102,9 @@
   }
 
   if (cfg.step === 'confirm') {
-    const scope = popup() || document;
-    const buttons = all('button', scope).filter(
-      (n) => visible(n) && /^(create|create project|save|done|ok)$/i.test(text(n) || label(n)),
+    const scope = __cguPopup() || document;
+    const buttons = __cguAll('button', scope).filter(
+      (n) => __cguVisible(n) && /^(create|create project|save|done|ok)$/i.test(__cguText(n) || __cguLabel(n)),
     );
     if (buttons.length === 0) return fail('the page has no create-project control');
     const btn = buttons[0];
@@ -117,24 +116,22 @@
   }
 
   if (cfg.step === 'menu') {
-    const btn = all('button, [role="button"]').find(
-      (n) =>
-        visible(n) &&
-        (/^(more|more options|more actions|options|open chat menu|conversation menu|chat menu|open menu)$/i.test(
-          label(n),
-        ) ||
-          /^(more|options|\u22ef|\u2026)$/i.test(text(n))),
-    );
-    if (!btn) return fail('the page has no conversation menu');
+    // The menu of THIS conversation: the sidebar entry of that
+    // conversation, and the control inside its own row. Another
+    // conversation's menu is never the one that gets filed.
+    const entry = __cguConvoEntry(cfg.convo);
+    if (!entry) return fail('the page has no entry for the conversation');
+    const btn = __cguMenuButton(entry);
+    if (!btn) return fail('the conversation has no menu of its own');
     btn.click();
     return JSON.stringify({ok: true});
   }
 
   if (cfg.step === 'move') {
-    const scope = popup();
+    const scope = __cguPopup();
     if (!scope) return fail('the chat menu has not opened');
-    const item = all('[role="menuitem"], button, [role="option"]', scope).find(
-      (n) => visible(n) && /move to project|add to project|move to/i.test(text(n)),
+    const item = __cguAll('[role="menuitem"], button, [role="option"]', scope).find(
+      (n) => __cguVisible(n) && /move to project|add to project|move to/i.test(__cguText(n)),
     );
     if (!item) return fail('the menu has no move-to-project entry');
     item.click();
@@ -142,9 +139,9 @@
   }
 
   if (cfg.step === 'pick') {
-    const scope = popup();
+    const scope = __cguPopup();
     if (!scope) return fail('the project picker has not opened');
-    const hits = all(CLICKABLE, scope).filter((n) => visible(n) && text(n) === cfg.name);
+    const hits = __cguAll(CLICKABLE, scope).filter((n) => __cguVisible(n) && __cguText(n) === cfg.name);
     if (hits.length === 1) {
       hits[0].click();
       return JSON.stringify({ok: true, count: 1});
@@ -156,15 +153,18 @@
   }
 
   if (cfg.step === 'member') {
-    const href = location.href || '';
-    if (cfg.gizmo && href.includes(cfg.gizmo)) {
-      return JSON.stringify({ok: true, member: true});
-    }
-    const link = all('a[href]').find((a) => {
-      const h = a.getAttribute('href') || '';
-      return cfg.gizmo && h.includes(cfg.gizmo) && cfg.convo && h.includes(cfg.convo);
+    // Membership is both ids in one URL: the conversation inside the
+    // project. A project page without the conversation says nothing about
+    // it, and a conversation of another project says nothing either.
+    if (!cfg.gizmo || !cfg.convo) return JSON.stringify({ok: true, member: false});
+    const hrefs = [location.href || ''].concat(
+      __cguAll('a[href]').map((a) => a.getAttribute('href') || ''),
+    );
+    const member = hrefs.some((href) => {
+      const ids = __cguUrlIds(href);
+      return ids.project === cfg.gizmo && ids.conversation === cfg.convo;
     });
-    return JSON.stringify({ok: true, member: !!link});
+    return JSON.stringify({ok: true, member});
   }
 
   return fail('unknown project step: ' + cfg.step);

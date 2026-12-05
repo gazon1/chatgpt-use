@@ -98,8 +98,8 @@ machine or the input", and `meaning` says which. Where the two fields disagree,
 | `--focus` | — | Extra direction for the reviewer. |
 | `--max-steps` | `20` | Cap on tool rounds. |
 | `--keep` | off | Leave the review worktree in place (its path is printed). |
-| `--conversation` | — | Name of a persistent ChatGPT conversation. The first run creates one and stores its id under `~/.chatgpt-use/conversations/`; later runs with the same name reopen it. |
-| `--chat-title` | — | Visible title of that conversation, set through the page's own UI (for example `#3373`). Distinct from `--conversation`, which is the local name. |
+| `--conversation` | — | Name of a persistent ChatGPT conversation. The first run creates one and stores its id under `~/.chatgpt-use/conversations/`; later runs with the same name reopen it. If the id cannot be written, the run fails and says the prompt was sent — the next run of that name creates another conversation. |
+| `--chat-title` | — | Visible title of that conversation, set through the page's own UI (for example `#3373`). Distinct from `--conversation`, which is the local name. A new conversation is named as soon as it has an id, so a review that fails later still leaves a named chat. |
 | `--dry-run` | off | Print the exact first message the review would send, byte for byte, and send nothing: no browser, no chat, no tool runs. Diagnostics go to stderr, so `review --dry-run > prompt.txt` writes the payload alone. |
 
 ### `serve`

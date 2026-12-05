@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal, Protocol
 
 from ...domain.errors import AppError, ErrorKind
@@ -115,10 +115,6 @@ JS_TURN_HELPERS = render("turn_helpers.js")
 
 #: The composer helper: the one visible composer, if there is exactly one.
 JS_COMPOSER_HELPER = render("composer_helper.js")
-
-#: How long the project lookup waits for the page's own list of projects to
-#: render before it concludes that the project does not exist.
-_PROJECT_LOOKUP_GRACE = 3.0
 
 #: How long one step of a UI flow waits before it looks again.
 _UI_STEP_WAIT = 0.5
@@ -679,20 +675,27 @@ class ChromeUsePage:
         for, and two projects with that name are ambiguous — neither of them
         is picked. `None` means the project could not be found or created,
         and the caller must not go on as if it had.
+
+        A project is created only when the page's own list of projects has
+        rendered and does not hold the name. A list that has not rendered
+        yet says nothing, and creating then would leave two projects with
+        one name (issue #70).
         """
         deadline = time.monotonic() + timeout
-        found, ambiguous = await self._project_lookup(
-            name, min(deadline, time.monotonic() + _PROJECT_LOOKUP_GRACE)
-        )
+        found, ambiguous, rendered = await self._project_lookup(name, deadline)
         if ambiguous:
             # Two projects with that name: neither is the one asked for, and
             # creating a third would only hide the problem.
             return None
         if found is not None:
             return found, False
+        if not rendered:
+            # The list never rendered: the absence of the name is not
+            # evidence, so nothing is created.
+            return None
         if not await self._project_create(name, deadline):
             return None
-        found, _ambiguous = await self._project_lookup(name, deadline)
+        found, _ambiguous, _rendered = await self._project_lookup(name, deadline)
         return None if found is None else (found, True)
 
     async def file_into_project(
@@ -715,24 +718,28 @@ class ChromeUsePage:
             return False
         return await self._project_member(deadline, convo_id=convo_id, gizmo_id=gizmo_id)
 
-    async def _project_lookup(self, name: str, deadline: float) -> tuple[str | None, bool]:
-        """The id of the project called `name`, and whether the name is ambiguous.
+    async def _project_lookup(self, name: str, deadline: float) -> tuple[str | None, bool, bool]:
+        """The id of the project called `name`, whether the name is ambiguous,
+        and whether the page's own list of projects has rendered.
 
-        The page's own list of projects may still be rendering, so the
-        lookup repeats until the deadline — but it always asks at least
-        once. An ambiguous name ends it at once: repeating it would not
-        make two projects with one name less ambiguous.
+        The list may still be rendering, so the lookup repeats until the
+        deadline — but it always asks at least once. It stops as soon as the
+        name is found, the name is ambiguous, or the list has rendered:
+        after that the absence of the name is evidence. An ambiguous name
+        ends it at once: repeating it would not make two projects with one
+        name less ambiguous.
         """
-        while True:
-            data = await self._project_ui("lookup", _left(deadline), name=name)
-            if data.get("ok"):
-                return _text(data.get("id")), False
-            count = data.get("count")
-            if isinstance(count, int) and count > 1:
-                return None, True
-            if deadline - time.monotonic() <= 0:
-                return None, False
-            await asyncio.sleep(_UI_STEP_WAIT)
+
+        async def attempt() -> dict[str, Any]:
+            return await self._project_ui("lookup", _left(deadline), name=name)
+
+        def done(data: dict[str, Any]) -> bool:
+            return bool(data.get("ok")) or _int(data.get("count")) > 1 or bool(data.get("ready"))
+
+        data = await _until(deadline, attempt, done, once=True)
+        if data.get("ok"):
+            return _text(data.get("id")), False, True
+        return None, _int(data.get("count")) > 1, bool(data.get("ready"))
 
     async def _project_create(self, name: str, deadline: float) -> bool:
         """Create the project through the page's own controls.
@@ -751,23 +758,21 @@ class ChromeUsePage:
 
     async def _project_step(self, step: str, deadline: float, **cfg: str) -> bool:
         """Wait for one step of the project flow to work."""
-        while True:
-            if deadline - time.monotonic() <= 0:
-                return False
-            data = await self._project_ui(step, _left(deadline), **cfg)
-            if data.get("ok"):
-                return True
-            await asyncio.sleep(_UI_STEP_WAIT)
+
+        async def attempt() -> dict[str, Any]:
+            return await self._project_ui(step, _left(deadline), **cfg)
+
+        data = await _until(deadline, attempt, lambda d: bool(d.get("ok")))
+        return bool(data.get("ok"))
 
     async def _project_member(self, deadline: float, **cfg: str) -> bool:
         """Is the conversation in the project? Read back from the page."""
-        while True:
-            if deadline - time.monotonic() <= 0:
-                return False
-            data = await self._project_ui("member", _left(deadline), **cfg)
-            if data.get("member") is True:
-                return True
-            await asyncio.sleep(_UI_STEP_WAIT)
+
+        async def attempt() -> dict[str, Any]:
+            return await self._project_ui("member", _left(deadline), **cfg)
+
+        data = await _until(deadline, attempt, lambda d: d.get("member") is True)
+        return data.get("member") is True
 
     async def _project_ui(self, step: str, timeout: float, **cfg: str) -> dict[str, Any]:
         """One step of the project flow, and what the page said about it."""
@@ -786,23 +791,21 @@ class ChromeUsePage:
         for step in ("menu", "rename", "set", "commit"):
             if not await self._title_step(step, deadline, title=title, convo_id=convo_id):
                 return False
-        while True:
-            data = await self._title_ui("read", _left(deadline), title=title, convo_id=convo_id)
-            if data.get("title") == title:
-                return True
-            if deadline - time.monotonic() <= 0:
-                return False
-            await asyncio.sleep(_UI_STEP_WAIT)
+
+        async def read() -> dict[str, Any]:
+            return await self._title_ui("read", _left(deadline), title=title, convo_id=convo_id)
+
+        data = await _until(deadline, read, lambda d: d.get("title") == title)
+        return data.get("title") == title
 
     async def _title_step(self, step: str, deadline: float, **cfg: str) -> bool:
         """Wait for one step of the rename flow to work."""
-        while True:
-            if deadline - time.monotonic() <= 0:
-                return False
-            data = await self._title_ui(step, _left(deadline), **cfg)
-            if data.get("ok"):
-                return True
-            await asyncio.sleep(_UI_STEP_WAIT)
+
+        async def attempt() -> dict[str, Any]:
+            return await self._title_ui(step, _left(deadline), **cfg)
+
+        data = await _until(deadline, attempt, lambda d: bool(d.get("ok")))
+        return bool(data.get("ok"))
 
     async def _title_ui(self, step: str, timeout: float, **cfg: str) -> dict[str, Any]:
         """One step of the rename flow, and what the page said about it."""
@@ -904,6 +907,33 @@ def upload_step(state: Mapping[str, Any], want: int) -> UploadStep:
 def json_value_list(values: Sequence[str]) -> str:
     """A list of strings as a JavaScript literal."""
     return json.dumps(list(values), ensure_ascii=False)
+
+
+async def _until(
+    deadline: float,
+    attempt: Callable[[], Awaitable[dict[str, Any]]],
+    done: Callable[[dict[str, Any]], bool],
+    *,
+    once: bool = False,
+) -> dict[str, Any]:
+    """Repeat `attempt` until it is `done`, or the deadline passes.
+
+    The last answer is returned either way, so the caller can tell a step
+    that worked from one that never did. With `once`, the first attempt
+    happens even if the deadline has already passed: a lookup that was
+    never asked is not a lookup that found nothing.
+    """
+    data: dict[str, Any] = {}
+    while True:
+        if not once and deadline - time.monotonic() <= 0:
+            return data
+        once = False
+        data = await attempt()
+        if done(data):
+            return data
+        if deadline - time.monotonic() <= 0:
+            return data
+        await asyncio.sleep(_UI_STEP_WAIT)
 
 
 def _left(deadline: float, cap: float = 15.0) -> float:

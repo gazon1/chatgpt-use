@@ -33,21 +33,42 @@ def _calls(name: str, **arguments: Any) -> str:
 
 
 class FakeTurn:
+    """A turn that can gain an id, and says so when it does.
+
+    `latch_id` is the id ChatGPT hands out with the first turn: the fake
+    latches exactly like the real turn does, so the title hook runs where
+    the id appears.
+    """
+
     def __init__(
         self,
         replies: list[str],
         *,
         conversation_id: str | None = None,
         order: list[str] | None = None,
+        latch_id: str | None = None,
+        raise_on_call: int | None = None,
     ) -> None:
         self.replies = list(replies)
         self.sent: list[str] = []
         self.conversation_id = conversation_id
         self.order = order if order is not None else []
+        self.latch_id = latch_id
+        self.raise_on_call = raise_on_call
+        self._hooks: list[Any] = []
+
+    def on_latch(self, hook: Any) -> None:
+        self._hooks.append(hook)
 
     async def run(self, message: str, *, budget: float | None = None, images: Any = ()) -> str:
         self.sent.append(message)
         self.order.append("prompt")
+        if self.raise_on_call is not None and len(self.sent) == self.raise_on_call:
+            raise RuntimeError("the turn died")
+        if self.conversation_id is None and self.latch_id is not None:
+            self.conversation_id = self.latch_id
+            for hook in self._hooks:
+                await hook(self.latch_id)
         return self.replies[min(len(self.sent), len(self.replies)) - 1]
 
 
@@ -257,13 +278,17 @@ def test_a_reused_conversation_is_titled_before_the_prompt(
     assert order[0] == "title", "the title must be set before the first prompt"
 
 
-def test_a_new_conversation_is_titled_after_the_review(
+def test_a_new_conversation_is_titled_when_the_id_appears(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A new conversation only has an id with its first turn."""
+    """A new conversation is named the moment it has an id, not at the end.
+
+    The title is set where the id appears -- inside the first turn -- so a
+    review that dies later still leaves a named conversation behind.
+    """
     monkeypatch.chdir(repo)
     order: list[str] = []
-    session = FakeSession(FakeTurn(REVIEW_REPLIES, order=order), order=order)
+    session = FakeSession(FakeTurn(REVIEW_REPLIES, order=order, latch_id="c-new"), order=order)
     outcome = asyncio.run(
         workflows.run_review(
             ReviewRequest(base="main", chat_title="#3373"),
@@ -276,7 +301,40 @@ def test_a_new_conversation_is_titled_after_the_review(
     )
     assert outcome.status is RequestStatus.completed, outcome.error
     assert session.titles == ["#3373"]
-    assert order[-1] == "title", "the title is set once the conversation exists"
+    assert order[0] == "prompt", "the id appears with the first turn"
+    assert order.index("title") == 1, "the title is set as soon as the id is there"
+    assert order[-1] != "title", "the title is not deferred to the end of the review"
+
+
+def test_a_new_conversation_keeps_its_id_when_the_title_fails(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rename that fails keeps the conversation and reports the truth.
+
+    The prompt was sent and the conversation exists, so the run is failed
+    but it is NOT a "nothing happened" failure.
+    """
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(
+        FakeTurn(REVIEW_REPLIES, order=order, latch_id="c-new"), order=order, title_ok=False
+    )
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="#3373"),
+            channel_factory=lambda _options: FakeChannel(session),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert outcome.error.submitted is Submitted.yes
+    assert outcome.text == "the review", "the review is reported, not thrown away"
+    assert session.turn.conversation_id == "c-new", "the id is kept"
+    assert len(session.titles) == 1, "the title is tried once, not in a loop"
 
 
 def test_a_title_that_cannot_be_set_fails_the_review_before_the_prompt(
@@ -327,3 +385,101 @@ def test_a_title_that_cannot_be_set_after_the_review_keeps_the_review(
     assert outcome.error is not None
     assert outcome.error.submitted is Submitted.yes
     assert outcome.text == "the review"
+
+
+def test_a_review_that_breaks_after_the_id_still_leaves_a_named_conversation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A review that fails later does not take the name with it."""
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(
+        FakeTurn(REVIEW_REPLIES, order=order, latch_id="c-new", raise_on_call=2), order=order
+    )
+
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="#3373"),
+            channel_factory=lambda _options: FakeChannel(session),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert "the turn died" in outcome.error.message
+    assert session.titles == ["#3373"], "the name was set before the review broke"
+
+
+# -- a name that could not be written ---------------------------------------
+
+
+class _BrokenConvo:
+    """A conversation whose write fails: the disk said no."""
+
+    def __init__(self, error: Exception, attempts: list[str]) -> None:
+        self.error = error
+        self.attempts = attempts
+
+    def load(self) -> None:
+        return None
+
+    def ensure(self, conversation_id: str) -> None:
+        self.attempts.append(conversation_id)
+        raise self.error
+
+
+class _BrokenStore:
+    """A store whose every write fails."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.attempts: list[str] = []
+
+    def locked(self, name: str, *, timeout: float | None = None) -> Any:
+        store = self
+
+        class _Lock:
+            def __enter__(self) -> _BrokenConvo:
+                return _BrokenConvo(store.error, store.attempts)
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+        return _Lock()
+
+
+def test_a_name_that_could_not_be_written_fails_the_run_and_says_the_prompt_was_sent(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed write reaches the outcome, not only stderr.
+
+    The conversation was created and the prompt was sent; only the local
+    binding to the name was lost, so the next run of that name creates
+    another conversation. The run says exactly that.
+    """
+    monkeypatch.chdir(repo)
+    store = _BrokenStore(OSError("no space left on device"))
+
+    def factory(options: Any, *, conversation_id: str | None = None, on_latch: Any = None) -> Any:
+        if on_latch is not None:
+            on_latch("c-first")
+        return FakeChannel(FakeSession(FakeTurn(REVIEW_REPLIES, conversation_id="c-first")))
+
+    outcome = asyncio.run(
+        execute_request(
+            ReviewRequest(base="main", conversation="pr-3373"),
+            channel=factory,
+            ports=_ports(),
+            conversations=store,  # type: ignore[arg-type]
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert outcome.error.submitted is Submitted.yes, "the prompt WAS sent"
+    assert "could not be saved" in outcome.error.message
+    assert "another one" in outcome.error.message
+    assert outcome.text == "the review", "the review is reported, not thrown away"
+    assert store.attempts == ["c-first", "c-first"], "the write is tried once more"
