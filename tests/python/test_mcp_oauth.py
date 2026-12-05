@@ -20,7 +20,14 @@ import httpx
 import pytest
 
 from chatgpt_use.adapters.mcp import remote
-from chatgpt_use.adapters.mcp.oauth import OAuthServer
+from chatgpt_use.adapters.mcp.oauth import (
+    ALLOWED_HOSTS_ENV,
+    PUBLIC_URL_ENV,
+    TRUSTED_PROXIES_ENV,
+    IssuerPolicy,
+    OAuthServer,
+    policy_from_env,
+)
 from chatgpt_use.adapters.tools.catalog import catalog_for_profile
 from chatgpt_use.adapters.tools.executor import ToolExecutor
 from chatgpt_use.domain.enums import PermissionMode
@@ -168,20 +175,108 @@ def test_the_protected_resource_document_is_the_contract_document(tmp_path: Path
     assert response.json() == OAUTH["protected_resource"]
 
 
-def test_the_issuer_follows_the_request(tmp_path: Path) -> None:
-    """The tunnel is the public address, so the issuer is the request's host."""
-    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD))
+def _discovery(app: Any, headers: dict[str, str]) -> httpx.Response:
+    """The discovery document, as this client asks for it."""
 
     async def call() -> httpx.Response:
         async with _client(app) as client:
-            return await client.get(
-                "/.well-known/oauth-authorization-server",
-                headers={"host": "mcp.example.com", "x-forwarded-proto": "https"},
-            )
+            return await client.get("/.well-known/oauth-authorization-server", headers=headers)
 
-    response = anyio.run(call)
+    return anyio.run(call)
 
+
+def test_the_issuer_is_the_address_the_operator_configured(tmp_path: Path) -> None:
+    """The canonical address wins, whatever the request claims."""
+    policy = IssuerPolicy(
+        public_url="https://mcp.example.com",
+        allowed_hosts=frozenset({"mcp.example.com", "localhost"}),
+    )
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD, policy=policy))
+
+    response = _discovery(
+        app,
+        {
+            "host": "localhost:8788",
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "evil.example.com",
+        },
+    )
+
+    assert response.status_code == 200
     assert response.json()["issuer"] == "https://mcp.example.com"
+
+
+def test_a_host_nobody_allowed_is_refused(tmp_path: Path) -> None:
+    """A request that names a host this server is not is not answered."""
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD))
+
+    response = _discovery(app, {"host": "evil.example.com"})
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_request"
+
+
+def test_the_forwarded_headers_of_an_untrusted_client_are_ignored(tmp_path: Path) -> None:
+    """A client's own forwarding headers publish nothing."""
+    policy = IssuerPolicy(allowed_hosts=frozenset({"mcp.example.com", "localhost"}))
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD, policy=policy))
+
+    response = _discovery(app, {"host": "mcp.example.com", "x-forwarded-proto": "https"})
+
+    assert response.status_code == 200
+    assert response.json()["issuer"] == "http://localhost:8788"
+
+
+def test_a_trusted_proxy_publishes_the_address_it_forwards(tmp_path: Path) -> None:
+    """The forwarding headers of a CONFIGURED proxy are believed."""
+    policy = IssuerPolicy(
+        allowed_hosts=frozenset({"mcp.example.com", "localhost"}),
+        trusted_proxies=frozenset({"127.0.0.1"}),
+    )
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD, policy=policy))
+
+    response = _discovery(app, {"host": "mcp.example.com", "x-forwarded-proto": "https"})
+
+    assert response.status_code == 200
+    assert response.json()["issuer"] == "https://mcp.example.com"
+
+
+def test_a_trusted_proxy_cannot_publish_a_host_nobody_allowed(tmp_path: Path) -> None:
+    """Even a trusted proxy names only an allowed host."""
+    policy = IssuerPolicy(
+        allowed_hosts=frozenset({"localhost"}),
+        trusted_proxies=frozenset({"127.0.0.1"}),
+    )
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD, policy=policy))
+
+    response = _discovery(
+        app,
+        {
+            "host": "localhost:8788",
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "evil.example.com",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["issuer"] == "http://localhost:8788"
+
+
+def test_the_policy_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The operator configures the issuer with the environment."""
+    monkeypatch.setenv(PUBLIC_URL_ENV, "https://mcp.example.com/")
+    monkeypatch.setenv(ALLOWED_HOSTS_ENV, "mcp.example.com, other.example.com")
+    monkeypatch.setenv(TRUSTED_PROXIES_ENV, "10.0.0.1")
+
+    policy = policy_from_env(host="127.0.0.1", port=8788)
+
+    assert policy.public_url == "https://mcp.example.com"
+    assert policy.allows("mcp.example.com")
+    assert policy.allows("other.example.com")
+    assert policy.allows("localhost:8788")
+    assert not policy.allows("evil.example.com")
+    assert policy.trusted_proxies == frozenset({"10.0.0.1"})
+    assert policy.local_origin == "http://localhost:8788"
 
 
 def test_the_registration_is_the_contract_registration(tmp_path: Path) -> None:

@@ -97,11 +97,13 @@ def prepare_workspace(
         changed = git.run(
             "diff", merge_base, "--name-only", "-z", cwd=worktree, cancelled=cancelled
         ).stdout
+        names = tuple(name for name in changed.split("\0") if name)
         return _Located(
             repo=repo,
             dir=worktree,
             merge_base=merge_base,
-            changed_files=len([name for name in changed.split("\0") if name]),
+            changed_files=len(names),
+            changed_paths=names,
             excluded=excluded,
         )
     except BaseException:
@@ -145,6 +147,19 @@ def _owner_marker(worktree: Path) -> Path:
     return worktree.with_name(f"{worktree.name}.owner")
 
 
+def _recorded_identity(worktree: Path) -> str | None:
+    """The identity the marker recorded for this run's directory.
+
+    None when the marker is gone or unreadable: a directory nobody claimed
+    is not ours, and must not be removed.
+    """
+    try:
+        recorded = _owner_marker(worktree).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return recorded or None
+
+
 def _is_ours(worktree: Path) -> bool:
     """Whether the path is still the directory this run reserved.
 
@@ -152,8 +167,10 @@ def _is_ours(worktree: Path) -> bool:
     replaced by another directory (or removed and reused) is not ours, and
     must not be removed by our cleanup.
     """
+    recorded = _recorded_identity(worktree)
+    if recorded is None:
+        return False
     try:
-        recorded = _owner_marker(worktree).read_text(encoding="utf-8").strip()
         status = worktree.stat()
     except OSError:
         return False
@@ -165,13 +182,100 @@ def _remove_if_ours(worktree: Path) -> None:
 
     The marker names the directory's identity, so a path that was replaced
     after the reservation is not ours: removing it would destroy data this run
-    never owned (review R10).
+    never owned (review R10). The identity is checked against the directory
+    that is OPENED, not against the path that was stat'ed, so the check and
+    the removal cannot be separated (review Extra 1).
     """
-    if not _is_ours(worktree):
-        return
-    shutil.rmtree(worktree, ignore_errors=True)
-    with contextlib.suppress(OSError):
-        _owner_marker(worktree).unlink()
+    if _remove_owned_tree(worktree):
+        with contextlib.suppress(OSError):
+            _owner_marker(worktree).unlink()
+
+
+def _remove_owned_tree(worktree: Path) -> bool:
+    """Remove the reserved directory through its PARENT's descriptor.
+
+    The old shape read the marker and then removed the PATH, and a directory
+    swapped in between was deleted - data this run never owned (review
+    Extra 1). Here the parent directory is opened once, the worktree is
+    opened RELATIVE to that descriptor with O_NOFOLLOW, and the identity of
+    the OPEN file is compared with the marker. Everything inside is then
+    removed through that descriptor, so a swap cannot redirect the removal;
+    only the final rmdir names the entry again, and only after the name has
+    been checked to still point at the inode that was emptied.
+
+    The residual is stated rather than hidden: the name is checked and then
+    removed, so a swap in THAT window can still make the rmdir remove an
+    EMPTY directory that is not ours. It removes nothing that had content -
+    the old shape could delete a whole tree.
+
+    False means nothing was removed: the directory is not ours, or it is
+    gone, or the removal failed.
+    """
+    recorded = _recorded_identity(worktree)
+    if recorded is None:
+        return False
+    try:
+        # The PARENT is opened by path: it is the system's temp directory, and
+        # refusing a symlinked temp root would leave every review worktree on
+        # disk. The name inside it is resolved through THIS descriptor, which
+        # is what a swap has to beat.
+        parent_fd = os.open(worktree.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return False
+    try:
+        try:
+            fd = os.open(
+                worktree.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+            )
+        except OSError:
+            return False
+        try:
+            info = os.fstat(fd)
+            if f"{info.st_dev}:{info.st_ino}" != recorded:
+                return False
+            _empty_directory(fd)
+            try:
+                now = os.stat(worktree.name, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError:
+                return False
+            if f"{now.st_dev}:{now.st_ino}" != recorded:
+                return False
+            os.rmdir(worktree.name, dir_fd=parent_fd)
+            return True
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _empty_directory(fd: int) -> None:
+    """Remove everything inside an open directory, through its descriptor.
+
+    A link is unlinked, never followed: a link inside the worktree may point
+    anywhere, and the rule this module keeps is that an outward link is never
+    read.
+    """
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            name = entry.name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                try:
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except OSError:
+                    continue
+                try:
+                    _empty_directory(child)
+                finally:
+                    os.close(child)
+                with contextlib.suppress(OSError):
+                    os.rmdir(name, dir_fd=fd)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=fd)
 
 
 def _copy_changes(
@@ -437,11 +541,13 @@ def _cleanup_located(git: GitFacade, worktree: Path) -> None:
         # Not ours: the registration is left for `prune` to sort out, and the
         # directory is left exactly as it is.
         return
-    with contextlib.suppress(Exception):
-        git.run("worktree", "remove", "--force", str(worktree), check=False)
-    shutil.rmtree(worktree, ignore_errors=True)
-    with contextlib.suppress(OSError):
-        _owner_marker(worktree).unlink()
+    # The removal is OURS, through the held parent descriptor. The git
+    # command that removes a worktree deletes the path BY NAME, so a
+    # directory swapped in between the ownership check and the removal would
+    # be deleted by git as well - the same hole, one process further away.
+    # Removing it here and pruning the registration afterwards keeps the
+    # decision and the removal on one descriptor.
+    _remove_if_ours(worktree)
     with contextlib.suppress(Exception):
         git.run("worktree", "prune", check=False)
 

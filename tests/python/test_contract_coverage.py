@@ -113,7 +113,8 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_mcp_oauth.py::test_the_mcp_route_wants_an_access_token",
         "test_mcp_oauth.py::test_the_shared_secret_is_not_a_bearer_in_oauth_mode",
         "test_mcp_oauth.py::test_the_token_query_is_not_a_bearer_in_oauth_mode",
-        "test_mcp_oauth.py::test_the_issuer_follows_the_request",
+        "test_mcp_oauth.py::test_the_issuer_is_the_address_the_operator_configured",
+        "test_mcp_oauth.py::test_a_host_nobody_allowed_is_refused",
         "test_mcp_oauth.py::test_the_protected_resource_of_the_mcp_alias_is_served",
     ),
     "mcp.stdio_server": (

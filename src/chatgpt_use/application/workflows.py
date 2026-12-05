@@ -22,7 +22,7 @@ from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.packets import DelegationPacket, DelegationVerdict
 from . import delegation
-from .agent_loop import REVIEW_EVIDENCE, RUN_EVIDENCE, AgentPorts, Send, run_agent_loop
+from .agent_loop import RUN_EVIDENCE, AgentPorts, Send, review_evidence, run_agent_loop
 from .ports import ProcessRunner, ReviewWorkspace, ReviewWorkspacePort
 
 __all__ = [
@@ -146,34 +146,64 @@ async def run_review(
     cancelled review kept copying while `finally` waited to delete the
     directory those commands were still using. Setting the flag in the
     `BaseException` arm is what turns "stop waiting" into "stop `git`":
-    `prepare_workspace` removes its own worktree on any exception.
+    The preparation hands its result over even when the wait is abandoned:
+    a cancellation drops the wait, not the work, and the worktree the thread
+    goes on to build has to be removed too (review P2.1). The diagnostics
+    below are inside the try, so a failure in one of them still cleans up
+    (review P2.2).
     """
-    cancel = threading.Event()
-    try:
-        import anyio
+    import anyio
 
-        ws = await anyio.to_thread.run_sync(
-            lambda: workspace.prepare(Path.cwd(), request.base, cancelled=cancel),
-            abandon_on_cancel=True,
-        )
+    cancel = threading.Event()
+    # Where the PREPARED worktree is handed over.
+    #
+    # 'abandon_on_cancel=True' drops the WAIT when the run is cancelled, but
+    # the thread keeps preparing: the worktree it builds would then exist with
+    # nobody holding its name, and the cleanup below would have nothing to
+    # remove. The thread hands its result over through this list, and the
+    # cancelled path waits for it -- shielded, so the wait is not cancelled
+    # too -- and removes what it produced (review P2.1).
+    prepared: list[ReviewWorkspace] = []
+    finished = threading.Event()
+
+    def _prepare() -> None:
+        try:
+            prepared.append(workspace.prepare(Path.cwd(), request.base, cancelled=cancel))
+        finally:
+            finished.set()
+
+    try:
+        await anyio.to_thread.run_sync(_prepare, abandon_on_cancel=True)
     except BaseException as exc:
         cancel.set()
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(finished.wait)
+        _cleanup(prepared, request.keep, say, workspace)
         if isinstance(exc, Exception):
             return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
         raise
-    say(
-        f"reviewing {ws.changed_files} change(s) since {request.base} "
-        f"({ws.merge_base[:12]}) in {ws.dir}"
-    )
-    if ws.excluded:
-        # The worktree is deliberately smaller than the working tree: an
-        # outward symlink would let the reviewer read a file outside the
-        # repository, and a fifo or a device is not reviewable content. But a
-        # review that quietly covered less than the tree claims coverage it
-        # does not have, so the omission is named — once, up front, where the
-        # user reads it — and repeated in the result.
-        say(f"NOT carried into the review worktree ({len(ws.excluded)}): " + ", ".join(ws.excluded))
+    if not prepared:
+        return CommandOutcome(
+            status=RequestStatus.failed,
+            error=ErrorInfo(kind=ErrorKind.error, message="the review workspace was not prepared"),
+        )
+    ws = prepared[0]
     try:
+        say(
+            f"reviewing {ws.changed_files} change(s) since {request.base} "
+            f"({ws.merge_base[:12]}) in {ws.dir}"
+        )
+        if ws.excluded:
+            # The worktree is deliberately smaller than the working tree: an
+            # outward symlink would let the reviewer read a file outside the
+            # repository, and a fifo or a device is not reviewable content. But
+            # a review that quietly covered less than the tree claims coverage
+            # it does not have, so the omission is named — once, up front,
+            # where the user reads it — and repeated in the result.
+            say(
+                f"NOT carried into the review worktree ({len(ws.excluded)}): "
+                + ", ".join(ws.excluded)
+            )
         executor = tool_executor(
             cwd=ws.dir,
             permission_mode=PermissionMode.safe,
@@ -190,7 +220,7 @@ async def run_review(
                     execute=_threaded(executor),
                     max_steps=request.max_steps,
                     say=say,
-                    evidence=REVIEW_EVIDENCE,
+                    evidence=review_evidence(_readable_paths(ws)),
                 ),
             )
     except Exception as exc:
@@ -199,18 +229,37 @@ async def run_review(
         # `finally`, not an except arm: a cancelled run raises
         # `asyncio.CancelledError`, which is a `BaseException` and would slip
         # past `except Exception`, leaving the worktree registered on disk.
-        _cleanup(ws, request.keep, say, workspace)
+        _cleanup([ws], request.keep, say, workspace)
 
 
 def _cleanup(
-    ws: ReviewWorkspace, keep: bool, say: Callable[[str], None], workspace: ReviewWorkspacePort
+    workspaces: Sequence[ReviewWorkspace],
+    keep: bool,
+    say: Callable[[str], None],
+    workspace: ReviewWorkspacePort,
 ) -> None:
-    """Remove the worktree, on every exit path."""
-    if keep:
-        say(f"kept the review worktree at {ws.dir}")
-        return
-    with contextlib.suppress(Exception):
-        workspace.cleanup(ws)
+    """Remove the worktrees, on every exit path.
+
+    A LIST, not one workspace: the preparation may finish AFTER this workflow
+    was cancelled, and the worktree it produced has to be removed too (review
+    P2.1).
+    """
+    for ws in workspaces:
+        if keep:
+            say(f"kept the review worktree at {ws.dir}")
+            continue
+        with contextlib.suppress(Exception):
+            workspace.cleanup(ws)
+
+
+def _readable_paths(ws: ReviewWorkspace) -> tuple[str, ...]:
+    """The changed paths that are still there to be read.
+
+    A DELETED file is part of the change and shows in the diff, but nothing
+    is left of it to read — so asking for it would leave every review of such
+    a change `incomplete` for a reason no tool call can fix.
+    """
+    return tuple(path for path in ws.changed_paths if (ws.dir / path).exists())
 
 
 def _review_task(base: str, merge_base: str, focus: str | None) -> str:

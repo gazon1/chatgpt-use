@@ -16,6 +16,7 @@ __all__ = [
     "DelegationPacket",
     "DelegationVerdict",
     "PlanStep",
+    "ToolOutcome",
     "ToolResult",
     "ToolSpec",
 ]
@@ -66,3 +67,23 @@ class ToolResult(BaseModel):
     id: str
     ok: bool
     content: str
+
+
+class ToolOutcome(ToolResult):
+    """One tool call and what it actually DID.
+
+    The contract's result says whether a call SUCCEEDED, and nothing about
+    whether it did the WHOLE of what it was asked: a diff cut at the cap and
+    the complete diff are both `ok`, and both are text. The evidence of a
+    review needs that difference, so the facts travel beside the result — as
+    facts, and never as something a reader has to guess out of the text.
+    """
+
+    #: What the call did: "diff", "read", "grep", "write", "list", "exec".
+    operation: str = ""
+    #: Did the call do the whole of what it was asked?
+    complete: bool = True
+    #: Why not, when it did not.
+    partial_reason: str = ""
+    #: The paths it read or touched, relative to the workspace root.
+    paths: tuple[str, ...] = ()

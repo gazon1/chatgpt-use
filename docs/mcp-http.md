@@ -121,10 +121,21 @@ the tests that decide it are in `tests/python/test_mcp_protocol.py`.
   open the MCP route in this mode, and `?token=` is not accepted either — a
   token in a URL lands in every proxy log on the path.
 
-  The **issuer follows the request**: the scheme comes from
-  `X-Forwarded-Proto`, a localhost host is `http`, everything else is
-  `https`, and the host is the `Host` header. A client that follows the
-  discovery document therefore reaches the same server it asked.
+  The **issuer is an address the OPERATOR configures**, never one the
+  request carries. `CHATGPT_USE_PUBLIC_URL` names the canonical address of a
+  server that is not local (a tunnel, a reverse proxy), and it is published as
+  it is. Without it the server is local, and its issuer is the address it
+  binds: `http://localhost:8788`.
+
+  A request's own `Host` and `X-Forwarded-Proto` headers publish nothing: a
+  client that could name the issuer could point the discovery document at an
+  address it chose. A reverse proxy's forwarding headers are believed only
+  when the request came from a proxy named in `CHATGPT_USE_TRUSTED_PROXIES`
+  AND the host it forwards is named in `CHATGPT_USE_ALLOWED_HOSTS`. A request
+  that names a host nobody allowed is refused where the issuer is published
+  (the discovery and the protected-resource documents) with `400`. The tools
+  route is NOT host-checked: it is reached through the very tunnel whose host
+  the operator may not be able to enumerate, and it publishes no issuer.
 
   The state is **process-local**: clients and codes do not survive a restart
   (the contract says so). A code lives ten minutes, an access token an hour.
@@ -132,7 +143,9 @@ the tests that decide it are in `tests/python/test_mcp_protocol.py`.
   The **registry of registered clients is bounded**: at most 64 clients are
   held at a time (`oauth.registration_limits.max_registered_clients`), a
   registration that arrives when the registry is full is refused with
-  `temporarily_unavailable` and the status 503, and a registration nobody
+  `temporarily_unavailable` and the status 503 (the capacity is
+  decided in the provider's own critical section, so every request gets
+  the same answer), and a registration nobody
   comes back to for an hour expires, so an abandoned registration frees its
   slot. The registration endpoint is reachable without the shared secret, so
   without these bounds it would be a way to make the server grow without end.

@@ -51,6 +51,13 @@ class ReviewWorkspace:
     #: working tree makes the review claim coverage it does not have. Empty
     #: means the worktree holds everything the repository does.
     excluded: tuple[str, ...] = ()
+    #: The paths the change touches, repo-relative.
+    #:
+    #: The COUNT told the user how much changed; the NAMES tell the workflow
+    #: what the answer must rest on: a review that never opened one of these
+    #: files has not read the change (review P1.3). Empty when the change
+    #: touches no tracked path.
+    changed_paths: tuple[str, ...] = ()
 
 
 class ReviewWorkspacePort(Protocol):

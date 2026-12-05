@@ -15,7 +15,16 @@ dependencies = [
     "packaging>=24,<27",
     # The MCP adapter serves the protocol with the official SDK (ADR 0001):
     # the server imports it at runtime, so it is a runtime dependency.
-    "mcp>=2.3.0",
+    #
+    # The range is CLOSED on both ends. The OAuth adapter reaches into the
+    # SDK's internals (`mcp.server.auth.handlers`, `mcp.server.auth.routes`,
+    # `mcp.server.auth.provider`), which a major release may move, so a
+    # major is excluded. The lower bound is the oldest SDK the MCP and OAuth
+    # tests pass on: 2.2.0 already changes the initialize handshake the
+    # contract fixes, so it is not a floor this port can stand on. CI
+    # installs the floor and runs those tests, so it is checked rather than
+    # claimed.
+    "mcp>=2.3.0,<3",
     # `ask --output-schema` validates the reply against the caller's JSON
     # Schema, and a tool call's arguments are checked against the
     # `input_schema` the caller advertised (ADR 0001: already the shape

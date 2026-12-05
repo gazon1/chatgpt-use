@@ -13,8 +13,11 @@ Two things are this project's own, and both are deliberate:
   in front of it. The SDK's own validation still decides whether the request
   is a good one, and the SDK still mints the code.
 - the ISSUER. The tunnel in front of the server is the public address, and a
-  client compares the issuer in the metadata with the address it talks to, so
-  the documents are built per request, from the request's own host.
+  client compares the issuer in the metadata with the address it talks to.
+  The issuer is therefore an address the OPERATOR configures
+  (`CHATGPT_USE_PUBLIC_URL`), never one the request carries: a `Host` or an
+  `X-Forwarded-Proto` header is the client's own words, and publishing them
+  would let a client point the metadata at an address it chose.
 
 The state is process-local: the clients, the codes and the tokens live in this
 process and do not survive a restart.
@@ -23,12 +26,16 @@ process and do not survive a restart.
 from __future__ import annotations
 
 import hmac
+import os
 import secrets
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any, cast
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any
+from urllib.parse import urlsplit
 
 from mcp.server.auth.errors import stringify_pydantic_error
 from mcp.server.auth.handlers.authorize import AuthorizationHandler, AuthorizationRequest
@@ -68,19 +75,27 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route, request_response
 from starlette.types import ASGIApp
 
+from ...domain.defaults import DEFAULT_HOST, MCP_PORT
+
 __all__ = [
     "ACCESS_TOKEN_TTL",
+    "ALLOWED_HOSTS_ENV",
     "AUTHORIZATION_CODE_TTL",
+    "CAPACITY_REFUSAL",
     "CLIENT_IDLE_TTL",
     "MAX_REGISTERED_CLIENTS",
+    "PUBLIC_URL_ENV",
     "REFRESH_TOKEN_TTL",
     "SCOPE",
+    "TRUSTED_PROXIES_ENV",
+    "IssuerPolicy",
     "McpOAuthProvider",
     "OAuthApp",
     "OAuthServer",
     "OAuthTokenVerifier",
     "SecretAuthorizationHandler",
     "build_oauth_routes",
+    "policy_from_env",
 ]
 
 #: `contract.json` → `oauth.lifetimes.authorization_code_secs`.
@@ -101,6 +116,19 @@ MAX_REGISTERED_CLIENTS = 64
 #: `contract.json` → `oauth.registration_limits.client_idle_ttl_secs`.
 CLIENT_IDLE_TTL = 3600
 
+#: The answer a registration gets when the registry is full. The SDK has no
+#: word for it, so the server writes its own.
+CAPACITY_REFUSAL = "the server holds the maximum number of registered clients"
+
+#: Whether the registration being served was refused for capacity.
+#:
+#: The SDK catches the provider's refusal and answers with its own shape (a
+#: 400 with the SDK's error code), so the handler has to know that the
+#: refusal happened to answer with the server's own 503 instead. It is a
+#: context variable, so one request's refusal cannot become another's
+#: answer.
+_CAPACITY_REFUSED: ContextVar[bool] = ContextVar("oauth_capacity_refused", default=False)
+
 #: The path of the discovery document (RFC 8414).
 DISCOVERY_PATH = "/.well-known/oauth-authorization-server"
 
@@ -118,6 +146,137 @@ _OWNED_PATHS = (DISCOVERY_PATH, "/authorize")
 #: builds uses it, and that metadata is replaced by the per-request one, so
 #: this is a value the SDK accepts rather than one the server publishes.
 _PLACEHOLDER_ISSUER = AnyHttpUrl("http://localhost:8788")
+
+#: The canonical public URL of this server — the issuer a client compares
+#: the metadata with. It is the only way the issuer can name an address the
+#: operator configured; without it the server is local, and its issuer is
+#: the address it binds.
+PUBLIC_URL_ENV = "CHATGPT_USE_PUBLIC_URL"
+
+#: The hosts this server may be addressed by, comma separated. A request
+#: that carries any other `Host` is refused where the issuer is published.
+ALLOWED_HOSTS_ENV = "CHATGPT_USE_ALLOWED_HOSTS"
+
+#: The proxies whose forwarding headers are believed, comma separated. A
+#: request from any other client is not.
+TRUSTED_PROXIES_ENV = "CHATGPT_USE_TRUSTED_PROXIES"
+
+#: The hosts a local server answers to.
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+@dataclass(frozen=True, slots=True)
+class IssuerPolicy:
+    """Where the issuer comes from, and who is allowed to say so.
+
+    The issuer is published in the discovery and the protected-resource
+    documents, and the client compares it with the address it talks to. So
+    it has to be an address the operator controls — never one the request
+    carries.
+
+    Three sources, in this order:
+
+    - `public_url`: the canonical address of a server that is not local (a
+      tunnel, a reverse proxy). It is published as it is.
+    - a TRUSTED PROXY: the forwarding headers of a request that came from
+      one of `trusted_proxies` are believed — and the host they name has to
+      be on the allowlist, so a proxy that forwards a host nobody allowed
+      cannot publish an issuer the operator does not control.
+    - `local_origin`: the address this server binds, for a server that is
+      only reachable from the machine it runs on.
+
+    A request whose `Host` is not on the allowlist is refused where the
+    issuer is published. The tools route is not: it publishes no issuer,
+    and it is reached through the very tunnel whose host the operator may
+    not be able to enumerate.
+    """
+
+    public_url: str | None = None
+    allowed_hosts: frozenset[str] = field(default_factory=lambda: _LOCAL_HOSTS)
+    trusted_proxies: frozenset[str] = frozenset()
+    local_origin: str = f"http://localhost:{MCP_PORT}"
+
+    def allows(self, host: str | None) -> bool:
+        """Is this `Host` one this server answers to?
+
+        A request without a `Host` header is answered: HTTP/1.0 says
+        nothing about the address, and there is nothing to compare.
+        """
+        if host is None:
+            return True
+        name = _host_name(host)
+        return name is not None and name in self.allowed_hosts
+
+
+#: The policy of a server that is only reachable locally, and that nobody
+#: configured: the address it binds, and the local hosts.
+DEFAULT_ISSUER_POLICY = IssuerPolicy()
+
+
+def policy_from_env(*, host: str = DEFAULT_HOST, port: int = MCP_PORT) -> IssuerPolicy:
+    """The issuer policy of this process, from the environment.
+
+    `CHATGPT_USE_PUBLIC_URL` names the canonical address of a server that
+    is not local (a tunnel, a reverse proxy); `CHATGPT_USE_ALLOWED_HOSTS`
+    names the hosts the server may be addressed by;
+    `CHATGPT_USE_TRUSTED_PROXIES` names the proxies whose forwarding
+    headers are believed.
+
+    The version of the address that is published is the one the operator
+    configured — the bind address alone cannot name the tunnel in front of
+    the server, and the tunnel's host is exactly what a client compares.
+    """
+    public_url = (os.environ.get(PUBLIC_URL_ENV) or "").strip().rstrip("/")
+    allowed = {
+        name.strip().lower()
+        for name in (os.environ.get(ALLOWED_HOSTS_ENV) or "").split(",")
+        if name.strip()
+    }
+    proxies = {
+        name.strip()
+        for name in (os.environ.get(TRUSTED_PROXIES_ENV) or "").split(",")
+        if name.strip()
+    }
+    if public_url:
+        name = urlsplit(public_url).hostname
+        if name:
+            allowed.add(name.lower())
+    allowed |= _local_names(host)
+    return IssuerPolicy(
+        public_url=public_url or None,
+        allowed_hosts=frozenset(allowed),
+        trusted_proxies=frozenset(proxies),
+        local_origin=f"http://{_local_name(host)}:{port}",
+    )
+
+
+def _host_name(host: str) -> str | None:
+    """The name of a `Host` header, without its port."""
+    value = host.strip().lower()
+    if not value:
+        return None
+    if value.startswith("["):  # an IPv6 literal
+        end = value.find("]")
+        return value[: end + 1] if end != -1 else None
+    return value.split(":", 1)[0] or None
+
+
+def _local_name(host: str) -> str:
+    """The name a local server is addressed by.
+
+    A server bound to every interface has no name of its own, and one bound
+    to the loopback is reached as `localhost` — the contract's issuer.
+    """
+    name = (host or "").strip().lower()
+    if name in ("", "0.0.0.0", "::", "::0", "127.0.0.1", "localhost"):  # noqa: S104 - names to recognise, not addresses to bind
+        return "localhost"
+    return name
+
+
+def _local_names(host: str) -> set[str]:
+    """The hosts a local server answers to."""
+    return set(_LOCAL_HOSTS) | {_local_name(host)}
+
 
 #: The registration options: any client may register, and the only scope
 #: there is.
@@ -196,9 +355,10 @@ class McpOAuthProvider(
             self._prune_clients()
             known = client_info.client_id in self._clients
             if not known and len(self._clients) >= self._max_clients:
+                _CAPACITY_REFUSED.set(True)
                 raise RegistrationError(
                     error="invalid_client_metadata",
-                    error_description="the server holds the maximum number of registered clients",
+                    error_description=CAPACITY_REFUSAL,
                 )
             self._clients[client_info.client_id] = _RegisteredClient(
                 info=client_info,
@@ -381,19 +541,24 @@ class CappedRegistrationHandler(RegistrationHandler):
     """
 
     async def handle(self, request: Request) -> Response:
-        provider = cast(McpOAuthProvider, self.provider)
-        if not provider.has_room_for_a_client():
+        # The capacity is decided by the provider, in its own critical
+        # section, when the client is actually recorded: a check here would
+        # be a guess, and two registrations could both pass it and one of
+        # them would be refused with the SDK's shape instead of this
+        # server's.
+        marker = _CAPACITY_REFUSED.set(False)
+        try:
+            response = await super().handle(request)
+        finally:
+            refused = _CAPACITY_REFUSED.get()
+            _CAPACITY_REFUSED.reset(marker)
+        if refused:
             return JSONResponse(
-                {
-                    "error": "temporarily_unavailable",
-                    "error_description": (
-                        "the server holds the maximum number of registered clients"
-                    ),
-                },
+                {"error": "temporarily_unavailable", "error_description": CAPACITY_REFUSAL},
                 status_code=503,
                 headers={"Cache-Control": "no-store"},
             )
-        return await super().handle(request)
+        return response
 
 
 @dataclass
@@ -539,25 +704,61 @@ _AUTHORIZE_FORM = """<!DOCTYPE html>
 </html>"""
 
 
-def _issuer(request: Request) -> str:
-    """The issuer this request came in on.
+def _issuer(request: Request, policy: IssuerPolicy) -> str:
+    """The issuer this server publishes.
 
-    The tunnel in front of the server is the public address, so the issuer is
-    the host the client used. The scheme follows the forwarding header when
-    there is one, and a local host is plain HTTP — the reference always said
-    `https`, which a local client cannot follow.
+    Never the request's own words: a `Host` or an `X-Forwarded-Proto`
+    header is the client's, and the metadata would carry it straight into
+    the comparison the client makes with the address it talks to.
     """
-    host = request.headers.get("host") or "localhost"
-    proto = request.headers.get("x-forwarded-proto")
-    if proto is None:
-        local = ("localhost", "127.0.0.1", "[::1]")
-        proto = "http" if host.startswith(local) else "https"
-    return f"{proto}://{host}"
+    if policy.public_url is not None:
+        return policy.public_url
+    forwarded = _forwarded_issuer(request, policy)
+    if forwarded is not None:
+        return forwarded
+    return policy.local_origin
 
 
-async def _discovery(request: Request) -> Response:
-    """The authorization server metadata (RFC 8414), for THIS request's issuer."""
-    issuer = _issuer(request)
+def _forwarded_issuer(request: Request, policy: IssuerPolicy) -> str | None:
+    """The issuer a TRUSTED proxy named, or None.
+
+    Only a request that came from one of the configured proxies is
+    believed, and the host it names has to be on the allowlist: a proxy
+    that forwards a host nobody allowed would publish an issuer the
+    operator does not control.
+    """
+    client = request.client
+    if client is None or client.host not in policy.trusted_proxies:
+        return None
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if proto not in ("http", "https"):
+        return None
+    forwarded = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    forwarded = forwarded.split(",")[0].strip()
+    name = _host_name(forwarded)
+    if name is None or name not in policy.allowed_hosts:
+        return None
+    return f"{proto}://{forwarded}"
+
+
+def _host_refused(request: Request, policy: IssuerPolicy) -> Response | None:
+    """The refusal for a request that names a host this server is not."""
+    host = request.headers.get("host")
+    if policy.allows(host):
+        return None
+    return _error(
+        "invalid_request",
+        f"the host {host!r} is not one this server answers to; name it in "
+        f"{ALLOWED_HOSTS_ENV} or set {PUBLIC_URL_ENV}",
+    )
+
+
+async def _discovery(request: Request, policy: IssuerPolicy) -> Response:
+    """The authorization server metadata (RFC 8414), for THIS server's issuer."""
+    refusal = _host_refused(request, policy)
+    if refusal is not None:
+        return refusal
+    issuer = _issuer(request, policy)
     metadata = build_metadata(AnyHttpUrl(issuer), None, REGISTRATION_OPTIONS, RevocationOptions())
     return await MetadataHandler(_with_issuer(metadata, issuer)).handle(request)
 
@@ -572,9 +773,12 @@ def _with_issuer(metadata: OAuthMetadata, issuer: str) -> OAuthMetadata:
     return OAuthMetadata.model_validate({**metadata.model_dump(), "issuer": issuer})
 
 
-async def _protected_resource(request: Request) -> Response:
-    """The protected-resource metadata (RFC 9728), for THIS request's issuer."""
-    issuer = _issuer(request)
+async def _protected_resource(request: Request, policy: IssuerPolicy) -> Response:
+    """The protected-resource metadata (RFC 9728), for THIS server's issuer."""
+    refusal = _host_refused(request, policy)
+    if refusal is not None:
+        return refusal
+    issuer = _issuer(request, policy)
     resource = f"{issuer}/mcp" if request.url.path.endswith("/mcp") else issuer
     metadata = ProtectedResourceMetadata.model_validate(
         {
@@ -591,7 +795,11 @@ def _body_limited(app: ASGIApp) -> ASGIApp:
     return RequestBodyLimitMiddleware(app, DEFAULT_MAX_REQUEST_BODY_SIZE)
 
 
-def build_oauth_routes(provider: McpOAuthProvider, secret: str) -> list[Route]:
+def build_oauth_routes(
+    provider: McpOAuthProvider,
+    secret: str,
+    policy: IssuerPolicy = DEFAULT_ISSUER_POLICY,
+) -> list[Route]:
     """The OAuth endpoints: the SDK's, with the two this project owns replaced.
 
     Everything else — the token endpoint, the dynamic registration — is the
@@ -630,21 +838,25 @@ def build_oauth_routes(provider: McpOAuthProvider, secret: str) -> list[Route]:
     routes.append(
         Route(
             DISCOVERY_PATH,
-            endpoint=cors_middleware(_discovery, ["GET", "OPTIONS"]),
+            endpoint=cors_middleware(partial(_discovery, policy=policy), ["GET", "OPTIONS"]),
             methods=["GET", "OPTIONS"],
         )
     )
     routes.append(
         Route(
             PROTECTED_RESOURCE_PATH,
-            endpoint=cors_middleware(_protected_resource, ["GET", "OPTIONS"]),
+            endpoint=cors_middleware(
+                partial(_protected_resource, policy=policy), ["GET", "OPTIONS"]
+            ),
             methods=["GET", "OPTIONS"],
         )
     )
     routes.append(
         Route(
             PROTECTED_RESOURCE_MCP_PATH,
-            endpoint=cors_middleware(_protected_resource, ["GET", "OPTIONS"]),
+            endpoint=cors_middleware(
+                partial(_protected_resource, policy=policy), ["GET", "OPTIONS"]
+            ),
             methods=["GET", "OPTIONS"],
         )
     )
@@ -698,7 +910,8 @@ class OAuthTokenVerifier:
 class OAuthServer:
     """The authorization server of the remote MCP server, and its routes."""
 
-    def __init__(self, secret: str) -> None:
+    def __init__(self, secret: str, *, policy: IssuerPolicy = DEFAULT_ISSUER_POLICY) -> None:
         self.secret = secret
+        self.policy = policy
         self.provider = McpOAuthProvider()
-        self.routes = build_oauth_routes(self.provider, secret)
+        self.routes = build_oauth_routes(self.provider, secret, policy)

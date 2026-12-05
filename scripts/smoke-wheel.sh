@@ -55,4 +55,46 @@ test "$version" = "chatgpt-use $package_version"
 uv run --active --no-project python -c \
   'import pathlib, chatgpt_use; p = pathlib.Path(chatgpt_use.__file__).parent / "skill" / "SKILL.md"; assert p.is_file(), p'
 
+# The `grep` tool is a runtime requirement of the port: ripgrep does the walk.
+# The wheel has to find ripgrep on PATH, and it has to say so when ripgrep is
+# missing — a search tool that answers "no matches" because it never searched
+# anything is worse than one that refuses.
+fixture="$work/fixture"
+mkdir -p "$fixture"
+printf 'the needle is in here\n' > "$fixture/needle.txt"
+
+if command -v rg >/dev/null 2>&1; then
+  echo "checking the grep tool against ripgrep"
+  uv run --active --no-project python -c '
+import pathlib
+import sys
+
+from chatgpt_use.adapters.tools.search import grep
+
+fixture = pathlib.Path(sys.argv[1])
+found = grep("needle", fixture, fixture)
+assert any("needle" in line for line in found.matches), found.matches
+' "$fixture"
+else
+  echo "ripgrep is not installed; only the missing-ripgrep error is checked"
+fi
+
+echo "checking that the grep tool names ripgrep when it is missing"
+# The override points at a path that does not exist, so ripgrep is out of
+# reach whatever the machine has installed.
+CHATGPT_USE_RG="$work/there-is-no-ripgrep-here" uv run --active --no-project python -c '
+import pathlib
+import sys
+
+from chatgpt_use.adapters.tools.search import grep
+
+fixture = pathlib.Path(sys.argv[1])
+try:
+    grep("needle", fixture, fixture)
+except ValueError as error:
+    assert "ripgrep" in str(error), error
+else:
+    raise SystemExit("the grep tool did not fail without ripgrep")
+' "$fixture"
+
 echo "the wheel installs and the command works"

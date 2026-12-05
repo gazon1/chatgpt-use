@@ -28,7 +28,7 @@ from chatgpt_use.application.requests import (
 )
 from chatgpt_use.domain.enums import DelegationMode, Executor, PermissionMode
 from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus
-from chatgpt_use.domain.packets import ToolResult
+from chatgpt_use.domain.packets import ToolOutcome, ToolResult
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = json.loads((ROOT / "docs" / "contract" / "contract.json").read_text(encoding="utf-8"))
@@ -92,14 +92,50 @@ class FakeChannel:
         return _Hold()
 
 
+#: What each tool call says it DID, so the evidence check can ask.
+_OPERATIONS = {
+    "read_file": "read",
+    "write_file": "write",
+    "edit_file": "write",
+    "list_dir": "list",
+    "grep": "grep",
+    "bash": "exec",
+    "git_status": "status",
+    "git_diff": "diff",
+    "git_log": "log",
+    "git_show": "show",
+    "git_blame": "blame",
+}
+
+
+def _paths_of(name: str, arguments: dict[str, Any]) -> tuple[str, ...]:
+    """The workspace-relative paths a call touched."""
+    if name in ("read_file", "write_file", "edit_file"):
+        path = arguments.get("path")
+        return (path,) if isinstance(path, str) else ()
+    return ()
+
+
 @dataclass
 class RecordingExecutor:
     seen: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
 
     def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult:
-        """The synchronous tool, as the adapter exposes it."""
+        """The synchronous tool, as the adapter exposes it.
+
+        The facts travel with the result (review P1.3): a review is evidence
+        only when it read the files the change touched, and a fake that
+        answers "ok" without saying what it read proves nothing.
+        """
         self.seen.append((name, arguments, call_id))
-        return ToolResult(id=call_id, ok=True, content=f"{name} says hi")
+        return ToolOutcome(
+            id=call_id,
+            ok=True,
+            content=f"{name} says hi",
+            operation=_OPERATIONS.get(name, ""),
+            complete=True,
+            paths=_paths_of(name, arguments),
+        )
 
 
 SPECS = [
@@ -259,6 +295,27 @@ def test_review_reads_an_isolated_worktree_and_cleans_it_up(
     assert "one\ntwo" not in (repo / "a.txt").read_text(encoding="utf-8").replace("one\ntwo\n", "")
 
 
+def test_a_review_of_a_deleted_file_is_not_stuck_incomplete(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deleted file is in the diff and nowhere else: there is nothing to read."""
+    (repo / "a.txt").unlink()
+    monkeypatch.chdir(repo)
+    turn = FakeTurn([_calls("git_diff"), _calls("read_file", path="new.txt"), "the review"])
+
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main"),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            tool_executor=lambda **kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+
+
 def test_review_keeps_the_worktree_with_keep(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(repo)
     saw_cwd: list[Path] = []
@@ -272,7 +329,11 @@ def test_review_keeps_the_worktree_with_keep(repo: Path, monkeypatch: pytest.Mon
         workflows.run_review(
             ReviewRequest(base="main", keep=True),
             channel_factory=_factory(
-                FakeChannel(FakeSession(FakeTurn([_calls("git_diff"), _calls("read_file"), "r"])))
+                FakeChannel(
+                    FakeSession(
+                        FakeTurn([_calls("git_diff"), _calls("read_file", path="a.txt"), "r"])
+                    )
+                )
             ),
             tool_executor=_executor,
             specs_for_profile=lambda profile: SPECS,

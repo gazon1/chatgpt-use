@@ -26,7 +26,7 @@ from typing import Any
 import jsonschema
 
 from ...domain.enums import PermissionMode
-from ...domain.packets import ToolResult
+from ...domain.packets import ToolOutcome
 from ..git.command import GitError
 from ..git.command import GitFacade as _GitFacade
 from . import filesystem, skills
@@ -81,6 +81,27 @@ _CALL_CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.Conte
 
 class ApprovalDenied(RuntimeError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class _Facts:
+    """What a tool call DID, beside the text it answered with.
+
+    The text says what the call RETURNED; these say what it COVERED. A diff
+    cut at the cap and the whole diff are the same text to a reader who does
+    not know which one it was, so the facts travel beside the text instead of
+    being parsed back out of it (review P1.3).
+    """
+
+    text: str
+    #: What the call did: "diff", "read", "grep", "write", "list", "exec".
+    operation: str
+    #: Did the call do the WHOLE of what it was asked?
+    complete: bool = True
+    #: Why not, when it did not.
+    partial_reason: str = ""
+    #: The paths it read or touched, relative to the workspace root.
+    paths: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -165,7 +186,7 @@ class ToolExecutor:
         *,
         call_id: str = "",
         cancelled: threading.Event | None = None,
-    ) -> ToolResult:
+    ) -> ToolOutcome:
         """Run one tool call.
 
         `cancelled` is the caller's flag for THIS call. It reaches the shell,
@@ -175,19 +196,27 @@ class ToolExecutor:
         """
         token = _CALL_CANCEL.set(cancelled) if cancelled is not None else None
         try:
-            content = self._dispatch(name, arguments)
-            return ToolResult(id=call_id, ok=True, content=_cap(content))
+            facts = self._dispatch(name, arguments)
+            return ToolOutcome(
+                id=call_id,
+                ok=True,
+                content=_cap(facts.text),
+                operation=facts.operation,
+                complete=facts.complete,
+                partial_reason=facts.partial_reason,
+                paths=facts.paths,
+            )
         except ApprovalDenied as exc:
-            return ToolResult(id=call_id, ok=False, content=str(exc))
+            return ToolOutcome(id=call_id, ok=False, content=str(exc))
         except Exception as exc:  # tool errors become tool results
-            return ToolResult(id=call_id, ok=False, content=str(exc))
+            return ToolOutcome(id=call_id, ok=False, content=str(exc))
         finally:
             if token is not None:
                 _CALL_CANCEL.reset(token)
 
     # -- dispatch ------------------------------------------------------------
 
-    def _dispatch(self, name: str, args: dict[str, Any]) -> str:
+    def _dispatch(self, name: str, args: dict[str, Any]) -> _Facts:
         handlers = {
             "read_file": self._read_file,
             "write_file": self._write_file,
@@ -261,7 +290,7 @@ class ToolExecutor:
 
     # -- tools ---------------------------------------------------------------
 
-    def _read_file(self, args: dict[str, Any]) -> str:
+    def _read_file(self, args: dict[str, Any]) -> _Facts:
         tree = self._workspace()
         relative = tree.resolve(self._require_string(args, "path"), must_exist=True)
         offset = _int_arg(args.get("offset"), default=1, minimum=1)
@@ -269,11 +298,15 @@ class ToolExecutor:
         limit = min(limit, filesystem.READ_MAX_LINES)
         # Streamed: only the requested window is read, so a huge file costs the
         # window and not the file.
-        return tree.read_window(
-            relative, offset=offset, limit=limit, max_chars=filesystem.READ_MAX_CHARS
+        return _Facts(
+            tree.read_window(
+                relative, offset=offset, limit=limit, max_chars=filesystem.READ_MAX_CHARS
+            ),
+            "read",
+            paths=(relative,),
         )
 
-    def _write_file(self, args: dict[str, Any]) -> str:
+    def _write_file(self, args: dict[str, Any]) -> _Facts:
         tree = self._workspace()
         raw_path = self._require_string(args, "path")
         content = self._require_string(args, "content")
@@ -295,9 +328,9 @@ class ToolExecutor:
         if parent:
             tree.ensure_directory(parent)
         tree.write(relative, data)
-        return f"written: {tree.display(relative)}"
+        return _Facts(f"written: {tree.display(relative)}", "write", paths=(relative,))
 
-    def _edit_file(self, args: dict[str, Any]) -> str:
+    def _edit_file(self, args: dict[str, Any]) -> _Facts:
         tree = self._workspace()
         plain_path = self._require_string(args, "path")
         old = self._require_string(args, "old_string")
@@ -331,9 +364,11 @@ class ToolExecutor:
         filesystem.atomic_write_in_tree(
             tree.fd, relative, text.replace(old, new, 1).encode("utf-8"), expect=identity
         )
-        return f"edited {tree.display(relative)} (1 replacement)"
+        return _Facts(
+            f"edited {tree.display(relative)} (1 replacement)", "write", paths=(relative,)
+        )
 
-    def _list_dir(self, args: dict[str, Any]) -> str:
+    def _list_dir(self, args: dict[str, Any]) -> _Facts:
         tree = self._workspace()
         raw = args.get("path")
         relative = tree.resolve(raw if isinstance(raw, str) and raw else ".", must_exist=True)
@@ -347,17 +382,33 @@ class ToolExecutor:
             ) from None
         body = "\n".join(lines) if lines else "(empty directory)"
         body += traversal.note("list_dir")
-        return body
+        return _Facts(
+            body,
+            "list",
+            complete=not traversal.stopped,
+            partial_reason=traversal.reason,
+            paths=(relative,),
+        )
 
-    def _grep(self, args: dict[str, Any]) -> str:
+    def _grep(self, args: dict[str, Any]) -> _Facts:
         pattern = self._require_string(args, "pattern")
         raw = args.get("path")
         search = self._resolve(raw if isinstance(raw, str) and raw else ".", must_exist=True)
         # `search.grep` walks with `scandir` and skips every symlink, so a link
         # to a file outside the workspace is never opened or searched.
-        return search_tool.grep(pattern, search, self.cwd, cancelled=self._cancel).render(pattern)
+        result = search_tool.grep(pattern, search, self.cwd, cancelled=self._cancel)
+        paths = tuple(
+            dict.fromkeys(path for match in result.matches if (path := _match_path(match)))
+        )
+        return _Facts(
+            result.render(pattern),
+            "grep",
+            complete=result.complete,
+            partial_reason=result.stopped or "",
+            paths=paths,
+        )
 
-    def _bash(self, args: dict[str, Any]) -> str:
+    def _bash(self, args: dict[str, Any]) -> _Facts:
         command = self._require_string(args, "command")
         reason = gate_command(command, self.permission_mode)
         if reason is not None:
@@ -387,7 +438,21 @@ class ToolExecutor:
                     timeout=timeout,
                     cancelled=self._cancel,
                 )
-        return result.render()
+        reason = ""
+        if result.truncated:
+            reason = f"the output stopped at the {shell_tool.BASH_OUTPUT_CAP} byte cap"
+        elif result.pipe_held:
+            reason = "a descendant of the command kept the output pipe open"
+        elif result.timed_out:
+            reason = f"the command timed out after {result.timeout}s"
+        elif result.cancelled:
+            reason = "the command was cancelled"
+        return _Facts(
+            result.render(),
+            "exec",
+            complete=not reason,
+            partial_reason=reason,
+        )
 
     # -- git -----------------------------------------------------------------
 
@@ -405,10 +470,10 @@ class ToolExecutor:
             self._facade = _GitFacade.discover(self.cwd)
         return self._facade
 
-    def _git_status(self, _args: dict[str, Any]) -> str:
-        return self._run_git(["status", "--short", "--branch"])
+    def _git_status(self, _args: dict[str, Any]) -> _Facts:
+        return self._run_git(["status", "--short", "--branch"], "status")
 
-    def _git_diff(self, args: dict[str, Any]) -> str:
+    def _git_diff(self, args: dict[str, Any]) -> _Facts:
         cmd = ["diff"]
         if args.get("stat") is True:
             cmd.append("--stat")
@@ -416,27 +481,28 @@ class ToolExecutor:
         if isinstance(rev, str) and rev:
             _validate_rev(rev, "git_diff")
             cmd.append(rev)
+        paths: tuple[str, ...] = ()
         path = args.get("path")
         if isinstance(path, str) and path:
-            self._resolve(path)
+            paths = (_repo_relative(self._resolve(path), self.cwd),)
             cmd.extend(["--", path])
-        return self._run_git(cmd)
+        return self._run_git(cmd, "diff", paths)
 
-    def _git_log(self, _args: dict[str, Any]) -> str:
-        return self._run_git(["log", "--oneline", "-n", "30"])
+    def _git_log(self, _args: dict[str, Any]) -> _Facts:
+        return self._run_git(["log", "--oneline", "-n", "30"], "log")
 
-    def _git_show(self, args: dict[str, Any]) -> str:
+    def _git_show(self, args: dict[str, Any]) -> _Facts:
         rev = args.get("rev")
         ref = rev if isinstance(rev, str) and rev else "HEAD"
         _validate_rev(ref, "git_show")
-        return self._run_git(["show", "--stat", ref])
+        return self._run_git(["show", "--stat", ref], "show")
 
-    def _git_blame(self, args: dict[str, Any]) -> str:
+    def _git_blame(self, args: dict[str, Any]) -> _Facts:
         path = self._require_string(args, "path")
-        self._resolve(path)
-        return self._run_git(["blame", "--", path])
+        resolved = self._resolve(path)
+        return self._run_git(["blame", "--", path], "blame", (_repo_relative(resolved, self.cwd),))
 
-    def _run_git(self, args: list[str]) -> str:
+    def _run_git(self, args: list[str], operation: str, paths: tuple[str, ...] = ()) -> _Facts:
         """Every git tool, through the one facade that runs git.
 
         This used to be its own `subprocess.run`, which meant these tools had
@@ -479,18 +545,29 @@ class ToolExecutor:
             # in kind, and only then is the size wording wrong.
             hit_a_limit = result.truncated or len(out) > GIT_OUTPUT_CAP
             note = _truncation_note("git", GIT_OUTPUT_CAP) if hit_a_limit else _TRUNCATION_CUT_SHORT
-            return out[:GIT_OUTPUT_CAP] + note
+            reason = (
+                f"the output stopped at {GIT_OUTPUT_CAP} characters"
+                if hit_a_limit
+                else "a process this command started kept the output pipe open"
+            )
+            return _Facts(
+                out[:GIT_OUTPUT_CAP] + note,
+                operation,
+                complete=False,
+                partial_reason=reason,
+                paths=paths,
+            )
         if not out.strip():
-            return "(no output)"
-        return out
+            return _Facts("(no output)", operation, paths=paths)
+        return _Facts(out, operation, paths=paths)
 
     # -- skills --------------------------------------------------------------
 
-    def _list_skills(self, _args: dict[str, Any]) -> str:
-        return skills.list_skills(self.skills)
+    def _list_skills(self, _args: dict[str, Any]) -> _Facts:
+        return _Facts(skills.list_skills(self.skills), "skills")
 
-    def _read_skill(self, args: dict[str, Any]) -> str:
-        return skills.read_skill(self.skills, self._require_string(args, "name"))
+    def _read_skill(self, args: dict[str, Any]) -> _Facts:
+        return _Facts(skills.read_skill(self.skills, self._require_string(args, "name")), "skill")
 
 
 # -- pure helpers ------------------------------------------------------------
@@ -630,6 +707,25 @@ def read_window(text: str, *, offset: int, limit: int, max_chars: int) -> str:
         footer += f"; read on with offset={last + 1}"
     footer += "]"
     return body + footer
+
+
+#: How one grep match names its file: `path:line: text`. The path may itself
+#: contain a colon, so the line number is what anchors the split.
+_MATCH = re.compile(r"^(.*?):(\d+):")
+
+
+def _match_path(match: str) -> str | None:
+    """The file a rendered grep match came from, or `None` when it is not one."""
+    found = _MATCH.match(match)
+    return found.group(1) if found else None
+
+
+def _repo_relative(resolved: Path, root: Path) -> str:
+    """A path as the repository names it: relative to the workspace root."""
+    try:
+        return resolved.relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return resolved.as_posix()
 
 
 def resolve_path(

@@ -738,6 +738,12 @@ def read_window_in_tree(
     end of the file), and a line read in pieces is ONE line. The bytes spent
     on the lines BEFORE the window are budgeted, so a line longer than the
     budget cannot be paged past: the scan stops inside it and says so.
+
+    A line whose OWN terminator sits AT the read's ceiling has ended: the
+    newline there is the END of the line, not its continuation, and it is
+    consumed so the next read starts at the next line. `peek` alone cannot
+    tell the two apart — it says whether ANY byte is there, not whether
+    that byte ends the line — so the terminator is read here.
     """
     if offset < 1:
         offset = 1
@@ -780,13 +786,12 @@ def read_window_in_tree(
             raw = handle.readline(read_size)
             if not raw:
                 break
-            ended = raw.endswith(b"\n")
-            oversized = False
-            if not ended:
-                # The read hit its ceiling: the line continues, or the file
-                # ended without a newline. Tell them apart without allocating.
-                probe = handle.peek(1) if hasattr(handle, "peek") else b""
-                oversized = bool(probe)
+            # The line's content and its terminator. A read that stopped at
+            # its ceiling may have left the line's OWN terminator at the
+            # boundary: that newline is the END of the line, not its
+            # continuation, and it is consumed so the next read starts at
+            # the next line.
+            content, terminator, continues = _line_at_boundary(handle, raw)
             next_line = line_no + 1
             if next_line < offset:
                 # A line before the window has to be skipped WHOLE: a
@@ -794,7 +799,7 @@ def read_window_in_tree(
                 # at the next line, or every line number after it is off by
                 # one. The skip is what the budget bounds.
                 line_no = next_line
-                if oversized:
+                if continues:
                     reached, spent = _skip_line(handle, read_size, skip_budget)
                     skip_budget -= spent
                     if not reached:
@@ -805,22 +810,27 @@ def read_window_in_tree(
                 total_unknown = True
                 break
             line_no = next_line
-            if not ended and not oversized:
-                # The last line of a file that ends without a newline.
-                raw = raw + b"\n"
-            line = raw.decode("utf-8", errors="replace")
-            if chars + len(line) > max_chars and shown_lines > 0:
+            line = content.decode("utf-8", errors="replace")
+            # What the line costs the caller: its content and the newline
+            # that ends it. A file whose last line has no newline gets one
+            # here, as it always did.
+            rendered = terminator.decode("utf-8", errors="replace") if terminator else "\n"
+            if chars + len(line) + len(rendered) > max_chars and shown_lines > 0:
                 total_unknown = True
                 break
-            if len(line) > max_chars - chars:
+            if continues or len(line) > max_chars - chars:
+                # A FRAGMENT is not a whole line, and a line whose content
+                # does not fit is cut: both end the window here. The
+                # terminator is not content, so a line that ends AT the
+                # budget is shown whole.
                 head = line[: max_chars - chars]
                 out.append(head + "…[line truncated]\n")
                 chars += len(head)
                 last = line_no
                 total_unknown = True
                 break
-            out.append(line)
-            chars += len(line)
+            out.append(line + rendered)
+            chars += len(line) + len(rendered)
             shown_lines += 1
             last = line_no
         if not total_unknown:
@@ -873,6 +883,65 @@ def _kind(mode: int) -> str:
     if stat.S_ISLNK(mode):
         return "a symlink"
     return "not a regular file"
+
+
+def _line_at_boundary(handle: object, chunk: bytes) -> tuple[bytes, bytes, bool]:
+    """The line a read that stopped at its ceiling really read.
+
+    `readline(size)` may return a FRAGMENT of a line: the read stopped at
+    its ceiling and the line may go on past it. The fragment is a WHOLE
+    line only when the line ends right after it — and `peek` says whether
+    ANY byte is there, not whether that byte ends the line. A newline AT
+    the boundary is the END of the line, not its continuation: it is read
+    here and CONSUMED, so the next read starts at the next line and the
+    line count stays right.
+
+    Returns the line's content, its terminator (`b""` when the file ended
+    without one) and whether the line CONTINUES past the fragment.
+    """
+    if chunk.endswith(b"\n"):
+        # A whole line: `readline` stopped at the newline. A CRLF
+        # terminator belongs to the END of the line, not to its content.
+        if chunk.endswith(b"\r\n"):
+            return chunk[:-2], b"\r\n", False
+        return chunk[:-1], b"\n", False
+    peek = getattr(handle, "peek", None)
+    read = getattr(handle, "read", None)
+    if peek is None or read is None:
+        # Nothing can ask what comes next: the file is taken as ended.
+        return chunk, b"", False
+    # `peek` hands back what the buffer holds, which may be MORE than the
+    # byte asked for: only the first of it decides anything.
+    probe = peek(1)
+    if not probe:
+        # The end of the file: the line ends here, without a terminator.
+        return chunk, b"", False
+    if probe[:1] == b"\n":
+        read(1)
+        return chunk, b"\n", False
+    if probe[:1] == b"\r":
+        # A CR is either the first half of a CRLF terminator or plain
+        # content. A short buffer hides the byte after the CR, so it is
+        # taken and the byte after THAT is looked at on its own.
+        if len(probe) > 1:
+            if probe[1:2] == b"\n":
+                read(2)
+                return chunk, b"\r\n", False
+            # A lone CR: content, and the line goes on past it.
+            read(1)
+            return chunk, b"", True
+        read(1)
+        after = peek(1)
+        if after[:1] == b"\n":
+            read(1)
+            return chunk, b"\r\n", False
+        if not after:
+            # The file ended after the CR: the line ends with it.
+            return chunk + b"\r", b"", False
+        # The CR was content, and the line goes on past it.
+        return chunk, b"", True
+    # Any other byte continues the line.
+    return chunk, b"", True
 
 
 def _skip_line(handle: object, read_size: int, budget: int) -> tuple[bool, int]:

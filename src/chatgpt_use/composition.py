@@ -249,7 +249,7 @@ async def _server(request: CommandRequest, paths: Paths) -> CommandOutcome:
     """
     from .adapters.mcp import remote
     from .adapters.mcp import server as stdio
-    from .adapters.mcp.oauth import OAuthServer
+    from .adapters.mcp.oauth import OAuthServer, policy_from_env
 
     if isinstance(request, McpRequest):
         token = request.token or FileTokenStore(paths.auth_file).read()
@@ -264,7 +264,10 @@ async def _server(request: CommandRequest, paths: Paths) -> CommandOutcome:
                     "the oauth auth mode needs the shared secret: run "
                     "`chatgpt-use init` or pass --token"
                 )
-            oauth = OAuthServer(token)
+            # The issuer is the address the OPERATOR configures, not one the
+            # request carries: a tunnel's host is the only thing a client
+            # compares the discovery document with.
+            oauth = OAuthServer(token, policy=policy_from_env(host=request.host, port=request.port))
         cwd = Path(request.cwd) if request.cwd is not None else Path.cwd()
         skills = (
             SkillRoots(disabled=True)

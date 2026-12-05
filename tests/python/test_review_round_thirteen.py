@@ -24,7 +24,7 @@ from chatgpt_use.application.agent_loop import (
     run_agent_loop,
 )
 from chatgpt_use.domain.errors import RequestStatus
-from chatgpt_use.domain.packets import ToolResult
+from chatgpt_use.domain.packets import ToolOutcome, ToolResult
 
 
 def test_the_copy_is_written_through_the_pinned_root_not_the_path(tmp_path: Path) -> None:
@@ -173,8 +173,17 @@ class _Executor:
 
     async def execute(self, name: str, arguments: dict[str, object], call_id: str) -> ToolResult:
         self.seen.append(name)
-        return ToolResult(id=call_id, ok=self.ok, content=f"output of {name}")
+        return ToolOutcome(
+            id=call_id,
+            ok=self.ok,
+            content=f"output of {name}",
+            operation=_OPERATIONS.get(name, ""),
+            paths=(str(arguments.get("path", "")),) if name in ("read_file", "grep") else (),
+        )
 
+
+#: What each tool DID, as the executor reports it.
+_OPERATIONS = {"read_file": "read", "grep": "grep", "git_diff": "diff"}
 
 SPECS = [
     {"name": "read_file", "description": "read", "input_schema": {"type": "object"}},

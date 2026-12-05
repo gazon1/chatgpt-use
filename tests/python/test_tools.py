@@ -753,6 +753,13 @@ def test_the_persistent_shell_lock_serializes_the_whole_cycle(tmp_path: Path) ->
     guard = threading.Lock()
 
     class _Noop:
+        # The shape of the shell result the executor reads: a result that was
+        # cut short says so, and one that was not says nothing.
+        truncated = False
+        pipe_held = False
+        timed_out = False
+        cancelled = False
+
         def render(self) -> str:
             with guard:
                 inside[0] -= 1
