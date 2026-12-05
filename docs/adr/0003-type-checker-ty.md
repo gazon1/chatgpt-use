@@ -37,6 +37,12 @@ and not a name in the docs.
   mypy's `# type: ignore[code]`, so the 219 existing comments were either
   converted to the rule `ty` actually reports or removed where `ty` does not
   report anything. Blanket ignores are not used.
+- **The ASGI boundary is typed, not silenced.** The MCP adapter wraps the
+  SDK's application in its own middleware, so the callable contract between
+  the middleware and the app it wraps is an architectural boundary, not an
+  implementation detail. It is spelled with the ASGI types the stack already
+  ships (`starlette.types`: `ASGIApp`, `Scope`, `Receive`, `Send`) — no
+  `not-callable` suppression survives.
 
 ## What the migration actually fixed
 
@@ -50,7 +56,7 @@ difference:
 | `domain/structured.py` | `jsonschema.Draft202012Validator` is a *variable* of type `type[Validator]`, and a variable cannot be a type | the field is typed with the `jsonschema.protocols.Validator` protocol |
 | `adapters/tools/filesystem.py` | the method `list` shadows the builtin `list` inside the class body, so `tuple[list[str], ...]` named the method | a module-level alias for the entry tuple |
 | `application/lifecycle.py`, `infrastructure/{conversations,filelock,lifecycle}.py`, `adapters/mcp/remote.py` (and three test sites) | `@contextmanager` annotated `-> Iterator[...]` is deprecated | `Generator[...]` / `AsyncGenerator[...]` |
-| `adapters/mcp/remote.py`, `adapters/mcp/oauth.py` | the ASGI `app` attributes are typed `object`, so `await self.app(...)` is not callable | typed as the ASGI application |
+| `adapters/mcp/remote.py`, `adapters/mcp/oauth.py` | the ASGI `app` attributes were typed `object`, so `await self.app(...)` was not callable — a finding that was first silenced with `# ty: ignore[not-callable]` and only later fixed for real | the applications, the middleware and the composition root are typed with `starlette.types`: `PathAlias`, `BodyLimit`, `TokenGate` and `OAuthApp` take an `ASGIApp`, `build_app` returns one, `build_server` takes one, and the five `not-callable` suppressions and the three `invalid-argument-type` ones are gone |
 | `tests/python/test_descriptor_api.py`, `test_review_round_seven.py` | `assert traversal.complete` asserted a *classmethod* — always true, so the assertion was vacuous | `assert traversal.state is TraversalState.complete` |
 | `tests/python/test_tools.py` | the git output cap was assigned in place, against a `Literal` | `monkeypatch.setattr` |
 
@@ -65,6 +71,10 @@ difference:
   reports — and the ones that were no longer needed were deleted.
 - `ty` has no anyio backend yet. That does not matter here: it checks
   types, not the runtime.
+- The middleware in the MCP adapter now has to keep the ASGI contract to
+  compile: an app that is not callable is a type error, and a test fake that
+  does not speak the contract is a type error too. The boundary is checked
+  instead of documented.
 
 ## Rejected
 

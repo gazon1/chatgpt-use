@@ -74,7 +74,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route, request_response
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ...domain.defaults import DEFAULT_HOST, MCP_PORT
 
@@ -1036,17 +1036,17 @@ class OAuthApp:
     no token yet is exactly the client that has to reach them.
     """
 
-    def __init__(self, app: object, routes: list[Route]) -> None:
+    def __init__(self, app: ASGIApp, routes: list[Route]) -> None:
         self.app = app
         self._routes = {route.path: route for route in routes}
 
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") == "http":
             route = self._routes.get(str(scope.get("path", "")))
             if route is not None and scope.get("method") in (route.methods or ()):
                 await route.handle(scope, receive, send)
                 return
-        await self.app(scope, receive, send)  # ty: ignore[not-callable]
+        await self.app(scope, receive, send)
 
 
 class OAuthTokenVerifier:
