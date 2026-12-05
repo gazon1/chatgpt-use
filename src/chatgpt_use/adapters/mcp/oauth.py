@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
 import secrets
 import threading
 import time
@@ -164,6 +165,9 @@ TRUSTED_PROXIES_ENV = "CHATGPT_USE_TRUSTED_PROXIES"
 #: The hosts a local server answers to.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
+#: A name a server can be addressed by: letters, digits, hyphens and dots.
+_HOST_NAME = re.compile(r"[a-z0-9]([a-z0-9_-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]*[a-z0-9])?)*\Z")
+
 
 @dataclass(frozen=True, slots=True)
 class IssuerPolicy:
@@ -250,15 +254,45 @@ def policy_from_env(*, host: str = DEFAULT_HOST, port: int = MCP_PORT) -> Issuer
     )
 
 
+def _authority(value: str) -> tuple[str, str] | None:
+    """The name and the port of an authority, or None if it is not one.
+
+    An authority is a name and, at most, a port. A userinfo part, an empty
+    name or a stray character is not an address this server answers to, so
+    it is REFUSED instead of trimmed: `mcp.example.com:443@attacker.example`
+    names `attacker.example`, and trimming it at the first colon would
+    publish the other name.
+    """
+    text = (value or "").strip().lower()
+    if not text or "@" in text:
+        return None
+    if text.startswith("["):  # an IPv6 literal
+        end = text.find("]")
+        if end == -1:
+            return None
+        name = text[: end + 1]
+        rest = text[end + 1 :]
+        if rest and not rest.startswith(":"):
+            return None
+        port = rest[1:] if rest else ""
+        literal = name[1:-1]
+        if not literal or not all(char in "0123456789abcdef:." for char in literal):
+            return None
+    else:
+        name, sep, port = text.rpartition(":")
+        if not sep:
+            name, port = text, ""
+    if port and (not port.isascii() or not port.isdigit() or len(port) > 5):
+        return None
+    if not name.startswith("[") and not _HOST_NAME.match(name):
+        return None
+    return name, port
+
+
 def _host_name(host: str) -> str | None:
     """The name of a `Host` header, without its port."""
-    value = host.strip().lower()
-    if not value:
-        return None
-    if value.startswith("["):  # an IPv6 literal
-        end = value.find("]")
-        return value[: end + 1] if end != -1 else None
-    return value.split(":", 1)[0] or None
+    parsed = _authority(host)
+    return parsed[0] if parsed is not None else None
 
 
 def _local_name(host: str) -> str:
@@ -735,10 +769,16 @@ def _forwarded_issuer(request: Request, policy: IssuerPolicy) -> str | None:
         return None
     forwarded = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
     forwarded = forwarded.split(",")[0].strip()
-    name = _host_name(forwarded)
-    if name is None or name not in policy.allowed_hosts:
+    parsed = _authority(forwarded)
+    if parsed is None:
         return None
-    return f"{proto}://{forwarded}"
+    name, port = parsed
+    if name not in policy.allowed_hosts:
+        return None
+    # The issuer is built from the PARSED authority, not from the raw
+    # header: what the client wrote is not what it is allowed to publish.
+    authority = f"{name}:{port}" if port else name
+    return f"{proto}://{authority}"
 
 
 def _host_refused(request: Request, policy: IssuerPolicy) -> Response | None:

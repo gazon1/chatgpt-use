@@ -262,6 +262,43 @@ def test_a_trusted_proxy_cannot_publish_a_host_nobody_allowed(tmp_path: Path) ->
     assert response.json()["issuer"] == "http://localhost:8788"
 
 
+def test_a_forwarded_host_with_a_userinfo_part_publishes_nothing(tmp_path: Path) -> None:
+    """A userinfo part in the forwarded authority is not the name it claims.
+
+    `mcp.example.com:443@attacker.example` names `attacker.example`: the
+    name before the `@` is a userinfo, not a host. A trusted proxy must not
+    be able to publish an address the allowlist never allowed.
+    """
+    policy = IssuerPolicy(
+        allowed_hosts=frozenset({"mcp.example.com", "localhost"}),
+        trusted_proxies=frozenset({"127.0.0.1"}),
+    )
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD, policy=policy))
+
+    response = _discovery(
+        app,
+        {
+            "host": "localhost:8788",
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "mcp.example.com:443@attacker.example",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["issuer"] == "http://localhost:8788"
+
+
+def test_a_host_with_a_userinfo_part_is_refused(tmp_path: Path) -> None:
+    """The `Host` header is an authority, and a userinfo is not a name."""
+    policy = IssuerPolicy(allowed_hosts=frozenset({"mcp.example.com", "localhost"}))
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD, policy=policy))
+
+    response = _discovery(app, {"host": "mcp.example.com:443@attacker.example"})
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_request"
+
+
 def test_the_policy_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """The operator configures the issuer with the environment."""
     monkeypatch.setenv(PUBLIC_URL_ENV, "https://mcp.example.com/")

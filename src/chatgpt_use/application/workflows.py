@@ -258,8 +258,15 @@ def _readable_paths(ws: ReviewWorkspace) -> tuple[str, ...]:
     A DELETED file is part of the change and shows in the diff, but nothing
     is left of it to read — so asking for it would leave every review of such
     a change `incomplete` for a reason no tool call can fix.
+
+    A SYMLINK is the same case: the file tools refuse to follow one and the
+    search skips it, so no tool call can ever produce the evidence for it.
     """
-    return tuple(path for path in ws.changed_paths if (ws.dir / path).exists())
+    return tuple(
+        path
+        for path in ws.changed_paths
+        if not (ws.dir / path).is_symlink() and (ws.dir / path).exists()
+    )
 
 
 def _review_task(base: str, merge_base: str, focus: str | None) -> str:

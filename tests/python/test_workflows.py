@@ -316,6 +316,34 @@ def test_a_review_of_a_deleted_file_is_not_stuck_incomplete(
     assert outcome.status is RequestStatus.completed
 
 
+def test_a_review_of_a_changed_symlink_is_not_stuck_incomplete(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, git: Any
+) -> None:
+    """A changed symlink is in the diff and nowhere readable.
+
+    The file tools refuse to follow a symlink and the search skips it, so
+    no tool call can produce the evidence for its path: asking for it would
+    leave the review `incomplete` for a reason nothing can fix.
+    """
+    (repo / "link.txt").symlink_to("a.txt")
+    git("add", "link.txt", cwd=repo)
+    git("commit", "-qm", "link", cwd=repo)
+    monkeypatch.chdir(repo)
+    turn = FakeTurn([_calls("git_diff"), _calls("read_file", path="a.txt"), "the review"])
+
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main"),
+            channel_factory=_factory(FakeChannel(FakeSession(turn))),
+            tool_executor=lambda **kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+
+
 def test_review_keeps_the_worktree_with_keep(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(repo)
     saw_cwd: list[Path] = []
