@@ -78,10 +78,10 @@ answer — never both, never neither.
 
 ## Worked example (shows the controller really runs your requests)
 
-[delegation] Read Cargo.toml and report the version.
+[delegation] Read pyproject.toml and report the version.
 you →
 ```json
-{"tool_calls":[{"id":"call_1","name":"read_file","input":{"path":"Cargo.toml"}}]}
+{"tool_calls":[{"id":"call_1","name":"read_file","input":{"path":"pyproject.toml"}}]}
 ```
 [controller] tool_result call_1 (ok): [package] name = "demo" version = "0.3.7"
 you →

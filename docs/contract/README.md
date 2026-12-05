@@ -42,10 +42,13 @@ the difference.
 
 ## How it is kept honest
 
-`src/contract.rs` builds the snapshot by calling the same functions the
-commands call — there is no second copy of the surface. `src/contract/corpus.rs`
-parses the markdown corpus and joins it with the hand-written "is this case
-decided by a test" column.
+`contract.json` is the source of truth and is maintained here, not generated:
+the Rust tree that used to produce it was removed (#20), and there is no
+second copy of the surface to derive it from. What keeps it honest is the test
+suite — `test_cli_contract.py` for the command surface, `test_tools.py` for the
+tool catalog, `test_mcp_remote.py` for the MCP tool list, and
+`test_contract_coverage.py` for the map of what decides what. The prose files
+here are informative; the JSON is normative.
 
 The tests:
 

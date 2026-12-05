@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Dump the page probes of the Python port into a directory of `.js` files.
 
-The Rust reference has `dump_probe_js` (src/channel.rs) for the same purpose:
-`scripts/check-dom.sh` runs both probe sets against the same DOM fixtures of
-each known ChatGPT renderer, so a divergence between the two implementations
-shows up as a failing fixture rather than as a surprise in production.
+`scripts/check-dom.sh` runs two probe sets against the same DOM fixtures of
+each known ChatGPT renderer: the checked-in baseline (`scripts/probe-js`, the
+probes the retired Rust reference produced) and this port's. A divergence
+between them shows up as a failing fixture rather than as a surprise in
+production.
 
-Usage: python scripts/dump_probe_js.py [target/probe-js-py]
+Usage: python scripts/dump_probe_js.py [build/probe-js-py]
 """
 
 from __future__ import annotations
@@ -30,7 +31,9 @@ from chatgpt_use.adapters.browser.page import (
     JS_STATE,
     JS_TAG_UPLOAD,
     JS_USER_TURNS,
+    js_connector_pill,
     js_insert_text,
+    js_mention_menu,
     js_upload_state,
 )
 
@@ -53,12 +56,15 @@ PROBES: dict[str, str] = {
     "tag_upload": JS_TAG_UPLOAD,
     "upload_state": js_upload_state(["login-failed.png"]),
     "rejection": JS_REJECTION,
+    # The connector flow: the `@`-mention menu, and the pill it leaves.
+    "mention_menu": js_mention_menu("chatgpt-use"),
+    "connector_pill": js_connector_pill("chatgpt-use"),
 }
 
 
 def main() -> int:
-    """Write every probe into the target directory."""
-    target = Path(sys.argv[1] if len(sys.argv) > 1 else "target/probe-js-py")
+    """Write every probe into the given directory."""
+    target = Path(sys.argv[1] if len(sys.argv) > 1 else "build/probe-js-py")
     target.mkdir(parents=True, exist_ok=True)
     for name, js in PROBES.items():
         (target / f"{name}.js").write_text(js, encoding="utf-8")

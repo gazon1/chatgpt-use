@@ -9,10 +9,11 @@ profile.
 The waits are bounded and the synchronisation is through marker files, so
 the suite cannot hang CI.
 
-The check that the *Rust* lock and this lock exclude each other needs both
-implementations, so it lives in the Rust suite:
-`the_rust_lock_and_the_python_lock_exclude_each_other` in `src/channel.rs`
-runs this implementation as a child process.
+The cross-implementation check (`the_rust_lock_and_the_python_lock_exclude_each_other`)
+lived in the Rust suite while both implementations existed, and went with it.
+What it protected is still pinned here, by the holders below: they take the
+lock the way the other side would — `flock` on POSIX, `LockFileEx` over the
+whole file on Windows — so the primitives still have to agree.
 """
 
 from __future__ import annotations

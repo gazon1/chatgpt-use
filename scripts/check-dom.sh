@@ -2,17 +2,17 @@
 # Run the page probes against DOM fixtures of each known ChatGPT renderer
 # (scripts/dom-fixtures.mjs). Offline: jsdom, never chatgpt.com.
 #
-# Both probe sets are checked against the same fixtures: the Rust reference
-# (src/channel.rs, checked in under scripts/probe-js and refreshed by
-# scripts/update-probes.sh) and the Python port (src/chatgpt_use, dumped to
-# target/probe-js-py).
+# Two sets are checked against the same fixtures: the checked-in baseline
+# (scripts/probe-js, byte-for-byte the probes the retired Rust reference used,
+# so a divergence from the pinned behaviour shows up as a failing fixture) and
+# the Python port (src/chatgpt_use, dumped to build/probe-js-py).
 #
 # The dependency graph is pinned: scripts/dom/package-lock.json holds the
 # exact tree, and `npm ci` installs that tree — nothing else. The node
 # version is pinned by mise.toml.
 set -eu
 cd "$(dirname "$0")/.."
-DEPS=target/dom-check
+DEPS=build/dom-check
 # The lockfile is authoritative: the installed tree is reused only while it
 # still matches the lockfile, so a changed package.json/package-lock.json
 # never leaves the probes running against stale dependencies. The key is the
@@ -26,8 +26,8 @@ if [ ! -d "$DEPS/node_modules/jsdom" ] ||
   printf '%s\n' "$LOCK_KEY" > "$DEPS/.lock-key"
 fi
 cp scripts/dom-fixtures.mjs "$DEPS/dom-fixtures.mjs"
-uv run --locked python scripts/dump_probe_js.py target/probe-js-py >/dev/null
-echo "== Rust reference probes =="
+uv run --locked python scripts/dump_probe_js.py build/probe-js-py >/dev/null
+echo "== checked-in baseline probes =="
 node "$DEPS/dom-fixtures.mjs" scripts/probe-js
 echo "== Python port probes =="
-node "$DEPS/dom-fixtures.mjs" target/probe-js-py
+node "$DEPS/dom-fixtures.mjs" build/probe-js-py

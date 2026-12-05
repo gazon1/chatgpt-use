@@ -1,6 +1,6 @@
 """The one cross-process lock: the shared ChatGPT surface.
 
-ADR 0001: raw `fcntl.flock` on POSIX and `msvcrt.locking` on Windows, over
+ADR 0001: raw `fcntl.flock`, over
 `~/.chatgpt-web.lock` — deliberately *outside* the state directory, because
 what it guards is the shared ChatGPT surface and not this tool's state, and
 other tools in the family lock the same file. The primitive is the one the
@@ -201,17 +201,6 @@ def _try_lock(fd: int) -> bool:
     itself and is raised, so the caller can refuse to touch the browser
     instead of reporting a surface that is merely busy.
     """
-    if os.name == "nt":
-        import msvcrt
-
-        try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError as exc:
-            if _is_contention(exc):
-                return False
-            raise
-        return True
     import fcntl
 
     try:
@@ -241,11 +230,6 @@ def _is_contention(exc: OSError) -> bool:
 
 def _unlock(fd: int) -> None:
     """Give the lock back."""
-    if os.name == "nt":
-        import msvcrt
-
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        return
     import fcntl
 
     fcntl.flock(fd, fcntl.LOCK_UN)

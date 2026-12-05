@@ -139,7 +139,7 @@ Options:
       --permission-mode <PERMISSION_MODE>
           Command-gating level for `bash` under --profile full (safe|trusted|dangerous) [default: safe] [possible values: safe, trusted, dangerous]
       --auth-mode <AUTH_MODE>
-          Authentication mode: token (default shared-secret Bearer) or oauth (OAuth 2.1 Authorization-Code + PKCE for ChatGPT "OAuth" connector mode) [default: token] [possible values: token, oauth]
+          Authentication mode: token (default shared-secret Bearer) or oauth (OAuth 2.1 + PKCE; the shared secret unlocks the authorization form) [default: token] [possible values: token, oauth]
       --bash-timeout <BASH_TIMEOUT>
           Per-command timeout (seconds) for the persistent `bash` terminal under --profile full; 0 = unlimited. Bounds a hung command so it can't freeze the single-threaded server. The shell keeps cwd + exported env across calls [default: 300]
       --skills-dir <SKILLS_DIR>
@@ -179,7 +179,7 @@ Arguments:
   <TASK>  The task for ChatGPT to carry out on the local project via its connector tools
 
 Options:
-      --retries <RETRIES>      If ChatGPT replies without evidence it actually ran the tools (a thin or hedging report), re-nudge it this many extra times in the same conversation [default: 1]
+      --retries <RETRIES>      Judge the report: if ChatGPT replies without evidence it ran the tools (a thin or hedging report), the run is reported as incomplete instead of completed. The task is NEVER re-sent automatically, because a thin summary does not prove the tools did not run. Kept for compatibility: 0 changes nothing [default: 1]
       --loop                   Keep the task going across turns: ChatGPT ends each report with `STATUS: DONE` or `STATUS: CONTINUE`, and we auto-send "continue" until it says DONE or `--max-turns` is hit. Lets one task span many tool steps
       --max-turns <MAX_TURNS>  Hard cap on turns when --loop is set (each turn is one model reply) [default: 8]
       --connector <CONNECTOR>  The ChatGPT app (MCP connector) to @-mention into each message so the turn can call its tools. Empty: mention none [default: chatgpt-use]

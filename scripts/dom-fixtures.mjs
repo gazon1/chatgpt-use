@@ -2,12 +2,12 @@
 // ChatGPT renderer we know of. Offline: jsdom, no browser, no chatgpt.com.
 // Run through scripts/check-dom.sh, which points this at a probe set.
 //
-// The same fixture file serves both probe sets: the Rust reference
-// (src/channel.rs, checked in under scripts/probe-js and refreshed by
-// scripts/update-probes.sh) and the Python port (src/chatgpt_use, dumped to
-// target/probe-js-py). A probe the set does not have (the port has no
-// model-picker or upload probes yet) makes its case skip rather than fail —
-// the case is about a feature, not about the probe set.
+// The same fixture file serves two probe sets: the checked-in baseline
+// (scripts/probe-js, the probes the retired Rust reference produced) and the
+// Python port (src/chatgpt_use, dumped to build/probe-js-py). A probe the set
+// does not have (the port has no model-picker or upload probes yet) makes its
+// case skip rather than fail — the case is about a feature, not about the
+// probe set.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -716,6 +716,37 @@ test("connector pill: found in the composer by either markup", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(r.pills)), ["Gmail"]);
 });
 
+test("connector flow: the mention is typed, the menu offers the app, and the chosen app leaves a pill", () => {
+  // The whole flow of `ask --connector`: the mention goes into the composer,
+  // the menu offers the app, the app is chosen, and the composer ends up
+  // holding a pill for it. The page below is that flow, step by step.
+  const run = page(`<form data-chatgpt-composer>
+    <div contenteditable="true" data-lexical-editor="true" role="textbox">@chatgpt-use</div>
+    <div data-mention-list-scroll-area>
+      <button data-list-navigation-item="true">Gmail\nmail</button>
+      <button data-list-navigation-item="true" data-highlighted>chatgpt-use DEV\nLocal project tools</button>
+    </div></form>`);
+  const menu = run("mention_menu");
+  assert.equal(menu.count, 1, JSON.stringify(menu));
+  assert.equal(menu.highlighted, true, "the app's own row is the highlighted one");
+  // The app is chosen: the menu closes and the composer holds a pill.
+  run.doc.querySelector("[data-mention-list-scroll-area]").remove();
+  run.doc
+    .querySelector("[contenteditable]")
+    .insertAdjacentHTML(
+      "beforeend",
+      '<span data-id="plugin:asdk_app_1" data-keyword="chatgpt-use" contenteditable="false">chatgpt-use</span> ',
+    );
+  const pill = run("connector_pill");
+  assert.equal(pill.ok, true, JSON.stringify(pill));
+  assert.deepEqual(JSON.parse(JSON.stringify(pill.pills)), ["chatgpt-use"]);
+  // A menu that never offered the app leaves no pill behind.
+  const other = page(`<form data-chatgpt-composer>
+    <div contenteditable="true" data-lexical-editor="true" role="textbox">@chatgpt-use</div>
+    <div data-mention-list-scroll-area><button data-list-navigation-item="true">Gmail\nmail</button></div></form>`);
+  assert.equal(other("mention_menu").count, 0);
+  assert.equal(other("connector_pill").ok, false);
+});
 test("fingerprint: a connector pill is not message text", () => {
   const run = page(`<form data-chatgpt-composer><div contenteditable="true" data-lexical-editor="true" role="textbox">
     <span data-id="plugin:a" data-keyword="chatgpt-use" contenteditable="false">chatgpt-use</span> ab</div></form>`);

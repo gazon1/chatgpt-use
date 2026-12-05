@@ -79,10 +79,9 @@ class ShutdownCoordinator:
         """
         if self._installed:
             return True
-        if os.name == "nt" or threading.current_thread() is not threading.main_thread():
-            # shortcut: a hard-killed Windows parent leaves the child behind
-            # (TerminateProcess runs no handler), and `signal.signal` is main
-            # thread only; upgrade when a Windows ownership mechanism exists
+        if threading.current_thread() is not threading.main_thread():
+            # shortcut: `signal.signal` is main-thread only, so a SIGTERM owner
+            # installed from a worker would silently never fire.
             return False
         try:
             previous = signal.getsignal(signal.SIGTERM)

@@ -15,7 +15,16 @@ dependencies = [
     "packaging>=24,<27",
     # The MCP adapter serves the protocol with the official SDK (ADR 0001):
     # the server imports it at runtime, so it is a runtime dependency.
-    "mcp>=2.3.0",
+    #
+    # The range is CLOSED on both ends. The OAuth adapter reaches into the
+    # SDK's internals (`mcp.server.auth.handlers`, `mcp.server.auth.routes`,
+    # `mcp.server.auth.provider`), which a major release may move, so a
+    # major is excluded. The lower bound is the oldest SDK the MCP and OAuth
+    # tests pass on: 2.2.0 already changes the initialize handshake the
+    # contract fixes, so it is not a floor this port can stand on. CI
+    # installs the floor and runs those tests, so it is checked rather than
+    # claimed.
+    "mcp>=2.3.0,<3",
     # `ask --output-schema` validates the reply against the caller's JSON
     # Schema, and a tool call's arguments are checked against the
     # `input_schema` the caller advertised (ADR 0001: already the shape
@@ -26,27 +35,34 @@ dependencies = [
     "pydantic>=2.7,<3",
     "typer>=0.12",
     # The HTTP adapter: Litestar is the application and uvicorn gives it a
-    # socket (ADR 0001, issue #19). The composition root imports uvicorn
-    # directly, so it is a direct dependency rather than a transitive one.
+    # socket (ADR 0001, issue #19). The remote MCP server (`chatgpt-use mcp`)
+    # serves the SDK's Streamable HTTP app on the same uvicorn; the
+    # composition root imports it directly, so it is a direct dependency
+    # rather than a transitive one.
     "litestar>=2,<3",
     "uvicorn>=0.30,<1",
+    # The MCP SDK's authorization server is a Starlette application: the
+    # discovery documents, the dynamic client registration and the token
+    # endpoint are its routes, and the OAuth mode serves them, so Starlette
+    # is imported directly rather than borrowed from the SDK's transitive
+    # dependency.
+    "starlette>=0.48,<2",
     # A receipt names the pid that owns it, and a cancel signals it: the
     # process table has to be read to tell our own process from a stranger
     # that inherited the pid. psutil reads it on every platform, so the
     # project does not hand-roll `/proc` and `tasklist` (PR #48 review).
     "psutil>=5.9,<8",
 ]
-# The matrix CI proves: Linux, macOS (arm64 and x86_64) and Windows, on the
-# Python versions the test job runs.
+# Linux-only, and only the Python version CI actually runs is claimed. The
+# classifiers used to list Windows, macOS and 3.12–3.15 while the test job ran
+# 3.12 on Linux alone; promising a platform and a version nobody tests is the
+# kind of claim that only fails on a user's machine. macOS is NOT supported:
+# the shell tool is POSIX `sh`, and the process-group handling the tools rely
+# on is Linux's.
 classifiers = [
     "Environment :: Console",
-    "Operating System :: MacOS :: MacOS X",
-    "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
-    "Programming Language :: Python :: 3.15",
 ]
 
 [project.urls]
@@ -104,6 +120,15 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
 "src/chatgpt_use/cli.py" = ["B008"]
 # `AuthMode.token` is an auth mode, not a credential.
 "src/chatgpt_use/domain/enums.py" = ["S105"]
+# The tool catalog and the delegation prompts are DATA transcribed from
+# `docs/contract/contract.json`, which is the source of truth for the surface.
+# A description or a prompt sentence must stay byte-identical to the contract,
+# so it cannot be wrapped for line length: wrapping it in the source is fine
+# (adjacent literals), but the generator writes them as single strings and the
+# value is compared verbatim. The tests compare the produced *values*, so a
+# change here is still caught.
+"src/chatgpt_use/adapters/tools/catalog.py" = ["E501"]
+"src/chatgpt_use/application/delegation.py" = ["E501"]
 # The release script shells out to git with a fixed argument list.
 "scripts/prepare-release.py" = ["S603", "S607"]
 # The tests build subprocess arguments and temporary paths; the bandit's
@@ -182,8 +207,12 @@ name = "the browser adapter depends on the domain and the infrastructure only"
 type = "forbidden"
 source_modules = ["chatgpt_use.adapters.browser"]
 forbidden_modules = [
+    "chatgpt_use.adapters.auth",
+    "chatgpt_use.adapters.git",
+    "chatgpt_use.adapters.git",
     "chatgpt_use.adapters.http",
     "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.process",
     "chatgpt_use.adapters.tools",
     "chatgpt_use.application",
     "chatgpt_use.cli",
@@ -191,16 +220,72 @@ forbidden_modules = [
 ]
 
 # The tools are driven by the use cases and talk to the domain; the durable
-# state belongs to the infrastructure, and the browser is its own thing.
+# state belongs to the infrastructure, and the browser is its own thing. They
+# may import `application.ports` (the interface they implement),
+# `adapters.git` (the one place git runs) and `adapters.process.output` (the
+# bounded stdout/stderr capture both subprocess owners share) — that is the
+# direction those dependencies exist for — but never an application use case.
 [[tool.importlinter.contracts]]
-name = "the tool adapter depends on the domain only"
+name = "the tool adapter depends on the domain, the ports and the git facade only"
 type = "forbidden"
 source_modules = ["chatgpt_use.adapters.tools"]
 forbidden_modules = [
+    "chatgpt_use.adapters.auth",
     "chatgpt_use.adapters.browser",
     "chatgpt_use.adapters.http",
     "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.process.runner",
+    "chatgpt_use.application.agent_loop",
+    "chatgpt_use.application.ask",
+    "chatgpt_use.application.channel",
+    "chatgpt_use.application.lifecycle",
+    "chatgpt_use.application.use_cases",
+    "chatgpt_use.application.workflows",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.infrastructure",
+]
+
+# The git facade is the one place git runs: GitPython plus its bounded command
+# wrapper. It is an outside thing with no project logic, so it imports nothing
+# but the domain and the bounded-capture leaf — the tools adapter depends on
+# IT, not the other way round. `adapters.process.output` imports nothing of the
+# project, so it is a leaf, not a layer (that is why only `output` is exempt
+# here and the rest of `adapters.process` is not).
+[[tool.importlinter.contracts]]
+name = "the git adapter depends on the domain only"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters.git"]
+forbidden_modules = [
+    "chatgpt_use.adapters.auth",
+    "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.http",
+    "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.process.runner",
+    "chatgpt_use.adapters.tools",
     "chatgpt_use.application",
+    "chatgpt_use.cli",
+    "chatgpt_use.composition",
+    "chatgpt_use.infrastructure",
+]
+
+# The process runner and the token store implement application ports, so they
+# read `application.ports` and nothing else of the project's logic.
+[[tool.importlinter.contracts]]
+name = "the process and auth adapters depend on the domain and the ports only"
+type = "forbidden"
+source_modules = ["chatgpt_use.adapters.process", "chatgpt_use.adapters.auth"]
+forbidden_modules = [
+    "chatgpt_use.adapters.auth",
+    "chatgpt_use.adapters.git",
+    "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.process",
+    "chatgpt_use.adapters.http",
+    "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.tools",
+    "chatgpt_use.application.agent_loop",
+    "chatgpt_use.application.use_cases",
+    "chatgpt_use.application.workflows",
     "chatgpt_use.cli",
     "chatgpt_use.composition",
     "chatgpt_use.infrastructure",
@@ -214,9 +299,12 @@ name = "the protocol adapters depend on the application and the domain only"
 type = "forbidden"
 source_modules = ["chatgpt_use.adapters.http", "chatgpt_use.adapters.mcp"]
 forbidden_modules = [
+    "chatgpt_use.adapters.auth",
     "chatgpt_use.adapters.browser",
+    "chatgpt_use.adapters.git",
     "chatgpt_use.adapters.http",
     "chatgpt_use.adapters.mcp",
+    "chatgpt_use.adapters.process",
     "chatgpt_use.adapters.tools",
     "chatgpt_use.cli",
     "chatgpt_use.composition",

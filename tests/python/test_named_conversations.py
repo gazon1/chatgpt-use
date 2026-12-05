@@ -10,16 +10,15 @@ from pathlib import Path
 
 import pytest
 
-from chatgpt_use.application.ask import AskInput, Ports, execute
-from chatgpt_use.application.channel import Channel
+from chatgpt_use.application.channel import Channel, Session, TurnPort
 from chatgpt_use.application.requests import AskRequest, ChannelOptions
+from chatgpt_use.application.use_cases import Ports
 from chatgpt_use.application.use_cases import execute as execute_request
-from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
-from chatgpt_use.domain.models import CommandOutcome, ErrorInfo
+from chatgpt_use.domain.errors import RequestStatus, Submitted
+from chatgpt_use.domain.models import ConversationStoreError, ErrorInfo
 from chatgpt_use.domain.turn import Deadline
 from chatgpt_use.infrastructure.conversations import ConversationStore, validate_conversation_name
-from chatgpt_use.infrastructure.filelock import LockTimeoutError, file_lock
-from chatgpt_use.domain.models import ConversationStoreError
+from chatgpt_use.infrastructure.filelock import LockTimeoutError
 from chatgpt_use.infrastructure.paths import Paths
 
 
@@ -28,11 +27,22 @@ class FakePrompt:
         self.script = list(replies) or ["the answer"]
         self.sent: list[str] = []
         self._conversation = conversation
-        self.submitted = Submitted.no
+        self._submitted = False
 
     @property
     def timeout(self) -> float:
         return 30.0
+
+    @property
+    def submitted(self) -> bool:
+        """`TurnPort.submitted` is a read-only `bool`: did the prompt reach
+        ChatGPT. A settable attribute would not satisfy the protocol, and the
+        tests set it directly."""
+        return self._submitted
+
+    @submitted.setter
+    def submitted(self, value: bool) -> None:
+        self._submitted = value
 
     @property
     def conversation_id(self) -> str | None:
@@ -40,7 +50,7 @@ class FakePrompt:
 
     async def run(self, message: str, *, budget: float, images: Sequence[str] = ()) -> str:
         self.sent.append(message)
-        self.submitted = Submitted.yes
+        self.submitted = True
         return self.script[min(len(self.sent) - 1, len(self.script) - 1)]
 
     async def send_attempts(
@@ -55,7 +65,7 @@ class FakePrompt:
 
 
 class FakeSurface:
-    async def __aenter__(self) -> "FakeSurface":
+    async def __aenter__(self) -> FakeSurface:
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
@@ -63,8 +73,15 @@ class FakeSurface:
 
 
 class FakeSession:
+    """A session whose turn is scripted.
+
+    `open` below returns this class, and `SessionOpener` promises a `Session`:
+    a protocol is invariant in its return type here, so the fakes are annotated
+    as the protocol they stand in for rather than as themselves.
+    """
+
     def __init__(self, prompt: FakePrompt) -> None:
-        self.turn = prompt
+        self.turn: TurnPort = prompt
 
     async def await_reply(self, conversation_id: str, *, budget: float) -> str:
         raise AssertionError("not used")
@@ -81,9 +98,37 @@ class FakeOpener:
         self.prompt = prompt
         self.opens = 0
 
-    async def open(self) -> FakeSession:
+    async def open(self) -> Session:
         self.opens += 1
         return FakeSession(self.prompt)
+
+
+class _NoUpgrade:
+    """The `upgrade` port for commands that never upgrade.
+
+    `Ports` requires it, and the named-conversation tests exercise `ask`; a
+    call here means the test reached a path it did not mean to.
+    """
+
+    def current_version(self) -> str:
+        raise AssertionError("upgrade is not used by ask")
+
+    def latest_version(self) -> str:
+        raise AssertionError("upgrade is not used by ask")
+
+    def skill_installs(self) -> list:
+        raise AssertionError("upgrade is not used by ask")
+
+    def install(self, latest: str) -> tuple[bool, str]:
+        raise AssertionError("upgrade is not used by ask")
+
+    def refresh(self, skill: object) -> tuple[bool, str]:
+        raise AssertionError("upgrade is not used by ask")
+
+
+def _ports() -> Ports:
+    """The real `Ports`, wired for an `ask` that touches no other use case."""
+    return Ports(upgrade=_NoUpgrade())  # type: ignore[arg-type]
 
 
 class FakeReceipts:
@@ -167,7 +212,7 @@ def test_corrupted_mapping_is_not_overwritten_by_ask(paths: Paths) -> None:
         execute_request(
             AskRequest(prompt="hello", conversation="review"),
             channel=factory,
-            ports=type("P", (), {"receipts": None, "say": lambda *_a: None, "upgrade": None})(),
+            ports=_ports(),
             conversations=store,
         )
     )
@@ -177,9 +222,8 @@ def test_corrupted_mapping_is_not_overwritten_by_ask(paths: Paths) -> None:
 
 def test_locked_does_not_mask_body_oserror(paths: Paths) -> None:
     store = ConversationStore(paths)
-    with pytest.raises(OSError, match="browser failed"):
-        with store.locked("review"):
-            raise OSError("browser failed")
+    with pytest.raises(OSError, match="browser failed"), store.locked("review"):
+        raise OSError("browser failed")
 
 
 def test_lock_uses_command_timeout(paths: Paths) -> None:
@@ -207,7 +251,7 @@ def test_lock_uses_command_timeout(paths: Paths) -> None:
         execute_request(
             AskRequest(prompt="hello", conversation="review", channel=ChannelOptions(timeout=7)),
             channel=factory,
-            ports=type("P", (), {"receipts": None, "say": lambda *_a: None, "upgrade": None})(),
+            ports=_ports(),
             conversations=store,
         )
     )
@@ -252,10 +296,12 @@ def test_execute_reuses_named_conversation_after_restart(paths: Paths) -> None:
 
     def factory(options, *, conversation_id=None, on_latch=None):
         opened.append(conversation_id)
-        prompt = FakePrompt("ok", conversation="c-first" if conversation_id is None else "c-first")
+        # Every case opens the same FIRST conversation: the id to pin is what
+        # `on_latch` reports, and there is one here.
+        prompt = FakePrompt("ok", conversation="c-first")
         channel = Channel(surface=FakeSurface(), opener=FakeOpener(prompt), timeout=30.0)
         channel.last_turn = prompt
-        if on_latch is not None and conversation_id is None:
+        if on_latch is not None:
             on_latch("c-first")
         return channel
 
@@ -263,14 +309,14 @@ def test_execute_reuses_named_conversation_after_restart(paths: Paths) -> None:
         first = await execute_request(
             AskRequest(prompt="first", conversation="review"),
             channel=factory,
-            ports=type("P", (), {"receipts": None, "say": lambda _s: None, "upgrade": None})(),
+            ports=_ports(),
             conversations=store,
         )
         assert first.status is RequestStatus.completed
         second = await execute_request(
             AskRequest(prompt="second", conversation="review"),
             channel=factory,
-            ports=type("P", (), {"receipts": None, "say": lambda _s: None, "upgrade": None})(),
+            ports=_ports(),
             conversations=store,
         )
         assert second.status is RequestStatus.completed
@@ -298,13 +344,13 @@ def test_different_names_get_independent_ids(paths: Paths) -> None:
         await execute_request(
             AskRequest(prompt="one", conversation="alpha"),
             channel=factory,
-            ports=type("P", (), {"receipts": None, "say": lambda _s: None, "upgrade": None})(),
+            ports=_ports(),
             conversations=store,
         )
         await execute_request(
             AskRequest(prompt="two", conversation="beta"),
             channel=factory,
-            ports=type("P", (), {"receipts": None, "say": lambda _s: None, "upgrade": None})(),
+            ports=_ports(),
             conversations=store,
         )
 
@@ -329,7 +375,7 @@ def test_omitting_conversation_preserves_default_behavior(paths: Paths) -> None:
         execute_request(
             AskRequest(prompt="hello"),
             channel=factory,
-            ports=type("P", (), {"receipts": None, "say": lambda _s: None, "upgrade": None})(),
+            ports=_ports(),
             conversations=store,
         )
     )
@@ -358,7 +404,7 @@ def test_named_ask_latches_id_without_nested_lock_deadlock(paths: Paths) -> None
         execute_request(
             AskRequest(prompt="hello", conversation="review"),
             channel=factory,
-            ports=type("P", (), {"receipts": None, "say": lambda _s: None, "upgrade": None})(),
+            ports=_ports(),
             conversations=store,
         )
     )
@@ -366,7 +412,9 @@ def test_named_ask_latches_id_without_nested_lock_deadlock(paths: Paths) -> None
     assert store.load("review").conversation_id == "c-first"  # type: ignore[union-attr]
 
 
-def test_busy_name_lock_returns_controlled_error(paths: Paths, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_busy_name_lock_returns_controlled_error(
+    paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = ConversationStore(paths)
 
     @contextmanager
@@ -379,7 +427,7 @@ def test_busy_name_lock_returns_controlled_error(paths: Paths, monkeypatch: pyte
         execute_request(
             AskRequest(prompt="hello", conversation="review"),
             channel=lambda *a, **k: pytest.fail("channel must not open when lock is busy"),
-            ports=type("P", (), {"receipts": None, "say": lambda _s: None, "upgrade": None})(),
+            ports=_ports(),
             conversations=store,
         )
     )
@@ -396,7 +444,7 @@ def test_save_failure_after_submission_does_not_resend(paths: Paths) -> None:
 
         async def counting(message: str, *, budget: float, images=()):
             sent.append(message)
-            prompt.submitted = Submitted.yes
+            prompt.submitted = True
             return "ok"
 
         prompt.run = counting  # type: ignore[assignment]
@@ -436,7 +484,7 @@ def test_save_failure_after_submission_does_not_resend(paths: Paths) -> None:
         execute_request(
             AskRequest(prompt="hello", conversation="review"),
             channel=factory,
-            ports=type("P", (), {"receipts": None, "say": lambda *_a: None, "upgrade": None})(),
+            ports=_ports(),
             conversations=store,
         )
     )

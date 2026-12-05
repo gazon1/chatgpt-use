@@ -31,7 +31,7 @@ version cost more time than it found.
 | Unit | The parsers, the schema validation, the request defaults, the error taxonomy, the path rules, the receipt lifecycle rules. | `test_domain.py`, `test_request_defaults.py`, `test_paths.py` |
 | Property | The invariants that must hold for every value: a request id is a file name, a kind is a status and an exit code, a receipt keeps its own fields, a protocol payload survives the JSON round trip and a malformed one is refused, and no submitted request is ever sent again. | `test_property_domain.py` |
 | Adapter | The `chrome-use` subprocess against a fake executable, the temporary profiles and receipt directories. | `test_process_lifecycle.py`, `test_dom_probes.py` |
-| DOM fixtures | The page probes really run against the DOM fixtures of each known renderer (68 assertions, node + jsdom, in CI as its own job). | `scripts/check-dom.sh` (`mise run test-dom`) |
+| DOM fixtures | The page probes really run against the DOM fixtures of each known renderer (78 assertions, node + jsdom, in CI as its own job). | `scripts/check-dom.sh` (`mise run test-dom`) |
 | Process integration | Real child processes, a real cross-process lock, the timeout, the cancellation and the reaping. | `test_process_lifecycle.py`, `test_surface_lock.py` |
 | Protocol | The wire itself: the MCP server is driven by the official SDK client over stdio, the Anthropic-compatible endpoint by a real HTTP client. The shapes, the codes, the tool results, the message and the SSE event order are the contract's. | `test_mcp_protocol.py`, `test_http_protocol.py`, `test_protocol_contract.py`, `test_protocol_gate.py` |
 | Failure corpus | Every case of the corpus says who decides it, and the name is real. | `test_failure_corpus.py` |
@@ -43,20 +43,29 @@ generate the inputs and shrink the counterexample, so a rule is checked for
 every value rather than for the three a test author thought of.
 
 The async tests do not need a plugin: they call `asyncio.run` themselves, so
-the suite stays backend-agnostic. `pytest-asyncio` arrives with the code that
-is genuinely async — the browser channel (#15).
+the suite stays backend-agnostic.
 
 ## The failure corpus
 
 `docs/failure-semantics-corpus.md` states what must happen and what must
-never happen. `docs/contract/failure-corpus.json` is that file as data, and
-`src/contract/corpus.rs` generates it — so the two cannot disagree.
+never happen. `docs/contract/failure-corpus.json` is that file as data.
+
+It used to be GENERATED from the markdown by `src/contract/corpus.rs`, so the
+two could not disagree. The generator went with the Rust tree, so the JSON is
+now maintained by hand beside the markdown — and what keeps them together is
+the test, not a generator: `tests/python/test_failure_corpus.py` reads the
+JSON and fails on a case whose decider does not exist, on a case that claims to
+be automated without a test, and on a case that names an issue the migration
+plan does not know. Editing the markdown without the JSON is therefore a test
+failure, which is the guarantee the generator used to provide.
 
 Every case says who decides it, and `tests/python/test_failure_corpus.py`
 checks that the name is real:
 
-- a case a test decides names that test — the Rust reference (`test`) or the
-  Python tree (`python_test`, the way pytest addresses it: `file.py::test_name`);
+- a case a test decides names that test (`python_test`, the way pytest
+  addresses it: `file.py::test_name`). The `test` field held the Rust
+  reference's address while the reference existed; nothing uses it now, and a
+  case that sets only it fails the corpus check;
 - a case nobody decides yet names the issue that owns it (`owner`), and that
   issue is one the migration plan knows;
 - a case may never claim to be automated without a test that exists.
@@ -79,10 +88,10 @@ by its module name (`*recovery*`, `*reattach*` → #32; `*reduction*`,
 `*oversized*` → #33), so an implementation that lands under one of those
 names cannot slip through.
 
-Two cases are decided by the Python tree today: 3.1 (an ambiguous submit is
-typed and never resent) and 5.1 (two sessions serialize globally). The rest of
-the decidable ones are still decided by the Rust reference; the turn state
-machine takes them over with #15, which is the parity gate P6.
+All 30 decidable cases are decided by the Python tree. They used to be split
+between the two implementations — the turn state machine took the last of them
+over with #15, which was the parity gate P6 — and with the reference gone the
+split is not a thing the corpus can express any more.
 
 ## The protocol layer
 
@@ -199,10 +208,10 @@ the map.
 
 ## The DOM harness
 
-The harness runs both probe sets against the same fixtures: the reference
-ones, checked in (`scripts/probe-js`), and the port's own, dumped from the
-tree (`scripts/dump_probe_js.py`). The reference set is checked in, so the
-harness needs no cargo:
+The harness runs both probe sets against the same fixtures: the checked-in
+baseline (`scripts/probe-js`, the probes the retired Rust reference produced)
+and the port's own, dumped from the tree (`scripts/dump_probe_js.py`). Both
+sets are files in the tree, so the harness needs node and nothing else:
 
 ```bash
 mise run test-dom
@@ -210,7 +219,7 @@ mise run test-dom
 
 The harness is **not** part of `mise run check` — it needs node, and the
 Python gate must stay runnable without it. It is a CI job of its own
-(`dom-fixtures`), so the 68 fixture assertions protect the merge: a probe
+(`dom-fixtures`), so the 78 fixture assertions protect the merge: a probe
 that breaks its behavior fails CI, not just a local run.
 
 The dependencies are pinned: `scripts/dom/package.json` and
@@ -224,15 +233,18 @@ version is pinned by `mise.toml`.
 directions: a probe the harness runs must be checked in, and a checked-in
 probe must be run by the harness — otherwise it is a probe nobody tests.
 
-`scripts/update-probes.sh` refreshes the checked-in copies from the Rust
-source of truth; it is the only step that needs cargo. It goes away with the
-Rust tree — the port's probes are already in the tree, in
-`src/chatgpt_use/adapters/browser/`.
+`scripts/update-probes.sh` used to refresh the checked-in copies from the Rust
+source of truth, and was the only step that needed cargo. It went away with the
+Rust tree; the port's probes live in `src/chatgpt_use/adapters/browser/`, and
+`scripts/probe-js` is now the pinned baseline rather than a generated copy.
 
 `tests/python/test_dom_fixtures.py` is the Python side of the same gate: the
-port's probes must be the reference's, byte for byte, and the probes the port
-does not have yet are a declared list — the model picker, the upload tiles and
-the `@`-mention menu — so the gap cannot grow or be forgotten by accident.
+port's probes must be the baseline's, byte for byte, and the probes the port
+does not have yet are a declared list — the file and model pickers and the
+upload tiles — so the gap cannot grow or be forgotten by accident.
+With no generator behind the baseline any more, this comparison is the only
+thing stopping a probe being rewritten "for clarity" and quietly changing what
+the browser does.
 
 ## Mutation testing
 
@@ -262,9 +274,12 @@ equivalent mutant, not a hole in the tests.
 
 ## What the suite does not prove yet
 
-- The MCP HTTP server does not exist yet (#18), so the JSON-RPC over HTTP —
-  its routes, its token modes and its OAuth endpoints — is still unproven.
-  Only the stdio server is implemented and driven by a real client.
+- The MCP HTTP server is proven by `tests/python/test_mcp_remote.py`
+  (the routes, the token modes and the unauthorized body) and by
+  `tests/python/test_mcp_oauth.py` (the discovery documents, the registration,
+  the authorization form, the code exchange and the bearer check), both over a
+  real socket. What is still unproven is the HTTP server under a public
+  tunnel: no client has ever reached it from another machine.
 - When the stdio input ends, a call that is still running is cancelled and
   gets no answer, and the transport does not drain it. The Rust reference
   behaves the same, and the contract does not name the case; a client that
@@ -293,6 +308,11 @@ equivalent mutant, not a hole in the tests.
   than it has to, and a Retry that is checked again right before it is
   pressed (a panel that changed in between is not pressed) are all proven by
   the counts.
+- The connector flow — type the mention, find the menu, choose the app,
+  see the pill — is proven against the jsdom fixtures and over a fake page.
+  The live page is not: the menu's and the pill's markup are the reference's
+  probes, byte for byte, so what is proven here is that the port reads the
+  menu and the pill the way the reference did.
 - The oversized-prompt recovery of #33 is specified, not implemented: its
   corpus cases are owned, not decided, until the policy lands.
 - The DOM harness proves the probes against the fixtures of the renderers it

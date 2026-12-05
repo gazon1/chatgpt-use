@@ -116,8 +116,11 @@ every case of sections 1–5.
 
 `docs/contract/failure-corpus.json` is this file, machine-readable: every case
 with its `required`/`forbidden` outcome, plus whether it is decided by a test
-and which test. It is GENERATED from this file by `src/contract/corpus.rs`, so
-the two cannot disagree; only the "is it automated" column is hand-written.
+and which test. It WAS generated from this file by `src/contract/corpus.rs`;
+that generator went with the Rust tree, so the JSON is now maintained by hand
+beside this file, and `tests/python/test_failure_corpus.py` is what keeps the
+two from disagreeing — a case whose decider does not exist, or a case claiming
+to be automated without a test, fails that test.
 
 The cases that can be decided without a browser are tests today: every case of
 sections 1–5 (1.1 through 5.3) is decided by a test in the Python tree, and

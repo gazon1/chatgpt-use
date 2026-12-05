@@ -27,7 +27,6 @@ from ..domain.defaults import (
     SERVE_PORT,
     WORK_MAX_TURNS,
     WORK_MODEL,
-    WORK_RETRIES,
     WORK_TIMEOUT_FLOOR,
 )
 from ..domain.enums import (
@@ -83,6 +82,11 @@ class ChannelOptions:
     timeout: int = DEFAULT_TIMEOUT
     model: str | None = None
     busy: BusyPolicy = DEFAULT_BUSY
+    #: A ChatGPT app to @-mention into every message, so its tools are offered
+    #: to that turn. Only `work` sets it; empty mentions nothing.
+    connector: str | None = None
+    #: How patient the turn observation is (`work` waits minutes, not seconds).
+    patient: bool = False
 
     def __post_init__(self) -> None:
         # `--session` with no value is not "no session": every run reuses ONE
@@ -189,7 +193,6 @@ class WorkRequest(CommandRequest):
     command: ClassVar[str] = "work"
 
     task: str
-    retries: int = WORK_RETRIES
     loop: bool = False
     max_turns: int = WORK_MAX_TURNS
     connector: str = DEFAULT_CONNECTOR
@@ -211,6 +214,10 @@ class WorkRequest(CommandRequest):
                 self.channel,
                 timeout=max(self.channel.timeout, WORK_TIMEOUT_FLOOR),
                 model=WORK_MODEL if model is None else model,
+                # A custom app's tools are only offered to a message that
+                # mentions it, and a working turn is quiet for minutes.
+                connector=self.connector,
+                patient=True,
             ),
         )
 

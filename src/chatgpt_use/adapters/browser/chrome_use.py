@@ -55,10 +55,8 @@ BIN_CANDIDATES: tuple[str, ...] = (
     "abs",
 )
 
-#: Windows' `CreateProcess` cannot run an extensionless file, and a `.cmd`
-#: shim runs only through cmd.exe and its quoting — so any real `.exe` beats
-#: it even when the shim comes earlier on `PATH`.
-BIN_SUFFIXES: tuple[str, ...] = (".exe", ".cmd", ".bat") if os.name == "nt" else ("",)
+#: The executable suffixes tried on `PATH`. Unix has none: the name is the file.
+BIN_SUFFIXES: tuple[str, ...] = ("",)
 
 #: Closing the session's tab is best effort and never raises.
 CLOSE_TIMEOUT = 15.0

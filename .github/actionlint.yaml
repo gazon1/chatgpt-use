@@ -1,7 +1,0 @@
-# GitHub's hosted runner labels that actionlint does not know yet.
-# `macos-26` and `macos-26-intel` are real hosted labels; the pinned
-# actionlint (1.7.7) predates them, so it would otherwise fail the build.
-self-hosted-runner:
-  labels:
-    - macos-26
-    - macos-26-intel

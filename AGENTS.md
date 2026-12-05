@@ -13,8 +13,8 @@ It drives the user's own signed-in account, and chatgpt.com throttles that accou
 Verify offline instead:
 - `mise run check` (the pinned quality gates: ruff, basedpyright, pytest, import-linter, typos, dependency audit, actionlint, zizmor) — fully offline with respect to ChatGPT;
 - `mise run test-os` (the OS-level process and lock integration tests: real child processes, a real cross-process lock, no browser) — also part of `mise run check`;
-- `cargo test`, which is fully offline and never calls chrome-use;
-- pure functions for anything the browser decides (see `judge_record`, `classify`, `receipt::live_state`, `structured::evaluate`), tested with fixtures.
+- `mise run test-dom` (the page probes against the checked-in DOM fixtures: jsdom, no browser) — CI runs it as its own job;
+- pure functions for anything the browser decides (see `judge_record`, `classify`, `live_state`, `evaluate`), tested with fixtures.
 
 If something truly can only be confirmed live, say so and leave it marked unverified. Never run it yourself.
 
@@ -35,6 +35,11 @@ mise run fix      # apply the automatic fixes
 
 Do not add unpinned tools or dependencies. The CLI contract in
 `docs/contract/contract.json` is the arbiter: the CLI surface is tested against it,
-so change the contract first, then the code. The Rust sources stay until the Python
-port reaches parity (`docs/migration-plan.md`); do not delete them early.
+so change the contract first, then the code.
+
+The Rust reference has been REMOVED — the Python port is the only implementation.
+Its behaviour is pinned by the contract, by `docs/contract/BASELINE.md` (the
+deviations the port deliberately makes) and by the checked-in page probes in
+`scripts/probe-js`. Do not reintroduce a second implementation to "compare
+against": the fixtures are the comparison.
 

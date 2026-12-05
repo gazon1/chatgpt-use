@@ -210,9 +210,8 @@ others hostage. Three rules keep that true:
   stopped. The tree of the child is only walked while the child is confirmed to be ours: a handle
   that does not answer says neither that the child is alive nor that it is gone, so the identity
   is looked at instead — and an identity that cannot be confirmed never authorises the walk, since
-  a tree that belongs to somebody else must not be killed. On Windows only the process that was started
-  is stopped: the tree cannot be read there without a dependency this project does not have, and a
-  whole-tree kill there would take the shared browser with it.
+  a tree that belongs to somebody else must not be killed. This is a Linux-only program: the process
+  group is the mechanism, and there is no second platform path.
 - **The wait for the window is bounded.** A queued request waits at most its `--timeout` budget
   and then gives up with `busy`; when the holder's process ends — normally, by timeout, or killed
   outright — the OS releases the lock and the next request runs.
@@ -307,7 +306,7 @@ Two things are worth knowing before you point a client at it:
 The wire contract itself — every field, every refusal, every event — is
 [`docs/contract/contract.json`](docs/contract/contract.json) → `serve.endpoint`. It is the source of
 truth, and `tests/python/test_http_protocol.py` checks the endpoint against it; where the Python
-port is stricter than the Rust reference, `docs/contract/BASELINE.md` says so.
+port is stricter than the reference it was ported from, `docs/contract/BASELINE.md` says so.
 
 **The endpoint binds to loopback by default, and refuses to leave it without a token.** Anything that
 can reach the port can spend your ChatGPT account, so binding beyond this machine needs `--token`, and
@@ -386,7 +385,7 @@ not been run here.
 
 ```
   ┌─────────────────────────────────────────────────────────────────┐
-  │  chatgpt-use  (Rust CLI)                                         │
+  │  chatgpt-use  (CLI)                                              │
   │                                                                  │
   │   task ─▶ system prompt + tool protocol                          │
   │              │                                                   │
@@ -583,8 +582,10 @@ This is a clever hack on a surface that was never meant to be an API. We're upfr
   server it may not see the tools until a manual Refresh. `chatgpt-use refresh` automates that click
   (live-verified against the settings UI); the closed loop is otherwise hands-off.
 - **Instant tool-calling is run-to-run flaky.** On the connector, ChatGPT-Instant sometimes hedges
-  instead of calling a tool. `work --retries` re-nudges on a thin report, and `--loop` lets a task span
-  many tool steps — but expect the occasional turn that needs a nudge.
+  instead of calling a tool. `work` sends the task once and reports a thin or hedging reply as
+  `incomplete` — it does not send the task again on the strength of a summary, because a thin
+  summary does not prove that the tools did not run. `--loop` (with `--max-turns`) continues a task
+  across turns.
 - **One window, one turn at a time.** The web surface is concurrency-1: a single logged-in tab, and an
   account that rate-limits per account rather than per tab. Two things enforce that:
 
@@ -612,7 +613,7 @@ This is a clever hack on a surface that was never meant to be an API. We're upfr
   logged-in ChatGPT (esp. Pro) as a high-quality planner/reviewer in a local coding workflow; execution
   stays with Codex / Claude Code / local tools."* Stay within your plan's terms; this is a personal
   productivity bridge, not a resale/automation-at-scale tool.
-- **macOS first** (matches `chrome-use` / `cookie-use`); other platforms follow `chrome-use`.
+- **Linux first** — the platform the classifiers claim; other platforms follow `chrome-use`.
 
 ---
 
@@ -704,7 +705,7 @@ tags, waits for the PyPI publish, and prints the `uvx` / `uv tool` lines for the
 # Each message @-mentions the app (--connector, default chatgpt-use) so its
 # tools are offered; --model current skips the model picker.
 chatgpt-use work "<task>"
-#   --retries N    re-nudge if the report is thin / hedging (no real tool output). default 1
+#   --retries N    deprecated and ignored: accepted so existing commands still parse. default 1
 #   --loop         multi-turn: ChatGPT ends each report STATUS: DONE|CONTINUE; we auto-
 #                  send "continue" until DONE — lets ONE task span many tool steps
 #   --max-turns N  cap on loop turns (default 8)
@@ -836,7 +837,7 @@ Two requirements:
 - **The skill's CLI must be on the server's `PATH`.** Skills are mostly thin wrappers over a CLI
   (`chrome-use`, `mailbox`, `imagegen`, the `lark-*` tools). If the server can't find the binary you'll
   see `command not found` — add its dir (e.g. `~/.local/bin`, `~/.bun/bin`) to the server's `PATH`
-  (in the launchd plist's `EnvironmentVariables`, or the shell that launches `mcp`).
+  (in the service unit's `Environment`, or the shell that launches `mcp`).
 
 `--skills-dir <dir>` points discovery at a different root; `--skills-dir ""` disables it. Note: skills
 written purely for the Claude Code harness (those that say "use the Read/Edit tool") won't translate —
@@ -856,18 +857,15 @@ chatgpt-use work "port every callsite of send() to send_with(), run cargo test a
   --loop --max-turns 12 --retries 2
 ```
 
-**Scheduled / recurring work** — drive `work` from `launchd` (macOS) or `cron`. The job needs the
+**Scheduled / recurring work** — drive `work` from `cron` (or a systemd timer). The job needs the
 user's Chrome running and logged into ChatGPT (chrome-use relays through the live browser), and the
-`mcp` server + tunnel up. A ready template lives at [`examples/work-nightly.plist`](examples/work-nightly.plist):
+`mcp` server + tunnel up. A crontab line is enough:
 
 ```bash
 # nightly "smoke" report at 03:00 — edit the task + path, then:
-cp examples/work-nightly.plist ~/Library/LaunchAgents/com.you.chatgpt-use-nightly.plist
-launchctl load ~/Library/LaunchAgents/com.you.chatgpt-use-nightly.plist
+0 3 * * *  /home/you/.local/bin/chatgpt-use work "run the test suite and summarize failures" >> ~/.chatgpt-use/nightly.log 2>&1
 # every result is appended to ~/.chatgpt-use/ledger.jsonl (kind:"work")
 ```
-
-cron equivalent: `0 3 * * *  /Users/you/.local/bin/chatgpt-use work "run the test suite and summarize failures" >> ~/.chatgpt-use/nightly.log 2>&1`
 
 ---
 
@@ -888,11 +886,15 @@ mise run fix        # apply the automatic fixes
 actionlint, zizmor, osv-scanner, basedpyright, pytest and import-linter. `hk` also
 installs the git hooks (`pre-commit` fast, `pre-push` full), so the same gates run
 before a commit. CI runs that identical command on every pull request and on pushes to
-`main`, plus pytest on Linux, macOS and Windows against Python 3.12–3.15.
+`main`, plus pytest on Linux against Python 3.12 — the versions and platforms the
+classifiers claim are exactly what CI runs. The program is Linux-only: **macOS is not supported**
+(the shell tool is POSIX `sh`, and the process-group handling the tools rely on is Linux's).
 
-The Rust sources are still shipped and still built by CI; the Python port replaces
-them step by step (see `docs/migration-plan.md`). The package's layers and their
-import direction are in `docs/architecture.md`, the test suite in `docs/testing.md`.
+The Rust reference has been removed: this package is the implementation, not a port
+alongside one. Its behaviour is fixed by `docs/contract/contract.json`, by the
+deviations recorded in `docs/contract/BASELINE.md`, and by the checked-in page
+probes in `scripts/probe-js`. The package's layers and their import direction are
+in `docs/architecture.md`, the test suite in `docs/testing.md`.
 
 ---
 
@@ -933,9 +935,10 @@ import direction are in `docs/architecture.md`, the test suite in `docs/testing.
 - [x] **Closed-loop robustness** — `work` waits through multi-minute connector turns (chip-only
   active-tool detection that never matches the reply's own prose; a hard idle ceiling so a finished
   reply's DOM re-render can't wedge the wait; ≥1200s per-turn budget; heartbeat logs `msgs`/`len`),
-  retries a thin/hedging report (`--retries`), and spans many tool steps via a `STATUS: DONE|CONTINUE`
-  sentinel (`--loop`/`--max-turns`). Scheduling recipe + `examples/work-nightly.plist` for cron/launchd.
-  **Live-verified**: a single `work` turn returned the 3 real latest commit subjects + `Cargo.toml`
+  reports a thin/hedging reply as `incomplete` without sending the task again, and spans many tool
+  steps via a `STATUS: DONE|CONTINUE` sentinel (`--loop`/`--max-turns`). Scheduling recipe (cron) in
+  the README.
+  **Live-verified**: a single `work` turn returned the 3 real latest commit subjects + `pyproject.toml`
   version `0.0.1`; `--loop` advanced turn 1 → "continue" → turn 2 against live ChatGPT-Instant.
 - [x] **Persistent terminal** — under `--profile full`, `bash` is a real shell session: cwd + exported
   env carry over between calls, bounded by `--bash-timeout`. With `--permission-mode dangerous` it's an

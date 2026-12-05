@@ -19,6 +19,7 @@ import json
 import re
 from pathlib import Path
 
+import chatgpt_use
 from chatgpt_use.domain.enums import DelegationMode
 from chatgpt_use.domain.errors import Submitted
 from chatgpt_use.domain.models import ReceiptState, valid_request_id
@@ -27,7 +28,6 @@ from chatgpt_use.domain.packets import DelegationPacket, DelegationVerdict
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests" / "python"
 CONTRACT_PATH = ROOT / "docs" / "contract" / "contract.json"
-RUST_CONTRACT_PATH = ROOT / "src" / "contract.rs"
 PLAN_PATH = ROOT / "docs" / "migration-plan.md"
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
@@ -44,7 +44,7 @@ COVERED: dict[str, tuple[str, ...]] = {
     "cli.name": ("test_contract_coverage.py::test_the_cli_and_the_package_are_the_contract_names",),
     "cli.version": ("test_cli_contract.py::test_version_matches_the_contract",),
     "contract_version": (
-        "test_contract_coverage.py::test_the_contract_version_is_the_one_the_rust_code_declares",
+        "test_contract_coverage.py::test_the_contract_version_is_the_one_the_code_declares",
     ),
     "delegation.modes": (
         "test_contract_coverage.py::test_the_delegation_modes_are_the_contract_modes",
@@ -90,6 +90,74 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_contract_coverage.py::test_the_cli_and_the_package_are_the_contract_names",
     ),
     "package.version": ("test_cli_contract.py::test_version_matches_the_contract",),
+    "oauth": (
+        "test_mcp_oauth.py::test_the_discovery_document_is_the_contract_document",
+        "test_mcp_oauth.py::test_the_protected_resource_document_is_the_contract_document",
+        "test_mcp_oauth.py::test_the_registration_is_the_contract_registration",
+        "test_mcp_oauth.py::test_the_rfc7636_vector_completes_the_flow",
+        "test_mcp_oauth.py::test_the_authorization_code_becomes_an_access_token",
+        "test_mcp_oauth.py::test_a_replayed_code_is_refused",
+        "test_mcp_oauth.py::test_the_wrong_verifier_is_refused",
+        "test_mcp_oauth.py::test_the_wrong_password_is_refused",
+        "test_mcp_oauth.py::test_the_refresh_token_issues_a_new_access_token",
+        "test_oauth_refresh_rotation.py::test_a_refresh_token_cannot_be_spent_by_two_requests_at_once",
+        "test_oauth_refresh_rotation.py::test_a_refresh_token_is_not_reissued_when_it_is_replayed",
+        "test_oauth_client_limits.py::test_the_registry_holds_at_most_the_contract_limit",
+        "test_oauth_client_limits.py::test_a_registration_over_the_limit_is_refused",
+        "test_oauth_client_limits.py::test_an_unused_registration_expires",
+        "test_oauth_client_limits.py::test_a_registration_that_is_used_is_kept",
+        "test_mcp_oauth.py::test_the_client_registers",
+        "test_mcp_oauth.py::test_the_authorization_form_is_served",
+        "test_mcp_oauth.py::test_the_form_submission_redirects_with_a_code",
+        "test_mcp_oauth.py::test_the_token_endpoint_issues_a_token",
+        "test_mcp_oauth.py::test_the_mcp_route_wants_an_access_token",
+        "test_mcp_oauth.py::test_the_shared_secret_is_not_a_bearer_in_oauth_mode",
+        "test_mcp_oauth.py::test_the_token_query_is_not_a_bearer_in_oauth_mode",
+        "test_mcp_oauth.py::test_the_issuer_is_the_address_the_operator_configured",
+        "test_mcp_oauth.py::test_a_host_nobody_allowed_is_refused",
+        "test_mcp_oauth.py::test_the_protected_resource_of_the_mcp_alias_is_served",
+        "test_mcp_oauth.py::test_the_authorize_body_over_the_limit_is_refused",
+        "test_mcp_oauth.py::test_the_authorize_body_over_the_limit_is_refused_without_a_content_length",
+        "test_mcp_oauth.py::test_the_body_limit_does_not_change_the_ordinary_answers",
+        "test_mcp_oauth.py::test_a_trusted_proxy_publishes_its_address_behind_a_real_server",
+        "test_mcp_oauth.py::test_a_token_for_this_resource_is_accepted",
+        "test_mcp_oauth.py::test_an_authorization_for_another_resource_is_refused",
+        "test_mcp_oauth.py::test_a_token_for_another_resource_is_refused",
+        "test_mcp_oauth.py::test_the_refresh_keeps_the_resource",
+        "test_mcp_oauth.py::test_a_token_without_a_binding_is_refused",
+        "test_mcp_oauth.py::test_the_lives_are_the_contract_lives",
+        "test_mcp_oauth.py::test_an_expired_authorization_code_is_refused",
+        "test_mcp_oauth.py::test_an_expired_access_token_is_refused",
+        "test_mcp_oauth.py::test_an_expired_refresh_token_is_refused",
+    ),
+    "mcp.http_server": (
+        "test_mcp_http_contract.py::test_the_handshake_answers_with_the_version_the_client_asked_for",
+        "test_mcp_http_contract.py::test_the_handshake_falls_back_to_the_servers_own_version",
+        "test_mcp_http_contract.py::test_the_handshake_reports_the_server_of_the_contract",
+        "test_mcp_http_contract.py::test_the_tool_list_is_the_catalog_of_the_contract",
+        "test_mcp_http_contract.py::test_a_tool_call_answers_with_the_result_of_the_contract",
+        "test_mcp_http_contract.py::test_the_read_only_profile_refuses_a_mutating_tool",
+        "test_mcp_http_contract.py::test_a_notification_is_answered_with_no_body",
+        "test_mcp_http_contract.py::test_a_body_that_is_not_json_is_a_parse_error",
+        "test_mcp_http_contract.py::test_an_unknown_method_is_a_method_not_found",
+        "test_mcp_http_contract.py::test_a_request_without_a_method_is_an_invalid_params_error",
+        "test_mcp_http_contract.py::test_an_unknown_path_is_a_not_found",
+        "test_mcp_http_contract.py::test_a_request_without_a_token_is_refused",
+        "test_mcp_http_contract.py::test_a_body_over_the_limit_is_refused",
+        "test_mcp_remote.py::test_a_tool_result_is_the_mcp_result_of_the_contract",
+        "test_mcp_remote.py::test_a_tool_error_is_the_mcp_error_of_the_contract",
+        "test_mcp_remote.py::test_no_token_configured_accepts_everything",
+        "test_mcp_remote.py::test_the_token_gate_refuses_an_unauthenticated_post",
+        "test_mcp_remote.py::test_the_body_limit_and_the_call_cap_are_the_contract",
+        "test_mcp_remote.py::test_an_over_limit_body_is_refused_while_it_streams",
+        "test_mcp_remote.py::test_the_queue_of_waiting_requests_is_bounded",
+        "test_remote_lifecycle.py::test_a_call_without_a_name_is_the_contract_error",
+        "test_remote_lifecycle.py::test_both_published_urls_answer_the_same_json_rpc",
+        "test_mcp_oauth.py::test_the_client_registers",
+        "test_mcp_oauth.py::test_the_authorization_form_is_served",
+        "test_mcp_oauth.py::test_the_token_endpoint_issues_a_token",
+        "test_mcp_oauth.py::test_the_mcp_route_wants_an_access_token",
+    ),
     "mcp.stdio_server": (
         "test_mcp_protocol.py::test_the_sdk_client_completes_the_handshake",
         "test_mcp_protocol.py::test_the_sdk_client_reads_the_tool_catalog",
@@ -125,12 +193,54 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_mcp_protocol.py::test_the_runner_receives_the_validated_arguments",
         "test_mcp_protocol.py::test_an_argument_the_caller_omitted_is_not_passed_to_the_runner",
     ),
+    "tools.bash_policy": (
+        "test_tools.py::test_the_policy_lists_are_the_contract_lists",
+        "test_tools.py::test_dangerous_patterns_are_blocked_in_every_gated_mode",
+        "test_tools.py::test_dangerous_mode_gates_nothing",
+        "test_tools.py::test_trusted_allows_the_network_but_safe_does_not",
+        "test_tools.py::test_safe_blocks_substitution_and_the_network",
+        "test_tools.py::test_the_secret_env_filter_keeps_the_markers_out",
+        "test_tools.py::test_dangerous_mode_inherits_the_whole_environment",
+    ),
+    "tools.catalog": (
+        "test_tools.py::test_the_catalog_is_the_contract_catalog",
+        "test_tools.py::test_a_copied_spec_cannot_mutate_the_catalog",
+    ),
+    "tools.limits": (
+        "test_tools.py::test_write_file_refuses_content_over_the_character_limit",
+        "test_tools.py::test_write_file_accepts_multibyte_content_at_the_byte_limit",
+        "test_tools.py::test_write_file_refuses_content_over_the_byte_limit",
+    ),
+    "tools.permission_modes": (
+        "test_tools.py::test_dangerous_patterns_are_blocked_in_every_gated_mode",
+        "test_tools.py::test_a_plain_command_passes_every_mode",
+    ),
+    "tools.profiles": (
+        "test_tools.py::test_the_read_only_profile_is_the_contract_profile",
+        "test_tools.py::test_the_full_profile_offers_every_tool",
+        "test_tools.py::test_an_unknown_profile_is_refused",
+    ),
+    "tools.mcp_result": (
+        "test_mcp_remote.py::test_a_tool_result_is_the_mcp_result_of_the_contract",
+        "test_mcp_remote.py::test_a_tool_error_is_the_mcp_error_of_the_contract",
+    ),
+    "tools.result": (
+        "test_tools.py::test_the_result_cap_and_its_note_are_the_contract",
+        "test_tools.py::test_a_result_over_the_cap_is_truncated_with_the_note",
+    ),
+    "delegation.prompts": ("test_delegation.py::test_every_mode_prompt_is_the_contract_prompt",),
+    "delegation.packet": ("test_delegation.py::test_the_sample_packet_is_the_contract_packet",),
+    "delegation.rules": (
+        "test_delegation.py::test_the_parser_tolerates_prose_around_a_fenced_block",
+        "test_delegation.py::test_the_parser_reads_a_bare_balanced_object",
+        "test_delegation.py::test_an_empty_goal_is_refused",
+        "test_delegation.py::test_a_reply_without_a_packet_is_refused",
+    ),
     "paths.auth": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
     "paths.conversations": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
     "paths.home": (
         "test_paths.py::test_the_home_directory_comes_from_the_environment",
-        "test_paths.py::test_unix_uses_home_and_ignores_userprofile",
-        "test_paths.py::test_windows_prefers_userprofile_over_home",
+        "test_paths.py::test_home_is_home_and_nothing_else",
     ),
     "paths.ledger": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
     "paths.projects": ("test_paths.py::test_every_contract_path_is_the_path_the_tool_uses",),
@@ -198,21 +308,15 @@ COVERED: dict[str, tuple[str, ...]] = {
 #: The parts that need a command that has not been ported yet, and the issue
 #: that owns them.
 #:
-#: The protocol layers are the split of the acceptance criteria: the stdio
-#: MCP server and the Anthropic-compatible endpoint are in the tree and are
-#: decided by their protocol tests (`test_mcp_protocol.py`,
-#: `test_http_protocol.py`), while the MCP HTTP server still arrives with
-#: #18. What is behind the protocol — the browser channel — is #15's business
-#: and is not part of the wire the contract fixes.
+#: The protocol layers are the split of the acceptance criteria: the stdio MCP
+#: server, the MCP HTTP server and the Anthropic-compatible endpoint are in
+#: the tree and are decided by their protocol tests (`test_mcp_protocol.py`,
+#: `test_mcp_http_contract.py`, `test_http_protocol.py`). What is behind
+#: the protocol — the browser channel — is #15's business and is not part of
+#: the wire the contract fixes.
 PENDING = {
-    "delegation.packet": "#17 — the packet parser",
-    "delegation.prompts": "#17 — the prompt builder",
-    "delegation.rules": "#17 — the packet parser",
     "environment": "#15 — the runtime environment",
-    "mcp.http_server": "#18 — the MCP HTTP server",
-    "oauth": "#16 — the auth store",
     "output": "#16 — the per-command output shapes",
-    "tools": "#17 — the tool families",
 }
 
 #: The leaves that are prose about the contract, not behavior.
@@ -303,12 +407,14 @@ def test_the_cli_and_the_package_are_the_contract_names() -> None:
     assert CONTRACT["cli"]["name"] == CONTRACT["package"]["name"] == "chatgpt-use"
 
 
-def test_the_contract_version_is_the_one_the_rust_code_declares() -> None:
-    """The JSON inventory and the Rust source must bump together."""
-    source = RUST_CONTRACT_PATH.read_text(encoding="utf-8")
-    declared = re.search(r"CONTRACT_VERSION:\s*u32\s*=\s*(\d+)", source)
-    assert declared is not None, "src/contract.rs does not declare CONTRACT_VERSION"
-    assert CONTRACT["contract_version"] == int(declared.group(1))
+def test_the_contract_version_is_the_one_the_code_declares() -> None:
+    """The JSON inventory and the code must bump together.
+
+    This used to read `src/contract.rs`, because the Rust tree generated the
+    JSON. The Rust tree is gone, so the constant lives in the shipped package
+    and the coupling is the import rather than a regex over another language.
+    """
+    assert CONTRACT["contract_version"] == chatgpt_use.CONTRACT_VERSION
 
 
 def test_the_delegation_modes_are_the_contract_modes() -> None:

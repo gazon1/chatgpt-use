@@ -18,7 +18,9 @@ code lives; the contract says what it does.
 cli
  ├─► application ─────────────► domain
  ├─► adapters/browser ─────────► infrastructure ─► domain
- ├─► adapters/tools ───────────► domain
+ ├─► adapters/tools ───────────► domain, application.ports, adapters.git
+ ├─► adapters/git ─────────────► domain, adapters/process.output (a leaf)
+ ├─► adapters/process ─────────► application.ports, domain
  └─► adapters/mcp, adapters/http ► application, domain
 ```
 
@@ -31,7 +33,9 @@ nothing else.
 | `domain` | The typed errors, the request and receipt states, the protocol-neutral models, the invariants. | nothing of the project |
 | `application` | The use cases: ask, run, review, work, handoff, resume, cancel — plus the ports they declare. | `domain` |
 | `adapters/browser` | The `chrome-use` subprocess adapter, the DOM probes, the conversation transport, the turn state machine. | `domain`, `infrastructure` |
-| `adapters/tools` | The tool catalog and schemas, the filesystem/shell/git implementations, the permission and approval policy. | `domain` |
+| `adapters/tools` | The tool catalog and schemas, the filesystem/shell/search implementations, the permission and approval policy, and the dispatcher the agent loop and the MCP server call. | `domain`, `application` (the ports it implements), `adapters/git` (the one place git runs), `adapters/process.output` (the shared bounded capture) |
+| `adapters/git` | The one place `git` runs: discovery and every command through the shared bounded runner, with hooks, filter drivers and redirectors neutralised. | `domain` |
+| `adapters/process` | The one bounded-capture mechanism every subprocess owner shares (`output.py`, a leaf), and the `handoff` runner over it. | `application` (the port), `domain` |
 | `adapters/mcp`, `adapters/http` | The MCP servers and the Anthropic-compatible endpoint. | `application`, `domain` |
 | `infrastructure` | The receipt persistence, the surface lock, the paths, the update check, the process-wide SIGTERM owner (`infrastructure/lifecycle.py`, #36). | `domain` |
 | `cli` | The Typer commands and the composition root. | everything — but only to wire |
@@ -44,20 +48,28 @@ to name it before anything may depend on it.
 builds the concrete adapters and hands them to the use cases. There is no DI
 container, no service locator, no event bus and no plugin framework.
 
-The `adapters` package holds four subpackages, one per outside thing:
+The `adapters` package holds one subpackage per outside thing:
 `adapters/browser` (the ChatGPT window), `adapters/tools` (the local
-filesystem, shell and git), `adapters/mcp` and `adapters/http` (the two
-servers). All four are in the tree today. What is in them differs: the tools,
-the browser contents and the MCP HTTP server land with #17, #18 and #15, while
-the **wire** of the two protocol adapters is already here — the MCP server on
-stdio and the Anthropic-compatible endpoint, without the browser channel
-behind them.
+filesystem, shell, search and skills), `adapters/git` (the one place `git`
+runs), `adapters/process` (the bounded capture every subprocess owner shares),
+and `adapters/mcp` with `adapters/http` (the two servers). **All of them are
+implemented**: the tool surface and the agent workflows arrived with #17, the
+remote MCP server with #18, and the browser channel with #15. What each holds
+is the table above — there is no layer here that is a placeholder for a later
+issue.
 
 ### The enforced contracts
 
-`pyproject.toml` → `[tool.importlinter.contracts]` states the table above as
-`import-linter` contracts, and `hk` runs `lint-imports` in the gate
-(`mise run check`, and CI). The contracts are an allowlist: for every layer
+`pyproject.toml` → `[tool.importlinter.contracts]` states the SAME permissions
+the table above grants, as `import-linter` contracts: a layer's forbidden list
+names everything it may not import, so `adapters/tools` is forbidden from
+`application.agent_loop` and the other use cases while `application.ports` and
+`adapters.git` are absent from its list — allowed, not merely unmentioned.
+`hk` runs `lint-imports` in the gate (`mise run check`, and CI).
+
+The two descriptions have to agree, and `tests/python/test_layer_dependencies.py`
+is what enforces that: it reads `pyproject.toml` and the real import graph and
+fails when a forbidden list and this table disagree. The contracts are an allowlist: for every layer
 they name everything the layer may **not** import, so a dependency the map
 does not allow has to be written into `pyproject.toml` to exist at all. The
 contracts are:
@@ -68,7 +80,9 @@ contracts are:
 | application depends on the domain only | `application` imports no adapter, no CLI, no composition root, no infrastructure. |
 | infrastructure depends on the domain only | `infrastructure` imports no adapter, no application layer, no CLI, no composition root. |
 | the browser adapter depends on the domain and the infrastructure only | The browser talks to the domain and to the durable state. It imports no other adapter — neither the tools nor the two servers — no application layer, no CLI, no composition root. |
-| the tool adapter depends on the domain only | The tools talk to the domain: no browser, no servers, no application layer, no durable state, no CLI, no composition root. |
+| the tool adapter depends on the domain, the ports and the git facade only | The tools talk to the domain, to the ports they implement (`application.ports`), to the git facade (`adapters.git`) and to the shared bounded capture (`adapters.process.output`): no browser, no servers, no application use case, no durable state, no CLI, no composition root. |
+| the git adapter depends on the domain only | The one place git runs is an outside thing with no project logic: it talks to the domain and to the shared bounded capture, and to nothing else — no tools, no servers, no application layer. |
+| the process and auth adapters depend on the domain and the ports only | The subprocess runner and the token store implement the application's ports: they read `application.ports` and the domain, and they know no use case and no sibling adapter. |
 | the protocol adapters depend on the application and the domain only | The MCP and the HTTP servers serve the use cases: they may import the application and the domain, never the browser, the tools or the durable state — and never each other. The two servers are separate outside things. |
 
 The composition root is private to the CLI: every layer above forbids it, and
@@ -102,13 +116,43 @@ concrete uses of it:
 |---|---|---|
 | The browser transport | the browser port the use cases talk to | `adapters/browser` (process, page, conversation, turn) |
 | The receipt store | read and write one receipt | `infrastructure` (receipt persistence) |
-| The process runner | run one subprocess with a deadline | `adapters/browser/process.py` |
+| The process runner | run one subprocess with a deadline | `adapters/browser/process.py` (the browser), `adapters/process/runner.py` (`handoff`, over the shared bounded capture) |
 | The clock | the wall clock and the timer | `infrastructure` |
 
 The use cases depend on the ports, never on the adapters. The ports land with
 the use cases that need them (#15, #16); until then the application layer has
 nothing to inject, and an unused `Protocol` would be an abstraction without a
 use.
+
+### Two process contracts, on purpose
+
+There is **one bounded-capture mechanism** — `adapters/process/output.py` —
+and **two owners** with different lifecycles. That is the split, not an
+oversight:
+
+| Owner | What it owns | Why it is not the other one |
+|---|---|---|
+| `adapters/process/runner.py` | One `handoff` command: an argv, a deadline, a report. | Runs to completion and exits. Its result is text the caller reads. |
+| `adapters/browser/process.py` | The `chrome-use` session: spawn, health, shutdown, restart. | A long-lived process with a lifecycle of its own: it is started before a turn, kept across turns, and deliberately NOT killed by a turn's timeout. |
+
+**They do NOT share the capture code**, and the document used to claim they did.
+`adapters/process/output.py` is the SYNCHRONOUS mechanism (`run_bounded`,
+`_Drain`, `kill_tree`) used by git, ripgrep, the shell and `handoff`.
+`adapters/browser/process.py` drives an `asyncio` subprocess with its own
+`_collect_output`, `_drain`, `_reap` and `_stop`, because the browser session
+is awaited, not blocked on. Two implementations, deliberately, for two
+concurrency models.
+
+What follows from that, stated plainly: changing a capture limit or a cleanup
+rule in `output.py` does NOT change the browser's, and a subprocess defect in
+one is not automatically present in the other. Unifying them is a real option
+and would be a change of its own — it is not something this tree has already
+done.
+
+What neither should become is a single "universal ProcessRunner" class: a
+session that outlives the request and a command that answers one are different
+contracts, and one class pretending to be both would make the browser's
+shutdown path look like a command's exit.
 
 ## Resource ownership
 
@@ -131,17 +175,18 @@ is in [`browser-ownership.md`](browser-ownership.md) (#6).
 
 ## The splits that are not done by line count
 
-The two monoliths of the Rust tree are split by responsibility, not by
-porting module by module:
+The Rust tree was two monoliths, and the port split them by RESPONSIBILITY
+rather than module by module. Both are done; the mapping is kept as the record
+of where each piece went, not as work still to do:
 
-| Rust file | Python split | Lands with |
-|---|---|---|
-| `src/channel.rs` | the process adapter, the page adapter (the DOM probes), the conversation adapter (pinning, identity, reconnect), the turn state machine (submit, observe, complete) | #15, #16 |
-| `src/tools.rs` | the catalog and the schemas, the filesystem tools, the shell tool, the git tools, the skills tools, the permission/approval policy | #17 |
+| Rust monolith | Where it lives now |
+|---|---|
+| `channel.rs` (the browser, the page probes, the conversation, the turn) | `adapters/browser` — process, page, conversation, turn |
+| `tools.rs` (the catalog, the filesystem, shell, git and skills tools, the policy) | `adapters/tools` for the catalog and the tools, `adapters/git` for git, `adapters/process` for the shared capture |
 
-The process adapter is already there
-(`adapters/browser/process.py`): one deadline, one cleanup path, one place
-where a child is stopped.
+The browser process adapter is `adapters/browser/process.py`: one deadline, one
+cleanup path, one place where a child is stopped — and it is the ASYNC one; see
+the note on the two process implementations above.
 
 ## Related
 

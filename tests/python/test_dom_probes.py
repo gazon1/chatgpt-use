@@ -2,7 +2,7 @@
 
 `scripts/dom-fixtures.mjs` reads one `.js` file per probe from the directory
 it is given. The probes are checked in (`scripts/probe-js`), so the DOM harness
-runs on node alone — no cargo, no Rust build.
+runs on node alone.
 
 This test is the guard against a stale set: a probe the harness runs but the
 tree does not have would fail with a file-not-found error at run time, far
@@ -24,14 +24,14 @@ PROBES = ROOT / "scripts" / "probe-js"
 #: The probes the harness runs: `run("user_turns")`.
 RUN_PATTERN = re.compile(r'run\("([a-z_]+)"\)')
 
-#: Probes that exist only in the port. The reference has no such path, so
-#: there is nothing to check them in from `scripts/probe-js`; the Python set
-#: dumps them and the harness runs them there.
+#: Probes that exist only in the port. The checked-in baseline has no such
+#: path, so there is nothing to compare them with; the Python set dumps them
+#: and the harness runs them there.
 PORT_ONLY = frozenset({"rejection"})
 
 
 def _used_probes() -> set[str]:
-    """The probes the harness runs that the reference is supposed to have."""
+    """The probes the harness runs that the baseline is supposed to have."""
     return set(RUN_PATTERN.findall(FIXTURES.read_text(encoding="utf-8"))) - PORT_ONLY
 
 

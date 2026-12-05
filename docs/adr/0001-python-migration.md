@@ -421,6 +421,11 @@ saying so, because installation is part of the contract (P14).
 | Linux, aarch64 | `aarch64-unknown-linux-gnu` (glibc 2.17) | `>=3.12` |
 | Windows, x86_64 | `x86_64-pc-windows-msvc` | `>=3.12` |
 
+**Narrowed (2026-12-04).** The Python package supports **Linux only** — the
+classifiers say Linux and the README says Linux. **macOS is not supported:** the
+shell tool is POSIX `sh`, and the process-group handling the tools rely on is
+Linux's. The rows above are the Rust release's targets, kept for the record.
+
 Constraints that follow from that table:
 
 - **The glibc floor is a product constraint, not a build detail.** The Rust

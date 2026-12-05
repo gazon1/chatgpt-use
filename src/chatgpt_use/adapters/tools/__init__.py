@@ -1,12 +1,32 @@
-"""The tools adapter: the local tools the agent may call.
+"""Local tools: catalog, policy, and execution.
 
-The layer is split by tool family and by policy, so each part is testable on
-its own: the catalog and the schemas, the filesystem tools, the shell tool,
-the git tools, the skills tools, and the permission/approval policy. The
-parts land with the tool port (issue #17); the import direction they obey is
-already fixed — this package may import the domain and nothing else.
+The tool specs/catalog, implementations, and permission/approval policy are
+separate responsibilities inside this boundary. `executor.py` is the facade
+that dispatches; the work lives in `filesystem`, `search`, `shell`, `skills`
+and `git`. Only the catalog, the executor and the skill roots are exported
+here.
 """
 
-from __future__ import annotations
+from .catalog import (
+    READ_ONLY_PROFILE_TOOLS,
+    RESULT_MAX_CHARS,
+    TOOL_CATALOG,
+    catalog_for_profile,
+    is_read_only,
+    tool_specs,
+)
+from .executor import ToolExecutor
+from .policy import gate_command
+from .skills import SkillRoots
 
-__all__: list[str] = []
+__all__ = [
+    "READ_ONLY_PROFILE_TOOLS",
+    "RESULT_MAX_CHARS",
+    "TOOL_CATALOG",
+    "SkillRoots",
+    "ToolExecutor",
+    "catalog_for_profile",
+    "gate_command",
+    "is_read_only",
+    "tool_specs",
+]

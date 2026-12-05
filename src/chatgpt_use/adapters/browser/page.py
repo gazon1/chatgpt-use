@@ -66,9 +66,11 @@ __all__ = [
     "SEND_BUTTON_SELECTOR",
     "ChromeUsePage",
     "Page",
+    "js_connector_pill",
     "js_ensure_project",
     "js_file_into_project",
     "js_insert_text",
+    "js_mention_menu",
     "js_open_and_refresh",
     "js_open_convo_in_place",
     "js_open_project_in_place",
@@ -210,6 +212,29 @@ def js_insert_text(text: str) -> str:
     typed newline in the ProseMirror editor is a submit.
     """
     return render("insert_text.js", __CGU_TEXT__=json_value(text))
+
+
+def js_mention_menu(name: str) -> str:
+    """The @-mention menu's rows, and whether exactly one of them is `name`.
+
+    Returns `{titles, count, highlighted}`. `count` is how many rows carry the
+    app's title — one is the app we want, and anything else is a page that
+    offers a different set, which must not be chosen blind.
+    """
+    return render("mention_menu.js", __CGU_NAME__=json_value(name))
+
+
+def js_connector_pill(name: str) -> str:
+    """Is the app `name` attached to the composer as a pill?
+
+    A pill is not message text: the composer fingerprint ignores it, so this
+    is the check that the mention really landed.
+    """
+    return render(
+        "connector_pill.js",
+        __CGU_NAME__=json_value(name),
+        __CGU_PILL_SELECTOR__=PILL_SELECTOR,
+    )
 
 
 def js_open_convo_in_place(convo_id: str) -> str:
@@ -363,6 +388,18 @@ class Page(Protocol):
 
     async def press(self, key: str, timeout: float) -> None:
         """Press a key."""
+        ...
+
+    async def type_text(self, text: str, timeout: float) -> None:
+        """Type `text` as keystrokes, so a mention menu opens."""
+        ...
+
+    async def mention_menu(self, name: str, timeout: float) -> Mapping[str, Any]:
+        """The @-mention menu's rows, and whether exactly one is `name`."""
+        ...
+
+    async def connector_pill(self, name: str, timeout: float) -> Mapping[str, Any]:
+        """Is the app `name` attached to the composer as a pill?"""
         ...
 
     async def new_chat_in_place(self, timeout: float) -> bool:
@@ -579,6 +616,21 @@ class ChromeUsePage:
 
     async def press(self, key: str, timeout: float) -> None:
         await self.chrome.press(key, timeout=timeout)
+
+    async def type_text(self, text: str, timeout: float) -> None:
+        # `insert_text` is `execCommand('insertText')`, not keystrokes: the
+        # composer's @-mention menu only opens on key events.
+        await self.chrome.run(
+            ["type", "[data-cgu-composer]", text, "--key-events"], timeout=timeout
+        )
+
+    async def mention_menu(self, name: str, timeout: float) -> Mapping[str, Any]:
+        value = await self.chrome.eval(js_mention_menu(name), timeout=timeout)
+        return _mapping(value) or {}
+
+    async def connector_pill(self, name: str, timeout: float) -> Mapping[str, Any]:
+        value = await self.chrome.eval(js_connector_pill(name), timeout=timeout)
+        return _mapping(value) or {}
 
     async def new_chat_in_place(self, timeout: float) -> bool:
         value = await self.chrome.eval(JS_NEW_CHAT_IN_PLACE, timeout=timeout)

@@ -222,7 +222,7 @@ def _conversation_name(value: str | None) -> str | None:
         validate(value)
     except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=1) from None
     return value
 
 
@@ -513,7 +513,7 @@ def mcp(
         "--auth-mode",
         help=(
             "Authentication mode: token (default shared-secret Bearer) or oauth "
-            '(OAuth 2.1 Authorization-Code + PKCE for ChatGPT "OAuth" connector mode)'
+            "(OAuth 2.1 + PKCE; the shared secret unlocks the authorization form)"
         ),
         metavar="AUTH_MODE",
     ),
@@ -603,8 +603,10 @@ def work(
         WORK_RETRIES,
         "--retries",
         help=(
-            "If ChatGPT replies without evidence it actually ran the tools (a thin or hedging "
-            "report), re-nudge it this many extra times in the same conversation"
+            "DEPRECATED and ignored: the flag no longer changes anything. It used to re-nudge "
+            "ChatGPT when its report looked thin, which was removed because a thin summary "
+            "does not prove the tools did not run — re-sending could repeat work that had "
+            "already happened. Kept so existing commands still parse"
         ),
         metavar="RETRIES",
     ),
@@ -614,7 +616,8 @@ def work(
         help=(
             "Keep the task going across turns: ChatGPT ends each report with `STATUS: DONE` "
             'or `STATUS: CONTINUE`, and we auto-send "continue" until it says DONE or '
-            "`--max-turns` is hit. Lets one task span many tool steps"
+            "`--max-turns` is hit. Lets one task span many tool steps. DONE only ends the "
+            "loop; it does not make the run `completed` (see the command help)"
         ),
         metavar="LOOP",
     ),
@@ -642,12 +645,14 @@ def work(
 ) -> None:
     """Closed loop — dispatch a task to ChatGPT which DOES it on the local project via
     its chatgpt-use MCP connector (read/build/test/logs), then reports back. Requires
-    the connector connected + an `mcp --profile full` server running"""
+    the connector connected + an `mcp --profile full` server running. ALWAYS exits
+    `incomplete`: the connector returns no request-correlated record of what it ran,
+    so this side cannot confirm the task was carried out (issue #62). The transcript
+    is the result — treat it as a report, not as proof"""
     _dispatch(
         build_runtime(),
         WorkRequest(
             task=task,
-            retries=retries,
             loop=loop,
             max_turns=max_turns,
             connector=connector,

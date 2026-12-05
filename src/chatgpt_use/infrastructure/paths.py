@@ -98,20 +98,10 @@ def _home() -> Path:
     return Path(home) if home else Path.cwd()
 
 
-def _home_env(windows: bool | None = None) -> str | None:
-    """The home directory the contract asks for on this platform.
+def _home_env() -> str | None:
+    """The home directory the contract asks for.
 
-    Windows resolves `USERPROFILE` and then `HOMEDRIVE`+`HOMEPATH` and ignores
-    `HOME`, like the Rust `platform::home_dir`, so both implementations share
-    one state directory and one lock.
+    `HOME`, because this is a Linux-only program. The platform model is stated
+    in the README, so there is no second resolution order to keep in step.
     """
-    if windows is None:
-        windows = os.name == "nt"
-    if not windows:
-        return os.environ.get("HOME") or None
-    profile = os.environ.get("USERPROFILE")
-    if profile:
-        return profile
-    homedrive = os.environ.get("HOMEDRIVE")
-    homepath = os.environ.get("HOMEPATH")
-    return f"{homedrive}{homepath}" if homedrive and homepath else None
+    return os.environ.get("HOME") or None

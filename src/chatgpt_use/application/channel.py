@@ -23,7 +23,8 @@ wired in the composition root, so this module stays free of Chrome, of
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
-from typing import Protocol
+from contextlib import AbstractAsyncContextManager
+from typing import Any, Protocol
 
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from ..domain.models import CommandOutcome, ErrorInfo
@@ -138,6 +139,20 @@ class Channel:
         self.pacing = pacing
         #: The turn of the last `send`, so its conversation can be recorded.
         self.last_turn: TurnPort | None = None
+
+    def hold(self) -> AbstractAsyncContextManager[Session]:
+        """Hold the surface and one session for a whole multi-turn workflow.
+
+        `run`, `review` and `work` are conversations: every step is a turn in
+        the SAME chat, because that is where the model accumulates context.
+        Opening per step would restart the conversation, and every open costs
+        the account a page load. The lock is held across all of it for the same
+        reason `send` holds it: the tab is shared.
+
+        The cooldown is checked here, like every other door to the browser, and
+        the page load is counted inside the lock.
+        """
+        return _Hold(self)
 
     async def send(
         self, message: str, *, images: Sequence[str] = (), budget: float | None = None
@@ -339,3 +354,27 @@ class Channel:
     @property
     def conversation_id(self) -> str | None:
         return None if self.last_turn is None else self.last_turn.conversation_id
+
+
+class _Hold:
+    """One hold on the surface and one open session, yielded to a workflow."""
+
+    def __init__(self, channel: Channel) -> None:
+        self._channel = channel
+        self._surface: Any = None
+
+    async def __aenter__(self) -> Session:
+        channel = self._channel
+        channel._refuse_if_cooling()
+        self._surface = channel.surface
+        await self._surface.__aenter__()
+        try:
+            session = await channel._open_session()
+        except BaseException:
+            await self._surface.__aexit__(None, None, None)
+            raise
+        channel.last_turn = session.turn
+        return session
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self._surface.__aexit__(None, None, None)

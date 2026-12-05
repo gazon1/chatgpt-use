@@ -15,11 +15,13 @@ a bug in the contract, not a reason to let Python generate one.
 
 ## This contract is not a captured transcript
 
-Most of it is **not** a recording of a run. `src/contract.rs` builds the
-snapshot by calling the same functions the commands call and passing fixed
-inputs — `plain_envelope("the answer")`, `Receipt::accepted("example")`,
-`ChannelError::new(ErrorKind::Busy, …)`. There is nothing to normalize because
-nothing variable is ever produced:
+Most of it is **not** a recording of a run. It is a hand-maintained document
+with fixed inputs baked in (`"the answer"`, `"example"`, a `busy` error), so
+there is nothing to normalize: nothing variable is ever produced. It used to be
+built by `src/contract.rs` calling the same functions the commands call; that
+generator went with the Rust tree, and the Python tests in
+`tests/python/test_contract_coverage.py` are what keep the document tied to the
+code now (see the *Regenerating* section of [`BASELINE.md`](BASELINE.md)).
 
 | Section | Normalized? | Why |
 |---|---|---|

@@ -19,6 +19,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          # The whole history: the cutover test checks that the pinned Rust
+          # reference is still reachable, and a shallow clone cannot see it.
+          fetch-depth: 0
       - name: install the pinned toolchain
         uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
         env:
@@ -33,7 +36,7 @@ jobs:
 
   # The DOM fixture harness: the page probes are checked in, so the harness
   # runs them against the fixtures offline — node and jsdom, never
-  # chatgpt.com and never Chrome. The 54 fixture assertions protect the
+  # chatgpt.com and never Chrome. The 78 fixture assertions protect the
   # merge: a probe that breaks its behavior fails here.
   dom-fixtures:
     runs-on: ubuntu-latest
@@ -58,7 +61,9 @@ jobs:
         run: uv run --locked pytest tests/python/test_dom_fixtures.py
 
   # pytest on the minimum supported Python version, plus a packaging smoke
-  # test that installs the built wheel instead of the source tree.
+  # test that installs the built wheel instead of the source tree. The `grep`
+  # tool needs ripgrep at runtime, so the job installs the version mise.toml
+  # pins, and the floor of the MCP SDK range is checked in the same job.
   # Linux and one Python version: the suite is platform-aware, but a matrix
   # of every OS and every Python version costs more time than it finds. The
   # platform-specific behavior (the process tree, the lock) is exercised by
@@ -77,6 +82,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          # The whole history: the cutover test checks that the pinned Rust
+          # reference is still reachable, and a shallow clone cannot see it.
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
@@ -93,6 +101,39 @@ jobs:
           version: ${{ steps.uv-version.outputs.version }} # the version mise.toml pins
           enable-cache: true
           cache-dependency-glob: "uv.lock"
+      - name: read the ripgrep version mise.toml pins
+        id: rg-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^ripgrep = "\(.*\)"$/\1/p' mise.toml)"
+          test -n "$version" # mise.toml must keep the pin
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: install the pinned ripgrep
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        env:
+          MISE_NO_HOOKS: "1" # git hooks belong to a developer's clone, not CI
+        with:
+          version: "2026.11.16"
+          install: true # runs `mise install`, i.e. only what install_args names
+          # Only ripgrep: this job pins its own Python with setup-python, and
+          # a mise-managed Python on PATH would shadow it.
+          install_args: ripgrep@${{ steps.rg-version.outputs.version }}
+          # The shims and the rest of the mise toolchain stay off PATH: the
+          # Python of this job is the one setup-python installed.
+          add_shims_to_path: false
+          export_path: false
+      - name: put ripgrep on PATH
+        env:
+          RG_VERSION: ${{ steps.rg-version.outputs.version }} # the version mise.toml pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$(mise where "ripgrep@$RG_VERSION")"
+          test -x "$dir/.mise-bins/rg" # mise keeps the executable here
+          echo "$dir/.mise-bins" >> "$GITHUB_PATH"
+      - name: check ripgrep is on PATH
+        run: rg --version
       - run: uv sync --locked
       - run: uv run --locked pytest
       - name: packaging smoke test
@@ -101,32 +142,28 @@ jobs:
         # the generated command from outside the checkout. Offline: the runtime
         # dependencies come from the uv cache.
         run: bash scripts/smoke-wheel.sh
-
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      # The Python port and this binary must exclude each other on the same
-      # lock file, and that check runs the real Python implementation: the
-      # Rust suite needs the project's locked environment for it.
-      - name: read the uv version mise.toml pins
-        id: uv-version
+      # The MCP SDK is imported down to its internals (`mcp.server.auth.*`),
+      # so the supported range is closed and its FLOOR is checked instead of
+      # claimed: the oldest SDK the range allows is installed here and the MCP
+      # and OAuth tests run against it. The ceiling is the locked version,
+      # which the suite above already ran against.
+      - name: read the minimum MCP SDK the range allows
+        id: mcp-version
         shell: bash
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^uv = "\(.*\)"$/\1/p' mise.toml)"
-          test -n "$version" # mise.toml must keep the pin
+          version="$(sed -n 's/^[[:space:]]*"mcp>=\([^,"]*\).*/\1/p' pyproject.toml)"
+          test -n "$version" # pyproject.toml must keep the lower bound
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-        with:
-          version: ${{ steps.uv-version.outputs.version }}
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
-      - run: uv sync --locked
-      - run: cargo test --locked   # offline; never calls chrome-use
+      - name: install the minimum MCP SDK
+        env:
+          MCP_VERSION: ${{ steps.mcp-version.outputs.version }} # the floor pyproject.toml allows
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv pip install --python .venv/bin/python "mcp==$MCP_VERSION"
+      - name: run the MCP tests against the minimum MCP SDK
+        run: uv run --no-sync pytest tests/python/test_mcp*.py
 
   # The Linux release binaries must start on older distros (#6). The binaries
   # are gone since issue #7 replaced them with the Python distribution, so the
@@ -134,9 +171,7 @@ jobs:
   # of a build.
 
   prepare-release:
-    # The Rust tree is the reference implementation until issue #20 removes
-    # it, so its contract tests still gate the release.
-    needs: [test, python-check, python-test, dom-fixtures]
+    needs: [python-check, python-test, dom-fixtures]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

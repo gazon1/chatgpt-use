@@ -11,29 +11,55 @@ and the other infrastructure services arrive with the port that uses them
 
 from __future__ import annotations
 
+import asyncio
 import sys
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
-from collections.abc import Callable
-
+from .adapters.auth.token_store import FileTokenStore
 from .adapters.browser.chrome_use import find_binary
 from .adapters.browser.session import BrowserOpener
 from .adapters.http.app import create_app
+from .adapters.process.runner import SubprocessRunner
+from .adapters.tools.catalog import catalog_for_profile
+from .adapters.tools.executor import ToolExecutor
+from .adapters.tools.skills import SkillRoots
+from .adapters.tools.worktree import GitWorktree
+from .application import init
 from .application.channel import Channel
-from .application.requests import ChannelOptions, CommandRequest
-from .application.use_cases import Ports, execute
-from .domain.enums import BusyPolicy
-from .domain.errors import AppError, ErrorKind
+from .application.requests import (
+    ChannelOptions,
+    CommandRequest,
+    McpRequest,
+)
+from .application.use_cases import (
+    AgentWorkflowPorts,
+    HandoffPorts,
+    LifecyclePorts,
+    McpServerPort,
+    PendingPortError,
+    Ports,
+    execute,
+)
+from .domain.enums import AuthMode, BusyPolicy, McpProfile, PermissionMode
+from .domain.errors import AppError, ErrorKind, RequestStatus
 from .domain.models import CommandOutcome
+from .domain.turn import SendOptions
 from .infrastructure.conversations import ConversationStore
+from .infrastructure.lifecycle import coordinator
 from .infrastructure.paths import Paths
 from .infrastructure.receipts import ReceiptStore
 from .infrastructure.surface_lock import SurfaceLock
 from .infrastructure.throttle import Throttle
 from .infrastructure.upgrade import SystemUpgrade
 
-__all__ = ["Runtime", "build_channel", "build_runtime"]
+__all__ = ["EXECUTOR_TIMEOUT", "Runtime", "build_channel", "build_runtime"]
+
+#: How long a `handoff --execute` run may take before it is killed.
+EXECUTOR_TIMEOUT = 7200.0
 
 #: What the user is told when there is no `chrome-use` to drive.
 MISSING_BINARY = (
@@ -77,6 +103,8 @@ def build_channel(
         profile=options.profile,
         project=options.project,
         timeout=float(options.timeout),
+        options=SendOptions.work() if options.patient else None,
+        connector=options.connector,
         conversation_id=conversation_id,
         on_latch=on_latch,
     )
@@ -169,7 +197,23 @@ def build_runtime() -> Runtime:
     ports = Ports(
         upgrade=SystemUpgrade(),
         serve=_ServePorts(),
-        receipts=ReceiptStore(paths),
+        lifecycle=LifecyclePorts(
+            receipts=ReceiptStore(paths),
+            init=lambda request: init.run(
+                FileTokenStore(paths.auth_file), force=request.force, say=_diagnostic
+            ),
+        ),
+        agent=AgentWorkflowPorts(
+            tool_specs=_specs_for_profile,
+            tool_executor=_tool_executor,
+            workspace=GitWorktree(),
+        ),
+        handoff=HandoffPorts(
+            # Not `None`: a hung `codex exec` or `claude -p` must not hold
+            # the command forever. Two hours is generous for a real coding run.
+            runner=SubprocessRunner(default_timeout=EXECUTOR_TIMEOUT),
+        ),
+        mcp=McpServerPort(server=lambda request: _server(request, paths)),
         say=_diagnostic,
     )
     conversations = ConversationStore(paths)
@@ -177,6 +221,152 @@ def build_runtime() -> Runtime:
         execute=lambda request: execute(
             request, channel=build_channel, ports=ports, conversations=conversations
         )
+    )
+
+
+class _LifecycleCalls:
+    """What the remote MCP server tells the process lifecycle about.
+
+    The protocol adapters may not import the infrastructure layer, so the
+    composition root passes this port in: a SIGTERM has to reach the server
+    and the calls it is serving, or the children they started stay behind.
+    """
+
+    def register(self, task: asyncio.Task[Any] | None) -> None:
+        coordinator.register(task)
+
+    def unregister(self, task: asyncio.Task[Any] | None) -> None:
+        coordinator.unregister(task)
+
+
+async def _server(request: CommandRequest, paths: Paths) -> CommandOutcome:
+    """`mcp` (remote HTTP) and `agent-mcp` (stdio): the two servers.
+
+    They are deliberately different surfaces: `agent-mcp` is called BY an agent
+    and exposes only the ask lifecycle; `mcp` is called BY ChatGPT over a
+    tunnel and exposes the local project tools. Neither is reachable from the
+    other.
+    """
+    from .adapters.mcp import remote
+    from .adapters.mcp import server as stdio
+    from .adapters.mcp.oauth import OAuthServer, policy_from_env
+
+    if isinstance(request, McpRequest):
+        token = request.token or FileTokenStore(paths.auth_file).read()
+        oauth = None
+        if request.auth_mode is AuthMode.oauth:
+            # OAuth mode: the shared secret is the authorization PASSWORD. With
+            # no secret there is nothing to put in front of the form, and an
+            # empty one would unlock it - so the server refuses to start
+            # rather than serve an authorization that anyone can pass.
+            if not token:
+                raise PendingPortError(
+                    "the oauth auth mode needs the shared secret: run "
+                    "`chatgpt-use init` or pass --token"
+                )
+            # The issuer is the address the OPERATOR configures, not one the
+            # request carries: a tunnel's host is the only thing a client
+            # compares the discovery document with.
+            oauth = OAuthServer(token, policy=policy_from_env(host=request.host, port=request.port))
+        cwd = Path(request.cwd) if request.cwd is not None else Path.cwd()
+        skills = (
+            SkillRoots(disabled=True)
+            if request.skills_dir.disabled
+            else SkillRoots(path=request.skills_dir.path)
+        )
+        profile = request.profile.value
+        state_dir = paths.state_dir / "shell" if request.profile is McpProfile.full else None
+        catalog = remote.ToolCatalog(
+            specs=tuple(catalog_for_profile(profile)),
+            executor=_mcp_executor(
+                cwd=cwd,
+                permission_mode=request.permission_mode,
+                skills=skills,
+                state_dir=state_dir,
+                bash_timeout=request.bash_timeout,
+            ),
+            read_only=request.profile is McpProfile.read_only,
+            all_tool_names=frozenset(spec.name for spec in catalog_for_profile("full")),
+        )
+        # The server runs IN this event loop, not in a worker thread: the
+        # lifecycle that owns the process's SIGTERM has to reach the server
+        # and the calls it is serving, and a thread cannot be cancelled into
+        # doing that.
+        await remote.run(
+            catalog,
+            host=request.host,
+            port=request.port,
+            cwd=cwd,
+            profile=profile,
+            permission_mode=request.permission_mode,
+            token=token,
+            oauth=oauth,
+            skills_label=_skills_label(skills),
+            bash_timeout=request.bash_timeout,
+            lifecycle=_LifecycleCalls(),
+        )
+        return CommandOutcome(status=RequestStatus.completed)
+    await stdio.serve_stdio()
+    return CommandOutcome(status=RequestStatus.completed)
+
+
+def _specs_for_profile(profile: str) -> list[dict[str, Any]]:
+    """The tool specs of one profile, as the text protocol and MCP consume them."""
+    return [spec.model_dump(mode="json") for spec in catalog_for_profile(profile)]
+
+
+def _mcp_executor(
+    *,
+    cwd: Path,
+    permission_mode: PermissionMode,
+    skills: SkillRoots,
+    state_dir: Path | None,
+    bash_timeout: int,
+) -> ToolExecutor:
+    """The remote server's executor: a persistent terminal under full profile.
+
+    The shell's lifetime is the server's, so its state directory is chosen
+    here rather than left as process global state (issue #17).
+    """
+    if state_dir is None:
+        return ToolExecutor(
+            cwd=cwd, permission_mode=permission_mode, auto_approve=True, skills=skills
+        )
+    return ToolExecutor.persistent(
+        cwd=cwd,
+        permission_mode=permission_mode,
+        auto_approve=True,
+        skills=skills,
+        state_dir=state_dir,
+        bash_timeout=bash_timeout,
+    )
+
+
+def _skills_label(skills: SkillRoots) -> str:
+    if skills.disabled:
+        return "discovery DISABLED"
+    return f"list_skills/read_skill → {skills.path or '~/.claude/skills'}"
+
+
+def _tool_executor(
+    *, cwd: Path, permission_mode: PermissionMode, auto_approve: bool, profile: str
+) -> ToolExecutor:
+    """The local tools over one workspace.
+
+    The profile is carried by the specs the caller offers: a call to a tool
+    nobody offered is refused by the loop before it reaches the executor, so
+    the executor itself does not filter.
+
+    One cancel flag per executor: the workflow sets it when it is cancelled,
+    and the shell polls it so a running command is killed rather than left
+    behind.
+    """
+    del profile
+    return ToolExecutor(
+        cwd=cwd,
+        permission_mode=permission_mode,
+        auto_approve=auto_approve,
+        cancelled=threading.Event(),
     )
 
 

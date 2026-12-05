@@ -79,7 +79,12 @@ MCP_PORT = 8788
 #: The per-command timeout of the persistent `bash` terminal.
 MCP_BASH_TIMEOUT = 300
 
-#: `work` re-nudges ChatGPT this many extra times when the report is thin.
+#: The default of `work --retries`, which is DEPRECATED and ignored.
+#:
+#: The flag used to re-nudge ChatGPT when its report looked thin. That re-send
+#: was removed (#62: a thin summary does not prove the tools did not run), so
+#: the value now controls nothing. It is kept so the flag still parses and
+#: `--help` still shows it, and the contract says it is deprecated.
 WORK_RETRIES = 1
 
 #: `work` stops after this many turns when `--loop` is set.

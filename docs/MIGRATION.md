@@ -35,7 +35,7 @@ exact bytes**, and a port that changes them breaks that caller.
 | Subprocess deadlines | process | required | P13 | #2 | The `timeout` error kind is part of the contract, not a detail. |
 | `run` (Mode 2) | CLI | **experimental** | P1 | #17 | The product calls it experimental: a text tool protocol over a chat surface. Ship it or remove it on purpose; do not drop it silently. |
 | `serve` (Mode 3) | HTTP/SSE | **experimental** | P10 | #19 | The README calls this "the most ambitious and most fragile mode". The *shape* (routes, SSE order, `tool_use`) is required; the reliability is not a gate. |
-| OAuth mode of the MCP server | HTTP | required | P11 | #18 | Token mode is the default; OAuth is opt-in and its negative paths (`reused code`, `expired`, `invalid PKCE`) are contract. |
+| OAuth mode of the MCP server | HTTP | required | P11 | #18 | Token mode is the default; OAuth is opt-in and its negative paths (`reused code`, `expired`, `invalid PKCE`) are contract. **P11 passes:** the mode is served by `mcp --auth-mode oauth`. |
 | MCP `mcp` (HTTP) | HTTP/JSON-RPC | required | P9 | #18 | ChatGPT calls it; the JSON-RPC codes are exact. |
 | MCP `agent-mcp` (stdio) | stdio/JSON-RPC | required | P9 | #18 | An agent calls it; `busy` is returned at once rather than queued. |
 | Local tools + permission modes | tool layer | required | P8 | #17 | The catalog, the schemas, the destructive/network/substitution rules and the secret-env filter are all contract. |

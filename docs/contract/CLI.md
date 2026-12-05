@@ -118,18 +118,33 @@ Note: `mcp`'s `--profile` is the **tool profile**, not the Chrome profile.
 | `--cwd` | the current directory | Root directory the exposed tools operate in. |
 | `--token` | the token in `~/.chatgpt-use/auth.json` | Shared secret required to call the server. |
 | `--profile` | `read-only` | `read-only` (read_file/list_dir/grep + git_*) or `full` (also write_file/edit_file/bash). |
-| `--permission-mode` | `safe` | `safe` · `trusted` · `dangerous` — how `bash` is gated under `--profile full`. |
-| `--auth-mode` | `token` | `token` (shared-secret Bearer) or `oauth` (OAuth 2.1 Authorization Code + PKCE, S256). |
+| `--permission-mode` | `safe` | `safe` · `trusted` · `dangerous` — how **`bash`** is gated under `--profile full`. It gates nothing else: a remote caller has nobody to ask, so `write_file` and `edit_file` are **auto-approved** on this server in every mode, and the startup banner says so. A token for `--profile full` can change files in the workspace. |
+| `--auth-mode` | `token` | `token` (shared-secret Bearer). `oauth` serves the OAuth 2.1 + PKCE authorization server; the shared secret unlocks the authorization form, and the bearer is the access token it issues. |
 | `--bash-timeout` | `300` | Per-command timeout for the persistent `bash` terminal; `0` means unlimited. |
 | `--skills-dir` | `~/.claude/skills` | Directory exposed to `list_skills`/`read_skill`. An empty string disables skill discovery. |
 
 ### `work`
 
+**Experimental: it always exits `incomplete`.** This is a limitation, not a
+finished end-to-end workflow. The connector runs the tools upstream and returns no
+request-correlated record of what it executed, so this side cannot confirm that the
+task was carried out (#62). It sends a task and returns the report; it cannot
+say the work happened.
+
+The transcript is the result: read it as a report, not as proof. A `STATUS: DONE`
+from the model ends the loop; it does not complete the run. Neither a text
+heuristic nor a global ledger count can settle this — both were tried and
+rejected, because text is the model's own claim and the count is not correlated
+with this request. Whether a reliable correlation can be obtained from the
+connector at all is the open question in #62; if it cannot, this limitation is
+permanent and `run`/`review` (which drive their own tools) are the workflows that
+report real completion.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `TASK` (positional, required) | — | The task ChatGPT carries out on the project through its connector tools. |
-| `--retries` | `1` | Extra nudges when the reply is thin or hedged. |
-| `--loop` | off | Keep going across turns until ChatGPT says `STATUS: DONE` or `--max-turns` is hit. |
+| `--retries` | `1` | Deprecated and ignored. It used to re-nudge a report that looked thin; a thin summary does not prove the tools did not run, so re-sending could repeat work. Kept so existing commands parse. |
+| `--loop` | off | Keep going across turns until ChatGPT says `STATUS: DONE` or `--max-turns` is hit. The marker only ends the loop; the run is still `incomplete` for the reason above. |
 | `--max-turns` | `8` | Hard cap on turns when `--loop` is set. |
 | `--connector` | `chatgpt-use` | The ChatGPT app to @-mention. Empty mentions none. |
 
@@ -205,7 +220,7 @@ writes to stdout.
 | `agent-mcp` | receipt and cancel marker per request; channel events; no ledger line of its own | `cmd::agent_mcp::tests::initialize_result`, `…::tool_list`, `…::tool_result`; `tests/agent_mcp_stdio.rs` |
 | `handoff` | ledger line **always**, dry-run included; with `--execute`, also spawns the executor | `cmd::handoff::tests::test_verdict_blocked_returns_err`, `…::test_verdict_revise_returns_err`, `…::test_render_instruction_proceed` |
 | `init` | creates the state dir, writes `auth.json`, mode 0600 on unix | none — the path is covered through `mcp`, which loads the file `init` writes |
-| `work` | ledger line; drives the MCP connector | `cmd::work::tests::status_done_detected_at_tail`, `…::thin_report_accepts_real_output`, `…::thin_report_flags_hedging` |
+| `work` | ledger line; drives the MCP connector | `tests/python/test_workflows.py::test_an_ambiguous_or_stale_status_marker_is_not_done`, `…::test_a_final_done_marker_is_done`, `…::test_a_thin_report_is_never_re_sent` |
 | `refresh` | opens the settings page in the browser; ledger line | none — browser-driven end to end |
 | `status` | **no request state**: creates no receipt, marker or ledger line, and never touches the browser. It does inherit the process-wide update check (below) | `receipt::tests::only_a_proven_unsent_request_frees_its_id`; `tests/contract_cli.rs::status_with_an_unknown_id_fails_the_same_way` |
 | `resume` | updates the receipt; never sends | `cmd::resume::tests::attaches_to_a_detached_request_with_a_conversation`, `…::never_attaches_under_a_live_owner`, `…::a_request_without_a_conversation_is_submission_unknown_not_resent` |
@@ -374,8 +389,9 @@ argv, where every process on the machine can read it.
 
 Nothing else is read, and no other secret is read from the environment: the `bash`
 tool rebuilds the child's environment without secret-looking names. A test in
-`src/contract.rs` scans the shipped source and fails if a variable is read
-without being listed here.
+`tests/python/test_contract_coverage.py` checks the contract against the code;
+the environment list itself is maintained in
+[`contract.json`](contract.json) → `environment`.
 
 ## Install, upgrade, release
 

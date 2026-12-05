@@ -117,6 +117,8 @@ def test_latch_calls_callback_only_once() -> None:
 
 
 def test_latch_rejects_unsafe_conversation_id() -> None:
+    from chatgpt_use.infrastructure.conversations import ConversationStoreError
+
     conversation = _conversation(FakePage())
-    with pytest.raises(Exception):
+    with pytest.raises(ConversationStoreError):
         conversation.latch("bad/id")

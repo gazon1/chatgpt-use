@@ -366,9 +366,11 @@ def test_named_conversation_opens_pinned_url(rig: Rig) -> None:
     assert seen == ["123e4567-e89b-12d3-a456-426614174000"]
 
 
-
 def test_named_conversation_rejects_unsafe_id(rig: Rig) -> None:
-    with pytest.raises(Exception):
+    # `validate_conversation_id` raises the store's own error for an unsafe id.
+    from chatgpt_use.infrastructure.conversations import ConversationStoreError
+
+    with pytest.raises(ConversationStoreError):
         asyncio.run(
             connect(
                 binary="/nonexistent/chrome-use",
@@ -380,7 +382,9 @@ def test_named_conversation_rejects_unsafe_id(rig: Rig) -> None:
         )
 
 
-def test_named_conversation_in_place_reopen_skips_project(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_named_conversation_in_place_reopen_skips_project(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
     opened: list[str | None] = []
 
     class ConvoChrome(FakeChrome):
@@ -415,7 +419,7 @@ def test_named_conversation_in_place_reopen_skips_project(rig: Rig, monkeypatch:
     )
     assert opened == ["in-place"]
     assert seen == ["123e4567-e89b-12d3-a456-426614174000"]
-    assert not any("open" == c[0] for c in rig.chromes[0].calls)
+    assert not any(c[0] == "open" for c in rig.chromes[0].calls)
 
 
 def test_named_conversation_uses_explicit_profile(rig: Rig) -> None:
