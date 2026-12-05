@@ -92,6 +92,9 @@ class FakeSession:
     async def refresh(self, connector: str, url: str, *, timeout: float):
         raise AssertionError("not used")
 
+    async def set_title(self, title: str, *, timeout: float) -> bool:
+        raise AssertionError("not used")
+
 
 class FakeOpener:
     def __init__(self, prompt: FakePrompt) -> None:

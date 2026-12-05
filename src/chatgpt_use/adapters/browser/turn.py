@@ -1312,22 +1312,31 @@ class TurnRunner:
         Filing re-routes the open conversation to its project URL and the
         composer is gone for that moment, so it has to happen at the START of
         a turn — never in the middle of one.
+
+        A filing that cannot be verified is a failure, not a warning: the
+        caller asked for the conversation to live in a project, and a prompt
+        sent into a plain chat would answer a different question.
         """
         gizmo = self.conversation.pending_project
         convo_id = self.conversation.convo_id
         if gizmo is None or convo_id is None:
             return
         filed = await self.page.file_into_project(
-            convo_id, gizmo, deadline.remaining("filing the conversation into its project")
+            convo_id,
+            gizmo,
+            self.conversation.project,
+            deadline.remaining("filing the conversation into its project"),
         )
-        if filed:
-            self.progress(f"filed conversation into project {self.conversation.project!r}")
-            self.conversation.pending_project = None
-        else:
-            self.progress(
-                f"warning: could not file the conversation into "
-                f"{self.conversation.project!r}; it stays in a plain chat"
+        if not filed:
+            raise AppError(
+                ErrorKind.error,
+                f"the conversation could not be filed into the project "
+                f"{self.conversation.project!r}, and the membership could not be "
+                "verified; the prompt was not sent",
+                submitted=Submitted.no,
             )
+        self.progress(f"filed conversation into project {self.conversation.project!r}")
+        self.conversation.pending_project = None
 
     # -- the record ---------------------------------------------------------
 

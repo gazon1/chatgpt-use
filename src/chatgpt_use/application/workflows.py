@@ -24,6 +24,7 @@ from ..domain.packets import DelegationPacket, DelegationVerdict
 from . import delegation
 from .agent_loop import RUN_EVIDENCE, AgentPorts, Send, review_evidence, run_agent_loop
 from .ports import ProcessRunner, ReviewWorkspace, ReviewWorkspacePort
+from .tool_protocol import system_prompt
 
 __all__ = [
     "ChannelFactory",
@@ -43,6 +44,10 @@ class Session(Protocol):
     def turn(self) -> Any: ...
 
     async def stop(self, conversation_id: str, *, budget: float) -> None: ...
+
+    async def set_title(self, title: str, *, timeout: float) -> bool:
+        """Set the visible title of the conversation, and report whether it stuck."""
+        ...
 
 
 class ChannelLike(Protocol):
@@ -204,6 +209,12 @@ async def run_review(
                 f"NOT carried into the review worktree ({len(ws.excluded)}): "
                 + ", ".join(ws.excluded)
             )
+        if request.dry_run:
+            # The preview of the FIRST message, built by the same functions the
+            # real run uses: the same merge-base, the same task, the same
+            # read-only catalog. Nothing is sent, so no channel is built and no
+            # tool runs (issue #72).
+            return _dry_run(request, ws, specs_for_profile, say)
         executor = tool_executor(
             cwd=ws.dir,
             permission_mode=PermissionMode.safe,
@@ -212,6 +223,24 @@ async def run_review(
         )
         channel = channel_factory(request.channel)
         async with channel.hold() as session:
+            title = request.chat_title
+            titled = False
+            if title and _conversation_id(session) is not None:
+                # A REUSED conversation already exists, so it can be named
+                # before the review starts: the chat the reviewer fills is
+                # already the one the caller asked for. A title that cannot
+                # be set fails the run here, before any prompt is sent.
+                ok, detail = await _set_title(session, title, request)
+                if not ok:
+                    return CommandOutcome(
+                        status=RequestStatus.failed,
+                        error=ErrorInfo(
+                            kind=ErrorKind.error,
+                            message=f"the chat title could not be set: {detail}",
+                            submitted=Submitted.no,
+                        ),
+                    )
+                titled = True
             outcome = await run_agent_loop(
                 _review_task(request.base, ws.merge_base, request.focus),
                 specs_for_profile("read-only"),
@@ -223,6 +252,22 @@ async def run_review(
                     evidence=review_evidence(_readable_paths(ws)),
                 ),
             )
+            if title and not titled:
+                # A NEW conversation only gets its id with its first turn,
+                # so this is the earliest the title can be set. The review
+                # has happened by now: it is not resent, and no second
+                # conversation is created.
+                ok, detail = await _set_title(session, title, request)
+                if not ok:
+                    return CommandOutcome(
+                        status=RequestStatus.failed,
+                        text=outcome.text or "",
+                        error=ErrorInfo(
+                            kind=ErrorKind.error,
+                            message=f"the chat title could not be set: {detail}",
+                            submitted=Submitted.yes,
+                        ),
+                    )
         return _with_exclusions(outcome, ws.excluded)
     except Exception as exc:
         return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
@@ -231,6 +276,57 @@ async def run_review(
         # `asyncio.CancelledError`, which is a `BaseException` and would slip
         # past `except Exception`, leaving the worktree registered on disk.
         _cleanup([ws], request.keep, say, workspace)
+
+
+def _dry_run(
+    request: Any,
+    ws: ReviewWorkspace,
+    specs_for_profile: SpecsForProfile,
+    say: Callable[[str], None],
+) -> CommandOutcome:
+    """The exact first message a review would send, as the whole result.
+
+    The payload is the text the agent loop sends as its first turn, built by
+    the same system_prompt and the same read-only catalog — so what the
+    caller inspects is what ChatGPT would receive, not a copy of it.
+    """
+    specs = specs_for_profile("read-only")
+    task = _review_task(request.base, ws.merge_base, request.focus)
+    payload = system_prompt(specs, task)
+    names = ", ".join(str(spec.get("name", "")) for spec in specs)
+    say(f"dry-run: repository {Path.cwd()}")
+    say(f"dry-run: base {request.base}, merge-base {ws.merge_base}")
+    say(f"dry-run: {ws.changed_files} changed file(s), {len(ws.excluded)} excluded")
+    if ws.excluded:
+        say("dry-run: excluded " + ", ".join(ws.excluded))
+    say(f"dry-run: {len(specs)} tool(s): {names}")
+    say(f"dry-run: payload {len(payload)} characters, {len(payload.encode('utf-8'))} UTF-8 bytes")
+    return CommandOutcome(status=RequestStatus.completed, text=payload)
+
+
+def _conversation_id(session: Any) -> str | None:
+    """The conversation the session is in, once ChatGPT has given it one."""
+    turn = getattr(session, "turn", None)
+    conversation_id = getattr(turn, "conversation_id", None)
+    return conversation_id if isinstance(conversation_id, str) and conversation_id else None
+
+
+async def _set_title(session: Any, title: str, request: Any) -> tuple[bool, str]:
+    """Set the visible title of the conversation, through the page's own UI.
+
+    The second value is what went wrong, for the caller that has to report
+    it: a title that could not be set is a failure of this run, not
+    something to try again silently.
+    """
+    try:
+        ok = await session.set_title(title, timeout=min(30.0, float(request.channel.timeout)))
+    except AppError as exc:
+        return False, exc.message
+    except Exception as exc:  # pragma: no cover - the adapter's own failure
+        return False, str(exc)
+    if ok:
+        return True, ""
+    return False, f"the page did not show the title {title!r} after the rename"
 
 
 def _with_exclusions(outcome: CommandOutcome, excluded: Sequence[str]) -> CommandOutcome:

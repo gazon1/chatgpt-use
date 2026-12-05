@@ -27,7 +27,7 @@ RUN_PATTERN = re.compile(r'run\("([a-z_]+)"\)')
 #: Probes that exist only in the port. The checked-in baseline has no such
 #: path, so there is nothing to compare them with; the Python set dumps them
 #: and the harness runs them there.
-PORT_ONLY = frozenset({"rejection"})
+PORT_ONLY = frozenset({"rejection", "project_ui", "chat_title"})
 
 
 def _used_probes() -> set[str]:

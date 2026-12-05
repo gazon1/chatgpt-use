@@ -509,7 +509,9 @@ class FakePage:
     async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
         return None
 
-    async def file_into_project(self, convo_id: str, gizmo_id: str, timeout: float) -> bool:
+    async def file_into_project(
+        self, convo_id: str, gizmo_id: str, name: str, timeout: float
+    ) -> bool:
         return True
 
     async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:

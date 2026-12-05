@@ -139,6 +139,13 @@ class ReviewRequest(CommandRequest):
     focus: str | None = None
     max_steps: int = REVIEW_MAX_STEPS
     keep: bool = False
+    #: Print the exact first message the review would send, and send nothing
+    #: (issue #72).
+    dry_run: bool = False
+    #: The local name of a persistent ChatGPT conversation (issue #71).
+    conversation: str | None = None
+    #: The visible title of that conversation, set through the page's own UI.
+    chat_title: str | None = None
     channel: ChannelOptions = field(default_factory=ChannelOptions)
 
 

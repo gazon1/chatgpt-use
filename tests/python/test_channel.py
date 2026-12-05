@@ -120,6 +120,9 @@ class FakeSession:
         self.refreshed.append((connector, url))
         return self.outcome
 
+    async def set_title(self, title: str, *, timeout: float) -> bool:
+        raise AssertionError("not used")
+
 
 class FakeOpener:
     """What opens the session — and what says whether it was asked to."""

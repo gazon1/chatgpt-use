@@ -83,7 +83,7 @@ class Conversation:
         self.project = project
         #: The project to file the conversation into, when the project page
         #: would not render and the conversation had to be born in a plain
-        #: chat instead.
+        #: chat instead. The filing happens before the first turn is sent.
         self.pending_project: str | None = None
         self._on_latch = on_latch
 
@@ -441,7 +441,12 @@ async def enter_project(
 
     A conversation born in the project needs no repair afterwards — but the
     project page has to render, which is not something we control. When it
-    does not, the conversation is filed into the project afterwards instead.
+    does not, the conversation is filed into the project afterwards instead,
+    and that filing is verified before anything is sent.
+
+    A project that cannot be found or created is a failure: the caller
+    asked for a project, and a plain chat would answer a different
+    question.
     """
     say = say or (lambda _message: None)
     name = project.strip()
@@ -449,15 +454,18 @@ async def enter_project(
         return
     resolved = await page.ensure_project(name, deadline.bounded(30.0, "resolving the project"))
     if resolved is None:
-        say(f"warning: project {name!r} unavailable; using a plain chat")
-        return
+        raise AppError(
+            ErrorKind.error,
+            f"the ChatGPT project {name!r} could not be found or created through the "
+            "ChatGPT UI, so the conversation cannot be filed into it",
+        )
     gizmo, created = resolved
     say(f"using project {name!r}" + (" (created)" if created else ""))
     if await _open_project_page(page, gizmo, deadline):
         return
     say(
-        f"warning: the project page didn't load; starting in a plain chat and "
-        f"filing the conversation into {name!r} afterwards"
+        f"the project page for {name!r} did not load; starting in a plain chat and "
+        f"filing the conversation into it before anything is sent"
     )
     await page.open(WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening a fresh chat"))
     await conversation.wait_composer(deadline, 15)

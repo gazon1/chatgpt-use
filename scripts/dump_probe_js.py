@@ -31,9 +31,11 @@ from chatgpt_use.adapters.browser.page import (
     JS_STATE,
     JS_TAG_UPLOAD,
     JS_USER_TURNS,
+    js_chat_title,
     js_connector_pill,
     js_insert_text,
     js_mention_menu,
+    js_project_ui,
     js_upload_state,
 )
 
@@ -59,6 +61,14 @@ PROBES: dict[str, str] = {
     # The connector flow: the `@`-mention menu, and the pill it leaves.
     "mention_menu": js_mention_menu("chatgpt-use"),
     "connector_pill": js_connector_pill("chatgpt-use"),
+    # The Project operations (issue #70): the page's own list of projects,
+    # its new-project dialog and the chat menu that files a conversation
+    # into a project. One probe, several steps.
+    "project_ui": js_project_ui("lookup", "chatgpt-use"),
+    # The visible chat title (issue #71): the conversation's own menu, its
+    # rename entry, the name field and the read-back. One probe, several
+    # steps.
+    "chat_title": js_chat_title("set", "#3373", "11111111-2222-3333-4444-555555555555"),
 }
 
 

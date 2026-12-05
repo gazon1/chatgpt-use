@@ -5,8 +5,11 @@ module — `filesystem` (read/write/edit/list), `search` (grep on ripgrep),
 `shell`, `skills`, and `adapters/git` for git — and this class wires them to one
 workspace, one permission mode and one approval decision.
 
-It knows the domain (ToolSpec/ToolResult shapes are domain packets) and nothing
-else from the project: no application, no CLI, no browser, no other adapters.
+It knows the domain (ToolSpec/ToolResult shapes are domain packets) and
+nothing else from the project but the boundary map allows: the ports it
+implements (`application.ports`), the git facade (`adapters/git`) and the
+shared bounded capture (`adapters.process.output`). No application use case,
+no CLI, no browser, no other adapter.
 
 Paths are confined to a workspace root. Shell commands are gated by the frozen
 permission policy. Results are capped at the contract's limit.

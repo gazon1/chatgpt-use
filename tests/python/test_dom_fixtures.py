@@ -34,6 +34,7 @@ REFERENCE = REPO / "scripts" / "probe-js"
 PORT_PROBES = frozenset(
     {
         "assistant_count.js",
+        "chat_title.js",  # the port's probe; the baseline has no such path
         "chat_loading.js",
         "clear_composer.js",
         "click_retry.js",
@@ -45,6 +46,7 @@ PORT_PROBES = frozenset(
         "insert_hello.js",
         "last_assistant.js",
         "mention_menu.js",
+        "project_ui.js",  # the port's probe; the baseline has no such path
         "rejection.js",  # the port's probe; the baseline has no such path
         "state.js",
         "tag_upload.js",
