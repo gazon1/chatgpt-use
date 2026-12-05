@@ -507,7 +507,7 @@ class BearerVerifier:
     def __init__(self, token: str | None) -> None:
         self.token = token
 
-    def accepts(self, presented: str | None) -> bool:
+    def accepts(self, presented: str | None, scope: Mapping[str, Any] | None = None) -> bool:
         if self.token is None:
             return True
         return presented is not None and hmac.compare_digest(presented, self.token)
@@ -623,7 +623,7 @@ def build_app(
         # SDK's own bearer middleware stays out of it — its 401 is not the
         # contract's body, and the contract's gate answers both modes the
         # same way.
-        app = TokenGate(app, OAuthTokenVerifier(oauth.provider), allow_query=False)
+        app = TokenGate(app, OAuthTokenVerifier(oauth.provider, oauth.policy), allow_query=False)
     elif token is not None:
         # Token mode: the contract's own gate. The SDK's bearer middleware is
         # the OAuth path (`?token=` is not part of it), and the contract fixes
@@ -667,6 +667,14 @@ def build_server(app: object, *, host: str, port: int) -> Any:
         # flight, which turns one client that keeps a connection open into a
         # shutdown that never finishes.
         timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT,
+        # Uvicorn's own proxy-header middleware is OFF. It rewrites the
+        # peer address into the one the client claims, and this server
+        # decides for itself whether a forwarding header is believed: the
+        # peer has to be on `CHATGPT_USE_TRUSTED_PROXIES` first
+        # (`oauth._forwarded_issuer`). Uvicorn's default trusts every
+        # loopback peer, which would make that decision for it — and
+        # `forwarded-allow-ips="*"` would trust every client on earth.
+        proxy_headers=False,
     )
     server = uvicorn.Server(config)
     server.capture_signals = _no_signal_handling  # type: ignore[method-assign]
@@ -939,9 +947,14 @@ class BodyLimit:
 
 
 class TokenGateVerifier(Protocol):
-    """What the token gate asks: does this presented token pass?"""
+    """What the token gate asks: does this presented token pass?
 
-    def accepts(self, presented: str | None) -> bool: ...
+    The scope of the request is passed along: a token can be bound to a
+    resource (RFC 8707), and only the request knows which resources this
+    server serves for it.
+    """
+
+    def accepts(self, presented: str | None, scope: Mapping[str, Any] | None = None) -> bool: ...
 
 
 class TokenGate:
@@ -980,7 +993,7 @@ class TokenGate:
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         is_http = scope.get("type") == "http"
         guarded = is_http and scope.get("method") in self.GUARDED
-        if guarded and not self.verifier.accepts(_presented(scope, self.allow_query)):
+        if guarded and not self.verifier.accepts(_presented(scope, self.allow_query), scope):
             body = json.dumps(self.UNAUTHORIZED).encode()
             await send(
                 {

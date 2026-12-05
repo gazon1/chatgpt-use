@@ -2339,6 +2339,10 @@
     }
   },
   "oauth": {
+    "body_limits": {
+      "max_request_body_bytes": 4194304,
+      "note": "Every OAuth endpoint refuses a request body over the limit before the body is read. The limit is the MCP SDK's own (`mcp.server.transport_security`): it counts the declared length AND the bytes that arrive, so a chunked body without a `Content-Length` is refused as well. The authorization form is one of these endpoints — the form is parsed only after the body is known to fit."
+    },
     "discovery": {
       "authorization_endpoint": "http://localhost:8788/authorize",
       "code_challenge_methods_supported": [
@@ -2411,6 +2415,15 @@
         "error": "temporarily_unavailable",
         "status": 503
       }
+    },
+    "resource": {
+      "alias_path": "/mcp",
+      "note": "RFC 8707: a token is bound to the resource it was issued for. This server serves two resources — its canonical address and the `/mcp` alias of it — and the tools route accepts a token only for one of them. An authorization request that names any other resource is refused with `invalid_request`, a token that carries no binding at all is refused as well, and a refresh keeps the binding of the token it refreshes.",
+      "refusal": "invalid_request",
+      "supported": [
+        "http://localhost:8788",
+        "http://localhost:8788/mcp"
+      ]
     },
     "token_response": {
       "access_token": "<opaque>",

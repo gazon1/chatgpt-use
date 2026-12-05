@@ -168,6 +168,11 @@ _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 #: A name a server can be addressed by: letters, digits, hyphens and dots.
 _HOST_NAME = re.compile(r"[a-z0-9]([a-z0-9_-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]*[a-z0-9])?)*\Z")
 
+#: The path of the `/mcp` alias of the tools route. It is the second
+#: address this server is published under, and the second resource a token
+#: may be issued for.
+_RESOURCE_ALIAS = "/mcp"
+
 
 @dataclass(frozen=True, slots=True)
 class IssuerPolicy:
@@ -353,12 +358,16 @@ class McpOAuthProvider(
         refresh_ttl: int = REFRESH_TOKEN_TTL,
         client_ttl: int = CLIENT_IDLE_TTL,
         max_clients: int = MAX_REGISTERED_CLIENTS,
+        default_resource: str | None = None,
     ) -> None:
         self._code_ttl = code_ttl
         self._token_ttl = token_ttl
         self._refresh_ttl = refresh_ttl
         self._client_ttl = client_ttl
         self._max_clients = max_clients
+        #: The resource a token is bound to when the client names none: the
+        #: canonical address of this server.
+        self._default_resource = default_resource
         self._lock = threading.Lock()
         self._clients: dict[str, _RegisteredClient] = {}
         self._codes: dict[str, AuthorizationCode] = {}
@@ -430,7 +439,7 @@ class McpOAuthProvider(
                 code_challenge=params.code_challenge,
                 redirect_uri=params.redirect_uri,
                 redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
-                resource=params.resource,
+                resource=params.resource or self._default_resource,
             )
         return construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
 
@@ -491,17 +500,38 @@ class McpOAuthProvider(
             self._tokens.pop(token.token, None)
             self._refresh_tokens.pop(token.token, None)
 
-    def accepts_access_token(self, token: str | None) -> bool:
-        """Is this a live access token of THIS server?
+    @property
+    def resources(self) -> frozenset[str]:
+        """The resources this provider issues tokens for.
+
+        A provider that was told no canonical address issues tokens with no
+        binding at all — and the gate refuses those.
+        """
+        if self._default_resource is None:
+            return frozenset()
+        return frozenset({self._default_resource, f"{self._default_resource}{_RESOURCE_ALIAS}"})
+
+    def accepts_access_token(
+        self, token: str | None, resources: frozenset[str] | None = None
+    ) -> bool:
+        """Is this a live access token of THIS server, issued for a resource it serves?
 
         The tool route's gate asks this synchronously, so the answer comes
         from the same state the SDK's verifier reads.
+
+        A token is bound to the resource it was issued for (RFC 8707), so a
+        token issued for another resource — or for none at all — is not
+        accepted here.
         """
         if token is None:
             return False
         with self._lock:
             self._prune_tokens()
-            return token in self._tokens
+            stored = self._tokens.get(token)
+            if stored is None:
+                return False
+            allowed = self.resources if resources is None else resources
+            return stored.resource is not None and stored.resource in allowed
 
     # -- the state --------------------------------------------------------
 
@@ -609,6 +639,7 @@ class SecretAuthorizationHandler(AuthorizationHandler):
     """
 
     secret: str = ""
+    policy: IssuerPolicy = DEFAULT_ISSUER_POLICY
 
     async def handle(self, request: Request) -> Response:
         if request.method != "POST":
@@ -621,6 +652,9 @@ class SecretAuthorizationHandler(AuthorizationHandler):
                 _form_html(_hidden_fields(fields), "wrong password"),
                 status_code=400,
             )
+        refusal = self._resource_refusal(request, form.get("resource"))
+        if refusal is not None:
+            return refusal
         return await super().handle(request)
 
     async def _form(self, request: Request) -> Response:
@@ -631,12 +665,12 @@ class SecretAuthorizationHandler(AuthorizationHandler):
         in.
         """
         params = request.query_params
-        refusal = await self._refusal(params)
+        refusal = await self._refusal(request, params)
         if refusal is not None:
             return refusal
         return HTMLResponse(_form_html(_hidden_fields(params)))
 
-    async def _refusal(self, params: Mapping[str, str]) -> Response | None:
+    async def _refusal(self, request: Request, params: Mapping[str, str]) -> Response | None:
         """The SDK's refusal for a request that is not a good one."""
         try:
             parsed = AuthorizationRequest.model_validate(params)
@@ -650,7 +684,24 @@ class SecretAuthorizationHandler(AuthorizationHandler):
             client.validate_scope(parsed.scope)
         except (InvalidRedirectUriError, InvalidScopeError) as error:
             return _error("invalid_request", error.message)
-        return None
+        return self._resource_refusal(request, parsed.resource)
+
+    def _resource_refusal(self, request: Request, resource: object) -> Response | None:
+        """The refusal for a resource this server does not serve.
+
+        A token is bound to the resource it was issued for, so a resource
+        this server does not serve cannot be issued for: the client is told
+        now, instead of holding a token that is refused later.
+        """
+        if not isinstance(resource, str) or not resource:
+            return None
+        allowed = _resources(_peer(request), request.headers, self.policy)
+        if resource in allowed:
+            return None
+        return _error(
+            "invalid_request",
+            f"the resource {resource!r} is not one this server serves",
+        )
 
 
 def _error(error: str, description: str) -> Response:
@@ -750,27 +801,45 @@ def _issuer(request: Request, policy: IssuerPolicy) -> str:
     """
     if policy.public_url is not None:
         return policy.public_url
-    forwarded = _forwarded_issuer(request, policy)
+    forwarded = _forwarded_issuer(_peer(request), request.headers, policy)
     if forwarded is not None:
         return forwarded
     return policy.local_origin
 
 
-def _forwarded_issuer(request: Request, policy: IssuerPolicy) -> str | None:
+def _peer(request: Request) -> str | None:
+    """The address of the socket the request arrived on.
+
+    It is the PEER — the proxy in front of the server, when there is one —
+    and not the client behind it. The forwarding headers are believed only
+    after this address is found on the list of trusted proxies.
+    """
+    client = request.client
+    return client.host if client is not None else None
+
+
+def _forwarded_issuer(
+    peer: str | None, headers: Mapping[str, str], policy: IssuerPolicy
+) -> str | None:
     """The issuer a TRUSTED proxy named, or None.
 
     Only a request that came from one of the configured proxies is
     believed, and the host it names has to be on the allowlist: a proxy
     that forwards a host nobody allowed would publish an issuer the
     operator does not control.
+
+    The peer is the address of the socket the request arrived on. Uvicorn's
+    own proxy-header middleware would rewrite it into the address the
+    client claims, so this server turns that middleware off (in
+    `remote.build_server`) and reads the forwarding headers here, where
+    the trust decision is made.
     """
-    client = request.client
-    if client is None or client.host not in policy.trusted_proxies:
+    if peer is None or peer not in policy.trusted_proxies:
         return None
-    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    proto = (headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     if proto not in ("http", "https"):
         return None
-    forwarded = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    forwarded = headers.get("x-forwarded-host") or headers.get("host") or ""
     forwarded = forwarded.split(",")[0].strip()
     parsed = _authority(forwarded)
     if parsed is None:
@@ -783,6 +852,50 @@ def _forwarded_issuer(request: Request, policy: IssuerPolicy) -> str | None:
     host = f"[{name}]" if ":" in name else name
     authority = f"{host}:{port}" if port else host
     return f"{proto}://{authority}"
+
+
+def _canonical_base(policy: IssuerPolicy) -> str:
+    """The address this server is known by: the configured one, else its own.
+
+    It is the base of the issuer and of the resources a token may be issued
+    for — the same address, spelled the same way.
+    """
+    return policy.public_url or policy.local_origin
+
+
+def _resources(
+    peer: str | None, headers: Mapping[str, str], policy: IssuerPolicy
+) -> frozenset[str]:
+    """The resources this server serves (RFC 8707).
+
+    The canonical address and its `/mcp` alias — the two the protected-
+    resource document publishes — and, when a TRUSTED proxy forwards one,
+    the address it names.
+    """
+    base = _canonical_base(policy)
+    found = {base, f"{base}{_RESOURCE_ALIAS}"}
+    if policy.public_url is None:
+        forwarded = _forwarded_issuer(peer, headers, policy)
+        if forwarded is not None:
+            found |= {forwarded, f"{forwarded}{_RESOURCE_ALIAS}"}
+    return frozenset(found)
+
+
+def _scope_resources(scope: Mapping[str, Any] | None, policy: IssuerPolicy) -> frozenset[str]:
+    """The resources of the request this scope belongs to.
+
+    The scope carries the peer address and the headers of the request, so
+    a trusted proxy's forwarding headers are read here the same way the
+    authorization handler reads them.
+    """
+    if scope is None:
+        return _resources(None, {}, policy)
+    client = scope.get("client")
+    peer = client[0] if client else None
+    headers: dict[str, str] = {}
+    for name, value in scope.get("headers") or ():
+        headers[name.decode("latin-1").lower()] = value.decode("latin-1")
+    return _resources(peer, headers, policy)
 
 
 def _host_refused(request: Request, policy: IssuerPolicy) -> Response | None:
@@ -878,7 +991,7 @@ def build_oauth_routes(
             methods=["POST", "OPTIONS"],
         )
     )
-    handler = SecretAuthorizationHandler(provider, secret)
+    handler = SecretAuthorizationHandler(provider, secret, policy)
     routes.append(
         Route(
             DISCOVERY_PATH,
@@ -944,11 +1057,20 @@ class OAuthTokenVerifier:
     what the MCP route accepts.
     """
 
-    def __init__(self, provider: McpOAuthProvider) -> None:
+    def __init__(
+        self, provider: McpOAuthProvider, policy: IssuerPolicy = DEFAULT_ISSUER_POLICY
+    ) -> None:
         self._provider = provider
+        self._policy = policy
 
-    def accepts(self, presented: str | None) -> bool:
-        return self._provider.accepts_access_token(presented)
+    def accepts(self, presented: str | None, scope: Mapping[str, Any] | None = None) -> bool:
+        """Is this a token of this server, issued for a resource it serves?
+
+        A token is bound to a resource (RFC 8707), so the question is asked
+        per request: a token issued for another resource is not accepted
+        here.
+        """
+        return self._provider.accepts_access_token(presented, _scope_resources(scope, self._policy))
 
 
 class OAuthServer:
@@ -957,5 +1079,5 @@ class OAuthServer:
     def __init__(self, secret: str, *, policy: IssuerPolicy = DEFAULT_ISSUER_POLICY) -> None:
         self.secret = secret
         self.policy = policy
-        self.provider = McpOAuthProvider()
+        self.provider = McpOAuthProvider(default_resource=_canonical_base(policy))
         self.routes = build_oauth_routes(self.provider, secret, policy)

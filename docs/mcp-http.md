@@ -146,6 +146,28 @@ the tests that decide it are in `tests/python/test_mcp_protocol.py`.
   route is NOT host-checked: it is reached through the very tunnel whose host
   the operator may not be able to enumerate, and it publishes no issuer.
 
+  The **trust is decided by the server, not by uvicorn**. Uvicorn's own
+  proxy-header middleware is off (`proxy_headers=False` in `build_server`):
+  it rewrites the peer address into the address the client claims, and the
+  decision would then be made about the client instead of the proxy. The
+  server reads `X-Forwarded-Proto` and `X-Forwarded-Host` itself, and only
+  after the PEER — the address the connection came from — is found in
+  `CHATGPT_USE_TRUSTED_PROXIES`. `forwarded-allow-ips="*"` is not used: it
+  would believe the forwarding headers of every client on the internet.
+
+  A **token is bound to a resource** (RFC 8707). This server serves two: its
+  canonical address and the `/mcp` alias of it. The MCP route accepts a token
+  only for one of them, so an authorization request that names any other
+  resource is refused with `invalid_request`, a token that carries no binding
+  at all is refused as well, and a refresh keeps the binding of the token it
+  refreshes.
+
+  Every OAuth endpoint refuses a **body over 4 MiB before the body is read** —
+  the authorization form included, since it is the one endpoint an
+  unauthenticated client may POST to. The limit is the MCP SDK's own, and it
+  counts the declared length AND the bytes that arrive, so a chunked body
+  without a `Content-Length` is refused too.
+
   The state is **process-local**: clients and codes do not survive a restart
   (the contract says so). A code lives ten minutes, an access token an hour.
 

@@ -12,12 +12,17 @@ SDK's. The authorization form in front of them is this project's own.
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
 
 import anyio
 import httpx
 import pytest
+from mcp.server.auth.provider import AuthorizationParams
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
+from mcp.shared.auth import OAuthClientInformationFull
+from pydantic import AnyHttpUrl
 
 from chatgpt_use.adapters.mcp import remote
 from chatgpt_use.adapters.mcp.oauth import (
@@ -25,7 +30,9 @@ from chatgpt_use.adapters.mcp.oauth import (
     PUBLIC_URL_ENV,
     TRUSTED_PROXIES_ENV,
     IssuerPolicy,
+    McpOAuthProvider,
     OAuthServer,
+    OAuthTokenVerifier,
     policy_from_env,
 )
 from chatgpt_use.adapters.tools.catalog import catalog_for_profile
@@ -84,9 +91,17 @@ def _params(client_id: str) -> dict[str, str]:
     }
 
 
-async def _authorize(client: httpx.AsyncClient, client_id: str, password: str = PASSWORD) -> str:
+async def _authorize(
+    client: httpx.AsyncClient,
+    client_id: str,
+    password: str = PASSWORD,
+    resource: str | None = None,
+) -> str:
     """The authorization code of one form submission."""
-    response = await client.post("/authorize", data={**_params(client_id), "password": password})
+    data = {**_params(client_id), "password": password}
+    if resource is not None:
+        data["resource"] = resource
+    response = await client.post("/authorize", data=data)
     assert response.status_code == 302, response.text
     return str(response.headers["location"]).split("code=")[1].split("&")[0]
 
@@ -632,3 +647,302 @@ def test_the_protected_resource_of_the_mcp_alias_is_served(tmp_path: Path, path:
 
     assert response.status_code == 200
     assert response.json()["resource"].endswith("/mcp")
+
+
+# -- the body limit of the authorization endpoint ----------------------------
+
+
+def test_the_authorize_body_over_the_limit_is_refused(tmp_path: Path) -> None:
+    """A body over the limit is refused before the form is parsed.
+
+    The form is the one endpoint an unauthenticated client may POST to, so
+    the limit has to be the SDK's own: it counts the declared length before
+    the body is read.
+    """
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD))
+    body = b"x" * (DEFAULT_MAX_REQUEST_BODY_SIZE + 1)
+
+    async def call() -> httpx.Response:
+        async with _client(app) as client:
+            return await client.post(
+                "/authorize",
+                content=body,
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            )
+
+    response = anyio.run(call)
+
+    assert OAUTH["body_limits"]["max_request_body_bytes"] == DEFAULT_MAX_REQUEST_BODY_SIZE
+    assert response.status_code == 413
+    assert "password" not in response.text
+
+
+def test_the_authorize_body_over_the_limit_is_refused_without_a_content_length(
+    tmp_path: Path,
+) -> None:
+    """A body that arrives in chunks is counted too.
+
+    A declared length is a claim, and a chunked body carries none: the
+    limit has to count the bytes that actually arrive.
+    """
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD))
+    chunk = b"x" * (1024 * 1024)
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for _ in range(5):
+            yield chunk
+
+    async def call() -> httpx.Response:
+        async with _client(app) as client:
+            return await client.post(
+                "/authorize",
+                content=chunks(),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            )
+
+    response = anyio.run(call)
+
+    assert response.status_code == 413
+    assert "password" not in response.text
+
+
+def test_the_body_limit_does_not_change_the_ordinary_answers(tmp_path: Path) -> None:
+    """A form that fits is answered as before: a code, or a refusal."""
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD))
+
+    async def call() -> tuple[httpx.Response, httpx.Response]:
+        async with _client(app) as client:
+            registration = await _register(client)
+            good = await client.post(
+                "/authorize",
+                data={**_params(registration["client_id"]), "password": PASSWORD},
+            )
+            bad = await client.post(
+                "/authorize",
+                data={**_params(registration["client_id"]), "password": "not-the-secret"},
+            )
+        return good, bad
+
+    good, bad = anyio.run(call)
+
+    assert good.status_code == 302
+    assert "code=" in good.headers["location"]
+    assert bad.status_code == 400
+    assert "not-the-secret" not in bad.text
+
+
+# -- the trust of a proxy behind a real server -------------------------------
+
+
+class _ProjectHost:
+    """A loopback port served by the project's own server construction.
+
+    The ASGI transport of the test client always reports the same peer, so
+    only a real server can show what the server believes about the proxy in
+    front of it.
+    """
+
+    def __init__(self, app: object) -> None:
+        self.app = app
+        self.url = ""
+        self.server: Any = None
+
+    async def __aenter__(self) -> str:
+        self.server = remote.build_server(self.app, host="127.0.0.1", port=0)
+        self.group = anyio.create_task_group()
+        await self.group.__aenter__()
+        self.group.start_soon(self.server.serve)
+        while not self.server.started:
+            await anyio.sleep(0.01)
+        port = self.server.servers[0].sockets[0].getsockname()[1]
+        self.url = f"http://127.0.0.1:{port}"
+        return self.url
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.server.should_exit = True
+        for _ in range(200):
+            if not self.server.started:
+                break
+            await anyio.sleep(0.01)
+        await self.group.__aexit__(exc_type, exc, tb)  # type: ignore[arg-type]
+
+
+def test_a_trusted_proxy_publishes_its_address_behind_a_real_server(tmp_path: Path) -> None:
+    """The forwarding headers are believed only after the PEER is checked.
+
+    Uvicorn's own proxy-header middleware rewrites the peer into the address
+    the client claims, and the trust decision would be made about the client
+    instead of the proxy. This server turns that middleware off, so the peer
+    stays the proxy and the decision stays here.
+    """
+    policy = IssuerPolicy(
+        allowed_hosts=frozenset({"mcp.example.com", "localhost"}),
+        trusted_proxies=frozenset({"127.0.0.1"}),
+    )
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD, policy=policy))
+    host = _ProjectHost(app)
+
+    async def call() -> httpx.Response:
+        async with host as url, httpx.AsyncClient(base_url=url) as client:
+            return await client.get(
+                "/.well-known/oauth-authorization-server",
+                headers={
+                    "host": "mcp.example.com",
+                    "x-forwarded-proto": "https",
+                    "x-forwarded-host": "mcp.example.com",
+                    "x-forwarded-for": "203.0.113.9",
+                },
+            )
+
+    response = anyio.run(call)
+
+    assert response.status_code == 200
+    assert response.json()["issuer"] == "https://mcp.example.com"
+    assert host.server.config.proxy_headers is False
+
+
+# -- the resource a token is bound to -----------------------------------------
+
+
+def test_a_token_for_this_resource_is_accepted(tmp_path: Path) -> None:
+    """A token issued for a resource this server serves opens the route."""
+    oauth = OAuthServer(PASSWORD)
+    app = remote.build_app(_catalog(tmp_path), oauth=oauth)
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    resource = OAUTH["resource"]["supported"][0]
+
+    async def call() -> httpx.Response:
+        async with _client(app) as client:
+            registration = await _register(client)
+            code = await _authorize(client, registration["client_id"], resource=resource)
+            token = await _token(client, registration, code)
+            stored = await oauth.provider.load_access_token(token["access_token"])
+            assert stored is not None
+            assert stored.resource == resource
+        async with _Host(app) as url, httpx.AsyncClient(base_url=url) as client:
+            return await client.post(
+                "/", json=body, headers={"authorization": f"Bearer {token['access_token']}"}
+            )
+
+    response = anyio.run(call)
+
+    assert response.status_code != 401
+
+
+def test_an_authorization_for_another_resource_is_refused(tmp_path: Path) -> None:
+    """The resource is checked before a code is minted."""
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD))
+
+    async def call() -> tuple[httpx.Response, httpx.Response]:
+        async with _client(app) as client:
+            registration = await _register(client)
+            posted = await client.post(
+                "/authorize",
+                data={
+                    **_params(registration["client_id"]),
+                    "password": PASSWORD,
+                    "resource": "https://other.example.com",
+                },
+            )
+            fetched = await client.get(
+                "/authorize",
+                params={
+                    **_params(registration["client_id"]),
+                    "resource": "https://other.example.com",
+                },
+            )
+        return posted, fetched
+
+    posted, fetched = anyio.run(call)
+
+    assert posted.status_code == 400
+    assert posted.json()["error"] == OAUTH["resource"]["refusal"]
+    assert fetched.status_code == 400
+    assert fetched.json()["error"] == OAUTH["resource"]["refusal"]
+
+
+def test_a_token_for_another_resource_is_refused(tmp_path: Path) -> None:
+    """A token issued for another server's resource does not open this one."""
+    other = OAuthServer(PASSWORD, policy=IssuerPolicy(public_url="https://mcp.example.com"))
+    other_app = remote.build_app(_catalog(tmp_path), oauth=other)
+    app = remote.build_app(_catalog(tmp_path), oauth=OAuthServer(PASSWORD))
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+    async def call() -> httpx.Response:
+        async with _client(other_app) as client:
+            registration = await _register(client)
+            code = await _authorize(client, registration["client_id"])
+            token = await _token(client, registration, code)
+        async with _Host(app) as url, httpx.AsyncClient(base_url=url) as client:
+            return await client.post(
+                "/", json=body, headers={"authorization": f"Bearer {token['access_token']}"}
+            )
+
+    response = anyio.run(call)
+
+    assert response.status_code == 401
+    assert response.json() == AUTH["unauthorized_body"]
+
+
+def test_the_refresh_keeps_the_resource(tmp_path: Path) -> None:
+    """A refreshed token is bound to the same resource."""
+    oauth = OAuthServer(PASSWORD)
+    app = remote.build_app(_catalog(tmp_path), oauth=oauth)
+    resource = OAUTH["resource"]["supported"][1]
+
+    async def call() -> Any:
+        async with _client(app) as client:
+            registration = await _register(client)
+            code = await _authorize(client, registration["client_id"], resource=resource)
+            token = await _token(client, registration, code)
+            refreshed = await client.post(
+                "/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": token["refresh_token"],
+                    "client_id": registration["client_id"],
+                    "client_secret": registration["client_secret"],
+                },
+            )
+            assert refreshed.status_code == 200, refreshed.text
+            return await oauth.provider.load_access_token(refreshed.json()["access_token"])
+
+    stored = anyio.run(call)
+
+    assert stored is not None
+    assert stored.resource == resource
+
+
+def test_a_token_without_a_binding_is_refused() -> None:
+    """A token that was issued for no resource at all opens nothing.
+
+    A provider that was told no canonical address issues tokens with no
+    binding, and the gate refuses them: a token is only good for a resource.
+    """
+    provider = McpOAuthProvider()
+    verifier = OAuthTokenVerifier(provider, IssuerPolicy())
+    client = OAuthClientInformationFull(
+        client_id="client-1", redirect_uris=[AnyHttpUrl(REDIRECT_URI)]
+    )
+
+    async def call() -> str:
+        redirect = await provider.authorize(
+            client,
+            AuthorizationParams(
+                state=None,
+                scopes=["mcp"],
+                code_challenge=CHALLENGE,
+                redirect_uri=AnyHttpUrl(REDIRECT_URI),
+                redirect_uri_provided_explicitly=True,
+                resource=None,
+            ),
+        )
+        code = redirect.split("code=")[1].split("&")[0]
+        stored = await provider.load_authorization_code(client, code)
+        assert stored is not None
+        token = await provider.exchange_authorization_code(client, stored)
+        return token.access_token
+
+    access_token = anyio.run(call)
+
+    assert not verifier.accepts(access_token)
