@@ -26,8 +26,11 @@ from pydantic import AnyHttpUrl
 
 from chatgpt_use.adapters.mcp import remote
 from chatgpt_use.adapters.mcp.oauth import (
+    ACCESS_TOKEN_TTL,
     ALLOWED_HOSTS_ENV,
+    AUTHORIZATION_CODE_TTL,
     PUBLIC_URL_ENV,
+    REFRESH_TOKEN_TTL,
     TRUSTED_PROXIES_ENV,
     IssuerPolicy,
     McpOAuthProvider,
@@ -946,3 +949,98 @@ def test_a_token_without_a_binding_is_refused() -> None:
     access_token = anyio.run(call)
 
     assert not verifier.accepts(access_token)
+
+
+# -- the lives of the credentials --------------------------------------------
+
+
+def _server_with_lives(**lives: int) -> OAuthServer:
+    """An OAuth server whose credentials live the lives the test gives.
+
+    The lives of the contract are long, and a test that has to wait one
+    out is a slow test: the test asks for shorter ones instead.
+    """
+    policy = IssuerPolicy()
+    provider = McpOAuthProvider(default_resource=policy.local_origin, **lives)
+    return OAuthServer(PASSWORD, policy=policy, provider=provider)
+
+
+def test_the_lives_are_the_contract_lives() -> None:
+    """The lives the code gives are the lives the contract fixes."""
+    assert OAUTH["lifetimes"]["authorization_code_secs"] == AUTHORIZATION_CODE_TTL
+    assert OAUTH["lifetimes"]["access_token_secs"] == ACCESS_TOKEN_TTL
+    assert OAUTH["lifetimes"]["refresh_token_secs"] == REFRESH_TOKEN_TTL
+
+
+def test_an_expired_authorization_code_is_refused(tmp_path: Path) -> None:
+    """A code whose life is over buys no token."""
+    app = remote.build_app(_catalog(tmp_path), oauth=_server_with_lives(code_ttl=-1))
+
+    async def call() -> httpx.Response:
+        async with _client(app) as client:
+            registration = await _register(client)
+            code = await _authorize(client, registration["client_id"])
+            return await client.post(
+                "/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "code_verifier": VERIFIER,
+                    "redirect_uri": REDIRECT_URI,
+                    "client_id": registration["client_id"],
+                    "client_secret": registration["client_secret"],
+                },
+            )
+
+    response = anyio.run(call)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_grant"
+    assert "expired" in response.json()["error_description"]
+
+
+def test_an_expired_access_token_is_refused(tmp_path: Path) -> None:
+    """A token whose life is over opens no route."""
+    app = remote.build_app(_catalog(tmp_path), oauth=_server_with_lives(token_ttl=-1))
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+    async def call() -> httpx.Response:
+        async with _client(app) as client:
+            registration = await _register(client)
+            code = await _authorize(client, registration["client_id"])
+            token = await _token(client, registration, code)
+        async with _Host(app) as url, httpx.AsyncClient(base_url=url) as client:
+            return await client.post(
+                "/", json=body, headers={"authorization": f"Bearer {token['access_token']}"}
+            )
+
+    response = anyio.run(call)
+
+    assert response.status_code == 401
+    assert response.json() == AUTH["unauthorized_body"]
+
+
+def test_an_expired_refresh_token_is_refused(tmp_path: Path) -> None:
+    """A refresh token whose life is over buys no token."""
+    app = remote.build_app(_catalog(tmp_path), oauth=_server_with_lives(refresh_ttl=-1))
+
+    async def call() -> httpx.Response:
+        async with _client(app) as client:
+            registration = await _register(client)
+            code = await _authorize(client, registration["client_id"])
+            token = await _token(client, registration, code)
+            return await client.post(
+                "/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": token["refresh_token"],
+                    "client_id": registration["client_id"],
+                    "client_secret": registration["client_secret"],
+                },
+            )
+
+    response = anyio.run(call)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_grant"
+    assert "expired" in response.json()["error_description"]

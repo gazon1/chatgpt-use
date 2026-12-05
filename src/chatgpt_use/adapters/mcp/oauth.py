@@ -1076,8 +1076,16 @@ class OAuthTokenVerifier:
 class OAuthServer:
     """The authorization server of the remote MCP server, and its routes."""
 
-    def __init__(self, secret: str, *, policy: IssuerPolicy = DEFAULT_ISSUER_POLICY) -> None:
+    def __init__(
+        self,
+        secret: str,
+        *,
+        policy: IssuerPolicy = DEFAULT_ISSUER_POLICY,
+        provider: McpOAuthProvider | None = None,
+    ) -> None:
         self.secret = secret
         self.policy = policy
-        self.provider = McpOAuthProvider(default_resource=_canonical_base(policy))
+        # A provider of its own: the lives of the credentials are long, and
+        # a test that has to wait one out brings a shorter one.
+        self.provider = provider or McpOAuthProvider(default_resource=_canonical_base(policy))
         self.routes = build_oauth_routes(self.provider, secret, policy)

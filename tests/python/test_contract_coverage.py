@@ -125,6 +125,10 @@ COVERED: dict[str, tuple[str, ...]] = {
         "test_mcp_oauth.py::test_a_token_for_another_resource_is_refused",
         "test_mcp_oauth.py::test_the_refresh_keeps_the_resource",
         "test_mcp_oauth.py::test_a_token_without_a_binding_is_refused",
+        "test_mcp_oauth.py::test_the_lives_are_the_contract_lives",
+        "test_mcp_oauth.py::test_an_expired_authorization_code_is_refused",
+        "test_mcp_oauth.py::test_an_expired_access_token_is_refused",
+        "test_mcp_oauth.py::test_an_expired_refresh_token_is_refused",
     ),
     "mcp.http_server": (
         "test_mcp_http_contract.py::test_the_handshake_answers_with_the_version_the_client_asked_for",
