@@ -432,7 +432,9 @@ class ChromeUsePage:
         # The two UI flows work through this page's script port; neither
         # opens a browser of its own.
         self._projects = ProjectUi(self._run_script)
-        self._titles = ConversationTitleUi(self._run_script)
+        # The title flow needs one more thing than a script: the key press
+        # that saves a rename the dialog has no save button for.
+        self._titles = ConversationTitleUi(self._run_script, self.press)
 
     async def composer(self, timeout: float) -> ComposerState:
         value = await self.chrome.eval(JS_COMPOSER, timeout=timeout)

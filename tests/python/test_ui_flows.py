@@ -99,3 +99,102 @@ def test_a_title_the_page_does_not_show_is_not_a_rename() -> None:
     renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
 
     assert renamed is False
+
+
+# -- the two answers a step can give -----------------------------------------
+
+
+def test_a_step_that_touched_nothing_is_asked_again() -> None:
+    """A `wait` answer means nothing was clicked, so asking again is safe."""
+    port = FakeScripts(
+        {
+            "menu": [
+                {"ok": False, "error": "the page has no entry", "wait": True},
+                {"ok": True},
+            ],
+            "rename": [{"ok": True}],
+            "set": [{"ok": True}],
+            "commit": [{"ok": True, "enter": False}],
+            "read": [{"title": "#3373"}],
+        }
+    )
+
+    renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is True
+    assert port.steps == ["menu", "menu", "rename", "set", "commit", "read"]
+
+
+def test_a_step_that_may_have_clicked_is_not_asked_again() -> None:
+    """A step that fails outright may have clicked: a second click would do it twice."""
+    port = FakeScripts(
+        {"menu": [{"ok": False, "error": "the conversation has no menu of its own"}]}
+    )
+
+    renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is False
+    assert port.steps == ["menu"], "the failed step must not be tried again"
+
+
+def test_a_rename_without_a_save_control_is_saved_by_a_real_enter() -> None:
+    """The Enter is pressed through the browser, not faked inside the page."""
+    pressed: list[str] = []
+
+    async def press(key: str, timeout: float) -> None:
+        pressed.append(key)
+
+    port = FakeScripts(
+        {
+            "menu": [{"ok": True}],
+            "rename": [{"ok": True}],
+            "set": [{"ok": True}],
+            "commit": [{"ok": True, "enter": True}],
+            "read": [{"title": "#3373"}],
+        }
+    )
+
+    renamed = asyncio.run(ConversationTitleUi(port, press).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is True
+    assert pressed == ["Enter"]
+
+
+def test_a_rename_that_needs_a_key_and_cannot_press_one_is_not_a_rename() -> None:
+    """Without a key port no key is pressed, so the title did not change."""
+    port = FakeScripts(
+        {
+            "menu": [{"ok": True}],
+            "rename": [{"ok": True}],
+            "set": [{"ok": True}],
+            "commit": [{"ok": True, "enter": True}],
+        }
+    )
+
+    renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is False
+    assert port.steps == ["menu", "rename", "set", "commit"], "the title is not read back"
+
+
+def test_a_rename_with_a_save_control_does_not_press_a_key() -> None:
+    """The dialog's own save control saves it, so no key press is needed."""
+    pressed: list[str] = []
+
+    async def press(key: str, timeout: float) -> None:
+        pressed.append(key)
+
+    port = FakeScripts(
+        {
+            "menu": [{"ok": True}],
+            "rename": [{"ok": True}],
+            "set": [{"ok": True}],
+            "commit": [{"ok": True, "enter": False}],
+            "read": [{"title": "#3373"}],
+        }
+    )
+
+    renamed = asyncio.run(ConversationTitleUi(port, press).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is True
+    assert pressed == []

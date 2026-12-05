@@ -114,18 +114,29 @@ class LockedConversation:
         return _load_locked(self.path, self.name)
 
     def ensure(self, conversation_id: str) -> ConversationRecord:
-        """Persist the mapping if it is missing; keep the existing one if present.
+        """Persist the mapping if it is missing; check the one that is there.
 
         The read-check-write runs under the caller-held lock, so two invocations
         racing on the same name cannot both claim it. The first persisted id
         wins: a concurrent run that created a different chat must not redirect
         the name at another run mid-flight.
+
+        A name that already points at ANOTHER conversation is a conflict, and
+        it is reported: the caller asked for one chat and would be given
+        another. The mapping is never overwritten — it belongs to whoever
+        wrote it.
         """
         record = ConversationRecord(
             name=self.name, conversation_id=validate_conversation_id(conversation_id)
         )
         existing = self.load()
         if existing is not None:
+            if existing.conversation_id != record.conversation_id:
+                raise ConversationStoreError(
+                    f"conversation {self.name!r} is already bound to "
+                    f"{existing.conversation_id}, not {record.conversation_id}; "
+                    "the name was not changed"
+                )
             return existing
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -244,22 +244,26 @@ class TurnRunner:
         #: refusal that never happened.
         self._rejection_before: RejectionReading | None = None
         #: The hooks that run when the conversation id first appears.
-        self._latch_hooks: list[Callable[[str], Awaitable[None]]] = []
+        self._latch_hooks: list[Callable[[str, float], Awaitable[None]]] = []
 
-    def on_latch(self, hook: Callable[[str], Awaitable[None]]) -> None:
+    def on_latch(self, hook: Callable[[str, float], Awaitable[None]]) -> None:
         """A hook that runs when the conversation id first appears.
 
         The id appears when ChatGPT has persisted the first turn: that is
         the first moment a new conversation can be named (issue #71). The
         hook runs inside the turn, so it must be quick, and a failure in it
         is the caller's to report.
+
+        The hook is told how much of the turn is left: it runs inside the
+        turn's budget, and a hook that opens a budget of its own would
+        overrun the turn it is part of.
         """
         self._latch_hooks.append(hook)
 
-    async def _fire_latch(self, convo_id: str) -> None:
-        """Run the latch hooks, one after the other."""
+    async def _fire_latch(self, convo_id: str, deadline: Deadline) -> None:
+        """Run the latch hooks, one after the other, with what is left."""
         for hook in self._latch_hooks:
-            await hook(convo_id)
+            await hook(convo_id, deadline.left())
 
     @property
     def conversation_id(self) -> str | None:
@@ -287,7 +291,6 @@ class TurnRunner:
         """
         deadline = Deadline.in_seconds(budget)
         await self.conversation.verify(deadline)
-        await self._file_pending_project(deadline)
         await self._upload_images(images, deadline)
 
         # The baselines are read before anything is typed: they say what the
@@ -912,7 +915,7 @@ class TurnRunner:
             if self.conversation.convo_id is None and seen_convo is not None:
                 self.progress(f"pinned to conversation {seen_convo}")
                 self.conversation.latch(seen_convo)
-                await self._fire_latch(seen_convo)
+                await self._fire_latch(seen_convo, deadline)
                 lost_polls = 0
             elif (
                 self.conversation.convo_id is not None and seen_convo == self.conversation.convo_id
@@ -1201,7 +1204,7 @@ class TurnRunner:
             if found is not None:
                 self.progress(f"pinned to conversation {found}")
                 self.conversation.latch(found)
-                await self._fire_latch(found)
+                await self._fire_latch(found, deadline)
         return reply_text
 
     async def await_record(self, budget: float) -> str:
@@ -1324,38 +1327,6 @@ class TurnRunner:
             f"images did not finish uploading in time ({last})",
             submitted=Submitted.no,
         )
-
-    async def _file_pending_project(self, deadline: Deadline) -> None:
-        """File the conversation into its project, before this turn types.
-
-        Filing re-routes the open conversation to its project URL and the
-        composer is gone for that moment, so it has to happen at the START of
-        a turn — never in the middle of one.
-
-        A filing that cannot be verified is a failure, not a warning: the
-        caller asked for the conversation to live in a project, and a prompt
-        sent into a plain chat would answer a different question.
-        """
-        gizmo = self.conversation.pending_project
-        convo_id = self.conversation.convo_id
-        if gizmo is None or convo_id is None:
-            return
-        filed = await self.page.file_into_project(
-            convo_id,
-            gizmo,
-            self.conversation.project,
-            deadline.remaining("filing the conversation into its project"),
-        )
-        if not filed:
-            raise AppError(
-                ErrorKind.error,
-                f"the conversation could not be filed into the project "
-                f"{self.conversation.project!r}, and the membership could not be "
-                "verified; the prompt was not sent",
-                submitted=Submitted.no,
-            )
-        self.progress(f"filed conversation into project {self.conversation.project!r}")
-        self.conversation.pending_project = None
 
     # -- the record ---------------------------------------------------------
 

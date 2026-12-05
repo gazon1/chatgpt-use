@@ -163,9 +163,20 @@ def test_conversation_store_persists_and_reuses(paths: Paths) -> None:
     with store.locked("code-review") as convo:
         assert convo.load() is None
         first = convo.ensure("c-1")
-        second = convo.ensure("c-2")
+        again = convo.ensure("c-1")
     assert first.conversation_id == "c-1"
-    assert second.conversation_id == "c-1"
+    assert again.conversation_id == "c-1"
+    on_disk = json.loads(store.path("code-review").read_text(encoding="utf-8"))
+    assert on_disk == {"name": "code-review", "conversation_id": "c-1"}
+
+
+def test_a_name_bound_to_another_conversation_is_a_conflict(paths: Paths) -> None:
+    """The mapping belongs to whoever wrote it: it is never overwritten."""
+    store = ConversationStore(paths)
+    with store.locked("code-review") as convo:
+        convo.ensure("c-1")
+        with pytest.raises(ConversationStoreError):
+            convo.ensure("c-2")
     on_disk = json.loads(store.path("code-review").read_text(encoding="utf-8"))
     assert on_disk == {"name": "code-review", "conversation_id": "c-1"}
 

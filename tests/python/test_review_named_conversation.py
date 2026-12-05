@@ -48,6 +48,7 @@ class FakeTurn:
         order: list[str] | None = None,
         latch_id: str | None = None,
         raise_on_call: int | None = None,
+        latch_budget: float | None = None,
     ) -> None:
         self.replies = list(replies)
         self.sent: list[str] = []
@@ -55,6 +56,7 @@ class FakeTurn:
         self.order = order if order is not None else []
         self.latch_id = latch_id
         self.raise_on_call = raise_on_call
+        self.latch_budget = latch_budget
         self._hooks: list[Any] = []
 
     def on_latch(self, hook: Any) -> None:
@@ -67,8 +69,13 @@ class FakeTurn:
             raise RuntimeError("the turn died")
         if self.conversation_id is None and self.latch_id is not None:
             self.conversation_id = self.latch_id
+            # The hook is told what is left of the turn: a title operation
+            # opens no budget of its own.
+            left = self.latch_budget
+            if left is None:
+                left = 30.0 if budget is None else float(budget)
             for hook in self._hooks:
-                await hook(self.latch_id)
+                await hook(self.latch_id, left)
         return self.replies[min(len(self.sent), len(self.replies)) - 1]
 
 
@@ -83,6 +90,7 @@ class FakeSession:
         self.turn = turn
         self.order = order if order is not None else []
         self.titles: list[str] = []
+        self.timeouts: list[float] = []
         self.title_ok = title_ok
 
     async def stop(self, conversation_id: str, *, budget: float) -> None:
@@ -90,6 +98,7 @@ class FakeSession:
 
     async def set_title(self, title: str, *, timeout: float) -> bool:
         self.titles.append(title)
+        self.timeouts.append(timeout)
         self.order.append("title")
         return self.title_ok
 
@@ -304,6 +313,56 @@ def test_a_new_conversation_is_titled_when_the_id_appears(
     assert order[0] == "prompt", "the id appears with the first turn"
     assert order.index("title") == 1, "the title is set as soon as the id is there"
     assert order[-1] != "title", "the title is not deferred to the end of the review"
+
+
+def test_the_title_never_outlives_the_turn_that_carries_it(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rename runs inside a turn, so it cannot outlive the turn.
+
+    The turn hands the title operation what is left of its own budget: a
+    slow page must not make the turn overrun.
+    """
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(
+        FakeTurn(REVIEW_REPLIES, order=order, latch_id="c-new", latch_budget=4.0), order=order
+    )
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="#3373"),
+            channel_factory=lambda _options: FakeChannel(session),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed, outcome.error
+    assert session.timeouts == [4.0], "the rename is bounded by the turn"
+
+
+def test_a_standalone_title_has_a_budget_of_its_own(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A title set outside a turn still has a bound of its own."""
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(
+        FakeTurn(REVIEW_REPLIES, conversation_id="c-first", order=order), order=order
+    )
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="#3373"),
+            channel_factory=lambda _options: FakeChannel(session),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed, outcome.error
+    assert session.timeouts == [workflows.TITLE_BUDGET]
 
 
 def test_a_new_conversation_keeps_its_id_when_the_title_fails(
@@ -523,6 +582,6 @@ def test_a_name_that_could_not_be_written_fails_the_run_and_says_the_prompt_was_
     assert outcome.error is not None
     assert outcome.error.submitted is Submitted.yes, "the prompt WAS sent"
     assert "could not be saved" in outcome.error.message
-    assert "another one" in outcome.error.message
+    assert "was not changed" in outcome.error.message
     assert outcome.text == "the review", "the review is reported, not thrown away"
     assert store.attempts == ["c-first", "c-first"], "the write is tried once more"

@@ -37,6 +37,10 @@ __all__ = [
     "run_work",
 ]
 
+#: The seconds a title operation may spend on its own. It never exceeds
+#: what is left of the operation the title belongs to.
+TITLE_BUDGET = 30.0
+
 
 class Session(Protocol):
     """One held browser session: the turn that runs messages in it."""
@@ -243,7 +247,7 @@ async def run_review(
                 # before the review starts: the chat the reviewer fills is
                 # already the one the caller asked for. A title that cannot
                 # be set fails the run here, before any prompt is sent.
-                ok, detail = await _set_title(session, title, request)
+                ok, detail = await _set_title(session, title, request, _title_budget(request))
                 if not ok:
                     return CommandOutcome(
                         status=RequestStatus.failed,
@@ -274,7 +278,7 @@ async def run_review(
             if title and not title_state.titled and title_state.error is None:
                 # The latch never fired: the title is set now, so that a
                 # title that was asked for is a title that is there.
-                ok, detail = await _set_title(session, title, request)
+                ok, detail = await _set_title(session, title, request, _title_budget(request))
                 if ok:
                     title_state.titled = True
                 else:
@@ -328,15 +332,19 @@ def _conversation_id(session: Any) -> str | None:
     return conversation_id if isinstance(conversation_id, str) and conversation_id else None
 
 
-async def _set_title(session: Any, title: str, request: Any) -> tuple[bool, str]:
+async def _set_title(session: Any, title: str, request: Any, budget: float) -> tuple[bool, str]:
     """Set the visible title of the conversation, through the page's own UI.
+
+    `budget` is what is left of the operation the title belongs to: the
+    rename runs inside a turn, and a budget of its own would overrun the
+    turn it is part of.
 
     The second value is what went wrong, for the caller that has to report
     it: a title that could not be set is a failure of this run, not
     something to try again silently.
     """
     try:
-        ok = await session.set_title(title, timeout=min(30.0, float(request.channel.timeout)))
+        ok = await session.set_title(title, timeout=max(0.5, min(TITLE_BUDGET, float(budget))))
     except AppError as exc:
         return False, exc.message
     except Exception as exc:  # pragma: no cover - the adapter's own failure
@@ -344,6 +352,11 @@ async def _set_title(session: Any, title: str, request: Any) -> tuple[bool, str]
     if ok:
         return True, ""
     return False, f"the page did not show the title {title!r} after the rename"
+
+
+def _title_budget(request: Any) -> float:
+    """The seconds a title operation may spend when nothing else bounds it."""
+    return min(TITLE_BUDGET, float(request.channel.timeout))
 
 
 class _Title:
@@ -378,8 +391,8 @@ def _title_on_first_id(
     if register is None:
         return
 
-    async def fire(_convo_id: str) -> None:
-        ok, detail = await _set_title(session, title, request)
+    async def fire(_convo_id: str, budget: float) -> None:
+        ok, detail = await _set_title(session, title, request, budget)
         if ok:
             state.titled = True
         else:

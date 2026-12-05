@@ -1349,6 +1349,14 @@ const titledChat = () => {
   return run;
 };
 
+// The browser pressing Enter on the focused field: the page's own key
+// handler saves the title. The port never fakes this -- it asks the
+// browser for it -- so the fixture does the same.
+const pressEnter = (run) => {
+  const field = run.doc.activeElement;
+  field.dispatchEvent(new run.window.KeyboardEvent("keydown", {key: "Enter", bubbles: true}));
+};
+
 test("the rename goes through the page's own controls, and the title is read back", () => {
   const run = titledChat();
   assert.equal(chatTitle(run, {step: "menu"}).ok, true);
@@ -1356,10 +1364,35 @@ test("the rename goes through the page's own controls, and the title is read bac
   const filled = chatTitle(run, {step: "set", title: "#3373"});
   assert.equal(filled.ok, true, JSON.stringify(filled));
   assert.equal(run.doc.querySelector("input").value, "#3373");
-  assert.equal(chatTitle(run, {step: "commit", title: "#3373"}).ok, true);
+  const commit = chatTitle(run, {step: "commit", title: "#3373"});
+  assert.equal(commit.ok, true, JSON.stringify(commit));
+  assert.equal(commit.enter, true, "the row has no save control: the Enter saves it");
+  pressEnter(run);
   const read = chatTitle(run, {step: "read", title: "#3373"});
   assert.equal(read.ok, true, JSON.stringify(read));
   assert.equal(read.title, "#3373");
+});
+
+test("a rename dialog with its own save control is saved by that control", () => {
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">Old title</a>
+      <button aria-label="More">…</button>
+    </div></nav>
+    <div role="menu" hidden><button role="menuitem">Rename</button></div>
+    <div role="dialog" hidden><input placeholder="Title"/><button>Save</button></div>`);
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
+  });
+  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => {
+    run.doc.querySelector('[role="menu"]').setAttribute("hidden", "");
+    run.doc.querySelector('[role="dialog"]').removeAttribute("hidden");
+  });
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename"}).ok, true);
+  assert.equal(chatTitle(run, {step: "set", title: "#3373"}).ok, true);
+  const commit = chatTitle(run, {step: "commit", title: "#3373"});
+  assert.equal(commit.ok, true, JSON.stringify(commit));
+  assert.equal(commit.enter, false, "the dialog has a save control of its own");
 });
 
 test("a rename that cannot be done is reported, not worked around", () => {
@@ -1391,6 +1424,173 @@ test("the title that is read back is the one the page shows", () => {
   assert.equal(read.title, "Old title");
 });
 
+
+// -- the adversarial cases -------------------------------------------------
+//
+// Every case here is a page that LOOKS like the thing the operation needs,
+// and is not: an id that only starts with the right one, a link in the
+// wrong place, two of everything, a control the page has hidden. The
+// operation must fail closed on each of them -- and it must fail without
+// touching the wrong thing.
+
+test("a conversation whose id only starts with this one is another conversation", () => {
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}9">The other chat</a>
+      <button aria-label="More">…</button>
+    </div></nav>`);
+  const menu = chatTitle(run, {step: "menu"});
+  assert.equal(menu.ok, false, JSON.stringify(menu));
+  const read = chatTitle(run, {step: "read"});
+  assert.equal(read.ok, false, "the other chat's title is not this one's");
+});
+
+test("a conversation link outside the sidebar is not the conversation's entry", () => {
+  const run = page(`<main><a href="/c/${CHAT_CONVO}">Not the sidebar</a>
+    <h1>The chat</h1></main>`);
+  const read = chatTitle(run, {step: "read"});
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.equal(read.title, "The chat", "the link outside the sidebar is not the title");
+  const menu = chatTitle(run, {step: "menu"});
+  assert.equal(menu.ok, false, "there is no sidebar entry to open a menu for");
+});
+
+test("a link to another site is not a conversation of this one", () => {
+  const run = page(`<nav><a href="https://example.com/c/${CHAT_CONVO}">Old title</a></nav>`);
+  const read = chatTitle(run, {step: "read"});
+  assert.equal(read.ok, false, JSON.stringify(read));
+});
+
+test("two sidebar entries for one conversation are ambiguous, and neither is used", () => {
+  const run = page(`<nav>
+      <div class="row"><a href="/c/${CHAT_CONVO}">Old title</a>
+        <button aria-label="More">…</button></div>
+      <div class="row"><a href="/c/${CHAT_CONVO}">Old title</a>
+        <button aria-label="More">…</button></div>
+    </nav>`);
+  const menu = chatTitle(run, {step: "menu"});
+  assert.equal(menu.ok, false, JSON.stringify(menu));
+  const read = chatTitle(run, {step: "read"});
+  assert.equal(read.ok, false, JSON.stringify(read));
+});
+
+test("a heading of another chat is not the title of this conversation", () => {
+  const run = page(`<h1>#3373</h1>`, "https://chatgpt.com/c/aaaaaaaa-1111-2222-3333-444444444444");
+  const read = chatTitle(run, {step: "read"});
+  assert.equal(read.ok, false, JSON.stringify(read));
+});
+
+test("the heading of the conversation's own page is its title", () => {
+  const run = page(`<h1>#3373</h1>`);
+  const read = chatTitle(run, {step: "read"});
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.equal(read.title, "#3373");
+});
+
+test("two headings are ambiguous, and neither of them is the title", () => {
+  const run = page(`<h1>#3373</h1><h1>Another</h1>`);
+  const read = chatTitle(run, {step: "read"});
+  assert.equal(read.ok, false, JSON.stringify(read));
+});
+
+test("a control the page hides is not a control", () => {
+  for (const hide of ["visibility:hidden", "display:none"]) {
+    const run = page(`<nav><div class="row">
+        <a href="/c/${CHAT_CONVO}" style="${hide}">Old title</a>
+        <button aria-label="More">…</button>
+      </div></nav>`);
+    const read = chatTitle(run, {step: "read"});
+    assert.equal(read.ok, false, hide);
+    const menu = chatTitle(run, {step: "menu"});
+    assert.equal(menu.ok, false, hide + ": a hidden entry has no menu of its own");
+  }
+});
+
+test("a conversation under aria-hidden or inert is not the conversation's entry", () => {
+  for (const attr of ["aria-hidden=\"true\"", "inert"]) {
+    const run = page(`<nav><div class="row" ${attr}>
+        <a href="/c/${CHAT_CONVO}">Old title</a>
+        <button aria-label="More">…</button>
+      </div></nav>`);
+    const read = chatTitle(run, {step: "read"});
+    assert.equal(read.ok, false, attr);
+    const menu = chatTitle(run, {step: "menu"});
+    assert.equal(menu.ok, false, attr);
+  }
+});
+
+test("a menu control inside an inert subtree is never pressed", () => {
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">Old title</a>
+      <span inert><button aria-label="More">…</button></span>
+    </div></nav>`);
+  let clicks = 0;
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => clicks++);
+  const menu = chatTitle(run, {step: "menu"});
+  assert.equal(menu.ok, false, JSON.stringify(menu));
+  assert.equal(clicks, 0, "an inert control is not pressed");
+});
+
+test("two open dialogs with a name field are ambiguous, and nothing is typed", () => {
+  const run = page(`<div role="dialog"><input placeholder="Name"/><button>Create</button></div>
+    <div role="dialog"><input placeholder="Name"/><button>Create</button></div>`);
+  const filled = project(run, {step: "name_field", name: "chatgpt-use"});
+  assert.equal(filled.ok, false, JSON.stringify(filled));
+  for (const input of run.doc.querySelectorAll("input")) assert.equal(input.value, "");
+});
+
+test("two entries that offer to rename the chat are ambiguous, and neither is used", () => {
+  const run = page(`<div role="menu"><button role="menuitem">Rename</button>
+    <button role="menuitem">Rename</button></div>`);
+  let clicks = 0;
+  for (const button of run.doc.querySelectorAll('[role="menuitem"]')) {
+    button.addEventListener("click", () => clicks++);
+  }
+  const answer = chatTitle(run, {step: "rename"});
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.equal(clicks, 0, "neither entry was clicked");
+});
+
+test("a title field in another dialog makes the rename ambiguous, and nothing is typed", () => {
+  const run = page(`<div role="dialog"><input placeholder="Title"/><button>Save</button></div>
+    <div role="dialog"><input placeholder="Name"/><button>Save</button></div>`);
+  const filled = chatTitle(run, {step: "set", title: "#3373"});
+  assert.equal(filled.ok, false, JSON.stringify(filled));
+  for (const input of run.doc.querySelectorAll("input")) assert.equal(input.value, "");
+});
+
+test("the save control of another dialog is never clicked", () => {
+  const run = page(`<div role="dialog"><input placeholder="Title"/><button>Save</button></div>
+    <div role="dialog"><button>Save</button></div>`);
+  let other = 0;
+  run.doc.querySelectorAll('[role="dialog"]')[1].querySelector("button")
+    .addEventListener("click", () => other++);
+  const answer = chatTitle(run, {step: "commit", title: "#3373"});
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(other, 0, "the other dialog's Save was not clicked");
+});
+
+test("a create the list does not show yet is not a created project", () => {
+  const run = page(`<nav><button aria-label="New project">+</button></nav>`);
+  run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => {
+    run.doc.body.insertAdjacentHTML("beforeend",
+      '<div role="dialog"><input placeholder="Name"/><button>Create</button></div>');
+  });
+  assert.equal(project(run, {step: "open_new", name: "chatgpt-use"}).ok, true);
+  assert.equal(project(run, {step: "name_field", name: "chatgpt-use"}).ok, true);
+  assert.equal(project(run, {step: "confirm", name: "chatgpt-use"}).ok, true);
+  // The list has not caught up: the project is not on the page yet, so the
+  // create is not a created project.
+  const stale = project(run, {step: "lookup", name: "chatgpt-use"});
+  assert.equal(stale.ok, false, JSON.stringify(stale));
+  assert.equal(stale.ready, true, "the list is rendered, and it does not hold the name");
+});
+
+test("a step that has touched nothing says so, so it can be asked again", () => {
+  const run = page(`<nav></nav>`);
+  const menu = chatTitle(run, {step: "menu"});
+  assert.equal(menu.ok, false);
+  assert.equal(menu.wait, true, "nothing was clicked, so asking again is safe");
+});
 
 let failed = 0;
 let skipped = 0;

@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ...domain.errors import AppError, ErrorKind
+from ...domain.errors import AppError, ErrorKind, Submitted
 from ...domain.models import validate_conversation_id
 from ...domain.turn import Deadline, convo_drift
 from .chrome_use import ChromeUse, is_explicit_profile, profile_candidates
@@ -81,10 +81,6 @@ class Conversation:
         self.convo_id: str | None = None
         #: The ChatGPT Project the conversation belongs to.
         self.project = project
-        #: The project to file the conversation into, when the project page
-        #: would not render and the conversation had to be born in a plain
-        #: chat instead. The filing happens before the first turn is sent.
-        self.pending_project: str | None = None
         self._on_latch = on_latch
 
     def latch(self, convo_id: str) -> None:
@@ -441,8 +437,8 @@ async def enter_project(
 
     A conversation born in the project needs no repair afterwards — but the
     project page has to render, which is not something we control. When it
-    does not, the conversation is filed into the project afterwards instead,
-    and that filing is verified before anything is sent.
+    does not, the run stops: a conversation born in a plain chat would
+    answer a different question than the one that was asked.
 
     A project that cannot be found or created is a failure: the caller
     asked for a project, and a plain chat would answer a different
@@ -458,18 +454,19 @@ async def enter_project(
             ErrorKind.error,
             f"the ChatGPT project {name!r} could not be found or created through the "
             "ChatGPT UI, so the conversation cannot be filed into it",
+            submitted=Submitted.no,
         )
     gizmo, created = resolved
     say(f"using project {name!r}" + (" (created)" if created else ""))
-    if await _open_project_page(page, gizmo, deadline):
-        return
-    say(
-        f"the project page for {name!r} did not load; starting in a plain chat and "
-        f"filing the conversation into it before anything is sent"
-    )
-    await page.open(WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening a fresh chat"))
-    await conversation.wait_composer(deadline, 15)
-    conversation.pending_project = gizmo
+    if not await _open_project_page(page, gizmo, deadline):
+        # The conversation is not born in the project, so nothing is sent:
+        # a chat outside the project would answer a different question.
+        raise AppError(
+            ErrorKind.error,
+            f"the project page for {name!r} did not load, so the conversation would not "
+            "be born inside the project it was asked for; nothing was sent",
+            submitted=Submitted.no,
+        )
 
 
 async def _open_project_page(page: Page, gizmo: str, deadline: Deadline) -> bool:

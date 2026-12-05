@@ -175,6 +175,42 @@ of a flow gets what is left of it. The scripts they walk live in
 `adapters/browser/ui/`; the probes of the turn and the conversation stay in
 `adapters/browser/js/`.
 
+#### What a step of a UI flow may answer
+
+A step that changes the page is asked once. Its answer says which of the two
+things happened:
+
+| Answer | What it means | What the flow does |
+|---|---|---|
+| `{"ok": true, ...}` | the page did what was asked | the flow goes on |
+| `{"ok": false, "wait": true}` | nothing was touched: the control is not on the page yet | the step is asked again |
+| `{"ok": false, ...}` | the step failed, and may have clicked | the flow stops; the step is never asked again |
+
+Only a read-only probe is polled. A mutating step that is asked twice would
+click twice, so the retry of a mutating step is allowed only when the page
+says that nothing happened.
+
+Three rules keep the answers honest, and they hold for every step of both
+flows:
+
+- **A popup is found by what it holds.** The page can have several menus and
+  dialogs open at once, so the control is used only when exactly one popup
+  holds it. Two matches are ambiguous, and neither is used.
+- **Identity is proven, not assumed.** A conversation is the link whose path
+  segment is exactly its id, on this site's origin, in the sidebar. A link
+  that merely contains the id, or points at another site, is another
+  conversation.
+- **A change is read back from the object it changed.** A rename is read back
+  from the conversation's own entry, or from the page heading when the page's
+  own URL says it IS that conversation. A rename that cannot be seen is not a
+  rename.
+
+A rename is saved by the dialog's own control, or by a real key press through
+the browser: a synthetic key event is not a key press, and a page that ignores
+an untrusted event would look like it had saved the title while nothing
+changed. The conversation's row is marked while its menu is open, so that a
+field opened inline stays bound to that conversation.
+
 ## Resource ownership
 
 Every resource has exactly one owner. The owner creates it, releases it, and

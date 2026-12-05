@@ -7,17 +7,24 @@ the page really shows the new title. The DOM they share is in
 
 Like `ProjectUi`, the class holds no browser and no timer of its own: it
 takes the page's script port and the deadline of the operation it belongs
-to.
+to. It takes one more port: the one that presses a key. The rename is saved
+with a real Enter when the dialog has no save control of its own — a
+synthetic key event is not a key press, and a page that ignores an untrusted
+keydown would look like it had saved the title while nothing changed.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .js_assets import json_value, render
 from .scripts import ScriptRunner, as_mapping, left, until
 
-__all__ = ["ConversationTitleUi", "js_chat_title"]
+__all__ = ["ConversationTitleUi", "KeyPresser", "js_chat_title"]
+
+#: Presses a key on the page, through the browser.
+KeyPresser = Callable[[str, float], Awaitable[None]]
 
 
 def js_chat_title(step: str, title: str = "", convo_id: str = "") -> str:
@@ -38,8 +45,9 @@ def js_chat_title(step: str, title: str = "", convo_id: str = "") -> str:
 class ConversationTitleUi:
     """The rename flow of the visible chat title."""
 
-    def __init__(self, run: ScriptRunner) -> None:
+    def __init__(self, run: ScriptRunner, press: KeyPresser | None = None) -> None:
         self._run = run
+        self._press = press
 
     async def rename(self, title: str, convo_id: str, deadline: float) -> bool:
         """Set the visible title of the chat this tab is showing, and verify it.
@@ -49,10 +57,29 @@ class ConversationTitleUi:
         afterwards. A rename that cannot be seen is not a rename, so the
         answer is False and the caller has to report it.
         """
-        for step in ("menu", "rename", "set", "commit"):
+        for step in ("menu", "rename", "set"):
             if not await self._step(step, deadline, title=title, convo_id=convo_id):
                 return False
+        if not await self._commit(title, convo_id, deadline):
+            return False
         return await self._read_back(title, convo_id, deadline)
+
+    async def _commit(self, title: str, convo_id: str, deadline: float) -> bool:
+        """Save the title: the dialog's own save control, or a real Enter.
+
+        The page says which of the two it has. The Enter is pressed through
+        the browser, so the page gets a key event it can trust — and a
+        rename that only looked saved is not a rename.
+        """
+        data = await self._ui("commit", deadline, title=title, convo_id=convo_id)
+        if not data.get("ok"):
+            return False
+        if not data.get("enter"):
+            return True
+        if self._press is None:
+            return False
+        await self._press("Enter", left(deadline))
+        return True
 
     async def _read_back(self, title: str, convo_id: str, deadline: float) -> bool:
         """Does the page show the new title?"""
@@ -64,12 +91,20 @@ class ConversationTitleUi:
         return data.get("title") == title
 
     async def _step(self, step: str, deadline: float, **cfg: str) -> bool:
-        """Wait for one step of the rename flow to work."""
+        """One step of the rename flow.
+
+        A step that reports `wait` has touched nothing, so it is asked
+        again; a step that fails outright is not asked again — it may have
+        clicked something, and a second click would do it twice.
+        """
 
         async def attempt() -> dict[str, Any]:
             return await self._ui(step, deadline, **cfg)
 
-        data = await until(deadline, attempt, lambda d: bool(d.get("ok")))
+        def done(data: dict[str, Any]) -> bool:
+            return bool(data.get("ok")) or not data.get("wait")
+
+        data = await until(deadline, attempt, done, once=True)
         return bool(data.get("ok"))
 
     async def _ui(self, step: str, deadline: float, **cfg: str) -> dict[str, Any]:

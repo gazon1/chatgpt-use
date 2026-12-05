@@ -482,8 +482,7 @@ def _saved_or_failed(
             saved.error = exc
     message = (
         f"the conversation name {name!r} could not be saved: {saved.error}. The "
-        "conversation was created, but the next run of this name will create "
-        "another one."
+        "name on disk was not changed."
     )
     if outcome.error is not None:
         message = f"{outcome.error.message}; {message}"

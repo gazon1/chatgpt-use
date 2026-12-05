@@ -8,6 +8,12 @@ DOM — the one `ui/project_ui.js` walks.
 The class holds no browser and no timer of its own: it takes the page's
 script port and the deadline of the operation it belongs to, and every step
 of the flow gets what is left of it.
+
+One rule holds the flow together: a step that changes the page is asked
+once. A step that reports `wait` has touched nothing — the control it
+needs is not on the page yet — and asking again is safe. A step that fails
+outright is not asked again: it may have clicked something, and a second
+click would do it twice.
 """
 
 from __future__ import annotations
@@ -62,8 +68,12 @@ class ProjectUi:
         rendered and does not hold the name. A list that has not rendered
         yet says nothing, and creating then would leave two projects with
         one name (issue #70).
+
+        The creation is a creation only when the page shows it afterwards:
+        the list may still hold what it held before the create, and a
+        project that cannot be seen is not one this run can vouch for.
         """
-        found, ambiguous, rendered = await self._lookup(name, deadline)
+        found, ambiguous, rendered = await self._await_list(name, deadline)
         if ambiguous:
             # Two projects with that name: neither is the one asked for, and
             # creating a third would only hide the problem.
@@ -76,8 +86,12 @@ class ProjectUi:
             return None
         if not await self._create(name, deadline):
             return None
-        found, _ambiguous, _rendered = await self._lookup(name, deadline)
-        return None if found is None else (found, True)
+        found, ambiguous = await self._await_name(name, deadline)
+        if ambiguous or found is None:
+            # The project was created but the page does not show it: the
+            # run cannot say which project it made.
+            return None
+        return found, True
 
     async def file_into_project(
         self, convo_id: str, gizmo_id: str, name: str, deadline: float
@@ -96,7 +110,7 @@ class ProjectUi:
             return False
         return await self._member(deadline, convo_id=convo_id, gizmo_id=gizmo_id)
 
-    async def _lookup(self, name: str, deadline: float) -> tuple[str | None, bool, bool]:
+    async def _await_list(self, name: str, deadline: float) -> tuple[str | None, bool, bool]:
         """The id of the project called `name`, whether the name is ambiguous,
         and whether the page's own list of projects has rendered.
 
@@ -119,28 +133,55 @@ class ProjectUi:
             return as_text(data.get("id")), False, True
         return None, as_int(data.get("count")) > 1, bool(data.get("ready"))
 
+    async def _await_name(self, name: str, deadline: float) -> tuple[str | None, bool]:
+        """The id of the project called `name`, once the page shows it.
+
+        The wait is for the name itself, not for the list: a list that has
+        rendered may still hold what it held before the create, and a
+        project that is not there yet is not the one that was made.
+        """
+
+        async def attempt() -> dict[str, Any]:
+            return await self._ui("lookup", deadline, name=name)
+
+        def done(data: dict[str, Any]) -> bool:
+            return bool(data.get("ok")) or as_int(data.get("count")) > 1
+
+        data = await until(deadline, attempt, done, once=True)
+        if data.get("ok"):
+            return as_text(data.get("id")), False
+        return None, as_int(data.get("count")) > 1
+
     async def _create(self, name: str, deadline: float) -> bool:
         """Create the project through the page's own controls.
 
         Three reads of the page: the new-project control, the name field of
         the dialog it opens, and the dialog's own create control. A control
-        that does not appear is a failure — a project made any other way
-        would not be one this run can vouch for.
+        that has not appeared yet is waited for; one that fails outright
+        ends the creation — a project made any other way would not be one
+        this run can vouch for.
         """
-        opened = await self._ui("open_new", deadline, name=name)
-        if not opened.get("ok"):
+        if not await self._step("open_new", deadline, name=name):
             return False
         if not await self._step("name_field", deadline, name=name):
             return False
         return await self._step("confirm", deadline, name=name)
 
     async def _step(self, step: str, deadline: float, **cfg: str) -> bool:
-        """Wait for one step of the project flow to work."""
+        """One step of the project flow.
+
+        A step that reports `wait` has touched nothing, so it is asked
+        again; a step that fails outright is not asked again — it may have
+        clicked something, and a second click would do it twice.
+        """
 
         async def attempt() -> dict[str, Any]:
             return await self._ui(step, deadline, **cfg)
 
-        data = await until(deadline, attempt, lambda d: bool(d.get("ok")))
+        def done(data: dict[str, Any]) -> bool:
+            return bool(data.get("ok")) or not data.get("wait")
+
+        data = await until(deadline, attempt, done, once=True)
         return bool(data.get("ok"))
 
     async def _member(self, deadline: float, **cfg: str) -> bool:
