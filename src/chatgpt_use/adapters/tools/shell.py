@@ -177,7 +177,14 @@ def _persistent_command(command: str, cwd: Path, state_dir: Path) -> str:
         f'cd "$(cat {cwd_file})"; fi\n'
         f"[ -f {env_file} ] && . {env_file} 2>/dev/null\n"
     )
-    save = f"__cgu_rc=$?\npwd > {cwd_file} 2>/dev/null\nexport -p > {env_file} 2>/dev/null\n"
+    # The state files hold the exported environment, which carries the
+    # secrets the shell inherited, so they are written with a umask that
+    # leaves nobody but the owner able to read them (review R16).
+    save = (
+        "__cgu_rc=$?\n"
+        f"( umask 077; pwd > {cwd_file} 2>/dev/null )\n"
+        f"( umask 077; export -p > {env_file} 2>/dev/null )\n"
+    )
     return f"{restore}{command}\n{save}exit $__cgu_rc\n"
 
 

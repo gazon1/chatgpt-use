@@ -83,6 +83,23 @@ class ApprovalDenied(RuntimeError):
     pass
 
 
+def _private_directory(directory: Path) -> None:
+    """Make the state directory owner-only.
+
+    The shell's state holds the exported environment, and in the dangerous
+    permission mode that environment carries the secrets the process
+    inherited. A world-readable directory means another local user can read
+    them, so the directory is made private before anything is written into
+    it (review R16).
+    """
+    try:
+        directory.chmod(0o700)
+    except OSError as exc:
+        raise OSError(
+            f"cannot make {directory} owner-only ({exc}); refusing to keep shell state there"
+        ) from exc
+
+
 @dataclass(frozen=True, slots=True)
 class _Facts:
     """What a tool call DID, beside the text it answered with.
@@ -122,7 +139,8 @@ class _ShellSession:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _private_directory(self.state_dir)
         for name in ("cwd", "env"):
             with contextlib.suppress(FileNotFoundError):
                 (self.state_dir / name).unlink()

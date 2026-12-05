@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -362,6 +363,22 @@ def test_a_persistent_shell_keeps_the_working_directory(tmp_path: Path) -> None:
     )
     ex.execute("bash", {"command": "cd sub"})
     assert ex.execute("bash", {"command": "pwd"}).content.strip().endswith("sub")
+
+
+def test_the_shell_state_is_readable_by_its_owner_only(tmp_path: Path) -> None:
+    """The exported environment holds the secrets the shell inherited."""
+    state = tmp_path / "state"
+    state.mkdir(mode=0o755)
+    ex = ToolExecutor.persistent(
+        cwd=tmp_path,
+        permission_mode=PermissionMode.trusted,
+        state_dir=state,
+        bash_timeout=30,
+    )
+    ex.execute("bash", {"command": "export CGU_MARK=hello"})
+
+    assert stat.S_IMODE(state.stat().st_mode) == 0o700
+    assert stat.S_IMODE((state / "env").stat().st_mode) == 0o600
 
 
 def test_a_persistent_shell_keeps_an_exported_variable(tmp_path: Path) -> None:
