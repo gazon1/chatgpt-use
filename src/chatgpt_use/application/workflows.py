@@ -401,58 +401,24 @@ STATUS_LINE = (
 #: through the remote MCP connector. The only thing this side sees is the final
 #: text. A short, hedging or evidence-free reply does NOT prove that no tool ran:
 #: the model may have modified files, committed, built, or deployed and then
-#: written a bad summary. The old code judged the text with the heuristics below
-#: and re-sent the task — which turned "the summary was thin" into "do it again".
+#: written a bad summary. The old code judged the text with heuristics that
+#: are gone now, and re-sent the task — which turned "the summary was thin"
+#: into "do it again".
 #:
 #: Issue #62 is explicit: a thin reply alone must never trigger a resend; a
 #: retry needs positive, request-correlated evidence that NOTHING executed; and
 #: unknown state is reported as incomplete rather than retried. The connector
 #: exposes no such evidence (`work` is the `experimental` class precisely
-#: because of that), so there is no case in which this code may resend. The
-#: markers below stay because `_is_thin_report` still DECIDES SOMETHING: it
-#: decides whether the reply is reported as thin, which a caller reads.
+#: because of that), so there is no case in which this code may resend.
 #:
 #: The flags are kept for compatibility (`--retries` is still accepted and
 #: still defaulted); it now only says how thin a report has to be before the
 #: result is reported as `incomplete` instead of `completed`.
 
-#: Phrases that mean the model described the work instead of doing it.
-HEDGE_MARKERS = (
-    "i would",
-    "i can ",
-    "i could",
-    "let me know",
-    "could you",
-    "can you",
-    "please provide",
-    "provide the",
-    "i don't have",
-    "i do not have",
-    "i'm unable",
-    "i am unable",
-    "i cannot access",
-    "no access",
-    "if you'd like",
-    "would you like",
-    "i'll need",
-    "i would need",
-    "to proceed",
-    "happy to help",
-    "被拦截",
-    "拦截了",
-    "无法访问",
-    "无法执行",
-    "没有权限",
-    "受限",
-    "需要你",
-    "请提供",
-    "请告诉我",
-    "我会继续尝试",
-    "未能执行",
-    "无法完成",
-)
-
-#: Every marker above is a CLAIM, and a claim is not evidence (reviews P1, R20).
+#: A HEDGE — a phrase that means the model described the work instead of
+#: doing it — is a CLAIM, and a claim is not evidence (reviews P1, R20). The
+#: list of such phrases is gone with the heuristics that used it: nothing
+#: reads them, and a reader would assume they decide something.
 #:
 #: An earlier version treated these strings as proof that a tool had run: a
 #: reply containing "```", "$ " or "diff --git" was called substantiated. It is
@@ -471,8 +437,7 @@ HEDGE_MARKERS = (
 #: What remains is true by construction: the only evidence this side can have
 #: about a tool call is one correlated with THIS request, and the connector does
 #: not provide one (#62). So text is never evidence, and `work` reports
-#: `incomplete` whenever it cannot confirm the state. `HEDGE_MARKERS` is left in
-#: place only because the CLI's help still names the concept; nothing reads it.
+#: `incomplete` whenever it cannot confirm the state.
 
 
 def _unconfirmable(say: Callable[[str], None]) -> bool:

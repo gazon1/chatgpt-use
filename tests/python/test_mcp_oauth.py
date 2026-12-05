@@ -299,6 +299,20 @@ def test_a_host_with_a_userinfo_part_is_refused(tmp_path: Path) -> None:
     assert response.json()["error"] == "invalid_request"
 
 
+def test_an_authority_is_a_name_and_a_port_and_nothing_else(tmp_path: Path) -> None:
+    """Every branch of the parser, at its boundary."""
+    policy = IssuerPolicy(allowed_hosts=frozenset({"mcp.example.com", "::1", "localhost"}))
+
+    assert policy.allows("mcp.example.com")
+    assert policy.allows("mcp.example.com:443")
+    assert policy.allows("[::1]:8788")
+    assert not policy.allows("")
+    assert not policy.allows("mcp.example.com:443@attacker.example")
+    assert not policy.allows("mcp.example.com:port")
+    assert not policy.allows("mcp.example.com:999999")
+    assert not policy.allows("mcp example.com")
+
+
 def test_the_policy_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """The operator configures the issuer with the environment."""
     monkeypatch.setenv(PUBLIC_URL_ENV, "https://mcp.example.com/")

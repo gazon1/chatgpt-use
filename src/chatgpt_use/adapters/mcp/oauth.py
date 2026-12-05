@@ -262,6 +262,10 @@ def _authority(value: str) -> tuple[str, str] | None:
     it is REFUSED instead of trimmed: `mcp.example.com:443@attacker.example`
     names `attacker.example`, and trimming it at the first colon would
     publish the other name.
+
+    An IPv6 literal is named without its brackets — `::1`, the way the
+    allowlist writes it — and the brackets are put back when the issuer is
+    built.
     """
     text = (value or "").strip().lower()
     if not text or "@" in text:
@@ -270,21 +274,20 @@ def _authority(value: str) -> tuple[str, str] | None:
         end = text.find("]")
         if end == -1:
             return None
-        name = text[: end + 1]
+        name = text[1:end]
         rest = text[end + 1 :]
         if rest and not rest.startswith(":"):
             return None
         port = rest[1:] if rest else ""
-        literal = name[1:-1]
-        if not literal or not all(char in "0123456789abcdef:." for char in literal):
+        if not name or not all(char in "0123456789abcdef:." for char in name):
             return None
     else:
         name, sep, port = text.rpartition(":")
         if not sep:
             name, port = text, ""
+        if not _HOST_NAME.match(name):
+            return None
     if port and (not port.isascii() or not port.isdigit() or len(port) > 5):
-        return None
-    if not name.startswith("[") and not _HOST_NAME.match(name):
         return None
     return name, port
 
@@ -777,7 +780,8 @@ def _forwarded_issuer(request: Request, policy: IssuerPolicy) -> str | None:
         return None
     # The issuer is built from the PARSED authority, not from the raw
     # header: what the client wrote is not what it is allowed to publish.
-    authority = f"{name}:{port}" if port else name
+    host = f"[{name}]" if ":" in name else name
+    authority = f"{host}:{port}" if port else host
     return f"{proto}://{authority}"
 
 

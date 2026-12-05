@@ -323,11 +323,15 @@ def test_a_review_of_a_changed_symlink_is_not_stuck_incomplete(
 
     The file tools refuse to follow a symlink and the search skips it, so
     no tool call can produce the evidence for its path: asking for it would
-    leave the review `incomplete` for a reason nothing can fix.
+    leave the review `incomplete` for a reason nothing can fix. The link is
+    the ONLY change here, so the review reads an unrelated file and still
+    ends — which it could not, if the link were a path to be read.
     """
     (repo / "link.txt").symlink_to("a.txt")
     git("add", "link.txt", cwd=repo)
     git("commit", "-qm", "link", cwd=repo)
+    git("checkout", "--", "a.txt", cwd=repo)  # the link is the only change left
+    (repo / "new.txt").unlink()
     monkeypatch.chdir(repo)
     turn = FakeTurn([_calls("git_diff"), _calls("read_file", path="a.txt"), "the review"])
 
