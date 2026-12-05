@@ -145,3 +145,30 @@ def test_a_directory_swapped_in_during_the_removal_is_not_removed(
     assert (target / "keep.txt").read_text(encoding="utf-8") == "mine", (
         "the directory that took the name was deleted"
     )
+
+
+def test_the_ownership_marker_is_never_written_through_a_symlink(tmp_path: Path) -> None:
+    """A symlink planted where the marker goes is refused, not followed.
+
+    The marker sits next to the review directory in the shared temporary
+    directory, so another local user can put a link there. Writing it
+    through that link would truncate a file that belongs to somebody else
+    (review R15).
+    """
+    victim = tmp_path / "victim.txt"
+    victim.write_text("the original\n", encoding="utf-8")
+    worktree._owner_marker(tmp_path / "review").symlink_to(victim)
+
+    with pytest.raises(FileExistsError):
+        worktree._write_owner_marker(tmp_path / "review", "1:2")
+
+    assert victim.read_text(encoding="utf-8") == "the original\n"
+
+
+def test_a_symlinked_marker_is_not_an_identity(tmp_path: Path) -> None:
+    """A link to somebody else's file is not this run's ownership marker."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("1:2\n", encoding="utf-8")
+    worktree._owner_marker(tmp_path / "review").symlink_to(victim)
+
+    assert worktree._recorded_identity(tmp_path / "review") is None

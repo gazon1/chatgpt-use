@@ -883,6 +883,7 @@ def test_a_slow_body_is_refused_when_its_deadline_expires() -> None:
     assert sent[0]["status"] == 408
     assert json.loads(sent[1]["body"])["error"]["code"] == -32000
     assert received[0] <= 3, "the deadline did not stop the read"
+    assert limit._slots.borrowed_tokens == 0, "the slot came back after the timeout"
 
 
 def test_a_disconnect_mid_body_answers_nothing_and_frees_the_slot() -> None:

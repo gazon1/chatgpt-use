@@ -138,8 +138,43 @@ def _fresh_directory(repo: Path) -> Path:
             "is."
         )
     status = path.stat()
-    _owner_marker(path).write_text(f"{status.st_dev}:{status.st_ino}\n", encoding="utf-8")
+    try:
+        _write_owner_marker(path, f"{status.st_dev}:{status.st_ino}")
+    except FileExistsError as exc:
+        # Somebody else's marker is already there: the name is contested, so
+        # this run cannot claim the directory. Nothing was written through it
+        # and nothing was removed.
+        raise GitError(
+            f"the ownership marker of the reserved review directory {str(path)!r} already "
+            "exists, so the name is not this run's. Nothing was written and nothing was removed."
+        ) from exc
     return path
+
+
+def _write_owner_marker(worktree: Path, identity: str) -> None:
+    """Record the directory's identity in a marker nobody can plant.
+
+    The marker is created EXCLUSIVELY and WITHOUT following a symlink, and
+    it is named through the parent's descriptor. A file that is already
+    there — or a symlink put where the marker goes — is refused, never
+    written through: the marker sits next to the directory in the shared
+    temporary directory, and writing it with `Path.write_text()` would
+    follow such a symlink into a file that belongs to somebody else
+    (review R15).
+    """
+    marker = _owner_marker(worktree)
+    parent_fd = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fd = os.open(
+            marker.name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent_fd,
+        )
+    finally:
+        os.close(parent_fd)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{identity}\n")
 
 
 def _owner_marker(worktree: Path) -> Path:
@@ -153,8 +188,19 @@ def _recorded_identity(worktree: Path) -> str | None:
     None when the marker is gone or unreadable: a directory nobody claimed
     is not ours, and must not be removed.
     """
+    marker = _owner_marker(worktree)
     try:
-        recorded = _owner_marker(worktree).read_text(encoding="utf-8").strip()
+        # Read through the parent's descriptor and WITHOUT following a
+        # symlink: a marker that is a link to somebody else's file is not
+        # this run's marker, and reading it would take its content for an
+        # identity (review R15).
+        parent_fd = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fd = os.open(marker.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            recorded = handle.read().strip()
     except OSError:
         return None
     return recorded or None
