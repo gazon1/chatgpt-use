@@ -116,7 +116,7 @@ concrete uses of it:
 
 | Seam | Port | Concrete implementation |
 |---|---|---|
-| The browser transport | the browser port the use cases talk to | `adapters/browser` (process, page, conversation, turn) |
+| The browser transport | the browser port the use cases talk to | `adapters/browser` (process, page, project_ui, conversation_title, conversation, turn) |
 | The receipt store | read and write one receipt | `infrastructure` (receipt persistence) |
 | The process runner | run one subprocess with a deadline | `adapters/browser/process.py` (the browser), `adapters/process/runner.py` (`handoff`, over the shared bounded capture) |
 | The clock | the wall clock and the timer | `infrastructure` |
@@ -155,6 +155,25 @@ What neither should become is a single "universal ProcessRunner" class: a
 session that outlives the request and a command that answers one are different
 contracts, and one class pretending to be both would make the browser's
 shutdown path look like a command's exit.
+
+### The page, and the two UI operations
+
+The page is the transport, and it stays that way: `page.py` runs the scripts
+and delegates. The two UI flows of #70 and #71 have their own modules and
+their own scripts.
+
+| Module | What it does | What it does not do |
+|---|---|---|
+| `adapters/browser/page.py` | Runs a page script, and the real browser actions (click, upload, press). | Decide what a flow means. |
+| `adapters/browser/project_ui.py` | `ProjectUi`: look a project up, create it, file a conversation into it, and read the membership back. | Open a browser, or own a timer. |
+| `adapters/browser/conversation_title.py` | `ConversationTitleUi`: rename the chat, and read the title back. | Open a browser, or own a timer. |
+| `adapters/browser/scripts.py` | The script port, the readers of an answer, and the polling helper the flows wait with. | Know what a flow means. |
+
+Neither UI module opens a Chrome session of its own: both take the page's
+script port and the deadline of the operation they belong to, and every step
+of a flow gets what is left of it. The scripts they walk live in
+`adapters/browser/ui/`; the probes of the turn and the conversation stay in
+`adapters/browser/js/`.
 
 ## Resource ownership
 

@@ -16,14 +16,16 @@ from typing import Any
 import pytest
 
 from chatgpt_use.adapters.browser import page as page_module
+from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation import Conversation, enter_project
 from chatgpt_use.adapters.browser.page import ChromeUsePage
 from chatgpt_use.adapters.browser.turn import TurnRunner
 from chatgpt_use.domain.errors import AppError, Submitted
 from chatgpt_use.domain.turn import Deadline
 
-#: Where the page's own scripts live.
-JS_DIR = Path(page_module.__file__).parent / "js"
+#: Where the page's own scripts live: the probes in `js/` and the two
+#: UI flows' scripts in `ui/`.
+JS_DIRS = [Path(page_module.__file__).parent / "js", Path(page_module.__file__).parent / "ui"]
 
 
 class FakeChrome:
@@ -47,7 +49,7 @@ class FakeChrome:
 @pytest.fixture(autouse=True)
 def _no_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
     """The flow waits for the page; the tests do not."""
-    monkeypatch.setattr(page_module, "_UI_STEP_WAIT", 0.0)
+    monkeypatch.setattr(scripts_module, "STEP_WAIT", 0.0)
 
 
 def test_an_existing_project_is_reused_and_nothing_is_created() -> None:
@@ -264,7 +266,7 @@ def test_no_project_operation_talks_to_a_private_endpoint() -> None:
     /backend-api/conversation/<id> -- it reads the reply, and it is not a
     project operation.
     """
-    for path in sorted(JS_DIR.glob("*.js")):
+    for path in sorted(path for directory in JS_DIRS for path in directory.glob("*.js")):
         text = path.read_text(encoding="utf-8")
         assert "/backend-api/projects" not in text, path.name
         assert "/backend-api/gizmos" not in text, path.name

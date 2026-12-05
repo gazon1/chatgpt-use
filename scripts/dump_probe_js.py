@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from chatgpt_use.adapters.browser.conversation_title import js_chat_title
 from chatgpt_use.adapters.browser.page import (
     JS_ASSISTANT_COUNT,
     JS_CHAT_LOADING,
@@ -31,13 +32,12 @@ from chatgpt_use.adapters.browser.page import (
     JS_STATE,
     JS_TAG_UPLOAD,
     JS_USER_TURNS,
-    js_chat_title,
     js_connector_pill,
     js_insert_text,
     js_mention_menu,
-    js_project_ui,
     js_upload_state,
 )
+from chatgpt_use.adapters.browser.project_ui import js_project_ui
 
 #: The probe name the DOM fixtures use -> the Python probe behind it.
 #: The names are the Rust ones, so one fixture file serves both sets.

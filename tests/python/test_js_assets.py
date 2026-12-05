@@ -15,7 +15,7 @@ from importlib.resources import files
 
 import pytest
 
-from chatgpt_use.adapters.browser import js_assets, page
+from chatgpt_use.adapters.browser import conversation_title, js_assets, page, project_ui
 
 
 #: Every probe the module exposes, rendered with the values it takes.
@@ -32,8 +32,8 @@ def _rendered() -> dict[str, str]:
     probes["js_open_convo_in_place"] = page.js_open_convo_in_place("convo-1")
     probes["js_open_project_in_place"] = page.js_open_project_in_place("gizmo-1")
     probes["js_server_final"] = page.js_server_final("convo-1")
-    probes["js_project_ui"] = page.js_project_ui("lookup", "Project")
-    probes["js_chat_title"] = page.js_chat_title("set", "#3373", "convo-1")
+    probes["js_project_ui"] = project_ui.js_project_ui("lookup", "Project")
+    probes["js_chat_title"] = conversation_title.js_chat_title("set", "#3373", "convo-1")
     return probes
 
 
@@ -50,8 +50,14 @@ def test_a_missing_value_is_an_error() -> None:
 
 
 def test_every_js_file_is_reachable() -> None:
-    """No file in `js/` is an orphan: each one is rendered by the module."""
-    rendered_by = set(re.findall(r'render\(\s*"([^"]+)"', inspect.getsource(page)))
+    """No file in `js/` or `ui/` is an orphan: each one is rendered."""
+    rendered_by: set[str] = set()
+    for module in (page, project_ui, conversation_title):
+        rendered_by |= set(re.findall(r'render\(\s*"([^"]+)"', inspect.getsource(module)))
     rendered_by |= set(js_assets._INCLUDES.values())
-    on_disk = {path.name for path in (files(js_assets.__package__) / "js").iterdir()}
+    on_disk = {
+        path.name
+        for directory in ("js", "ui")
+        for path in (files(js_assets.__package__) / directory).iterdir()
+    }
     assert on_disk == rendered_by
