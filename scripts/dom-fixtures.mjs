@@ -1291,10 +1291,13 @@ test("filing: the membership needs the project AND the conversation", () => {
   assert.equal(member.state, "unknown", JSON.stringify(member));
 
   // The project's own page, listing the conversation in the page's own
-  // content, is proof. The sidebar is not: it is on every page and lists
+  // list, is proof. The sidebar is not: it is on every page and lists
   // the conversations of every project.
   const listed = page(
-    `<main><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></main>`,
+    `<main><ul>
+      <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+      <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
+    </ul></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const inList = project(listed, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
@@ -1385,6 +1388,65 @@ test("filing: a page that says nothing says unknown, never not_member", () => {
   );
   const exactAnswer = project(exact, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
   assert.equal(exactAnswer.state, "member", JSON.stringify(exactAnswer));
+});
+
+test("filing: the project's own list is the only witness on the project's page", () => {
+  // The project's list rendered and it holds the conversation: it is in
+  // the project.
+  const holds = page(
+    `<main><ul>
+      <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+      <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
+    </ul></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const inIt = project(holds, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(inIt.state, "member", JSON.stringify(inIt));
+
+  // The project's list rendered and it does NOT hold the conversation:
+  // the conversation is somewhere else. This is the one case where the
+  // project page may say no -- because the list is the list.
+  const without = page(
+    `<main><ul>
+      <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
+      <li><a href="/g/gizmo-1/c/bbbbbbbb-1111-2222-3333-444444444444">A third</a></li>
+    </ul></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const notInIt = project(without, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(notInIt.state, "not_member", JSON.stringify(notInIt));
+
+  // A link in a MESSAGE is not the project's list: a message may mention
+  // a conversation of the project without the conversation being in it.
+  const inMessage = page(
+    `<main><div data-message-author-role="user">
+      <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">a link in a message</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const mentioned = project(inMessage, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(mentioned.state, "unknown", JSON.stringify(mentioned));
+
+  // An unrelated block of the page is not the list either.
+  const inBlock = page(
+    `<main><div class="block">
+      <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">a link in a block</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const blocked = project(inBlock, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(blocked.state, "unknown", JSON.stringify(blocked));
+
+  // A stale link the app left behind after a move that never happened is
+  // not the list either -- not even when it is a link to THIS
+  // conversation: a link that stands alone says nothing about what the
+  // project holds.
+  const stale = page(
+    `<main><a href="/g/gizmo-1/c/${CHAT_CONVO}">an old link</a></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const staleAnswer = project(stale, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(staleAnswer.state, "unknown", JSON.stringify(staleAnswer));
 });
 
 test("filing: a stale sidebar link is not a membership", () => {

@@ -17,6 +17,7 @@ from chatgpt_use.application.use_cases import execute as execute_request
 from chatgpt_use.domain.errors import RequestStatus, Submitted
 from chatgpt_use.domain.models import ConversationStoreError, ErrorInfo
 from chatgpt_use.domain.turn import Deadline
+from chatgpt_use.infrastructure import atomic
 from chatgpt_use.infrastructure.conversations import ConversationStore, validate_conversation_name
 from chatgpt_use.infrastructure.filelock import LockTimeoutError
 from chatgpt_use.infrastructure.paths import Paths
@@ -179,6 +180,41 @@ def test_a_name_bound_to_another_conversation_is_a_conflict(paths: Paths) -> Non
             convo.ensure("c-2")
     on_disk = json.loads(store.path("code-review").read_text(encoding="utf-8"))
     assert on_disk == {"name": "code-review", "conversation_id": "c-1"}
+
+
+def test_a_mapping_that_exists_is_not_proof_of_a_durable_write(
+    paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that is there is not a write that survived.
+
+    The rename went through and the sync of the directory failed: the
+    mapping is on the disk, but its durability was never confirmed. A
+    retry that takes the file's existence for a durable write reports a
+    success that did not happen -- so the retry confirms the durability
+    itself, and fails while the disk still refuses.
+    """
+    store = ConversationStore(paths)
+    real = atomic.fsync_dir
+
+    def refuse(directory: Path) -> None:
+        if directory == store.path("code-review").parent:
+            raise OSError("the disk refused the sync")
+        real(directory)
+
+    monkeypatch.setattr(atomic, "fsync_dir", refuse)
+    with store.locked("code-review") as convo:
+        with pytest.raises(ConversationStoreError):
+            convo.ensure("c-1")
+        # The rename left the mapping behind, so the retry finds it -- and
+        # the retry must not read that as a durable write.
+        with pytest.raises(ConversationStoreError):
+            convo.ensure("c-1")
+
+    # When the disk syncs again, the mapping is durable and the retry
+    # says so.
+    monkeypatch.setattr(atomic, "fsync_dir", real)
+    with store.locked("code-review") as convo:
+        assert convo.ensure("c-1").conversation_id == "c-1"
 
 
 def test_conversation_store_rejects_unsafe_name(paths: Paths) -> None:

@@ -364,6 +364,10 @@ identification.
 | I24 | The action and the evidence are about one target | The control the browser presses is the control the proof describes: the same selector, a proven owner, a reason why the identification is trustworthy, and a control on the screen. A proof of another control, a proof without an owner, a proof without visibility, or a selector of another operation is not a proof of this one -- and the browser presses nothing. |
 | I25 | Nothing is pressed twice | A step that may have pressed something is not asked again; a step that reports "wait" has touched nothing and is asked again. |
 | I26 | An unknown structure is a safe refusal | A structure the page does not describe is not guessed at: no container is picked by counting links, and no control is taken for another one. The step reports what it could not prove and changes nothing. |
+| I27 | The project's list is the only witness on the project's page | A container that holds the project's conversation links is the list. A link that stands alone -- in a message, in an unrelated block, left over from an earlier render -- is not a list: it proves neither that the conversation is in the project nor that it is not. |
+| I28 | A cleanup is a change | The cleanup gives the page back what the operation made, and that is a change of the page: it is not started once the deadline is gone. What is left behind then stays, and it is safe -- every target and every popup carries the id of the operation that made it. |
+| I29 | A file that exists is not a durable write | A rename that was never synced did not survive a crash, so the mapping's existence is not proof of it. A write that failed after the rename is confirmed again: the retry syncs the directory, and a disk that still refuses is reported as a failure of the run. |
+| I30 | A fallback opens no budget of its own | The rename that follows a review spends what is LEFT of the caller's budget. A rename that would start after the budget is gone does not start, and the title that was asked for is reported as the failure it is. |
 
 ### Identification and action
 
@@ -420,7 +424,11 @@ witness either: a message may mention a project the conversation is not in.
 The sidebar is not a witness at all -- it is on every page and lists the
 conversations of every project, so on a project's own page it says nothing
 about what that project holds; only the content of that page is a witness of
-its list.
+its list. And the content is a witness only when it is a LIST: a container
+that holds the project's conversation links. A link that stands alone -- in a
+message, in an unrelated block, left over from an earlier render -- is not a
+list, and it proves neither that the conversation is in the project nor that
+it is not.
 
 The witnesses give three answers, not two. A page that shows the
 conversation under the project in its own list, or a breadcrumb that names the

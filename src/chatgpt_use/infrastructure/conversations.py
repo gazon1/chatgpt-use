@@ -25,7 +25,7 @@ from ..domain.models import (
     validate_conversation_id,
     validate_conversation_name,
 )
-from .atomic import write_atomic
+from . import atomic
 from .filelock import LockTimeoutError, file_lock
 from .paths import Paths
 
@@ -137,10 +137,24 @@ class LockedConversation:
                     f"{existing.conversation_id}, not {record.conversation_id}; "
                     "the name was not changed"
                 )
+            # The mapping is there. Its durability is confirmed too: a
+            # write whose rename was never synced is not a durable write,
+            # and a file that exists is not proof of one. A write that
+            # failed after the rename left the file behind, so the retry
+            # of such a write ends here -- and it has to sync the
+            # directory again to know that the rename is on disk.
+            try:
+                atomic.fsync_dir(self.path.parent)
+            except OSError as exc:
+                raise ConversationStoreError(
+                    f"could not save the conversation {self.name}: {exc}"
+                ) from exc
             return existing
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(self.path, json.dumps(record.to_json(), indent=2, ensure_ascii=False))
+            atomic.write_atomic(
+                self.path, json.dumps(record.to_json(), indent=2, ensure_ascii=False)
+            )
             return record
         except OSError as exc:
             raise ConversationStoreError(

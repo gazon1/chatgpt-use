@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -240,6 +241,11 @@ async def run_review(
             profile="read-only",
         )
         channel = channel_factory(request.channel)
+        #: When the window was opened. Everything the run does shares the
+        #: caller's budget, and what is left of it is what a later step
+        #: may spend -- a step that starts after the budget is gone does
+        #: not get a budget of its own.
+        opened = time.monotonic()
         async with channel.hold() as session:
             title = request.chat_title
             if title and _conversation_id(session) is not None:
@@ -247,7 +253,8 @@ async def run_review(
                 # before the review starts: the chat the reviewer fills is
                 # already the one the caller asked for. A title that cannot
                 # be set fails the run here, before any prompt is sent.
-                ok, detail = await _set_title(session, title, request, _title_budget(request))
+                budget = _title_budget(request, opened)
+                ok, detail = await _set_title(session, title, request, budget)
                 if not ok:
                     return CommandOutcome(
                         status=RequestStatus.failed,
@@ -291,11 +298,21 @@ async def run_review(
                 # a conversation that is not there, and would report the
                 # failure of a conversation that does not exist. The outcome
                 # keeps its own submission state instead.
-                ok, detail = await _set_title(session, title, request, _title_budget(request))
-                if ok:
-                    title_state.titled = True
+                #
+                # The rename spends what is LEFT of the caller's budget: a
+                # rename that starts after the review has used the budget
+                # up does not get a fresh one, and a budget that is spent
+                # is reported -- a title that was asked for is either there
+                # or it is a failure of the run.
+                budget = _title_budget(request, opened)
+                if budget <= 0:
+                    title_state.error = "the budget was spent before the chat could be named"
                 else:
-                    title_state.error = detail
+                    ok, detail = await _set_title(session, title, request, budget)
+                    if ok:
+                        title_state.titled = True
+                    else:
+                        title_state.error = detail
         outcome = _with_exclusions(outcome, ws.excluded)
         if title_state.error is not None:
             return _title_failure(outcome, title_state.error, _submission_state(outcome))
@@ -373,9 +390,18 @@ async def _set_title(session: Any, title: str, request: Any, budget: float) -> t
     return False, f"the page did not show the title {title!r} after the rename"
 
 
-def _title_budget(request: Any) -> float:
-    """The seconds a title operation may spend when nothing else bounds it."""
-    return min(TITLE_BUDGET, float(request.channel.timeout))
+def _title_budget(request: Any, opened: float | None = None) -> float:
+    """The seconds a title operation may spend when nothing else bounds it.
+
+    The caller's budget is the whole of it: what is LEFT of it is what a
+    rename may spend. A rename that starts after the run has used the
+    budget up does not get a fresh budget of its own -- and the seconds it
+    would have got are the seconds the run had left.
+    """
+    budget = float(request.channel.timeout)
+    if opened is not None:
+        budget -= time.monotonic() - opened
+    return max(0.0, min(TITLE_BUDGET, budget))
 
 
 class _Title:

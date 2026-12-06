@@ -356,7 +356,13 @@ def test_a_rename_with_a_save_control_does_not_press_a_key() -> None:
 
 
 def test_a_deadline_that_is_gone_stops_the_rename() -> None:
-    """The rename entry is not taken once the budget is spent."""
+    """The rename entry is not taken once the budget is spent.
+
+    The cleanup is not taken either: it is a change of the page, and a
+    change is not started once the deadline is gone. What the operation
+    leaves behind stays -- and that is safe, because every target and
+    every popup carries the id of the operation that made it.
+    """
     port = FakeScripts({"menu": [{"ok": True}]}, sleeps={"menu": 0.1})
 
     renamed = asyncio.run(
@@ -364,7 +370,7 @@ def test_a_deadline_that_is_gone_stops_the_rename() -> None:
     )
 
     assert renamed is False
-    assert port.steps == ["menu", "cleanup"], "the rename was started after the deadline"
+    assert port.steps == ["menu"], "the page was changed after the deadline was gone"
 
 
 def test_a_deadline_that_is_gone_between_the_steps_stops_the_next_one() -> None:

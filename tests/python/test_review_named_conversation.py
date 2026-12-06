@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ import pytest
 
 from chatgpt_use.adapters.tools import worktree
 from chatgpt_use.application import workflows
-from chatgpt_use.application.requests import ReviewRequest
+from chatgpt_use.application.requests import ChannelOptions, ReviewRequest
 from chatgpt_use.application.use_cases import AgentWorkflowPorts, Ports
 from chatgpt_use.application.use_cases import execute as execute_request
 from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
@@ -51,6 +52,7 @@ class FakeTurn:
         raise_on_call: int | None = None,
         not_submitted_on_call: int | None = None,
         latch_budget: float | None = None,
+        delay: float = 0.0,
     ) -> None:
         self.replies = list(replies)
         self.sent: list[str] = []
@@ -61,6 +63,7 @@ class FakeTurn:
         self.raise_on_call = raise_on_call
         self.not_submitted_on_call = not_submitted_on_call
         self.latch_budget = latch_budget
+        self.delay = delay
         self._hooks: list[Any] = []
 
     def on_latch(self, hook: Any) -> None:
@@ -69,6 +72,8 @@ class FakeTurn:
     async def run(self, message: str, *, budget: float | None = None, images: Any = ()) -> str:
         self.sent.append(message)
         self.order.append("prompt")
+        if self.delay:
+            time.sleep(self.delay)
         if self.not_submitted_on_call is not None and len(self.sent) == self.not_submitted_on_call:
             raise AppError(
                 ErrorKind.not_submitted,
@@ -568,6 +573,38 @@ def test_a_review_without_a_conversation_id_never_renames(
     )
     assert session.titles == [], "a conversation without an id cannot be renamed"
     assert outcome.status is RequestStatus.completed, outcome.error
+
+
+def test_a_rename_that_starts_after_the_budget_is_gone_never_starts(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fallback rename spends what is LEFT of the budget.
+
+    The latch never fired and the conversation has an id, so the fallback
+    would rename it -- but the review has used the caller's budget up, so
+    there is nothing left to spend on it. A rename that starts now would
+    get a fresh budget of its own, and the run would outlive the timeout
+    the caller gave it.
+    """
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(
+        FakeTurn(REVIEW_REPLIES, order=order, late_id="c-late", delay=1.2), order=order
+    )
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="#3373", channel=ChannelOptions(timeout=1)),
+            channel_factory=lambda _options: FakeChannel(session),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert session.titles == [], "a rename was started with a budget of its own"
+    assert outcome.status is RequestStatus.failed, "the title that was asked for is not there"
+    assert outcome.error is not None
+    assert outcome.error.submitted is Submitted.yes, "the prompt WAS sent"
 
 
 def test_a_rename_that_failed_does_not_send_the_prompt_again(

@@ -184,9 +184,18 @@ class UiOperation:
         operation go; another operation's do not. A cleanup that fails is
         not a failed operation: the operation is over either way, and the
         next one starts from its own state.
+
+        A cleanup is a change of the page, and a change is not started
+        once the deadline is gone: the page is not asked to do something
+        after the run is over. What the operation leaves behind then stays
+        -- and that is safe, because every target and every popup carries
+        the id of the operation that made it, so the next operation does
+        not take it for its own.
         """
+        if left(self.deadline) <= 0:
+            return
         with contextlib.suppress(Exception):
-            await self.probe("cleanup", True)
+            await self.probe("cleanup", False)
 
 
 class UiSteps:

@@ -188,6 +188,23 @@ def test_an_operation_gives_its_state_back_even_when_it_failed() -> None:
     assert port.ops[0] == port.ops[1], "the cleanup cleaned up somebody else's state"
 
 
+def test_an_operation_that_ran_out_of_time_leaves_the_page_alone() -> None:
+    """A cleanup is a change, and a change is not made after the deadline.
+
+    The state the operation leaves behind stays on the page, and that is
+    safe: every target and every popup carries the id of the operation
+    that made it, so the next operation does not take it for its own.
+    """
+    port = RecordingPort({"menu": [{"ok": True}]})
+
+    spent = asyncio.run(
+        ConversationTitleUi(port).rename("#3373", "convo-1", time.monotonic() - 1.0)
+    )
+
+    assert spent is False
+    assert "cleanup" not in port.steps, "the page was changed after the deadline was gone"
+
+
 def test_a_control_the_page_cannot_see_is_not_pressed() -> None:
     """A control that is on the page but out of the user's reach is not pressed."""
     clicks: list[str] = []

@@ -54,6 +54,10 @@ __CGU_DOM_HELPERS__
   // a project without the conversation being in it. Only the page's own
   // breadcrumb says which project the conversation is in.
   const BREADCRUMB = '[aria-label*="breadcrumb" i], [data-testid*="breadcrumb" i]';
+  // The shape a rendered LIST has. It is a hint, not the proof: what a
+  // container holds is the proof, and a container that holds nothing of
+  // this project is not a list.
+  const LIST = 'ul, ol, [role="list"]';
   // A failure the page answered with.
   //
   // The kind says WHICH of the four problems it is, so that a caller can
@@ -130,6 +134,37 @@ __CGU_DOM_HELPERS__
         id: __cguUrlIds(a.getAttribute('href') || '').project,
         name: __cguText(a),
       }));
+  };
+  // The one list of a project's own conversations, when the page shows one.
+  //
+  // The list is found by what it holds: a container that holds this
+  // project's conversation links. A link that stands alone -- a link in a
+  // message, a link somebody mentioned, a leftover of an earlier render --
+  // is not a list, and it says nothing about what the project holds: the
+  // absence of the conversation in it is not evidence either.
+  const project_convo_list = (gizmo) => {
+    const links = __cguContentLinks().filter((a) => {
+      const ids = __cguUrlIds(a.getAttribute('href') || '');
+      return ids.project === gizmo && !!ids.conversation;
+    });
+    if (!links.length) return null;
+    const areas = [];
+    for (const a of links) {
+      let area = a.parentElement;
+      while (area) {
+        if (area.matches(LIST)) break;
+        if (links.filter((o) => area.contains(o)).length > 1) break;
+        area = area.parentElement;
+      }
+      // A link that stands alone is not in a list: it is a link somebody
+      // mentioned, and it is not a list of the project's conversations.
+      if (!area) continue;
+      if (areas.indexOf(area) < 0) areas.push(area);
+    }
+    // No list at all, or more than one: the page does not show THE list
+    // of this project, so it says nothing about what the project holds.
+    if (areas.length !== 1) return null;
+    return links.filter((a) => areas[0].contains(a));
   };
   // Has the page's own list of projects rendered?
   //
@@ -509,25 +544,22 @@ __CGU_DOM_HELPERS__
     }
     if (here.project === cfg.gizmo) {
       // The page is the project: its own list holds the conversation, or
-      // it does not -- but only once that list has rendered. The list is
-      // the page's own content: the sidebar is on every page and lists
-      // the conversations of every project, so a link in it says
-      // nothing about what THIS project shows.
-      const ours = __cguContentLinks().filter((a) => {
-        const ids = __cguUrlIds(a.getAttribute('href') || '');
-        return ids.project === cfg.gizmo && !!ids.conversation;
-      });
-      if (ours.some((a) => __cguUrlIds(a.getAttribute('href') || '').conversation === cfg.convo)) {
+      // it does not -- but only when the page shows a list at all. The
+      // list is the page's own content: the sidebar is on every page and
+      // lists the conversations of every project, so a link in it says
+      // nothing about what THIS project shows. And a link that stands
+      // alone -- in a message, in an unrelated block, left over from an
+      // earlier render -- is not the list either: it says nothing about
+      // what the project holds, and the absence of the conversation in it
+      // is not evidence.
+      const list = project_convo_list(cfg.gizmo);
+      if (!list) return answer('unknown');
+      if (list.some((a) => __cguUrlIds(a.getAttribute('href') || '').conversation === cfg.convo)) {
         return answer('member');
       }
-      if (ours.length) {
-        // The project's own list has rendered, and it does not hold the
-        // conversation: it is somewhere else.
-        return answer('not_member');
-      }
-      // The list of this project has not rendered, or the page shows
-      // nothing of it: the absence of the conversation proves nothing.
-      return answer('unknown');
+      // The project's own list has rendered, and it does not hold the
+      // conversation: it is somewhere else.
+      return answer('not_member');
     }
     // The page is about neither of them: it cannot say anything.
     return answer('unknown');
