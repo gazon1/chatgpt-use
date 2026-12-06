@@ -237,10 +237,11 @@ them quietly, and so that the tests have something concrete to assert.
 | Invariant | What has to be true |
 |---|---|
 | Exact identity | The operation touches only the conversation and the project whose exact ids are confirmed. |
-| UI ownership | A popup, a field and an action belong to the very action and object that started the operation. |
+| UI ownership | A popup, a field and an action belong to the very action and object that started the operation. The DOM has to say so: a popup that merely appeared after the click is not owned. |
 | Unique target | Zero matches mean wait or failure, more than one means ambiguity, exactly one is the only case that may continue. |
 | No blind retry | An uncertain result of a mutation does not license repeating it. |
 | Fresh postcondition | Success is confirmed by the state after the action, not by a state that was there before it. |
+| Exact input readback | A value that was set is saved only when the page holds exactly the value that was asked for. |
 | Project-before-prompt | A required project membership is confirmed before the prompt is sent. |
 | Reuse preserves contract | Reopening a named conversation does not bypass the check for the expected project. |
 | Deadline is absolute | No step starts an action after the operation's deadline has passed. |
@@ -252,7 +253,11 @@ Three of them carry the weight.
 
 **Identity and ownership are two different proofs.** Finding the right
 conversation by id is not enough; the menu, the dialog and the control have to
-belong to that conversation as well.
+belong to that conversation as well. Ownership is proven by the DOM -- the
+control names the popup (`aria-controls`, `aria-owns`), the popup is named
+after the control, or the popup sits in the control's own row. A popup that
+only appeared after the click is a correlation, not a proof: without a link
+the step finds nothing and waits.
 
 **A readback has to prove a transition.** A conversation that was already in
 the project before the move does not make a second reading a proof of the
@@ -272,11 +277,14 @@ A membership is proven by one of three witnesses, and by no weaker one:
 | Witness | What it says |
 |---|---|
 | The page's own URL | it carries both the conversation id and the project id. |
-| The conversation's page | it shows a link to the project, outside the project list and outside any popup. |
+| The conversation's page | its breadcrumb shows the project: a link to it inside the breadcrumb, not in a message and not in the project list. |
 | The project's page | the project list on it holds the conversation. |
 
 A link the app left behind in the sidebar is not a witness: a stale link
-survives a move that never happened. That is why the move reads the state it
+survives a move that never happened. A link in the body of the chat is not a
+witness either: a message may mention a project the conversation is not in.
+When the page shows no breadcrumb, the membership is not proven, and the run
+stops before the prompt. That is why the move reads the state it
 starts from — a conversation that already reads as a member is not moved
 again, and the proof is about the transition.
 

@@ -337,14 +337,20 @@ async def _set_title(session: Any, title: str, request: Any, budget: float) -> t
 
     `budget` is what is left of the operation the title belongs to: the
     rename runs inside a turn, and a budget of its own would overrun the
-    turn it is part of.
+    turn it is part of. The budget is never made larger: a turn that has
+    no time left gets no rename at all.
 
     The second value is what went wrong, for the caller that has to report
     it: a title that could not be set is a failure of this run, not
     something to try again silently.
     """
+    left_over = float(budget)
+    if left_over <= 0:
+        # The turn is over: the rename is not started at all. A minimum
+        # would give the title time the turn does not have.
+        return False, "the turn had no time left for the title"
     try:
-        ok = await session.set_title(title, timeout=max(0.5, min(TITLE_BUDGET, float(budget))))
+        ok = await session.set_title(title, timeout=min(TITLE_BUDGET, left_over))
     except AppError as exc:
         return False, exc.message
     except Exception as exc:  # pragma: no cover - the adapter's own failure

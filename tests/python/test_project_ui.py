@@ -308,6 +308,24 @@ def test_a_conversation_already_in_the_project_is_not_moved_again() -> None:
     assert chrome.steps == ["member"], "the conversation was moved again"
 
 
+def test_a_name_the_page_rewrote_is_not_a_project() -> None:
+    """The page holds another name: the create control is not pressed."""
+    chrome = FakeChrome(
+        {
+            "lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}],
+            "open_new": [{"ok": True}],
+            "name_field": [{"ok": True, "value": "chatgpt-use DEV"}],
+        }
+    )
+
+    resolved = asyncio.run(
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+    )
+
+    assert resolved is None
+    assert "confirm" not in chrome.steps, "the create control was pressed with another name"
+
+
 # -- the deadline is absolute -----------------------------------------------
 
 

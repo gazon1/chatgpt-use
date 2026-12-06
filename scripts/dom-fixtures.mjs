@@ -1142,10 +1142,10 @@ test("project lookup: two projects with one name are ambiguous, not a guess", ()
 });
 
 test("project create: the control opens the dialog, the name goes in, and the project appears", () => {
-  const run = page(`<nav><button aria-label="New project">+</button></nav>`);
+  const run = page(`<nav><button aria-label="New project" aria-controls="new-project">+</button></nav>`);
   run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => {
     run.doc.body.insertAdjacentHTML("beforeend",
-      '<div role="dialog"><input placeholder="Name"/><button>Create</button></div>');
+      '<div role="dialog" id="new-project"><input placeholder="Name"/><button>Create</button></div>');
   });
   assert.equal(project(run, {step: "open_new", name: "chatgpt-use"}).ok, true);
   const filled = project(run, {step: "name_field", name: "chatgpt-use"});
@@ -1178,10 +1178,10 @@ test("project create: a control that is not there is reported, not worked around
 test("filing: the chat menu, the move entry, the picker and the membership", () => {
   const run = page(`<nav><div class="row">
       <a href="/c/${CHAT_CONVO}">The chat</a>
-      <button aria-label="More">…</button>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" hidden><button role="menuitem">Move to project</button></div>
-    <div role="dialog" hidden><button>chatgpt-use</button><button>chatgpt-use DEV</button></div>`);
+    <div role="menu" id="chat-menu" hidden><button role="menuitem" aria-controls="project-picker">Move to project</button></div>
+    <div role="dialog" id="project-picker" hidden><button>chatgpt-use</button><button>chatgpt-use DEV</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
     run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
   });
@@ -1267,10 +1267,11 @@ test("filing: the membership needs the project AND the conversation", () => {
   const inList = project(listed, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
   assert.equal(inList.member, true, JSON.stringify(inList));
 
-  // The conversation's own page, showing the project it is in, is proof.
+  // The conversation's own page, with the breadcrumb that shows the
+  // project it is in, is proof.
   const shows = page(
     `<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>
-     <main><a href="/g/gizmo-1/project">chatgpt-use</a></main>`,
+     <nav aria-label="Breadcrumb"><a href="/g/gizmo-1/project">chatgpt-use</a></nav>`,
   );
   const inProject = project(shows, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
   assert.equal(inProject.member, true, JSON.stringify(inProject));
@@ -1364,10 +1365,10 @@ test("filing: a similarly named entry in the picker is not the project", () => {
 test("filing: two entries with the project's name are ambiguous, and nothing is picked", () => {
   const run = page(`<nav><div class="row">
       <a href="/c/${CHAT_CONVO}">The chat</a>
-      <button aria-label="More">…</button>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" hidden><button role="menuitem">Move to project</button></div>
-    <div role="dialog" hidden><button>chatgpt-use</button><button>chatgpt-use</button></div>`);
+    <div role="menu" id="chat-menu" hidden><button role="menuitem" aria-controls="project-picker">Move to project</button></div>
+    <div role="dialog" id="project-picker" hidden><button>chatgpt-use</button><button>chatgpt-use</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
     run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
   });
@@ -1411,9 +1412,9 @@ const chatTitle = (run, cfg) => {
 const titledChat = () => {
   const run = page(`<nav><div class="row">
       <a href="/c/${CHAT_CONVO}">Old title</a>
-      <button aria-label="More">…</button>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" hidden><button role="menuitem">Rename</button></div>`);
+    <div role="menu" id="chat-menu" hidden><button role="menuitem">Rename</button></div>`);
   const row = run.doc.querySelector(".row");
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
     run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
@@ -1457,10 +1458,10 @@ test("the rename goes through the page's own controls, and the title is read bac
 test("a rename dialog with its own save control is saved by that control", () => {
   const run = page(`<nav><div class="row">
       <a href="/c/${CHAT_CONVO}">Old title</a>
-      <button aria-label="More">…</button>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" hidden><button role="menuitem">Rename</button></div>
-    <div role="dialog" hidden><input placeholder="Title"/><button>Save</button></div>`);
+    <div role="menu" id="chat-menu" hidden><button role="menuitem" aria-controls="rename-dialog">Rename</button></div>
+    <div role="dialog" id="rename-dialog" hidden><input placeholder="Title"/><button>Save</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
     run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
   });
@@ -1642,10 +1643,10 @@ test("a title field in another dialog makes the rename ambiguous, and nothing is
 test("the save control of another dialog is never clicked", () => {
   const run = page(`<nav><div class="row">
       <a href="/c/${CHAT_CONVO}">Old title</a>
-      <button aria-label="More">…</button>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" hidden><button role="menuitem">Rename</button></div>
-    <div role="dialog" hidden><input placeholder="Title"/><button>Save</button></div>
+    <div role="menu" id="chat-menu" hidden><button role="menuitem" aria-controls="rename-dialog">Rename</button></div>
+    <div role="dialog" id="rename-dialog" hidden><input placeholder="Title"/><button>Save</button></div>
     <div role="dialog"><button>Save</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
     run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
@@ -1670,9 +1671,9 @@ test("a menu that was already open is not the conversation's menu", () => {
   // not be touched.
   const run = page(`<nav><div class="row">
       <a href="/c/${CHAT_CONVO}">The chat</a>
-      <button aria-label="More">…</button>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu"><button role="menuitem">Move to project</button></div>`);
+    <div role="menu" id="chat-menu"><button role="menuitem">Move to project</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {});
   assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
   let clicks = 0;
@@ -1685,9 +1686,9 @@ test("a menu that was already open is not the conversation's menu", () => {
 test("a title field in a dialog that is not ours is never typed into", () => {
   const run = page(`<nav><div class="row">
       <a href="/c/${CHAT_CONVO}">Old title</a>
-      <button aria-label="More">…</button>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" hidden><button role="menuitem">Rename</button></div>
+    <div role="menu" id="chat-menu" hidden><button role="menuitem">Rename</button></div>
     <div role="dialog"><input placeholder="Title"/><button>Save</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
     run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
@@ -1715,11 +1716,11 @@ test("a name field in a dialog that is not ours is never typed into", () => {
 test("two dialogs that opened after the rename are ambiguous, and nothing is typed", () => {
   const run = page(`<nav><div class="row">
       <a href="/c/${CHAT_CONVO}">Old title</a>
-      <button aria-label="More">…</button>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" hidden><button role="menuitem">Rename</button></div>
-    <div role="dialog" hidden><input placeholder="Title"/><button>Save</button></div>
-    <div role="dialog" hidden><input placeholder="Title"/><button>Save</button></div>`);
+    <div role="menu" id="chat-menu" hidden><button role="menuitem" aria-controls="rename-a rename-b">Rename</button></div>
+    <div role="dialog" id="rename-a" hidden><input placeholder="Title"/><button>Save</button></div>
+    <div role="dialog" id="rename-b" hidden><input placeholder="Title"/><button>Save</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
     run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
   });
@@ -1739,9 +1740,9 @@ test("two dialogs that opened after the rename are ambiguous, and nothing is typ
 test("the dialog the rename opened is the one that is used", () => {
   const run = page(`<nav><div class="row">
       <a href="/c/${CHAT_CONVO}">Old title</a>
-      <button aria-label="More">…</button>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" hidden><button role="menuitem" aria-controls="rename-dialog">Rename</button></div>
+    <div role="menu" id="chat-menu" hidden><button role="menuitem" aria-controls="rename-dialog">Rename</button></div>
     <div role="dialog" id="rename-dialog" hidden><input placeholder="Title"/><button>Save</button></div>
     <div role="dialog"><input placeholder="Title"/><button>Save</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
@@ -1760,10 +1761,10 @@ test("the dialog the rename opened is the one that is used", () => {
 });
 
 test("a create the list does not show yet is not a created project", () => {
-  const run = page(`<nav><button aria-label="New project">+</button></nav>`);
+  const run = page(`<nav><button aria-label="New project" aria-controls="new-project">+</button></nav>`);
   run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => {
     run.doc.body.insertAdjacentHTML("beforeend",
-      '<div role="dialog"><input placeholder="Name"/><button>Create</button></div>');
+      '<div role="dialog" id="new-project"><input placeholder="Name"/><button>Create</button></div>');
   });
   assert.equal(project(run, {step: "open_new", name: "chatgpt-use"}).ok, true);
   assert.equal(project(run, {step: "name_field", name: "chatgpt-use"}).ok, true);
@@ -1780,6 +1781,195 @@ test("a step that has touched nothing says so, so it can be asked again", () => 
   const menu = chatTitle(run, {step: "menu"});
   assert.equal(menu.ok, false);
   assert.equal(menu.wait, true, "nothing was clicked, so asking again is safe");
+});
+
+
+test("filing: the membership is proved by the breadcrumb, not by a link in the chat", () => {
+  // A link to the project in a message is not a place: the message may
+  // simply mention it, and the conversation is somewhere else.
+  const mentioned = page(`<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>
+    <main><div data-message-author-role="user">
+      <a href="/g/gizmo-1/project">chatgpt-use</a>
+    </div></main>`);
+  const inMessage = project(mentioned, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(inMessage.member, false, JSON.stringify(inMessage));
+
+  // A link in an arbitrary block of the page is not a place either.
+  const block = page(`<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>
+    <main><div class="block"><a href="/g/gizmo-1/project">chatgpt-use</a></div></main>`);
+  const inBlock = project(block, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(inBlock.member, false, JSON.stringify(inBlock));
+
+  // The breadcrumb of the conversation's own page is the place.
+  const crumb = page(`<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>
+    <nav aria-label="Breadcrumb"><a href="/g/gizmo-1/project">chatgpt-use</a></nav>`);
+  const breadcrumb = project(crumb, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(breadcrumb.member, true, JSON.stringify(breadcrumb));
+
+  // A breadcrumb of another project is not this one.
+  const other = page(`<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>
+    <nav aria-label="Breadcrumb"><a href="/g/gizmo-2/project">other</a></nav>`);
+  const elsewhere = project(other, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(elsewhere.member, false, JSON.stringify(elsewhere));
+
+  // No breadcrumb at all: nothing says where the conversation lives.
+  const bare = page(`<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>`);
+  const none = project(bare, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(none.member, false, JSON.stringify(none));
+});
+
+test("a popup that appeared after the click is not ours without a DOM link", () => {
+  // Somebody else's dialog opens at the same moment: the control says
+  // nothing about it, and it does not sit in the control's own row. It
+  // is the only popup on the page, and it is still not ours.
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More">…</button>
+    </div></nav>
+    <div role="dialog" hidden><button role="menuitem">Move to project</button></div>`);
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    run.doc.querySelector('[role="dialog"]').removeAttribute("hidden");
+  });
+  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
+  let clicks = 0;
+  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => clicks++);
+  const move = project(run, {step: "move"});
+  assert.equal(move.ok, false, JSON.stringify(move));
+  assert.equal(clicks, 0, "a popup the DOM does not tie to the click is not ours");
+});
+
+test("the popup the DOM ties to the click is used, and the other one is not", () => {
+  // Two popups open at once: the one the control names, and somebody
+  // else's. Only the named one is ours.
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
+    </div></nav>
+    <div role="menu" id="chat-menu" hidden><button role="menuitem">Move to project</button></div>
+    <div role="dialog" hidden><button role="menuitem">Move to project</button></div>`);
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    for (const popup of run.doc.querySelectorAll('[role="menu"], [role="dialog"]')) {
+      popup.removeAttribute("hidden");
+    }
+  });
+  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
+  let ours = 0;
+  let theirs = 0;
+  run.doc.querySelector('[role="menu"] [role="menuitem"]').addEventListener("click", () => ours++);
+  run.doc.querySelector('[role="dialog"] [role="menuitem"]')
+    .addEventListener("click", () => theirs++);
+  const move = project(run, {step: "move"});
+  assert.equal(move.ok, true, JSON.stringify(move));
+  assert.equal(ours, 1, "the menu the control names was used");
+  assert.equal(theirs, 0, "the other popup was not touched");
+});
+
+test("two popups the DOM ties to the click are ambiguous, and neither is used", () => {
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More" aria-controls="menu-a menu-b">…</button>
+    </div></nav>
+    <div role="menu" id="menu-a" hidden><button role="menuitem">Move to project</button></div>
+    <div role="menu" id="menu-b" hidden><button role="menuitem">Move to project</button></div>`);
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    for (const menu of run.doc.querySelectorAll('[role="menu"]')) menu.removeAttribute("hidden");
+  });
+  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
+  let clicks = 0;
+  for (const item of run.doc.querySelectorAll('[role="menuitem"]')) {
+    item.addEventListener("click", () => clicks++);
+  }
+  const move = project(run, {step: "move"});
+  assert.equal(move.ok, false, JSON.stringify(move));
+  assert.equal(clicks, 0, "neither menu was used");
+});
+
+test("a dialog that appeared after the rename, but is not the rename's, is never typed into", () => {
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">Old title</a>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
+    </div></nav>
+    <div role="menu" id="chat-menu" hidden><button role="menuitem">Rename</button></div>
+    <div role="dialog" hidden><input placeholder="Title"/><button>Save</button></div>`);
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
+  });
+  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => {
+    run.doc.querySelector('[role="menu"]').setAttribute("hidden", "");
+    run.doc.querySelector('[role="dialog"]').removeAttribute("hidden");
+  });
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename"}).ok, true);
+  const filled = chatTitle(run, {step: "set", title: "#3373"});
+  assert.equal(filled.ok, false, JSON.stringify(filled));
+  assert.equal(run.doc.querySelector("input").value, "", "the other dialog's field was untouched");
+});
+
+test("a page that clears the name is not the name that was asked for", () => {
+  const run = page(`<nav><button aria-label="New project" aria-controls="new-project">+</button></nav>`);
+  run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => {
+    run.doc.body.insertAdjacentHTML("beforeend",
+      '<div role="dialog" id="new-project"><input placeholder="Name"/><button>Create</button></div>');
+    run.doc.querySelector("input").addEventListener("input", () => {
+      run.doc.querySelector("input").value = "";
+    });
+  });
+  assert.equal(project(run, {step: "open_new", name: "chatgpt-use"}).ok, true);
+  const filled = project(run, {step: "name_field", name: "chatgpt-use"});
+  assert.equal(filled.ok, false, JSON.stringify(filled));
+  assert.equal(run.doc.querySelector("input").value, "", "the page's own handler cleared the name");
+});
+
+test("a page that rewrites the name is not the name that was asked for", () => {
+  const run = page(`<nav><button aria-label="New project" aria-controls="new-project">+</button></nav>`);
+  run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => {
+    run.doc.body.insertAdjacentHTML("beforeend",
+      '<div role="dialog" id="new-project"><input placeholder="Name"/><button>Create</button></div>');
+    run.doc.querySelector("input").addEventListener("input", () => {
+      run.doc.querySelector("input").value = "chatgpt-use DEV";
+    });
+  });
+  assert.equal(project(run, {step: "open_new", name: "chatgpt-use"}).ok, true);
+  const filled = project(run, {step: "name_field", name: "chatgpt-use"});
+  assert.equal(filled.ok, false, JSON.stringify(filled));
+  assert.equal(run.doc.querySelector("input").value, "chatgpt-use DEV");
+});
+
+test("a name field that is gone after the value was set is not a name", () => {
+  const run = page(`<nav><button aria-label="New project" aria-controls="new-project">+</button></nav>`);
+  run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => {
+    run.doc.body.insertAdjacentHTML("beforeend",
+      '<div role="dialog" id="new-project"><input placeholder="Name"/><button>Create</button></div>');
+    run.doc.querySelector("input").addEventListener("input", () => {
+      run.doc.querySelector("input").remove();
+    });
+  });
+  assert.equal(project(run, {step: "open_new", name: "chatgpt-use"}).ok, true);
+  const filled = project(run, {step: "name_field", name: "chatgpt-use"});
+  assert.equal(filled.ok, false, JSON.stringify(filled));
+});
+
+test("a page that rewrites the title is not the title that was asked for", () => {
+  const run = titledChat();
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename"}).ok, true);
+  run.doc.querySelector("input").addEventListener("input", () => {
+    run.doc.querySelector("input").value = "#9999";
+  });
+  const filled = chatTitle(run, {step: "set", title: "#3373"});
+  assert.equal(filled.ok, false, JSON.stringify(filled));
+  assert.equal(run.doc.querySelector("input").value, "#9999");
+});
+
+test("a title field that is gone after the value was set is not a title", () => {
+  const run = titledChat();
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename"}).ok, true);
+  run.doc.querySelector("input").addEventListener("input", () => {
+    run.doc.querySelector("input").remove();
+  });
+  const filled = chatTitle(run, {step: "set", title: "#3373"});
+  assert.equal(filled.ok, false, JSON.stringify(filled));
 });
 
 let failed = 0;

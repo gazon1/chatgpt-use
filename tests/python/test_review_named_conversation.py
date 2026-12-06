@@ -342,6 +342,61 @@ def test_the_title_never_outlives_the_turn_that_carries_it(
     assert session.timeouts == [4.0], "the rename is bounded by the turn"
 
 
+def test_a_turn_with_no_time_left_gets_no_rename(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn that is over gets no rename: not even a moment of one."""
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(
+        FakeTurn(REVIEW_REPLIES, order=order, latch_id="c-new", latch_budget=0.0), order=order
+    )
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="#3373"),
+            channel_factory=lambda _options: FakeChannel(session),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert session.titles == [], "the rename was started without any time for it"
+    assert session.timeouts == [], "the rename was given a budget of its own"
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert "no time left" in outcome.error.message
+
+
+@pytest.mark.parametrize("budget", [0.1, 0.7])
+def test_the_rename_gets_what_is_left_of_the_turn(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, budget: float
+) -> None:
+    """A tenth of a second is a tenth of a second, not half a second.
+
+    The rename is a part of the turn: it gets what the turn has left, and
+    never a minimum of its own -- a minimum would outlive the turn it
+    belongs to.
+    """
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(
+        FakeTurn(REVIEW_REPLIES, order=order, latch_id="c-new", latch_budget=budget), order=order
+    )
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="#3373"),
+            channel_factory=lambda _options: FakeChannel(session),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.completed, outcome.error
+    assert session.timeouts == [budget], "the rename was given a budget of its own"
+
+
 def test_a_standalone_title_has_a_budget_of_its_own(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

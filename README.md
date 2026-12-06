@@ -587,7 +587,8 @@ This is a clever hack on a surface that was never meant to be an API. We're upfr
   happens in the project you asked for, or it does not happen at all.
 - **A named conversation keeps its project.** `--conversation` continues a context; it is not a way to
   open a URL that happens to be known. When the conversation is reopened, the project you asked for is
-  checked against the page before anything is sent: if the conversation has been moved elsewhere, or is
+  checked against the page — through the page's own breadcrumb, not through any link that happens
+  to be on it — before anything is sent: if the conversation has been moved elsewhere, or is
   no longer in any project, the run stops with nothing submitted. The conversation is **not** moved
   automatically to put it back — that would be a different contract. With an empty `--project`, no
   project is required and nothing is checked.

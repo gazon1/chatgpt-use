@@ -181,6 +181,11 @@
         .join(' ')
         .split(/\s+/);
       if (popup.id && named.indexOf(popup.id) >= 0) return true;
+      // The control names a region the popup sits in.
+      for (const id of named) {
+        const holder = document.getElementById(id);
+        if (holder && holder.contains(popup)) return true;
+      }
       // The popup is named after the control.
       const labelled = (popup.getAttribute('aria-labelledby') || '').split(/\s+/);
       if (trigger.id && labelled.indexOf(trigger.id) >= 0) return true;
@@ -192,18 +197,22 @@
   };
   // The popup an action opened.
   //
-  // Two ways to prove it: the DOM says so (the control names the popup,
-  // or the popup sits in the control's own row), or the popup appeared
-  // after the action clicked. A popup that was already on the page is
-  // never the one this action opened -- so a menu somebody else left open
-  // is not ours to click.
+  // The DOM has to say so: the control names the popup (aria-controls,
+  // aria-owns), the popup is named after the control, or the popup sits
+  // in the control's own row. A popup that merely APPEARED after the
+  // click is a correlation, not a proof -- a dialog somebody else opened
+  // at the same moment would be taken for ours, and the next step would
+  // change their project instead of ours. So no proof, no popup: the
+  // step finds nothing and waits.
+  //
+  // A popup that was already on the page is never the one this action
+  // opened -- so a menu somebody else left open is not ours to click.
   const __cguOwned = (owner) => {
     const armed = __cguState().owners[owner];
     if (!armed) return [];
     const before = armed.before || [];
     const fresh = __cguPopups().filter((p) => before.indexOf(__cguPopupName(p)) < 0);
-    const related = fresh.filter((p) => __cguRelated(p, armed.trigger, armed.scope));
-    return related.length ? related : fresh;
+    return fresh.filter((p) => __cguRelated(p, armed.trigger, armed.scope));
   };
   // The controls a step needs, in ONE popup.
   //

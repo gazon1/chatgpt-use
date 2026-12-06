@@ -216,11 +216,13 @@ class ProjectUi:
         """
         if not await self._step("open_new", deadline, name=name):
             return False
-        if not await self._step("name_field", deadline, name=name):
+        if not await self._step("name_field", deadline, expect=name, name=name):
             return False
         return await self._step("confirm", deadline, name=name)
 
-    async def _step(self, step: str, deadline: float, **cfg: str) -> bool:
+    async def _step(
+        self, step: str, deadline: float, expect: str | None = None, **cfg: str
+    ) -> bool:
         """One step of the project flow.
 
         A step that may change the page is not started when the deadline is
@@ -228,6 +230,11 @@ class ProjectUi:
         `wait` has touched nothing, so it is asked again; a step that fails
         outright is not asked again — it may have clicked something, and a
         second click would do it twice.
+
+        `expect` is the value the step had to put on the page. A step that
+        set a value is only successful when the page holds exactly that
+        value: a page that rewrote it in its own handler did not take it,
+        and the next step must not press Create.
         """
 
         async def attempt() -> dict[str, Any]:
@@ -237,7 +244,11 @@ class ProjectUi:
             return bool(data.get("ok")) or not data.get("wait")
 
         data = await step_once(deadline, attempt, done)
-        return bool(data.get("ok"))
+        if not data.get("ok"):
+            return False
+        if expect is None:
+            return True
+        return as_text(data.get("value")) == expect
 
     async def _member(self, deadline: float, **cfg: str) -> bool:
         """Is the conversation in the project? Read back from the page.

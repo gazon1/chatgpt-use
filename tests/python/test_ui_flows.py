@@ -86,7 +86,7 @@ def test_the_rename_flow_asks_the_page_through_one_port() -> None:
         {
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
-            "set": [{"ok": True}],
+            "set": [{"ok": True, "value": "#3373"}],
             "commit": [{"ok": True}],
             "read": [{"title": "#3373"}],
         }
@@ -103,7 +103,7 @@ def test_a_title_the_page_does_not_show_is_not_a_rename() -> None:
         {
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
-            "set": [{"ok": True}],
+            "set": [{"ok": True, "value": "#3373"}],
             "commit": [{"ok": True}],
             "read": [{"title": "old name"}],
         }
@@ -112,6 +112,54 @@ def test_a_title_the_page_does_not_show_is_not_a_rename() -> None:
     renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
 
     assert renamed is False
+
+
+def test_a_title_the_page_rewrote_is_not_a_rename() -> None:
+    """The page holds another title: the save control is not pressed."""
+    port = FakeScripts(
+        {
+            "menu": [{"ok": True}],
+            "rename": [{"ok": True}],
+            "set": [{"ok": True, "value": "something else"}],
+        }
+    )
+
+    renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is False
+    assert "commit" not in port.steps, "the title was saved with another title"
+
+
+def test_a_title_the_page_does_not_report_is_not_a_rename() -> None:
+    """A step that says nothing about the value it set is not a success."""
+    port = FakeScripts(
+        {
+            "menu": [{"ok": True}],
+            "rename": [{"ok": True}],
+            "set": [{"ok": True}],
+        }
+    )
+
+    renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is False
+    assert "commit" not in port.steps, "the title was saved without the title that was asked for"
+
+
+def test_a_name_the_page_rewrote_is_not_a_project() -> None:
+    """The page holds another name: the create control is not pressed."""
+    port = FakeScripts(
+        {
+            "lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}],
+            "open_new": [{"ok": True}],
+            "name_field": [{"ok": True, "value": "chatgpt-use DEV"}],
+        }
+    )
+
+    resolved = asyncio.run(ProjectUi(port).ensure_project("chatgpt-use", _deadline()))
+
+    assert resolved is None
+    assert "confirm" not in port.steps, "the project was created with another name"
 
 
 # -- the two answers a step can give -----------------------------------------
@@ -126,7 +174,7 @@ def test_a_step_that_touched_nothing_is_asked_again() -> None:
                 {"ok": True},
             ],
             "rename": [{"ok": True}],
-            "set": [{"ok": True}],
+            "set": [{"ok": True, "value": "#3373"}],
             "commit": [{"ok": True, "enter": False}],
             "read": [{"title": "#3373"}],
         }
@@ -161,7 +209,7 @@ def test_a_rename_without_a_save_control_is_saved_by_a_real_enter() -> None:
         {
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
-            "set": [{"ok": True}],
+            "set": [{"ok": True, "value": "#3373"}],
             "commit": [{"ok": True, "enter": True}],
             "read": [{"title": "#3373"}],
         }
@@ -179,7 +227,7 @@ def test_a_rename_that_needs_a_key_and_cannot_press_one_is_not_a_rename() -> Non
         {
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
-            "set": [{"ok": True}],
+            "set": [{"ok": True, "value": "#3373"}],
             "commit": [{"ok": True, "enter": True}],
         }
     )
@@ -201,7 +249,7 @@ def test_a_rename_with_a_save_control_does_not_press_a_key() -> None:
         {
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
-            "set": [{"ok": True}],
+            "set": [{"ok": True, "value": "#3373"}],
             "commit": [{"ok": True, "enter": False}],
             "read": [{"title": "#3373"}],
         }
@@ -234,7 +282,7 @@ def test_a_deadline_that_is_gone_between_the_steps_stops_the_next_one() -> None:
         {
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
-            "set": [{"ok": True}],
+            "set": [{"ok": True, "value": "#3373"}],
             "commit": [{"ok": True, "enter": False}],
             "read": [{"title": "#3373"}],
         },
@@ -255,7 +303,7 @@ def test_a_step_is_never_given_more_than_what_is_left() -> None:
         {
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
-            "set": [{"ok": True}],
+            "set": [{"ok": True, "value": "#3373"}],
             "commit": [{"ok": True, "enter": False}],
             "read": [{"title": "#3373"}],
         }

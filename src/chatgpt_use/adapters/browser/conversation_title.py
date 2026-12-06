@@ -23,7 +23,15 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .js_assets import json_value, render
-from .scripts import ScriptRunner, as_mapping, left, read_budget, step_once, until_read
+from .scripts import (
+    ScriptRunner,
+    as_mapping,
+    as_text,
+    left,
+    read_budget,
+    step_once,
+    until_read,
+)
 
 __all__ = ["ConversationTitleUi", "KeyPresser", "js_chat_title"]
 
@@ -61,8 +69,10 @@ class ConversationTitleUi:
         afterwards. A rename that cannot be seen is not a rename, so the
         answer is False and the caller has to report it.
         """
-        for step in ("menu", "rename", "set"):
-            if not await self._step(step, deadline, title=title, convo_id=convo_id):
+        # The step that sets the title has to show the title that was
+        # asked for; the other steps set nothing.
+        for step, expect in (("menu", None), ("rename", None), ("set", title)):
+            if not await self._step(step, deadline, expect=expect, title=title, convo_id=convo_id):
                 return False
         if not await self._commit(title, convo_id, deadline):
             return False
@@ -103,7 +113,9 @@ class ConversationTitleUi:
         data = await until_read(deadline, read, lambda d: d.get("title") == title)
         return data.get("title") == title
 
-    async def _step(self, step: str, deadline: float, **cfg: str) -> bool:
+    async def _step(
+        self, step: str, deadline: float, expect: str | None = None, **cfg: str
+    ) -> bool:
         """One step of the rename flow.
 
         A step that may change the page is not started when the deadline is
@@ -111,6 +123,11 @@ class ConversationTitleUi:
         `wait` has touched nothing, so it is asked again; a step that fails
         outright is not asked again — it may have clicked something, and a
         second click would do it twice.
+
+        `expect` is the value the step had to put on the page. A step that
+        set the title is only successful when the page holds exactly that
+        title: a page that rewrote it in its own handler did not take it,
+        and the save control must not be pressed.
         """
 
         async def attempt() -> dict[str, Any]:
@@ -120,7 +137,11 @@ class ConversationTitleUi:
             return bool(data.get("ok")) or not data.get("wait")
 
         data = await step_once(deadline, attempt, done)
-        return bool(data.get("ok"))
+        if not data.get("ok"):
+            return False
+        if expect is None:
+            return True
+        return as_text(data.get("value")) == expect
 
     async def _ui(
         self, step: str, deadline: float, read: bool = False, /, **cfg: str

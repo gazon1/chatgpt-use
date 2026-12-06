@@ -21,8 +21,11 @@
 // second click would do it twice.
 //
 // Every popup a step works in is the popup that step's own action
-// opened -- a menu, a dialog, a picker that was already on the page
-// belongs to somebody else, and is never used.
+// opened -- and the DOM has to say so: the control names the popup,
+// or the popup sits in the control's own row. A menu, a dialog, a
+// picker that was already on the page belongs to somebody else, and
+// is never used; a popup that merely appeared after the click is not
+// ours either, and the step waits instead of touching it.
 //
 // The configuration is baked into the script, except that a page that sets
 // `window.__cguProject` overrides it -- that is how the offline DOM
@@ -44,6 +47,12 @@ __CGU_DOM_HELPERS__
   // proof: what it holds is. An area without a project link and
   // without the control that creates one is not the list.
   const PROJECT_AREA = 'nav, aside, [role="navigation"], [data-testid*="sidebar" i]';
+  // The region that shows where the conversation lives: the breadcrumb.
+  //
+  // A link in the body of a chat is not a place -- a message may link to
+  // a project without the conversation being in it. Only the page's own
+  // breadcrumb says which project the conversation is in.
+  const BREADCRUMB = '[aria-label*="breadcrumb" i], [data-testid*="breadcrumb" i]';
   const fail = (error, count, ready) =>
     JSON.stringify({ok: false, error: error, count: count || 0, ready: !!ready});
   // Nothing was touched: the page is not ready for this step yet.
@@ -181,6 +190,13 @@ __CGU_DOM_HELPERS__
     Object.getOwnPropertyDescriptor(proto, 'value').set.call(field, cfg.name);
     field.dispatchEvent(new Event('input', {bubbles: true}));
     field.dispatchEvent(new Event('change', {bubbles: true}));
+    // The value the page holds is the value that was asked for. A page
+    // that rewrites or clears it in its own handler has not taken the
+    // name, and the create control must not be pressed.
+    if (!field.isConnected) return fail('the name field is gone after the value was set');
+    if (field.value !== cfg.name) {
+      return fail('the name field holds ' + JSON.stringify(field.value) + ', not the name');
+    }
     return JSON.stringify({ok: true, value: field.value});
   }
 
@@ -285,9 +301,9 @@ __CGU_DOM_HELPERS__
     //
     //   1. the page itself is the conversation in the project -- the URL
     //      carries both ids;
-    //   2. the page is the conversation, and it shows the project it is
-    //      in -- a link to that project that is not the sidebar's own
-    //      entry and not in a popup;
+    //   2. the page is the conversation, and its own breadcrumb shows
+    //      the project it is in -- a link to that project in the
+    //      breadcrumb, not in a message and not in the sidebar;
     //   3. the page is the project, and the project's own list holds the
     //      conversation.
     //
@@ -299,13 +315,24 @@ __CGU_DOM_HELPERS__
       return JSON.stringify({ok: true, member: true});
     }
     if (here.conversation === cfg.convo) {
-      const shows = __cguAll('a[href]').some((a) => {
-        if (!__cguOnScreen(a)) return false;
-        if (a.closest(PROJECT_AREA)) return false;
-        if (__cguInPopup(a)) return false;
-        const ids = __cguUrlIds(a.getAttribute('href') || '');
-        return ids.project === cfg.gizmo && !ids.conversation;
+      // The breadcrumb of the conversation's own page: the one place that
+      // says which project the conversation is in.
+      const crumbs = __cguAll(BREADCRUMB).filter((n) => {
+        if (!__cguOnScreen(n)) return false;
+        if (__cguInPopup(n)) return false;
+        // A breadcrumb that sits inside the project's own list is the
+        // list, not the place the conversation lives.
+        const area = n.closest(PROJECT_AREA);
+        return !area || area === n;
       });
+      const shows = crumbs.some((crumb) =>
+        __cguAll('a[href]', crumb).some((a) => {
+          if (!__cguOnScreen(a)) return false;
+          if (__cguInPopup(a)) return false;
+          const ids = __cguUrlIds(a.getAttribute('href') || '');
+          return ids.project === cfg.gizmo && !ids.conversation;
+        }),
+      );
       if (shows) return JSON.stringify({ok: true, member: true});
     }
     if (here.project === cfg.gizmo) {

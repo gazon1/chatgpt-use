@@ -13,8 +13,11 @@
 //   read     the title the page shows for the conversation
 //
 // Every popup a step works in is the popup that step's own action
-// opened -- a menu, a dialog that was already on the page belongs to
-// somebody else, and is never used.
+// opened -- and the DOM has to say so: the control names the popup,
+// or the popup sits in the control's own row. A menu, a dialog that
+// was already on the page belongs to somebody else, and is never used;
+// a popup that merely appeared after the click is not ours either, and
+// the step waits instead of touching it.
 //
 // The commit is a real key press, not a synthetic event: the page that
 // ignores an untrusted keydown would look like it saved the title while
@@ -159,6 +162,13 @@ __CGU_DOM_HELPERS__
     Object.getOwnPropertyDescriptor(proto, 'value').set.call(field, cfg.title);
     field.dispatchEvent(new Event('input', {bubbles: true}));
     field.dispatchEvent(new Event('change', {bubbles: true}));
+    // The value the page holds is the value that was asked for. A page
+    // that rewrites or clears it in its own handler has not taken the
+    // title, and the save control must not be pressed.
+    if (!field.isConnected) return fail('the title field is gone after the value was set');
+    if (field.value !== cfg.title) {
+      return fail('the title field holds ' + JSON.stringify(field.value) + ', not the title');
+    }
     // The focus is where the Enter goes, when the dialog has no save
     // control of its own.
     field.focus();
