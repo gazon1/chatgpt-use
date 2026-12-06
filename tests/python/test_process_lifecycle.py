@@ -20,7 +20,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +39,9 @@ from chatgpt_use.adapters.browser.process import (
 )
 from chatgpt_use.domain.errors import ErrorKind, Submitted
 from chatgpt_use.infrastructure.lifecycle import coordinator
+
+#: The layer this module belongs to, so the suite can be run without it.
+pytestmark = pytest.mark.os
 
 #: A fake `chrome-use`. It does what the test tells it to, and nothing else.
 FAKE_CHROME_USE = r'''
@@ -338,16 +341,6 @@ async def _await_file(path: Path, seconds: float = 20) -> None:
     raise AssertionError(f"{path} never appeared")
 
 
-def _wait_for_file(path: Path, seconds: float = 20) -> None:
-    """Wait for a marker file. The wait is bounded."""
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if path.exists():
-            return
-        time.sleep(0.02)
-    raise AssertionError(f"{path} never appeared")
-
-
 def _still_running(pid: int) -> bool:
     """Is the process still there?
 
@@ -432,7 +425,9 @@ def test_a_hung_child_times_out_within_the_deadline_plus_the_grace(tmp_path: Pat
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM to ignore")
-def test_a_child_that_ignores_terminate_is_killed_and_reaped(tmp_path: Path) -> None:
+def test_a_child_that_ignores_terminate_is_killed_and_reaped(
+    tmp_path: Path, wait_for_file: Callable[..., None]
+) -> None:
     """A child that shrugs off the terminate gets the kill, and is reaped."""
     script = _script(tmp_path)
     pid_file = tmp_path / "child.pid"
@@ -443,7 +438,7 @@ def test_a_child_that_ignores_terminate_is_killed_and_reaped(tmp_path: Path) -> 
 
     assert caught.value.returncode == -signal.SIGKILL
     assert elapsed < 3.0 + TERM_GRACE + REAP_WAIT + 1
-    _wait_for_file(pid_file)
+    wait_for_file(pid_file)
     assert not _still_running(int(pid_file.read_text()))
 
 
@@ -635,7 +630,9 @@ def _wait_for_stop(path: Path, seconds: float = 20) -> None:
     raise AssertionError(f"{path} kept growing")
 
 
-def test_a_broken_cancel_callback_still_stops_the_child(tmp_path: Path) -> None:
+def test_a_broken_cancel_callback_still_stops_the_child(
+    tmp_path: Path, wait_for_file: Callable[..., None]
+) -> None:
     """A callback that raises must not leave the child running.
 
     The callback belongs to the caller, so it can fail. When it does, the
@@ -660,7 +657,7 @@ def test_a_broken_cancel_callback_still_stops_the_child(tmp_path: Path) -> None:
             )
         )
 
-    _wait_for_file(pid_file)
+    wait_for_file(pid_file)
     assert not _still_running(int(pid_file.read_text()))
 
 
@@ -758,10 +755,12 @@ def test_an_argument_with_a_null_byte_is_a_spawn_failure(tmp_path: Path) -> None
     assert caught.value.kind is ErrorKind.error
 
 
-def test_an_unrelated_browser_process_survives_a_timeout(tmp_path: Path) -> None:
+def test_an_unrelated_browser_process_survives_a_timeout(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """The shared browser is not collateral damage of our own deadline."""
     script = _script(tmp_path)
-    bystander = subprocess.Popen(
+    bystander = child(
         [sys.executable, str(script), "hang"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
     try:
@@ -826,7 +825,7 @@ def test_a_runaway_child_cannot_eat_our_memory_on_stderr(tmp_path: Path) -> None
 
 
 def test_the_deadline_covers_the_creation_of_the_process(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child: Callable[..., subprocess.Popen[Any]]
 ) -> None:
     """A child that is started late does not get a fresh budget.
 
@@ -863,7 +862,7 @@ def test_the_deadline_covers_the_creation_of_the_process(
 
 
 def test_a_stalled_creation_cannot_hold_the_caller(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child: Callable[..., subprocess.Popen[Any]]
 ) -> None:
     """A creation that never finishes does not hold the caller past its grace.
 
@@ -1078,7 +1077,7 @@ def test_the_hold_does_not_end_before_the_abandoned_child_is_stopped(
 
 
 def test_a_cancelled_run_does_not_wait_out_a_stalled_creation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child: Callable[..., subprocess.Popen[Any]]
 ) -> None:
     """A cancellation during a stalled creation is bounded too.
 
@@ -1185,7 +1184,9 @@ def test_an_independent_invocation_survives_another_ones_timeout(tmp_path: Path)
     assert not _still_running(int(theirs.read_text()))
 
 
-def test_a_keyboard_interrupt_stops_the_child(tmp_path: Path) -> None:
+def test_a_keyboard_interrupt_stops_the_child(
+    tmp_path: Path, wait_for_file: Callable[..., None]
+) -> None:
     """A Ctrl-C that reaches the run stops the child.
 
     An interrupt is not an `Exception`: a cleanup that caught only those
@@ -1209,7 +1210,7 @@ def test_a_keyboard_interrupt_stops_the_child(tmp_path: Path) -> None:
             )
         )
 
-    _wait_for_file(pid_file)
+    wait_for_file(pid_file)
     assert not _still_running(int(pid_file.read_text()))
 
 
@@ -1272,7 +1273,9 @@ def test_the_adapter_installs_no_signal_handler_of_its_own(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
-def test_the_hosts_own_handler_runs_after_the_children_are_stopped(tmp_path: Path) -> None:
+def test_the_hosts_own_handler_runs_after_the_children_are_stopped(
+    tmp_path: Path, wait_for_file: Callable[..., None], child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A host that owns its shutdown keeps it, and the child is stopped first.
 
     The reason the signal belongs to the lifecycle layer and not to the
@@ -1285,13 +1288,13 @@ def test_the_hosts_own_handler_runs_after_the_children_are_stopped(tmp_path: Pat
     parent_script.write_text(PARENT_HOST)
     pid_file = tmp_path / "child.pid"
     host_ran = tmp_path / "host.ran"
-    parent = subprocess.Popen(
+    parent = child(
         [sys.executable, str(parent_script), str(script), str(pid_file), str(host_ran)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
     try:
-        _wait_for_file(pid_file)
+        wait_for_file(pid_file)
         child_pid = int(pid_file.read_text())
 
         parent.send_signal(signal.SIGTERM)
@@ -1316,7 +1319,9 @@ def test_the_hosts_own_handler_runs_after_the_children_are_stopped(tmp_path: Pat
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
-def test_a_signal_with_no_owned_child_is_not_swallowed(tmp_path: Path) -> None:
+def test_a_signal_with_no_owned_child_is_not_swallowed(
+    tmp_path: Path, wait_for_file: Callable[..., None], child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A SIGTERM between two runs reaches the host instead of vanishing.
 
     The owner holds the disposition for the length of the host's work, so
@@ -1327,13 +1332,13 @@ def test_a_signal_with_no_owned_child_is_not_swallowed(tmp_path: Path) -> None:
     parent_script = tmp_path / "parent_idle.py"
     parent_script.write_text(PARENT_IDLE)
     host_ran = tmp_path / "host.ran"
-    parent = subprocess.Popen(
+    parent = child(
         [sys.executable, str(parent_script), str(host_ran)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
     try:
-        _wait_for_file(Path(f"{host_ran}.ready"))
+        wait_for_file(Path(f"{host_ran}.ready"))
 
         parent.send_signal(signal.SIGTERM)
 
@@ -1345,7 +1350,9 @@ def test_a_signal_with_no_owned_child_is_not_swallowed(tmp_path: Path) -> None:
         parent.wait(timeout=20)
 
 
-def test_a_parent_without_the_owner_leaves_its_child_behind(tmp_path: Path) -> None:
+def test_a_parent_without_the_owner_leaves_its_child_behind(
+    tmp_path: Path, wait_for_file: Callable[..., None], child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """Without the lifecycle owner there is no bridge, and the docs say so.
 
     The adapter is not the process's owner any more, so a library user that
@@ -1358,13 +1365,13 @@ def test_a_parent_without_the_owner_leaves_its_child_behind(tmp_path: Path) -> N
     parent_script = tmp_path / "parent_no_owner.py"
     parent_script.write_text(PARENT_NO_OWNER)
     pid_file = tmp_path / "child.pid"
-    parent = subprocess.Popen(
+    parent = child(
         [sys.executable, str(parent_script), str(script), str(pid_file)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
     try:
-        _wait_for_file(pid_file)
+        wait_for_file(pid_file)
         child_pid = int(pid_file.read_text())
 
         parent.send_signal(signal.SIGTERM)
@@ -1382,7 +1389,9 @@ def test_a_parent_without_the_owner_leaves_its_child_behind(tmp_path: Path) -> N
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
-def test_a_sigterm_during_the_creation_stops_the_child_it_made(tmp_path: Path) -> None:
+def test_a_sigterm_during_the_creation_stops_the_child_it_made(
+    tmp_path: Path, wait_for_file: Callable[..., None], child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A signal that lands while the child is being created still stops it.
 
     The creation of the child is the one moment when the parent holds a
@@ -1404,7 +1413,7 @@ def test_a_sigterm_during_the_creation_stops_the_child_it_made(tmp_path: Path) -
     pending = tmp_path / "spawn.pending"
     release = tmp_path / "spawn.release"
     cancelled = tmp_path / "spawn.cancelled"
-    parent = subprocess.Popen(
+    parent = child(
         [
             sys.executable,
             str(parent_script),
@@ -1420,10 +1429,10 @@ def test_a_sigterm_during_the_creation_stops_the_child_it_made(tmp_path: Path) -
     )
     try:
         # The creation is under way, and held open.
-        _wait_for_file(pending)
+        wait_for_file(pending)
         parent.send_signal(signal.SIGTERM)
         # The cancellation reached the run while the creation was pending.
-        _wait_for_file(cancelled)
+        wait_for_file(cancelled)
         # Now the child may be created — and it must be stopped.
         release.write_text("go")
 
@@ -1441,7 +1450,9 @@ def test_a_sigterm_during_the_creation_stops_the_child_it_made(tmp_path: Path) -
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
-def test_two_concurrent_runs_share_the_signal_handler(tmp_path: Path) -> None:
+def test_two_concurrent_runs_share_the_signal_handler(
+    tmp_path: Path, wait_for_file: Callable[..., None], child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A run that finishes early cannot take the bridge away from a sibling.
 
     The signal handler belongs to the process, not to a run: two runs in the
@@ -1455,15 +1466,15 @@ def test_two_concurrent_runs_share_the_signal_handler(tmp_path: Path) -> None:
     parent_script.write_text(PARENT_TWO)
     pid_file = tmp_path / "child.pid"
     marker = tmp_path / "short.done"
-    parent = subprocess.Popen(
+    parent = child(
         [sys.executable, str(parent_script), str(script), str(pid_file), str(marker)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
     try:
         # The short run is over; the hanging one still owns a child.
-        _wait_for_file(marker)
-        _wait_for_file(pid_file)
+        wait_for_file(marker)
+        wait_for_file(pid_file)
         child_pid = int(pid_file.read_text())
 
         parent.send_signal(signal.SIGTERM)
@@ -1480,7 +1491,9 @@ def test_two_concurrent_runs_share_the_signal_handler(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGTERM delivery to Python")
-def test_a_sigterm_to_the_parent_stops_the_child_it_started(tmp_path: Path) -> None:
+def test_a_sigterm_to_the_parent_stops_the_child_it_started(
+    tmp_path: Path, wait_for_file: Callable[..., None], child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A parent that is told to stop does not leave the child running.
 
     The child sits in its own session, so the signal never reaches it:
@@ -1493,13 +1506,13 @@ def test_a_sigterm_to_the_parent_stops_the_child_it_started(tmp_path: Path) -> N
     parent_script = tmp_path / "parent.py"
     parent_script.write_text(PARENT)
     pid_file = tmp_path / "child.pid"
-    parent = subprocess.Popen(
+    parent = child(
         [sys.executable, str(parent_script), str(script), str(pid_file)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
     try:
-        _wait_for_file(pid_file)
+        wait_for_file(pid_file)
         child_pid = int(pid_file.read_text())
 
         parent.send_signal(signal.SIGTERM)
@@ -1516,7 +1529,9 @@ def test_a_sigterm_to_the_parent_stops_the_child_it_started(tmp_path: Path) -> N
             _kill(int(pid_file.read_text()))
 
 
-def test_the_cleanup_can_run_twice(tmp_path: Path) -> None:
+def test_the_cleanup_can_run_twice(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """The cleanup is idempotent: a second pass finds nothing left to do.
 
     The cleanup runs on more than one path — a timeout, then the tail that

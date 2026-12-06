@@ -11,8 +11,8 @@ implements has to be decided here, offline, without a browser.
 
 from __future__ import annotations
 
-import ast
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,17 +27,6 @@ CASES: list[dict[str, object]] = CORPUS["cases"]  # ty: ignore[invalid-assignmen
 RECOVERY_OWNERS = frozenset({"#33"})
 
 
-def _test_names(path: Path) -> set[str]:
-    """The names of the test functions a file declares."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return {
-        node.name
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-        and node.name.startswith("test_")
-    }
-
-
 def _python_test(case: dict[str, object]) -> tuple[Path, str]:
     """The file and the name of the test that decides a case."""
     named = case.get("python_test")
@@ -46,7 +35,9 @@ def _python_test(case: dict[str, object]) -> tuple[Path, str]:
     return ROOT / path, name
 
 
-def test_every_case_that_is_decided_offline_names_a_test_that_exists() -> None:
+def test_every_case_that_is_decided_offline_names_a_test_that_exists(
+    test_names: Callable[[Path], set[str]],
+) -> None:
     """A case may only claim automated coverage by a real test."""
     for case in CASES:
         if not case.get("automated"):
@@ -58,12 +49,14 @@ def test_every_case_that_is_decided_offline_names_a_test_that_exists() -> None:
             continue
         path, name = _python_test(case)
         assert path.exists(), f"case {case['id']} names {path}, which does not exist"
-        assert name in _test_names(path), (
+        assert name in test_names(path), (
             f"case {case['id']} names the test {name}, but no `def {name}` is declared in {path}"
         )
 
 
-def test_every_case_in_scope_is_decided_by_a_test_in_this_tree() -> None:
+def test_every_case_in_scope_is_decided_by_a_test_in_this_tree(
+    test_names: Callable[[Path], set[str]],
+) -> None:
     """The port implements every in-scope case, so every one of them is
     decided here — offline, with a fake page and no browser.
 
@@ -85,7 +78,7 @@ def test_every_case_in_scope_is_decided_by_a_test_in_this_tree() -> None:
         assert path.exists(), (
             f"case {case['id']} is in scope, but no python test decides it ({path} does not exist)"
         )
-        assert name in _test_names(path), (
+        assert name in test_names(path), (
             f"case {case['id']} is in scope, but no `def {name}` is declared in {path}"
         )
 

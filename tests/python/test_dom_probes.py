@@ -17,6 +17,9 @@ from pathlib import Path
 
 import pytest
 
+#: The layer this module belongs to, so the suite can be run without it.
+pytestmark = pytest.mark.dom
+
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "scripts" / "dom-fixtures.mjs"
 PROBES = ROOT / "scripts" / "probe-js"

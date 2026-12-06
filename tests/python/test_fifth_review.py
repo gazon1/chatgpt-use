@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -35,19 +36,15 @@ def isolated_git_config(
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
+def repo(tmp_path: Path, git: Callable[..., str]) -> Path:
     root = tmp_path / "repo"
     root.mkdir()
-
-    def git(*args: str) -> None:
-        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
-
-    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
-    git("config", "user.email", "t@example.com")
-    git("config", "user.name", "T")
+    git("init", "-q", "-b", "main", str(root))
+    git("-C", str(root), "config", "user.email", "t@example.com")
+    git("-C", str(root), "config", "user.name", "T")
     (root / "a.txt").write_text("one\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-qm", "first")
+    git("-C", str(root), "add", ".")
+    git("-C", str(root), "commit", "-qm", "first")
     return root
 
 

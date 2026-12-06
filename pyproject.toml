@@ -83,6 +83,8 @@ dev = [
     "pip-audit>=2.7",
     "deptry>=0.22",
     "pytest>=8",
+    "pytest-cov>=6,<7",
+    "pytest-timeout>=2.4,<3",
     "ty>=1",
 ]
 
@@ -135,8 +137,30 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
 # findings there are the fixture, not a defect.
 "tests/python/*" = ["S", "S101", "S603", "S607", "S108"]
 
+# The pytest policy (issue #55). Every option here is deliberate:
+#
+# * a wrong ini or an unknown marker is a bug in the gate, not a warning, so
+#   both are strict;
+# * an xfail that passes is a hole in the gate, so it fails the suite;
+# * a warning is a defect the suite found, so it fails the test that raised
+#   it — there is no list of tolerated warnings, and every warning the
+#   suite raises today is fixed rather than ignored;
+# * a test that hangs is a failed test, not a cancelled job: the ceiling is
+#   60s, seven times the slowest test measured (8.1s), and it is
+#   overridable with `--timeout` or `PYTEST_TIMEOUT`.
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
+addopts = "--strict-config --strict-markers -ra"
+xfail_strict = true
+filterwarnings = ["error"]
+timeout = 60
+timeout_method = "signal"
+# Only the markers the tree actually uses.
+markers = [
+    "os: the offline OS integration tests (real child processes, real locks)",
+    "dom: the DOM fixture guards (fixtures and probes, no browser)",
+    "contract: the frozen contract layer (the CLI, the envelopes, the wire)",
+]
 
 # The contract's error kind is `unparseable` (exit code 4). typos thinks the
 # standard English spelling is `unparsable`; the contract wins.
@@ -144,6 +168,33 @@ testpaths = ["tests/python"]
 unparseable = "unparseable"
 # `tasklist /FO CSV` — a Windows flag, not a typo.
 FO = "FO"
+
+# The branch coverage of the package (issue #55). The baseline was
+# MEASURED before the floor was set: 88% over 79 files with branch coverage
+# on (90% of the lines, 80% of the branches), the untouched package, 1699
+# tests. The floor sits below that number, so a change cannot lower the
+# coverage without failing the run, and it is not a target to reach — the
+# next baseline is the target.
+#
+# The source is the package in THIS tree, so the copy of it that the import
+# contract test makes in a temporary directory is not part of the
+# measurement: that copy is a fixture, and a fixture that halved the number
+# would be measuring the wrong tree.
+[tool.coverage.run]
+source = ["src/chatgpt_use"]
+branch = true
+relative_files = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 85
+
+[tool.coverage.xml]
+output = "build/coverage/coverage.xml"
+
+[tool.coverage.html]
+directory = "build/coverage/html"
 
 # The type checker is Astral `ty` (issue #54). It replaced BasedPyright;
 # there is no second toolchain beside it.
@@ -326,5 +377,7 @@ also_copy = ["docs", "scripts"]
 pytest_add_cli_args_test_selection = [
     "tests/python/test_domain.py",
     "tests/python/test_property_domain.py",
+    "tests/python/test_property_lifecycle.py",
+    "tests/python/test_property_extraction.py",
     "tests/python/test_contract_envelopes.py",
 ]
