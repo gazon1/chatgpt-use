@@ -116,7 +116,7 @@ def _ports() -> Any:
     from chatgpt_use.application.use_cases import AgentWorkflowPorts, Ports
 
     return Ports(
-        upgrade=_NoUpgrade(),  # type: ignore[arg-type]
+        upgrade=_NoUpgrade(),  # ty: ignore[invalid-argument-type]
         agent=AgentWorkflowPorts(
             tool_specs=lambda profile: SPECS,
             tool_executor=lambda **_kw: RecordingExecutor(),

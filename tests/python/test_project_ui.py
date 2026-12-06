@@ -68,7 +68,7 @@ def test_an_existing_project_is_reused_and_nothing_is_created() -> None:
     chrome = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-1", "count": 1}]})
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved == ("gizmo-1", False)
@@ -89,7 +89,7 @@ def test_a_missing_project_is_created_and_read_back() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved == ("gizmo-2", True)
@@ -100,7 +100,7 @@ def test_two_projects_with_one_name_are_ambiguous_and_not_a_project() -> None:
     chrome = FakeChrome({"lookup": [{"ok": False, "error": "ambiguous", "count": 2}]})
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved is None
@@ -116,7 +116,7 @@ def test_a_creation_that_cannot_happen_is_a_failure() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved is None
@@ -127,7 +127,7 @@ def test_a_list_that_has_not_rendered_creates_nothing() -> None:
     chrome = FakeChrome({"lookup": [{"ok": False, "error": "no project", "count": 0}]})
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.01)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.01)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved is None
@@ -150,7 +150,7 @@ def test_the_lookup_waits_for_the_list_to_render() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved == ("gizmo-2", True)
@@ -178,7 +178,7 @@ def test_a_filing_counts_only_when_the_membership_can_be_seen() -> None:
     )
 
     filed = asyncio.run(
-        ChromeUsePage(chrome).file_into_project(  # type: ignore[arg-type]
+        ChromeUsePage(chrome).file_into_project(  # ty: ignore[invalid-argument-type]
             "convo-1", "gizmo-1", "chatgpt-use", 5.0
         )
     )
@@ -207,7 +207,7 @@ def test_a_step_that_touched_nothing_is_asked_again() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved == ("gizmo-2", True)
@@ -224,7 +224,7 @@ def test_a_step_that_may_have_clicked_is_not_asked_again() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved is None
@@ -247,7 +247,7 @@ def test_a_created_project_is_waited_for_and_never_created_twice() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved == ("gizmo-2", True)
@@ -267,7 +267,7 @@ def test_a_created_project_the_page_never_shows_is_not_a_project() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.05)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.05)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved is None
@@ -285,7 +285,7 @@ def test_a_membership_that_cannot_be_seen_is_not_a_filing() -> None:
     )
 
     filed = asyncio.run(
-        ChromeUsePage(chrome).file_into_project(  # type: ignore[arg-type]
+        ChromeUsePage(chrome).file_into_project(  # ty: ignore[invalid-argument-type]
             "convo-1", "gizmo-1", "chatgpt-use", 0.05
         )
     )
@@ -299,7 +299,7 @@ def test_a_conversation_already_in_the_project_is_not_moved_again() -> None:
     chrome = FakeChrome({"member": [{"ok": True, "member": True}]})
 
     filed = asyncio.run(
-        ChromeUsePage(chrome).file_into_project(  # type: ignore[arg-type]
+        ChromeUsePage(chrome).file_into_project(  # ty: ignore[invalid-argument-type]
             "convo-1", "gizmo-1", "chatgpt-use", 5.0
         )
     )
@@ -319,7 +319,7 @@ def test_a_name_the_page_rewrote_is_not_a_project() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved is None
@@ -336,7 +336,7 @@ def test_a_deadline_that_is_gone_stops_the_create() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.0)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.0)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved is None
@@ -356,7 +356,7 @@ def test_a_deadline_that_is_gone_stops_the_dialog() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.05)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.05)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved is None
@@ -368,7 +368,7 @@ def test_a_step_is_never_given_more_than_what_is_left() -> None:
     chrome = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-1", "count": 1}]})
 
     asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.2)  # type: ignore[arg-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.2)  # ty: ignore[invalid-argument-type]
     )
 
     assert chrome.timeouts
@@ -403,13 +403,13 @@ class FakeProjectPage:
 
 def test_a_project_that_cannot_be_found_is_a_failure_and_not_a_plain_chat() -> None:
     page = FakeProjectPage(None)
-    conversation = Conversation(page, project="chatgpt-use")  # type: ignore[arg-type]
+    conversation = Conversation(page, project="chatgpt-use")  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(AppError) as raised:
         asyncio.run(
             enter_project(
                 conversation,
-                page,  # type: ignore[arg-type]
+                page,  # ty: ignore[invalid-argument-type]
                 "chatgpt-use",
                 Deadline.in_seconds(5.0),
             )
@@ -426,13 +426,13 @@ def test_a_project_page_that_does_not_load_stops_the_run_before_the_prompt() -> 
     answer a different question than the one that was asked.
     """
     page = FakeProjectPage(("gizmo-1", False), loads=False)
-    conversation = Conversation(page, project="chatgpt-use")  # type: ignore[arg-type]
+    conversation = Conversation(page, project="chatgpt-use")  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(AppError) as raised:
         asyncio.run(
             enter_project(
                 conversation,
-                page,  # type: ignore[arg-type]
+                page,  # ty: ignore[invalid-argument-type]
                 "chatgpt-use",
                 Deadline.in_seconds(0.01),
             )

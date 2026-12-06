@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import anyio
 import httpx
@@ -23,6 +23,7 @@ from mcp.server.auth.provider import AuthorizationParams
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyHttpUrl
+from starlette.types import ASGIApp
 
 from chatgpt_use.adapters.mcp import remote
 from chatgpt_use.adapters.mcp.oauth import (
@@ -70,7 +71,7 @@ def _catalog(tmp_path: Path) -> remote.ToolCatalog:
 def _client(app: Any) -> httpx.AsyncClient:
     """A client that speaks to the app in this process."""
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=cast(Any, app)),
+        transport=httpx.ASGITransport(app=app),
         base_url="http://localhost:8788",
     )
 
@@ -136,17 +137,17 @@ class _Host:
     is served by a real server here.
     """
 
-    def __init__(self, app: object) -> None:
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
         self.url = ""
 
     async def __aenter__(self) -> str:
         import uvicorn
 
-        config = uvicorn.Config(self.app, host="127.0.0.1", port=0, log_level="error")  # type: ignore[arg-type]
+        config = uvicorn.Config(self.app, host="127.0.0.1", port=0, log_level="error")
         self.server = uvicorn.Server(config)
         # A test has no terminal to handle signals on.
-        self.server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        self.server.install_signal_handlers = lambda: None  # ty: ignore[missing-attribute]
         self.group = anyio.create_task_group()
         await self.group.__aenter__()
         self.group.start_soon(self.server.serve)
@@ -162,7 +163,7 @@ class _Host:
             if not self.server.started:
                 break
             await anyio.sleep(0.01)
-        await self.group.__aexit__(exc_type, exc, tb)  # type: ignore[arg-type]
+        await self.group.__aexit__(exc_type, exc, tb)  # ty: ignore[invalid-argument-type]
 
 
 def test_the_discovery_document_is_the_contract_document(tmp_path: Path) -> None:
@@ -745,7 +746,7 @@ class _ProjectHost:
     front of it.
     """
 
-    def __init__(self, app: object) -> None:
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
         self.url = ""
         self.server: Any = None
@@ -767,7 +768,7 @@ class _ProjectHost:
             if not self.server.started:
                 break
             await anyio.sleep(0.01)
-        await self.group.__aexit__(exc_type, exc, tb)  # type: ignore[arg-type]
+        await self.group.__aexit__(exc_type, exc, tb)  # ty: ignore[invalid-argument-type]
 
 
 def test_a_trusted_proxy_publishes_its_address_behind_a_real_server(tmp_path: Path) -> None:

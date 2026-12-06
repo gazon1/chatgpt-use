@@ -92,7 +92,7 @@ def test_a_cancelled_resume_gives_the_claim_back(store: ReceiptStore) -> None:
     async def run() -> None:
         channel = Blocking()
         task = asyncio.create_task(
-            lifecycle.resume("pr-1", receipts=store, channel=channel)  # type: ignore[arg-type]
+            lifecycle.resume("pr-1", receipts=store, channel=channel)  # ty: ignore[invalid-argument-type]
         )
         await channel.entered.wait()
         task.cancel()
@@ -117,7 +117,7 @@ def test_a_resume_that_dies_gives_the_claim_back(store: ReceiptStore) -> None:
     _resumable(store)
     with pytest.raises(RuntimeError):
         asyncio.run(
-            lifecycle.resume("pr-1", receipts=store, channel=Exploding())  # type: ignore[arg-type]
+            lifecycle.resume("pr-1", receipts=store, channel=Exploding())  # ty: ignore[invalid-argument-type]
         )
     receipt = store.load("pr-1")
     assert receipt is not None
@@ -129,7 +129,7 @@ def test_a_finished_resume_is_not_rolled_back(store: ReceiptStore) -> None:
     """The answer closes the request; the lease must not reopen it."""
     _resumable(store)
     outcome = asyncio.run(
-        lifecycle.resume("pr-1", receipts=store, channel=FakeChannel())  # type: ignore[arg-type]
+        lifecycle.resume("pr-1", receipts=store, channel=FakeChannel())  # ty: ignore[invalid-argument-type]
     )
     assert outcome.status is RequestStatus.completed
     receipt = store.load("pr-1")
@@ -163,7 +163,7 @@ def test_a_failed_rollback_does_not_replace_the_original_error(
             lifecycle.resume(
                 "pr-1",
                 receipts=store,
-                channel=Exploding(),  # type: ignore[arg-type]
+                channel=Exploding(),  # ty: ignore[invalid-argument-type]
                 say=said.append,
             )
         )
@@ -185,7 +185,7 @@ def test_a_failed_rollback_after_the_answer_is_only_a_warning(
         lifecycle.resume(
             "pr-1",
             receipts=store,
-            channel=FakeChannel(),  # type: ignore[arg-type]
+            channel=FakeChannel(),  # ty: ignore[invalid-argument-type]
             say=said.append,
         )
     )
@@ -224,7 +224,7 @@ def test_a_cancel_does_not_signal_an_unidentified_process(
         )
     )
     channel = FakeChannel()
-    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert signals == [], "an unidentified process was signalled"
     assert channel.stopped == ["c-1"]
     assert outcome.request_id == "pr-1"
@@ -249,7 +249,7 @@ def test_an_unidentified_owner_still_looks_live_to_status(
             pid=4242,
         )
     )
-    outcome = lifecycle.status("pr-1", receipts=store)  # type: ignore[arg-type]
+    outcome = lifecycle.status("pr-1", receipts=store)
     assert outcome.extra is not None
     assert outcome.extra["state"] == "running"
 

@@ -22,6 +22,7 @@ import anyio
 import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from chatgpt_use.adapters.mcp import remote
 from chatgpt_use.adapters.mcp.remote import (
@@ -66,7 +67,7 @@ def _text(result: object) -> str:
     return str(getattr(block, "text", ""))
 
 
-def _serve(catalog: ToolCatalog) -> object:
+def _serve(catalog: ToolCatalog) -> ASGIApp:
     """The SDK's Streamable HTTP app, backed by `catalog`."""
     server = create_server(catalog)
     return server.streamable_http_app(
@@ -77,17 +78,17 @@ def _serve(catalog: ToolCatalog) -> object:
 class _Host:
     """A loopback port serving one ASGI app for the duration of a test."""
 
-    def __init__(self, app: object) -> None:
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
         self.url = ""
 
     async def __aenter__(self) -> str:
         import uvicorn
 
-        config = uvicorn.Config(self.app, host="127.0.0.1", port=0, log_level="error")  # type: ignore[arg-type]
+        config = uvicorn.Config(self.app, host="127.0.0.1", port=0, log_level="error")
         self.server = uvicorn.Server(config)
         # A test has no terminal to handle signals on.
-        self.server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        self.server.install_signal_handlers = lambda: None  # ty: ignore[missing-attribute]
         self.group = anyio.create_task_group()
         await self.group.__aenter__()
         self.group.start_soon(self.server.serve)
@@ -104,7 +105,7 @@ class _Host:
             if not self.server.started:
                 break
             await anyio.sleep(0.01)
-        await self.group.__aexit__(exc_type, exc, tb)  # type: ignore[arg-type]
+        await self.group.__aexit__(exc_type, exc, tb)  # ty: ignore[invalid-argument-type]
 
 
 def _catalog_of(profile: str):
@@ -212,7 +213,7 @@ def test_no_token_configured_accepts_everything() -> None:
     assert BearerVerifier(None).accepts("anything") is True
 
 
-async def _no_message() -> dict[str, Any]:
+async def _no_message() -> Message:
     return {}
 
 
@@ -221,13 +222,13 @@ def test_the_token_gate_refuses_an_unauthenticated_post() -> None:
     from chatgpt_use.adapters.mcp.remote import TokenGate
 
     reached: list[str] = []
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
 
-    async def body(scope: dict[str, Any], receive: object, send: object) -> None:
+    async def body(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, receive, send
         reached.append("served")
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     gate = TokenGate(body, BearerVerifier("sekret"))
@@ -244,11 +245,11 @@ def test_the_token_gate_accepts_the_bearer_header_and_the_query() -> None:
 
     reached: list[str] = []
 
-    async def body(scope: dict[str, Any], receive: object, send: object) -> None:
+    async def body(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, receive, send
         reached.append("served")
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         del message
 
     gate = TokenGate(body, BearerVerifier("sekret"))
@@ -291,13 +292,13 @@ def test_the_token_gate_guards_every_stateful_method(method: str) -> None:
     from chatgpt_use.adapters.mcp.remote import TokenGate
 
     reached: list[str] = []
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
 
-    async def body(scope: dict[str, Any], receive: object, send: object) -> None:
+    async def body(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, receive, send
         reached.append("served")
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     gate = TokenGate(body, BearerVerifier("sekret"))
@@ -313,11 +314,11 @@ def test_the_token_gate_lets_a_cors_preflight_through() -> None:
 
     reached: list[str] = []
 
-    async def body(scope: dict[str, Any], receive: object, send: object) -> None:
+    async def body(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, receive, send
         reached.append("served")
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         del message
 
     gate = TokenGate(body, BearerVerifier("sekret"))
@@ -332,11 +333,11 @@ def test_the_token_gate_reads_a_percent_encoded_query_token() -> None:
 
     reached: list[str] = []
 
-    async def body(scope: dict[str, Any], receive: object, send: object) -> None:
+    async def body(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, receive, send
         reached.append("served")
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         del message
 
     gate = TokenGate(body, BearerVerifier("a b+c"))
@@ -437,9 +438,9 @@ def test_a_string_argument_over_its_ceiling_is_refused_before_anything_runs(
 def test_an_over_limit_body_is_refused_while_it_streams() -> None:
     """A chunked body has no `Content-Length`; the limit is on the bytes."""
     served: list[int] = []
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, send
         body = b""
         while True:
@@ -449,7 +450,7 @@ def test_an_over_limit_body_is_refused_while_it_streams() -> None:
                 break
         served.append(len(body))
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     half = remote.MAX_BODY_BYTES // 2 + 10
@@ -459,7 +460,7 @@ def test_an_over_limit_body_is_refused_while_it_streams() -> None:
         {"type": "http.request", "body": b"x" * half, "more_body": False},
     ]
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return pending.pop(0)
 
     anyio.run(remote.BodyLimit(app), {"type": "http", "method": "POST"}, receive, send)
@@ -475,9 +476,9 @@ def test_an_over_limit_body_is_refused_while_it_streams() -> None:
 def test_a_body_that_fits_is_replayed_to_the_app_whole() -> None:
     """The middleware buffers a body, so it has to hand back the same bytes."""
     served: list[bytes] = []
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, send
         body = b""
         while True:
@@ -487,7 +488,7 @@ def test_a_body_that_fits_is_replayed_to_the_app_whole() -> None:
                 break
         served.append(body)
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     pending = [
@@ -495,7 +496,7 @@ def test_a_body_that_fits_is_replayed_to_the_app_whole() -> None:
         {"type": "http.request", "body": b'"method":"tools/list"}', "more_body": False},
     ]
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return pending.pop(0)
 
     anyio.run(remote.BodyLimit(app), {"type": "http", "method": "POST"}, receive, send)
@@ -507,14 +508,14 @@ def test_a_body_that_fits_is_replayed_to_the_app_whole() -> None:
 def test_a_method_without_a_body_is_not_measured(method: str) -> None:
     passed: list[str] = []
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, receive, send
         passed.append("served")
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return {"type": "http.request", "body": b"", "more_body": False}
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         del message
 
     anyio.run(remote.BodyLimit(app), {"type": "http", "method": method}, receive, send)
@@ -524,16 +525,16 @@ def test_a_method_without_a_body_is_not_measured(method: str) -> None:
 def test_a_disconnect_before_the_body_ends_answers_nothing() -> None:
     """A client that goes away must not be answered with a refusal it caused."""
     served: list[str] = []
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, receive, send
         served.append("served")
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return {"type": "http.disconnect"}
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     anyio.run(remote.BodyLimit(app), {"type": "http", "method": "POST"}, receive, send)
@@ -567,7 +568,7 @@ def test_the_concurrent_calls_are_capped_and_queue_rather_than_fail(tmp_path: Pa
     cap = 2
     server_catalog = ToolCatalog(
         specs=tuple(catalog_for_profile("read-only")),
-        executor=_Counting(),  # type: ignore[arg-type]
+        executor=_Counting(),
         read_only=True,
     )
     created = remote.create_server(server_catalog, max_concurrent_calls=cap)
@@ -629,7 +630,7 @@ def test_the_redaction_filter_covers_only_this_process() -> None:
         "uvicorn.error", 30, __file__, 1, "GET /?token=super-secret-token 401", (), None
     )
     for installed in logger.filters:
-        installed.filter(record)  # type: ignore[union-attr]
+        installed.filter(record)  # ty: ignore[missing-union-attribute]
     assert "super-secret-token" not in record.getMessage()
     assert "<redacted>" in record.getMessage()
 
@@ -658,7 +659,7 @@ def test_a_request_that_waits_for_a_slot_never_reads_its_body() -> None:
     served: list[str] = []
     release = anyio.Event()
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, send
         while True:
             message = await receive()
@@ -667,11 +668,11 @@ def test_a_request_that_waits_for_a_slot_never_reads_its_body() -> None:
         served.append("served")
         await release.wait()
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         reads.append("read")
         return {"type": "http.request", "body": b"{}", "more_body": False}
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         del message
 
     async def both() -> None:
@@ -694,17 +695,17 @@ def test_a_request_that_waits_for_a_slot_never_reads_its_body() -> None:
 
 def test_the_queue_of_waiting_requests_is_bounded() -> None:
     """Past the bound the server answers instead of queueing without end."""
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
     release = anyio.Event()
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, receive, send
         await release.wait()
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return {"type": "http.request", "body": b"{}", "more_body": False}
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     async def both() -> None:
@@ -737,21 +738,21 @@ def test_a_finished_request_releases_its_slot() -> None:
     It comes back when the request is ANSWERED, not when the body is read:
     the body is alive until then, and the slot is what bounds the bodies.
     """
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, send
         while True:
             message = await receive()
             if not message.get("more_body"):
                 break
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     pending = [{"type": "http.request", "body": b"{}", "more_body": False}]
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return pending.pop(0)
 
     limit = remote.BodyLimit(app, max_concurrent=1)
@@ -761,16 +762,16 @@ def test_a_finished_request_releases_its_slot() -> None:
 
 def test_a_failing_body_read_still_releases_its_slot() -> None:
     """A disconnect is the common case; leaking a slot would jam the server."""
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, send
         await receive()
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return {"type": "http.disconnect"}
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     limit = remote.BodyLimit(app, max_concurrent=1)
@@ -798,7 +799,7 @@ def test_the_two_limits_are_separate_numbers() -> None:
 def _gate_stack(served: list[str]) -> Any:
     """TokenGate outside BodyLimit, as `serve_http` builds it."""
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, send
         body = b""
         while True:
@@ -814,16 +815,16 @@ def _gate_stack(served: list[str]) -> Any:
 def test_an_unauthenticated_post_never_has_its_body_read() -> None:
     """The finding: the body was buffered before the token was checked."""
     served: list[str] = []
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
     reads: list[int] = []
 
     stack = _gate_stack(served)
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         reads.append(1)
         return {"type": "http.request", "body": b"x" * 4096, "more_body": True}
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     anyio.run(stack, {"type": "http", "method": "POST", "headers": []}, receive, send)
@@ -834,14 +835,14 @@ def test_an_unauthenticated_post_never_has_its_body_read() -> None:
 
 def test_an_authenticated_post_still_reaches_the_tool() -> None:
     served: list[str] = []
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
     stack = _gate_stack(served)
     pending = [{"type": "http.request", "body": b'{"a":1}', "more_body": False}]
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return pending.pop(0)
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     anyio.run(
@@ -861,21 +862,21 @@ def test_an_authenticated_post_still_reaches_the_tool() -> None:
 def test_a_slow_body_is_refused_when_its_deadline_expires() -> None:
     """A client that dribbles cannot hold a slot for ever."""
     served: list[str] = []
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, receive, send
         served.append("served")
 
     limit = remote.BodyLimit(app, read_timeout=0.05)
     received = [0]
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         received[0] += 1
         await anyio.sleep(0.05)
         return {"type": "http.request", "body": b"x", "more_body": True}
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
@@ -888,9 +889,9 @@ def test_a_slow_body_is_refused_when_its_deadline_expires() -> None:
 
 def test_a_disconnect_mid_body_answers_nothing_and_frees_the_slot() -> None:
     served: list[str] = []
-    sent: list[dict[str, Any]] = []
+    sent: list[Message] = []
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, receive, send
         served.append("served")
 
@@ -900,10 +901,10 @@ def test_a_disconnect_mid_body_answers_nothing_and_frees_the_slot() -> None:
         {"type": "http.disconnect"},
     ]
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return pending.pop(0)
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
@@ -916,7 +917,7 @@ def test_a_replayed_body_reports_a_later_disconnect_rather_than_ending() -> None
     """After the body is spent, `receive()` must still see the disconnect."""
     seen: list[str] = []
 
-    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, send
         first = await receive()
         seen.append(first["type"])
@@ -929,10 +930,10 @@ def test_a_replayed_body_reports_a_later_disconnect_rather_than_ending() -> None
         {"type": "http.disconnect"},
     ]
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return pending.pop(0)
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         del message
 
     anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)

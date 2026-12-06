@@ -897,7 +897,7 @@ mise run fix        # apply the automatic fixes
 ```
 
 `mise run check` is `hk check --all`: ruff format + lint, typos, taplo, hk-validate,
-actionlint, zizmor, osv-scanner, basedpyright, pytest and import-linter. `hk` also
+actionlint, zizmor, osv-scanner, ty, pytest and import-linter. `hk` also
 installs the git hooks (`pre-commit` fast, `pre-push` full), so the same gates run
 before a commit. CI runs that identical command on every pull request and on pushes to
 `main`, plus pytest on Linux against Python 3.12 — the versions and platforms the

@@ -367,6 +367,8 @@ the note on the two process implementations above.
 ## Related
 
 - [ADR 0001 — the runtime, the libraries, the decision](adr/0001-python-migration.md)
+- [ADR 0003 — the type checker is `ty`](adr/0003-type-checker-ty.md)
+- [ADR 0004 — the retry loops stay hand-written](adr/0004-retry-loops-stay-hand-written.md)
 - [The migration plan](migration-plan.md) — what is built when
 - [The test suite](testing.md) — what proves each layer
 - [The contract](contract/) — what the behavior is

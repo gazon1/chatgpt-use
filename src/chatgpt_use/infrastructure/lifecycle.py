@@ -39,7 +39,7 @@ import contextlib
 import os
 import signal
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
@@ -141,7 +141,7 @@ class ShutdownCoordinator:
             self._finish()
 
     @asynccontextmanager
-    async def running(self) -> AsyncIterator[None]:
+    async def running(self) -> AsyncGenerator[None]:
         """Hold the SIGTERM disposition for the length of the host's work.
 
         Async on purpose: the hold ends only after the abandoned cleanups are
@@ -158,7 +158,7 @@ class ShutdownCoordinator:
             self.uninstall()
 
     @contextmanager
-    def owning(self, task: asyncio.Task[Any] | None) -> Iterator[None]:
+    def owning(self, task: asyncio.Task[Any] | None) -> Generator[None]:
         """Say that `task` owns a child, for the length of the `with` block.
 
         A run leaves this block only after it has stopped and reaped its

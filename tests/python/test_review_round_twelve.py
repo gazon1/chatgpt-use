@@ -177,7 +177,7 @@ def test_a_cancel_does_not_signal_a_pid_that_was_reused(
     signals: list[int] = []
     monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(pid))
     channel = FakeChannel()
-    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    outcome = asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert signals == [], "a process that inherited the pid was signalled"
     assert channel.stopped == ["c-1"]
     assert outcome.request_id == "pr-1"
@@ -205,7 +205,7 @@ def test_a_cancel_does_not_signal_an_old_receipts_owner(
     signals: list[int] = []
     monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(pid))
     channel = FakeChannel()
-    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # type: ignore[arg-type]
+    asyncio.run(lifecycle.cancel("pr-1", receipts=store, channel=channel))  # ty: ignore[invalid-argument-type]
     assert signals == [], "a process that could not be identified was signalled"
     assert channel.stopped == ["c-1"]
 

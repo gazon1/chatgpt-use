@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CORPUS_PATH = ROOT / "docs" / "contract" / "failure-corpus.json"
 
 CORPUS: dict[str, object] = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
-CASES: list[dict[str, object]] = CORPUS["cases"]  # type: ignore[assignment]
+CASES: list[dict[str, object]] = CORPUS["cases"]  # ty: ignore[invalid-assignment]
 
 #: The issues that may still own an undecided recovery case. #32 has landed,
 #: so its cases of section 7 are decided in this tree; #33 (the oversized

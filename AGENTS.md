@@ -11,7 +11,7 @@ Do **not** run anything that reaches the real chatgpt.com to verify a change. Th
 It drives the user's own signed-in account, and chatgpt.com throttles that account by **request count**. A full page load is about 45 backend requests. One afternoon of scripted live checks (roughly 23 full loads, mostly through fresh session names) tripped "Too many requests" on the account the user works in.
 
 Verify offline instead:
-- `mise run check` (the pinned quality gates: ruff, basedpyright, pytest, import-linter, typos, dependency audit, actionlint, zizmor) — fully offline with respect to ChatGPT;
+- `mise run check` (the pinned quality gates: ruff, ty, pytest, import-linter, typos, dependency audit, actionlint, zizmor) — fully offline with respect to ChatGPT;
 - `mise run test-os` (the OS-level process and lock integration tests: real child processes, a real cross-process lock, no browser) — also part of `mise run check`;
 - `mise run test-dom` (the page probes against the checked-in DOM fixtures: jsdom, no browser) — CI runs it as its own job;
 - pure functions for anything the browser decides (see `judge_record`, `classify`, `live_state`, `evaluate`), tested with fixtures.

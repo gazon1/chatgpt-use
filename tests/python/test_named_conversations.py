@@ -131,7 +131,7 @@ class _NoUpgrade:
 
 def _ports() -> Ports:
     """The real `Ports`, wired for an `ask` that touches no other use case."""
-    return Ports(upgrade=_NoUpgrade())  # type: ignore[arg-type]
+    return Ports(upgrade=_NoUpgrade())  # ty: ignore[invalid-argument-type]
 
 
 class FakeReceipts:
@@ -201,7 +201,7 @@ def test_conversation_store_survives_restart(paths: Paths) -> None:
     with store.locked("review") as convo:
         convo.ensure("c-42")
     again = ConversationStore(Paths(home=paths.home))
-    assert again.load("review").conversation_id == "c-42"  # type: ignore[union-attr]
+    assert again.load("review").conversation_id == "c-42"  # ty: ignore[missing-union-attribute]
 
 
 def test_corrupted_mapping_fails_closed(paths: Paths) -> None:
@@ -251,7 +251,7 @@ def test_lock_uses_command_timeout(paths: Paths) -> None:
         with real_locked(name, timeout=timeout) as convo:
             yield convo
 
-    store.locked = capture  # type: ignore[assignment]
+    store.locked = capture
 
     def factory(options, *, conversation_id=None, on_latch=None):
         prompt = FakePrompt("ok", conversation="c-first")
@@ -337,7 +337,7 @@ def test_execute_reuses_named_conversation_after_restart(paths: Paths) -> None:
 
     asyncio.run(run())
     assert opened == [None, "c-first"]
-    assert store.load("review").conversation_id == "c-first"  # type: ignore[union-attr]
+    assert store.load("review").conversation_id == "c-first"  # ty: ignore[missing-union-attribute]
 
 
 def test_different_names_get_independent_ids(paths: Paths) -> None:
@@ -370,8 +370,8 @@ def test_different_names_get_independent_ids(paths: Paths) -> None:
 
     asyncio.run(run())
     assert opened == [None, None]
-    assert store.load("alpha").conversation_id == "c-a"  # type: ignore[union-attr]
-    assert store.load("beta").conversation_id == "c-b"  # type: ignore[union-attr]
+    assert store.load("alpha").conversation_id == "c-a"  # ty: ignore[missing-union-attribute]
+    assert store.load("beta").conversation_id == "c-b"  # ty: ignore[missing-union-attribute]
 
 
 def test_omitting_conversation_preserves_default_behavior(paths: Paths) -> None:
@@ -423,7 +423,7 @@ def test_named_ask_latches_id_without_nested_lock_deadlock(paths: Paths) -> None
         )
     )
     assert outcome.status is RequestStatus.completed
-    assert store.load("review").conversation_id == "c-first"  # type: ignore[union-attr]
+    assert store.load("review").conversation_id == "c-first"  # ty: ignore[missing-union-attribute]
 
 
 def test_busy_name_lock_returns_controlled_error(
@@ -461,7 +461,7 @@ def test_save_failure_after_submission_does_not_resend(paths: Paths) -> None:
             prompt.submitted = True
             return "ok"
 
-        prompt.run = counting  # type: ignore[assignment]
+        prompt.run = counting
         channel = Channel(surface=FakeSurface(), opener=FakeOpener(prompt), timeout=30.0)
         channel.last_turn = prompt
         if on_latch is not None:
@@ -493,7 +493,7 @@ def test_save_failure_after_submission_does_not_resend(paths: Paths) -> None:
 
             yield Broken()
 
-    store.locked = locked_broken  # type: ignore[assignment]
+    store.locked = locked_broken
     outcome = asyncio.run(
         execute_request(
             AskRequest(prompt="hello", conversation="review"),
@@ -507,4 +507,4 @@ def test_save_failure_after_submission_does_not_resend(paths: Paths) -> None:
     assert outcome.error.submitted is Submitted.yes
     assert "conversation name could not be saved" in outcome.error.message
     assert len(sent) == 1
-    assert store.load("review").conversation_id == "c-first"  # type: ignore[union-attr]
+    assert store.load("review").conversation_id == "c-first"  # ty: ignore[missing-union-attribute]

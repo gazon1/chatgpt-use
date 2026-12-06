@@ -19,6 +19,7 @@ never started.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 import pytest
 
@@ -47,7 +48,7 @@ LIMIT = "A temporary limit is preventing this chat from loading. Try again later
 
 
 def _ok(**state: object) -> PageReading:
-    return PageReading(kind=ReadingKind.ok, state=PageState(**state))  # type: ignore[arg-type]
+    return PageReading(kind=ReadingKind.ok, state=PageState(**state))  # ty: ignore[invalid-argument-type]
 
 
 def test_the_chat_limit_is_recovered_and_the_throttle_is_not() -> None:
@@ -131,7 +132,7 @@ class FakePage:
         #: How many times the page was read at all.
         self.states = 0
         #: What pressing Retry does: by default it clears the limit.
-        self.on_retry = self._clear
+        self.on_retry: Callable[[], None] = self._clear
         #: Whether the sidebar's in-place switch works, and what it does.
         self.in_place = True
         self.on_in_place = self._clear
@@ -174,7 +175,7 @@ class FakePage:
 
 
 def _recovery(page: FakePage, conversation: Conversation | None = None, **kwargs: object):
-    convo = conversation or Conversation(page)  # type: ignore[arg-type]
+    convo = conversation or Conversation(page)  # ty: ignore[invalid-argument-type]
     defaults: dict[str, object] = {
         "backoff": 0.01,
         "retry_settle": 0.02,
@@ -182,7 +183,7 @@ def _recovery(page: FakePage, conversation: Conversation | None = None, **kwargs
         "window": 2.0,
     }
     defaults.update(kwargs)
-    return ChatLoadRecovery(page, convo, **defaults), convo  # type: ignore[arg-type]
+    return ChatLoadRecovery(page, convo, **defaults), convo  # ty: ignore[invalid-argument-type]
 
 
 def test_the_retry_is_pressed_once_even_when_the_page_keeps_showing_the_limit() -> None:
@@ -294,7 +295,7 @@ def test_a_cancelled_reattach_is_raised_and_not_read_as_a_failed_recovery() -> N
     async def cancelled(convo_id: str, timeout: float) -> bool:
         raise AppError(ErrorKind.cancelled, "the run was cancelled")
 
-    page.open_convo_in_place = cancelled  # type: ignore[method-assign]
+    page.open_convo_in_place = cancelled
     recovery, conversation = _recovery(page)
     conversation.latch("chat-1")
 
@@ -362,7 +363,7 @@ def test_the_settle_wait_spends_only_its_own_window() -> None:
         seen.append(timeout)
         return page.reading
 
-    page.state = recording_state  # type: ignore[method-assign]
+    page.state = recording_state
 
     recovery, conversation = _recovery(page, retry_settle=0.3, settle_poll=0.05)
     conversation.latch("chat-1")
@@ -414,7 +415,7 @@ def test_the_navigation_budget_is_owned_by_the_recovery_not_the_episodes() -> No
     async def opener(url: str, timeout: float, *, profile: str | None = None) -> None:
         opened.append(url)
 
-    page.open = opener  # type: ignore[method-assign]
+    page.open = opener
     recovery, conversation = _recovery(page)
     conversation.latch("chat-1")
 

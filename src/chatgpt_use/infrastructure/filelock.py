@@ -13,7 +13,7 @@ exactly the lost update this exists to prevent.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -43,7 +43,7 @@ def lock_path(target: Path) -> Path:
 
 
 @contextmanager
-def file_lock(target: Path, *, timeout: float | None = None) -> Iterator[None]:
+def file_lock(target: Path, *, timeout: float | None = None) -> Generator[None]:
     """Hold an exclusive cross-process lock on `target`.
 
     `timeout=None` waits forever (the historic behavior). A finite timeout

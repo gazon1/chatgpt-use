@@ -22,7 +22,7 @@ import json
 import os
 import signal
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Protocol
 
@@ -245,7 +245,7 @@ def _lease(
     claim: ResumeClaim,
     *,
     say: Callable[[str], None] = _silent,
-) -> Iterator[None]:
+) -> Generator[None]:
     """The claim a resume holds, given back when the wait ends — however it ends.
 
     The claim is a resource, not a step: a cancelled task, an exception

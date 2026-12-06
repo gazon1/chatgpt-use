@@ -299,7 +299,7 @@ async def execute(
 def _receipts(ports: Ports | None) -> lifecycle.Receipts:
     if ports is None or ports.lifecycle is None:
         raise PendingPortError("the receipt store is not wired")
-    return ports.lifecycle.receipts  # type: ignore[return-value]
+    return ports.lifecycle.receipts  # ty: ignore[invalid-explicit-return]
 
 
 def _receipt_store(ports: Ports | None) -> ReceiptStore | None:
@@ -388,8 +388,8 @@ async def _review_command(
         )
     try:
         lock = conversations.locked(name, timeout=float(request.channel.timeout))
-        with lock as convo:  # type: ignore[attr-defined]
-            record = convo.load()  # type: ignore[attr-defined]
+        with lock as convo:  # ty: ignore[invalid-context-manager]
+            record = convo.load()
             conversation_id = record.conversation_id if record is not None else None
             saved = _Saved()
             outcome = await workflows.run_review(
@@ -448,7 +448,7 @@ def _pinned(
         def on_latch(cid: str) -> None:
             saved.conversation_id = cid
             try:
-                convo.ensure(cid)  # type: ignore[attr-defined]
+                convo.ensure(cid)  # ty: ignore[missing-attribute]
             except Exception as exc:
                 saved.error = exc
                 say(f"warning: the conversation name could not be saved: {exc}")
@@ -476,7 +476,7 @@ def _saved_or_failed(
         return outcome
     if saved.conversation_id is not None:
         try:
-            convo.ensure(saved.conversation_id)  # type: ignore[attr-defined]
+            convo.ensure(saved.conversation_id)  # ty: ignore[missing-attribute]
             return outcome
         except Exception as exc:
             saved.error = exc
@@ -623,8 +623,8 @@ async def _ask(
     name = request.conversation
     try:
         lock = conversations.locked(name, timeout=float(request.channel.timeout))
-        with lock as convo:  # type: ignore[attr-defined]
-            record = convo.load()  # type: ignore[attr-defined]
+        with lock as convo:  # ty: ignore[invalid-context-manager]
+            record = convo.load()
             conversation_id = record.conversation_id if record is not None else None
             return await _ask_once(
                 request, factory, store, say, files, schema, convo, conversation_id
@@ -729,7 +729,7 @@ async def _ask_once(
         if convo is None or request.conversation is None:
             return
         try:
-            convo.ensure(cid)  # type: ignore[attr-defined]
+            convo.ensure(cid)  # ty: ignore[missing-attribute]
         except Exception as exc:  # pragma: no cover - exercised through ask flow
             save_error.append(exc)
             say(f"warning: the conversation name could not be saved: {exc}")
@@ -752,13 +752,13 @@ async def _ask_once(
         ),
         ask.Ports(
             prompt=channel,
-            receipts=store,  # type: ignore[arg-type]
+            receipts=store,  # ty: ignore[invalid-argument-type]
             say=say,
         ),
     )
     if request.conversation is not None and convo is not None and channel.conversation_id:
         try:
-            convo.ensure(channel.conversation_id)  # type: ignore[attr-defined]
+            convo.ensure(channel.conversation_id)  # ty: ignore[missing-attribute]
         except Exception as exc:
             if not save_error:
                 say(f"warning: the conversation name could not be saved: {exc}")

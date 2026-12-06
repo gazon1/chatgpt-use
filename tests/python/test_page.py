@@ -117,7 +117,7 @@ class FakeChrome:
 
 
 def _page(**payloads: Any) -> ChromeUsePage:
-    return ChromeUsePage(FakeChrome(payloads))  # type: ignore[arg-type]
+    return ChromeUsePage(FakeChrome(payloads))  # ty: ignore[invalid-argument-type]
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +164,7 @@ def test_an_unreadable_state_is_no_state() -> None:
 def test_a_lost_tab_is_not_an_unreadable_page() -> None:
     """The channel lost the browser tab it was driving: that is not a quiet
     page, and it wants a different answer than an unreadable one."""
-    page = ChromeUsePage(FakeChrome(error=LOST_TAB))  # type: ignore[arg-type]
+    page = ChromeUsePage(FakeChrome(error=LOST_TAB))  # ty: ignore[invalid-argument-type]
 
     reading = asyncio.run(page.state(10.0))
 
@@ -260,7 +260,7 @@ def test_a_timeout_while_probing_the_login_page_is_not_swallowed() -> None:
         async def eval(self, js: str, *, timeout: float) -> Any:
             raise AppError(ErrorKind.timeout, "chrome-use eval timed out after 10.0s")
 
-    page = ChromeUsePage(Failing())  # type: ignore[arg-type]
+    page = ChromeUsePage(Failing())  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(AppError) as caught:
         asyncio.run(page.login(10.0))
@@ -273,7 +273,7 @@ def test_a_cancellation_while_probing_the_login_page_is_not_swallowed() -> None:
         async def eval(self, js: str, *, timeout: float) -> Any:
             raise AppError(ErrorKind.cancelled, "chrome-use eval was cancelled and killed")
 
-    page = ChromeUsePage(Failing())  # type: ignore[arg-type]
+    page = ChromeUsePage(Failing())  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(AppError) as caught:
         asyncio.run(page.login(10.0))

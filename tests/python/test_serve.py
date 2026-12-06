@@ -248,7 +248,7 @@ def _channel_over(browser_reply: str) -> tuple[Any, Any]:
 
     turn = _Turn()
     surface = _Surface()
-    channel = Channel(surface=surface, opener=_Opener(_Session(turn)), timeout=30.0)  # type: ignore[arg-type]
+    channel = Channel(surface=surface, opener=_Opener(_Session(turn)), timeout=30.0)  # ty: ignore[invalid-argument-type]
     return channel, turn
 
 
@@ -256,7 +256,7 @@ def _post(app: Any, body: dict[str, Any]) -> httpx.Response:
     """Send one `/v1/messages` request to the application in process."""
 
     async def call() -> httpx.Response:
-        transport = httpx.ASGITransport(app=cast(Any, app))
+        transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
             return await client.post("/v1/messages", json=body)
 
@@ -428,7 +428,7 @@ def _endpoint_calls() -> list[str]:
 
 def _call_with(app: Any, headers: dict[str, str] | None = None) -> httpx.Response:
     async def call() -> httpx.Response:
-        transport = httpx.ASGITransport(app=cast(Any, app))
+        transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
             return await client.post(
                 "/v1/messages",
@@ -531,7 +531,7 @@ def test_two_requests_share_the_one_lock_instead_of_interleaving() -> None:
         async def open(self) -> _Session:
             return self.session
 
-    channel = Channel(surface=_Surface(), opener=_Opener(), timeout=30.0)  # type: ignore[arg-type]
+    channel = Channel(surface=_Surface(), opener=_Opener(), timeout=30.0)  # ty: ignore[invalid-argument-type]
     app = create_app(channel.send)
 
     async def two() -> None:

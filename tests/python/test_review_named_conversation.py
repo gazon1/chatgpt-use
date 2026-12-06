@@ -165,7 +165,7 @@ class _NoUpgrade:
 
 def _ports() -> Ports:
     return Ports(
-        upgrade=_NoUpgrade(),  # type: ignore[arg-type]
+        upgrade=_NoUpgrade(),  # ty: ignore[invalid-argument-type]
         agent=AgentWorkflowPorts(
             tool_specs=lambda profile: SPECS,
             tool_executor=lambda **_kw: RecordingExecutor(),
@@ -223,7 +223,7 @@ def test_a_named_review_reuses_the_stored_conversation(
 
     asyncio.run(run())
     assert opened == [None, "c-first"]
-    assert store.load("pr-3373").conversation_id == "c-first"  # type: ignore[union-attr]
+    assert store.load("pr-3373").conversation_id == "c-first"  # ty: ignore[missing-union-attribute]
 
 
 def test_a_named_review_without_a_store_fails_instead_of_guessing(
@@ -630,7 +630,7 @@ def test_a_name_that_could_not_be_written_fails_the_run_and_says_the_prompt_was_
             ReviewRequest(base="main", conversation="pr-3373"),
             channel=factory,
             ports=_ports(),
-            conversations=store,  # type: ignore[arg-type]
+            conversations=store,
         )
     )
     assert outcome.status is RequestStatus.failed

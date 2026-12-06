@@ -24,6 +24,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
+from jsonschema.protocols import Validator
 
 __all__ = [
     "Schema",
@@ -54,7 +55,7 @@ class Schema:
     """A caller's JSON Schema, compiled once."""
 
     source: Mapping[str, Any]
-    _validator: Draft202012Validator
+    _validator: Validator
 
     def errors(self, value: Any) -> list[ValidationError]:
         """Every violation of `value`, in the validator's order."""
