@@ -2059,6 +2059,24 @@ test("filing: a collection named by its id is the project's list", () => {
   });
   assert.equal(namesakeAnswer.state, "unknown", JSON.stringify(namesakeAnswer));
 
+  // A container that carries the identity of ANOTHER project and a link to
+  // a conversation of OURS: the link says that the conversation is here, and
+  // the identity says that this is not our project. The identity wins: the
+  // page has not shown us OUR list (review, round fourteen).
+  const foreignNamesake = page(
+    `<main><section id="Work-conversations" data-project-id="gizmo-2">
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const foreignNamesakeAnswer = project(foreignNamesake, {
+    step: "member",
+    name: "Work",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(foreignNamesakeAnswer.state, "unknown", JSON.stringify(foreignNamesakeAnswer));
+
   // And the id of a collection of somebody ELSE says nothing about this
   // project: the ownership is still required.
   const foreign = page(
