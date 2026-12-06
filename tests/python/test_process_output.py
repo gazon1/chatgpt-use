@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shlex
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -114,6 +115,13 @@ def test_a_grandchild_holding_the_pipe_does_not_hang_the_runner(tmp_path: Path) 
     assert "started" in result.stdout
 
 
+def _live_drains() -> set[threading.Thread]:
+    """The drain threads that are still running."""
+    return {
+        thread for thread in threading.enumerate() if thread.name.startswith("chatgpt-use-drain")
+    }
+
+
 def test_a_descendant_that_leaves_the_process_group_does_not_hang_the_runner() -> None:
     """The close of a blocked reader must not wait for the read (review R11).
 
@@ -127,11 +135,15 @@ def test_a_descendant_that_leaves_the_process_group_does_not_hang_the_runner() -
         f"{shlex.quote(sys.executable)} -c "
         f"{shlex.quote('import os, time; os.setsid(); time.sleep(10)')}"
     )
+    before = _live_drains()
     started = time.monotonic()
     result = run_bounded(["sh", "-c", f"{grandchild} & printf started; exit 0"], timeout=5)
     elapsed = time.monotonic() - started
     assert elapsed < DRAIN_GRACE + 5, f"the runner waited {elapsed:.1f}s"
     assert result.end is End.pipe_held
+    # The reader is a thread of this process: it must END, not stay blocked
+    # in a read for as long as the descendant lives.
+    assert _live_drains() <= before, "a drain thread outlived the run"
 
 
 def test_the_reader_closes_the_pipe_it_read() -> None:

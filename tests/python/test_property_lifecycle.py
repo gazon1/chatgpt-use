@@ -157,10 +157,13 @@ class ReceiptLifecycle(RuleBasedStateMachine):
             self.sent = True
 
     @rule()
+    @precondition(lambda self: self.state == "submitted")
     def an_answer_arrives(self) -> None:
-        """The answer of a request that was still waiting for one."""
-        if self.state in ("completed", "failed"):
-            return  # a receipt that is over keeps the outcome it recorded
+        """The answer of a request that was submitted and is still waiting.
+
+        An answer can only arrive for a request that was sent: a receipt
+        that is still `accepted` has nobody to answer.
+        """
         self.outcome = "completed"
 
     @rule()

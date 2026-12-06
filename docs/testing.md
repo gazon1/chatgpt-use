@@ -218,7 +218,7 @@ order, and checks the rules after every one of them. The rules are explicit:
 | `the_request_fails` | `→ failed` |
 | `the_request_completes` | `→ completed` |
 | `the_channel_reports` | merges an observed submission into the receipt |
-| `an_answer_arrives` | records the answer of a request that was waiting for one |
+| `an_answer_arrives` | records the answer of a submitted request that is still waiting for one |
 | `the_request_is_cancelled` | `→ failed`, and the end is confirmed |
 | `the_late_answer_recovers_the_request` | the recovery: a failed request that was waiting for an answer is finished by it |
 

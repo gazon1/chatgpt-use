@@ -49,7 +49,9 @@ run = "uv run --locked pytest tests/python/test_process_lifecycle.py tests/pytho
 # `pyproject.toml` -> `[tool.coverage.*]`.
 [tasks.coverage]
 description = "Run the suite with the branch coverage report"
-run = "uv run --locked pytest --cov=src/chatgpt_use --cov-report=term-missing --cov-report=xml --cov-report=html"
+# The directory is created first: the XML report is written before the HTML
+# one, and coverage.py does not create the parent of an XML report.
+run = ["mkdir -p build/coverage", "uv run --locked pytest --cov=src/chatgpt_use --cov-report=term-missing --cov-report=xml --cov-report=html"]
 
 # Opt-in, not part of `mise run check`: mutation testing is slow and it is
 # run on demand (or on a schedule), never on every commit.
