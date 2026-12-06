@@ -96,7 +96,32 @@ def test_a_reply_without_json_is_refused(reply: str) -> None:
         extract_value(reply)
 
 
-@given(JSON_VALUE)
+#: A value the schema accepts: the required integer and the optional name.
+#:
+#: The round-trip property used to draw from every JSON value, and almost all
+#: of them are rejected by this schema — so it compared two rejections and
+#: would have passed a validator that rejects everything (review R12). The
+#: values now come from both sides of the schema.
+SCHEMA_VALUE = st.fixed_dictionaries(
+    {
+        "count": st.integers(min_value=-(10**9), max_value=10**9),
+        "name": st.text(max_size=40),
+    }
+)
+
+#: A value the schema rejects: the count is a string, not a number.
+REJECTED_VALUE = st.fixed_dictionaries({"count": st.text(max_size=40)})
+
+
+@given(SCHEMA_VALUE)
+def test_a_schema_accepts_the_value_it_describes(value: object) -> None:
+    """The schema accepts what it describes."""
+    schema = load_schema(SCHEMA)
+    assert schema.accepts(value)
+    assert schema.accepts(json.loads(json.dumps(value)))
+
+
+@given(st.one_of(SCHEMA_VALUE, REJECTED_VALUE))
 def test_a_schema_accepts_the_same_value_after_the_json_round_trip(value: object) -> None:
     """The validator's answer does not depend on the encoding."""
     schema = load_schema(SCHEMA)
