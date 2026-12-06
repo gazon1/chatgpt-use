@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import os
 import resource
+import select
 import shlex
 import signal
 import subprocess
@@ -113,7 +114,14 @@ def test_a_grandchild_holding_the_pipe_does_not_hang_the_runner(tmp_path: Path) 
     `proc.poll()` says the parent is done, but the drain thread is still in
     `read()` because the pipe has another writer. The read ends are ours, so
     the runner stops the tree and closes them once the grace expires.
+
+    The descendant is IN the group the runner kills, so the pipe is held for
+    the whole grace: the end of the run is `pipe_held`, and only that. A run
+    that reported `exited` here would be claiming the whole output — and the
+    output is not the whole output, because the descendant still writes to
+    the pipe.
     """
+    before = _live_drains()
     started = time.monotonic()
     result = run_bounded(
         ["sh", "-c", "sleep 20 & printf started; exit 0"],
@@ -121,8 +129,10 @@ def test_a_grandchild_holding_the_pipe_does_not_hang_the_runner(tmp_path: Path) 
     )
     elapsed = time.monotonic() - started
     assert elapsed < DRAIN_GRACE + 10, f"the runner waited {elapsed:.1f}s"
-    assert result.end in (End.pipe_held, End.exited)
+    assert result.end is End.pipe_held
     assert "started" in result.stdout
+    # The readers are threads of this process: they must not outlive the run.
+    assert _live_drains() <= before, "a drain thread outlived the run"
 
 
 def _live_drains() -> set[threading.Thread]:
@@ -244,41 +254,98 @@ def test_the_reader_closes_the_pipe_it_read() -> None:
     assert stream.closed, "the pipe was left open"
 
 
-def test_closing_the_readers_while_they_end_does_not_deadlock() -> None:
-    """Repeated close() while the readers end (review R14).
+class _PollSpy:
+    """A `select.poll` that says when the reader entered the wait.
 
-    The reader owns its stream and closes it; `close()` only tells it to stop.
-    Both calls have to be safe when they land on a reader that is ending at
-    that very moment: no deadlock, and no read on a descriptor that is
-    already closed. Two readers are closed at once, because the runner has
-    two of them — stdout and stderr — and they end independently.
+    The reader polls the descriptor, so the wait is where the race lives:
+    `close()` has to be safe while the reader is inside it, and while the
+    reader is on its way out after an EOF. The spy wraps the REAL poller —
+    the reader behaves exactly as it does in production — and reports the two
+    moments: the wait started, and the wait came back with something to read.
     """
-    # The first reader ends on its own (the writer is gone: EOF), the second
-    # waits for a writer that never comes: `close()` has to be safe on both.
+
+    def __init__(self) -> None:
+        self.waiting = threading.Event()
+        self.ready = threading.Event()
+        self._real = select.poll()
+
+    def register(self, fd: int, events: int) -> None:
+        self._real.register(fd, events)
+
+    def poll(self, timeout: int | None = None) -> list[tuple[int, int]]:
+        self.waiting.set()
+        events = self._real.poll(timeout)
+        if events:
+            self.ready.set()
+        return events
+
+
+def _poll_spy(monkeypatch: pytest.MonkeyPatch) -> _PollSpy:
+    """Make every `select.poll` a spy that reports the reader's wait."""
+    spy = _PollSpy()
+    monkeypatch.setattr(select, "poll", lambda: spy)
+    return spy
+
+
+def test_closing_a_reader_that_is_waiting_in_poll_ends_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """close() while the reader waits inside poll() (review R16).
+
+    The reader owns its stream and closes it itself; `close()` may only tell
+    it to stop. It must not close the descriptor under the reader, and it
+    must not wait for a lock the reader holds — otherwise the close blocks
+    for as long as the pipe is held.
+
+    The race is only real when the reader is already waiting, so the test
+    synchronizes with that: the spy around `select.poll` says when the reader
+    entered the wait, and the test waits for that before it closes anything.
+    No sleep decides the order here.
+    """
+    spy = _poll_spy(monkeypatch)
     read_fd, write_fd = os.pipe()
-    ended = drain(os.fdopen(read_fd, "rb"), 1024)
-    ended.start()
-    os.write(write_fd, b"hello")
+    stream = os.fdopen(read_fd, "rb")
+    reader = drain(stream, 1024)
+    reader.start()
+    assert spy.waiting.wait(5), "the reader never waited on the pipe"
+
+    closer = threading.Thread(target=reader.close)
+    closer.start()
+    closer.join(5)
+    assert not closer.is_alive(), "close() blocked on the reader"
+    reader.join(5)
+    assert not reader.is_alive(), "the reader did not finish"
+    # The stop flag ends the reader; it does not fake a truncation.
+    assert reader.truncated is False
+    assert stream.closed, "the pipe was left open"
     os.close(write_fd)
 
-    read_fd, held_write_fd = os.pipe()
-    waiting = drain(os.fdopen(read_fd, "rb"), 1024)
-    waiting.start()
-    os.write(held_write_fd, b"hello")
 
-    closers = [threading.Thread(target=reader.close) for reader in (ended, waiting)]
-    for closer in closers:
-        closer.start()
-    for closer in closers:
-        closer.join(5)
-        assert not closer.is_alive(), "close() deadlocked"
-    for reader in (ended, waiting):
-        reader.join(5)
-        assert not reader.is_alive(), "the reader did not finish"
-        # The stop flag ends the reader; it does not fake a truncation.
-        assert reader.truncated is False
+def test_closing_a_reader_that_is_ending_after_an_eof_is_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """close() while the reader is on its way out after an EOF (review R16).
 
-    os.close(held_write_fd)
+    The reader got the EOF and is about to close the stream itself; a close
+    that lands in that window must not deadlock, and it must not use the
+    descriptor the reader is about to close.
+    """
+    spy = _poll_spy(monkeypatch)
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(read_fd, "rb")
+    reader = drain(stream, 1024)
+    reader.start()
+    os.write(write_fd, b"hello")
+    os.close(write_fd)
+    assert spy.ready.wait(5), "the reader never saw the pipe"
+
+    closer = threading.Thread(target=reader.close)
+    closer.start()
+    closer.join(5)
+    assert not closer.is_alive(), "close() blocked on the reader"
+    reader.join(5)
+    assert not reader.is_alive(), "the reader did not finish"
+    assert stream.closed, "the pipe was left open"
 
 
 def test_a_descriptor_above_the_select_limit_is_read() -> None:

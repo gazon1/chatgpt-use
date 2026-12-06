@@ -248,6 +248,60 @@ When a property finds a bug, the bug becomes a **deterministic** test: the
 counterexample is written down as a normal test, so the failure is readable
 and stays readable after the property is changed.
 
+## The invariants that are the contract
+
+These tables are the contract of the package, not a list of nice-to-have
+behaviors: every row is checked by a named test, and a change that breaks a
+row breaks the suite. They are written down here so that the next change
+knows what it must not break.
+
+### Receipt lifecycle
+
+| Invariant | What it means | Where it is checked |
+|---|---|---|
+| a submitted request is never sent again | `may_send` is false for `submitted=yes` and for `submitted=unknown` | `test_property_lifecycle.py` — `ReceiptLifecycle` |
+| only `failed` + `submitted=no` frees the request id | the id is released only when nothing may have reached ChatGPT | `ReceiptLifecycle` |
+| a finished receipt is never rewritten | no transition leaves `completed` | `ReceiptLifecycle` |
+| `failed` is recovered only under the allowed conditions | a late answer finishes a request that was waiting for one | `ReceiptLifecycle` |
+| a cancelled request is never recovered | `recoverable` is false after a confirmed cancellation | `ReceiptLifecycle` |
+| a reply is an outcome, never a state | `has_reply` and `reported_state` | `ReceiptLifecycle` |
+| the states are the ones the contract names | `docs/contract/contract.json` → `receipts.states` | `ReceiptLifecycle` |
+
+The rules are written out in the test file, not taken from the code under
+test: a property that asks the code whether a step is allowed proves nothing
+about it.
+
+### Process output lifecycle
+
+| Invariant | What it means | Where it is checked |
+|---|---|---|
+| every subprocess we start is reaped | the child of a run does not outlive it | `test_process_lifecycle.py` — `test_a_child_that_ignores_terminate_is_killed_and_reaped` |
+| a timeout or a cancel stops the tree the run owns | and nothing else | `test_the_deadline_is_reported_as_a_timeout_not_as_an_exit_code`, `test_a_cancel_during_the_run_stops_the_child`, `test_the_cleanup_stops_our_child_and_leaves_its_descendant_alone` |
+| a descendant that holds the pipe never blocks the runner for ever | the run ends `pipe_held`, inside the grace | `test_a_grandchild_holding_the_pipe_does_not_hang_the_runner` |
+| a descendant that escapes the process group does not block it either | and it leaves no process behind | `test_a_descendant_that_leaves_the_process_group_does_not_hang_the_runner` |
+| the reader ends after the stop | no drain thread outlives the run | `test_closing_a_reader_that_is_waiting_in_poll_ends_it` |
+| the stream is closed by the reader that owns it | `stream.closed`, at a moment we know | `test_the_reader_closes_the_pipe_it_read` |
+| `close()` never blocks on the reader's lock | not while the reader waits, not while it ends | `test_closing_a_reader_that_is_waiting_in_poll_ends_it`, `test_closing_a_reader_that_is_ending_after_an_eof_is_safe` |
+| the capture never exceeds the byte cap | per stream, in bytes | `test_the_cap_is_reported_as_a_cap_and_the_text_is_a_prefix`, `test_the_cap_counts_bytes_not_characters` |
+| an incomplete output is never passed off as a complete one | `End` says what happened, `truncated` says that the text is a prefix | `test_a_grandchild_holding_the_pipe_does_not_hang_the_runner` (`End.pipe_held`) |
+| the end tells exit, timeout, cancel, cap and pipe-held apart | five outcomes, none derivable from another | one test per `End` in `test_process_output.py` |
+
+The reader **polls** the descriptor instead of blocking in a read: the
+blocking read is what the rows above are written against, and it is what
+leaves a thread and a descriptor behind when a descendant keeps the pipe.
+
+### Extraction and schema
+
+| Invariant | Where it is checked |
+|---|---|
+| a whole JSON reply yields that value | `test_property_extraction.py` — `test_a_reply_that_is_one_json_value_yields_that_value` |
+| a fenced JSON block yields that value | `test_a_fenced_answer_is_extracted` |
+| JSON inside prose yields that value | `test_an_answer_in_prose_is_extracted` |
+| no JSON is never a made-up value | `test_a_reply_without_json_is_refused` |
+| a valid value stays valid over the JSON round trip | `test_a_schema_accepts_the_value_it_describes` |
+| an invalid value does not become valid over the round trip | `test_a_schema_accepts_the_same_value_after_the_json_round_trip` |
+| the properties draw from both sides of the schema | `SCHEMA_VALUE` and `REJECTED_VALUE` |
+
 ## The failure corpus
 
 `docs/failure-semantics-corpus.md` states what must happen and what must
