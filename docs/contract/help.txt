@@ -1,5 +1,5 @@
 $ chatgpt-use --version
-chatgpt-use 0.5.0
+chatgpt-use 0.6.0
 
 $ chatgpt-use --help
 Drive your ChatGPT web subscription as a coding-agent backend (no API key).
