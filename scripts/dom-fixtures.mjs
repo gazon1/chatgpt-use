@@ -1737,6 +1737,60 @@ test("filing: a list that belongs to somebody else is not the project's list", (
     gizmo: "gizmo-1",
   });
   assert.equal(byIdAnswer.state, "not_member", JSON.stringify(byIdAnswer));
+
+  // An ancestor whose id merely CONTAINS the project's id is not the
+  // project's content: "archive-gizmo-1-wrapper" is something else that
+  // happens to hold the id as a substring, and the collection inside it
+  // proves nothing (review, round ten).
+  const substring = page(
+    `<main><div id="archive-gizmo-1-wrapper">
+      <section aria-label="Conversations">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </section>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const substringAnswer = project(substring, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(substringAnswer.state, "unknown", JSON.stringify(substringAnswer));
+
+  // And an ancestor that merely MENTIONS the project by name is no proof
+  // either: the page never said that this is the project's content.
+  const wrapper = page(
+    `<main><div id="chatgpt-use-archive">
+      <section aria-label="Conversations">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </section>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const wrapperAnswer = project(wrapper, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(wrapperAnswer.state, "unknown", JSON.stringify(wrapperAnswer));
+
+  // The same collection, inside a container the page marks as the
+  // project's own content: that IS the project's list, and it says the
+  // project holds no conversations.
+  const owned = page(
+    `<main><div data-gizmo-id="gizmo-1">
+      <section aria-label="Conversations"></section>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const ownedAnswer = project(owned, {
+    step: "member",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(ownedAnswer.state, "not_member", JSON.stringify(ownedAnswer));
 });
 
 test("filing: a name that is not a collection is not a list", () => {

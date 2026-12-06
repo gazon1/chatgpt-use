@@ -86,7 +86,7 @@ def test_a_write_that_failed_still_reaches_the_outcome() -> None:
         convo = SlowConversation(fails=True)
         saved = _Saved()
         saved.conversation_id = "c-1"
-        saved.pending = _save_in_background(convo, "c-1")
+        saved.writes.add(_save_in_background(convo, "c-1"))
         outcome = CommandOutcome(
             status=RequestStatus.completed,
             text="the review",
@@ -111,7 +111,7 @@ def test_a_write_that_worked_leaves_the_outcome_alone() -> None:
         convo = SlowConversation()
         saved = _Saved()
         saved.conversation_id = "c-1"
-        saved.pending = _save_in_background(convo, "c-1")
+        saved.writes.add(_save_in_background(convo, "c-1"))
         outcome = CommandOutcome(
             status=RequestStatus.completed,
             text="the review",
@@ -133,7 +133,7 @@ def test_the_error_of_a_failed_outcome_is_kept() -> None:
         convo = SlowConversation(fails=True)
         saved = _Saved()
         saved.conversation_id = "c-1"
-        saved.pending = _save_in_background(convo, "c-1")
+        saved.writes.add(_save_in_background(convo, "c-1"))
         outcome = CommandOutcome(
             status=RequestStatus.failed,
             text="",

@@ -181,7 +181,17 @@ def user_turn_rose(base: UserTurns, now: UserTurns) -> bool | None:
     incomplete snapshot never says "no new turn": it says "cannot say", and
     a submit that cannot be confirmed is never sent again (review, round
     nine).
+
+    An EMPTY snapshot is silence as well, and for the same reason: a page
+    that rerenders its transcript shows nothing for a moment, and "nothing
+    is shown" is not "nothing was sent". Completeness proved by two empty
+    sets is completeness proved by nothing at all (review, round ten).
     """
+    if now.count == 0:
+        # An empty transcript cannot say that no turn appeared: the page
+        # may be rerendering, and the turn that holds our prompt may be
+        # exactly the one that is not on the screen yet.
+        return None
     identified = len(base.ids) == base.count and len(now.ids) == now.count
     if not identified:
         # The identities are incomplete. A count that ROSE is evidence that

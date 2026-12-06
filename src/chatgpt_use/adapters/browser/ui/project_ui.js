@@ -156,6 +156,17 @@ __CGU_DOM_HELPERS__
     const label = n.getAttribute('aria-label') || n.getAttribute('data-testid') || '';
     return CONVO_COLLECTION.test(label);
   };
+  // The attributes that carry the IDENTITY of a project.
+  //
+  // Their value IS the project, and it is compared exactly: an id that
+  // merely CONTAINS the project's id -- "archive-gizmo-1-wrapper" -- names
+  // something else, and a collection inside it is not this project's
+  // collection (review, round ten).
+  const IDENTITY = [
+    'data-project-id',
+    'data-gizmo-id',
+    'data-project-name',
+  ];
   // The attributes a container can be NAMED by.
   //
   // The name of a container is what the page calls it: its label, its test
@@ -165,9 +176,6 @@ __CGU_DOM_HELPERS__
     'aria-label',
     'data-testid',
     'id',
-    'data-project-id',
-    'data-gizmo-id',
-    'data-project-name',
   ];
   // The name of the project we are asking about, as a word.
   //
@@ -183,24 +191,41 @@ __CGU_DOM_HELPERS__
   };
   // Does this container belong to the project we are asking about?
   //
-  // The page has to SAY so: the container, or one of its ancestors, has
-  // to carry the name or the id of the project. A container that says
-  // nothing about a project is not the list of this project, however much
-  // it looks like one -- it is a list of something else, or of nothing at
-  // all (review, round nine).
+  // The page has to SAY so, and it says it in one of two ways:
+  //
+  // - the container, or an ancestor that the page marks as the project's
+  //   own content, carries the IDENTITY of the project -- an exact match of
+  //   the project's id or name;
+  // - the container ITSELF is named after the project.
+  //
+  // An ancestor that merely mentions the project -- an id like
+  // "archive-gizmo-1-wrapper", or a wrapper whose label happens to hold the
+  // project's name -- is not a proof: the page never said that this is the
+  // project's content (review, round ten).
   //
   // The global navigation is never the project's own list: it is on every
   // page and lists the conversations of every project.
   const belongs_to_project = (n) => {
     const gizmo = (cfg.gizmo || '').trim();
+    const name = (cfg.name || '').trim();
     const named = project_name_re();
     for (let area = n; area && area !== document.body; area = area.parentElement) {
       if (area.matches(PROJECT_AREA)) return false;
-      for (const attr of NAMING) {
-        const value = area.getAttribute(attr) || '';
+      // The identity of the project: an exact match, on the container or on
+      // an ancestor the page marks as the project's own content.
+      for (const attr of IDENTITY) {
+        const value = (area.getAttribute(attr) || '').trim();
         if (!value) continue;
-        if (gizmo && value.indexOf(gizmo) >= 0) return true;
-        if (named && named.test(value)) return true;
+        if (gizmo && value === gizmo) return true;
+        if (name && value.toLowerCase() === name.toLowerCase()) return true;
+      }
+      // A name: only the container itself may be named after the project.
+      if (area === n) {
+        for (const attr of NAMING) {
+          const value = area.getAttribute(attr) || '';
+          if (!value) continue;
+          if (named && named.test(value)) return true;
+        }
       }
     }
     return false;

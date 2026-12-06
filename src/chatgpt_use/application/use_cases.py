@@ -394,10 +394,12 @@ async def _review_command(
             )
         )
     try:
-        async with _named_lock(conversations, name, float(request.channel.timeout)) as convo:
+        saved = _Saved()
+        async with _named_lock(
+            conversations, name, float(request.channel.timeout), saved.writes
+        ) as convo:
             record = await anyio.to_thread.run_sync(convo.load)
             conversation_id = record.conversation_id if record is not None else None
-            saved = _Saved()
             outcome = await workflows.run_review(
                 request,
                 channel_factory=_pinned(factory, convo, conversation_id, say, saved),
@@ -424,6 +426,7 @@ async def _named_lock(
     conversations: ConversationRepository,
     name: str,
     timeout: float,
+    writes: _Writes | None = None,
 ) -> AsyncGenerator[LockedConversation]:
     """Hold the name lock without blocking the event loop.
 
@@ -439,10 +442,64 @@ async def _named_lock(
     try:
         yield convo
     finally:
-        # The lock releases itself; it never swallows an exception, so the
-        # exit is resumed plainly and the error in flight keeps its own
-        # traceback.
-        await anyio.to_thread.run_sync(lock.__exit__, None, None, None)
+        try:
+            # The lock covers the whole lifecycle of the name, and the write
+            # of the id is part of it: a lock that is released while the
+            # write is still running lets the next request read a mapping
+            # that is not on the disk yet -- and create a second
+            # conversation (review, round ten).
+            if writes is not None:
+                await writes.wait()
+        finally:
+            # The lock releases itself; it never swallows an exception, so
+            # the exit is resumed plainly and the error in flight keeps its
+            # own traceback.
+            await anyio.to_thread.run_sync(lock.__exit__, None, None, None)
+
+
+class _Writes:
+    """The writes of the conversation id that are still in flight.
+
+    The write happens in a worker thread -- the disk does not stop the event
+    loop -- and the outcome waits for it: a save that failed is reported,
+    not forgotten.
+
+    A request that was cancelled waits for its write as well: the mapping
+    has to reach the disk (or fail) before the name is released, or the next
+    request of that name reads a mapping that is not there yet (review,
+    round ten).
+    """
+
+    def __init__(self) -> None:
+        self.futures: list[asyncio.Future[None]] = []
+
+    def add(self, future: asyncio.Future[None]) -> None:
+        """Remember a write that was started."""
+        self.futures.append(future)
+
+    async def wait(self) -> None:
+        """Wait for every write, even when the caller was cancelled.
+
+        The cancellation is kept and raised again at the end: the write is
+        finished either way, and the caller still learns that it was
+        cancelled.
+        """
+        cancelled: asyncio.CancelledError | None = None
+        for future in self.futures:
+            while not future.done():
+                try:
+                    await asyncio.shield(future)
+                except asyncio.CancelledError as exc:
+                    # The caller was cancelled, but the write must finish:
+                    # the name is released only when the mapping is on the
+                    # disk. The cancellation is raised again at the end.
+                    cancelled = exc
+                except Exception:
+                    # The write failed: the caller reports that, and the
+                    # other writes still have to be waited for.
+                    break
+        if cancelled is not None:
+            raise cancelled
 
 
 class _Saved:
@@ -456,11 +513,11 @@ class _Saved:
     def __init__(self) -> None:
         self.conversation_id: str | None = None
         self.error: Exception | None = None
-        #: The write the latch started, in a worker thread. The outcome
-        #: waits for it: a save that failed is reported, not forgotten --
+        #: The writes the latch started, in worker threads. The outcome
+        #: waits for them: a save that failed is reported, not forgotten --
         #: and the disk does not block the event loop while it is busy
         #: (review, round nine).
-        self.pending: asyncio.Future[None] | None = None
+        self.writes = _Writes()
 
 
 def _save_in_background(convo: object, conversation_id: str) -> asyncio.Future[None]:
@@ -517,7 +574,7 @@ def _pinned(
             # serving them while the disk is busy. The outcome waits for the
             # write -- a save that failed is reported, not forgotten.
             pending = _save_in_background(convo, cid)
-            saved.pending = pending
+            saved.writes.add(pending)
             pending.add_done_callback(_warn_on_failure(say))
 
         return factory(options, conversation_id=conversation_id, on_latch=on_latch)
@@ -539,11 +596,11 @@ async def _saved_or_failed(
     binding to the name was lost — so the prompt WAS sent, and the next
     run of this name creates another conversation.
     """
-    if saved.pending is not None:
-        # The write of the id is waited for: it may still be running, and
-        # what it says is part of the outcome.
+    # The write of the id is waited for: it may still be running, and what
+    # it says is part of the outcome.
+    for future in saved.writes.futures:
         try:
-            await saved.pending
+            await future
         except Exception as exc:
             saved.error = exc
     if saved.error is None:
@@ -679,7 +736,7 @@ async def _ask(
     store = _receipt_store(ports)
     say = _say(ports)
     if request.conversation is None:
-        return await _ask_once(request, factory, store, say, files, schema, None, None)
+        return await _ask_once(request, factory, store, say, files, schema, None, None, _Writes())
     if conversations is None:
         return _asked(
             _failure(
@@ -699,11 +756,14 @@ async def _ask(
     # name race.
     name = request.conversation
     try:
-        async with _named_lock(conversations, name, float(request.channel.timeout)) as convo:
+        writes = _Writes()
+        async with _named_lock(
+            conversations, name, float(request.channel.timeout), writes
+        ) as convo:
             record = await anyio.to_thread.run_sync(convo.load)
             conversation_id = record.conversation_id if record is not None else None
             return await _ask_once(
-                request, factory, store, say, files, schema, convo, conversation_id
+                request, factory, store, say, files, schema, convo, conversation_id, writes
             )
     except TimeoutError as exc:
         return _asked(
@@ -798,9 +858,9 @@ async def _ask_once(
     schema: Schema | None,
     convo: object | None,
     conversation_id: str | None,
+    writes: _Writes,
 ) -> CommandOutcome:
     save_error: list[Exception] = []
-    pending: list[asyncio.Future[None]] = []
 
     def on_latch(cid: str) -> None:
         if convo is None or request.conversation is None:
@@ -809,7 +869,7 @@ async def _ask_once(
         # worker thread, so a server that serves other requests keeps
         # serving them while the disk is busy. The outcome waits for the
         # write -- a save that failed is reported, not forgotten.
-        pending.append(_save_in_background(convo, cid))
+        writes.add(_save_in_background(convo, cid))
 
     try:
         channel = factory(
@@ -833,7 +893,7 @@ async def _ask_once(
             say=say,
         ),
     )
-    for future in pending:
+    for future in writes.futures:
         try:
             await future
         except Exception as exc:  # pragma: no cover - exercised through ask flow
