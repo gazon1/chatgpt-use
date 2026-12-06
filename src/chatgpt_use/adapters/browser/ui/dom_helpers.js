@@ -1,5 +1,3 @@
-
-
   const __cguAll = (sel, root) => [...(root || document).querySelectorAll(sel)];
   const __cguText = (n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
   const __cguLabel = (n) => (n.getAttribute('aria-label') || '').trim();
@@ -9,7 +7,14 @@
   // display:none and visibility:hidden -- on the element or on any
   // ancestor. A control that is in the DOM but not on the screen is not a
   // control the user can use, and clicking it acts on nothing.
-  const __cguVisible = (n) => {
+  //
+  // This is NOT a full visibility check, and it does not claim to be one:
+  // an element with no size, one covered by another element, one with
+  // pointer-events:none, or one that is still moving passes it. The clicks
+  // are `.click()` calls, which do not go through the browser's hit
+  // testing. Only the live smoke test can say whether a control the page
+  // shows is the one a user would really press.
+  const __cguOnScreen = (n) => {
     if (!n || !n.getAttribute) return false;
     for (let p = n; p; p = p.parentElement) {
       if (p.hasAttribute('hidden')) return false;
@@ -58,7 +63,7 @@
     if (!convoId) return [];
     return __cguAll('a[href]').filter(
       (a) =>
-        __cguVisible(a) &&
+        __cguOnScreen(a) &&
         __cguUrlIds(a.getAttribute('href') || '').conversation === convoId,
     );
   };
@@ -70,14 +75,6 @@
   // conversation's place, and is no evidence of where it lives.
   const __cguSidebarConvoLinks = (convoId) =>
     __cguConvoLinks(convoId).filter((a) => a.closest('nav, aside, [role="navigation"]'));
-  // The sidebar entry of ONE conversation.
-  //
-  // Zero entries and two entries are both no entry: the first is not
-  // there, and the second does not say which one is the conversation's.
-  const __cguConvoEntry = (convoId) => {
-    const entries = __cguSidebarConvoLinks(convoId);
-    return entries.length === 1 ? entries[0] : null;
-  };
   // The control that opens ONE conversation's own menu, and the row it
   // sits in.
   //
@@ -94,7 +91,7 @@
       if (convos.length > 1) return null;
       const buttons = __cguAll('button, [role="button"]', scope).filter(
         (n) =>
-          __cguVisible(n) &&
+          __cguOnScreen(n) &&
           !n.disabled &&
           (/^(more|more options|more actions|options|open chat menu|conversation menu|chat menu|open menu)$/i.test(
             __cguLabel(n),
@@ -133,20 +130,91 @@
   // The open popups of the page: menus, pickers and dialogs.
   const __cguPopups = () =>
     __cguAll('[role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"]').filter(
-      __cguVisible,
+      __cguOnScreen,
     );
-  // The controls the step needs, in the open popups.
+  // Is this element inside a popup of its own?
+  const __cguInPopup = (n) =>
+    !!n.closest('[role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"]');
+  // The state our steps leave on the page.
   //
-  // A page can have several popups open at once, and the last one in the
-  // DOM is not necessarily the one the action opened. So a popup is found
-  // by what it holds: the control is used only when exactly one match is
-  // on the page. Two matches are ambiguous, and neither is used.
-  const __cguPopupHits = (sel, match) => {
+  // Every step is a separate script, so what one step learns has to live
+  // on the window to be of use to the next one.
+  const __cguState = () => {
+    const state = window.__cguState;
+    if (state && typeof state === 'object') return state;
+    const fresh = {seq: 0, owners: {}};
+    window.__cguState = fresh;
+    return fresh;
+  };
+  // A stable name for a popup, so that it can be recognised from one step
+  // to the next.
+  const __cguPopupName = (popup) => {
+    if (!popup) return '';
+    let name = popup.getAttribute('data-cgu-popup');
+    if (!name) {
+      const state = __cguState();
+      state.seq += 1;
+      name = 'p' + state.seq;
+      popup.setAttribute('data-cgu-popup', name);
+    }
+    return name;
+  };
+  // Record the action that is about to open a popup.
+  //
+  // The popups that are ON the page now are the ones that were there
+  // before the click: the popup this action opens is the one that is not
+  // among them. The control that is clicked is remembered too, so that a
+  // real DOM link (aria-controls, aria-labelledby, nesting) can be used
+  // as the proof of ownership.
+  const __cguArm = (owner, trigger, scope) => {
+    const state = __cguState();
+    const before = __cguPopups().map(__cguPopupName);
+    state.owners[owner] = {before: before, trigger: trigger || null, scope: scope || null};
+  };
+  // Does the DOM say that this popup belongs to this control?
+  const __cguRelated = (popup, trigger, scope) => {
+    if (!popup) return false;
+    if (trigger) {
+      // The control names the popup.
+      const named = [trigger.getAttribute('aria-controls'), trigger.getAttribute('aria-owns')]
+        .filter(Boolean)
+        .join(' ')
+        .split(/\s+/);
+      if (popup.id && named.indexOf(popup.id) >= 0) return true;
+      // The popup is named after the control.
+      const labelled = (popup.getAttribute('aria-labelledby') || '').split(/\s+/);
+      if (trigger.id && labelled.indexOf(trigger.id) >= 0) return true;
+      if (trigger.contains(popup)) return true;
+    }
+    // The popup is inside the control's own row.
+    if (scope && (scope === popup || scope.contains(popup))) return true;
+    return false;
+  };
+  // The popup an action opened.
+  //
+  // Two ways to prove it: the DOM says so (the control names the popup,
+  // or the popup sits in the control's own row), or the popup appeared
+  // after the action clicked. A popup that was already on the page is
+  // never the one this action opened -- so a menu somebody else left open
+  // is not ours to click.
+  const __cguOwned = (owner) => {
+    const armed = __cguState().owners[owner];
+    if (!armed) return [];
+    const before = armed.before || [];
+    const fresh = __cguPopups().filter((p) => before.indexOf(__cguPopupName(p)) < 0);
+    const related = fresh.filter((p) => __cguRelated(p, armed.trigger, armed.scope));
+    return related.length ? related : fresh;
+  };
+  // The controls a step needs, in ONE popup.
+  //
+  // The popup is the one the action opened -- never "the only one on the
+  // page": a page can have several popups open at once, and the last one
+  // in the DOM is not necessarily the one that belongs to this step.
+  const __cguPopupHits = (popup, sel, match) => {
+    if (!popup) return [];
     const hits = [];
-    for (const popup of __cguPopups()) {
-      for (const node of __cguAll(sel, popup)) {
-        if (match(node)) hits.push(node);
-      }
+    for (const node of __cguAll(sel, popup)) {
+      if (match(node)) hits.push(node);
     }
     return hits;
   };

@@ -28,15 +28,28 @@ def _deadline() -> float:
 class FakeScripts:
     """A script port that answers from a script of steps."""
 
-    def __init__(self, answers: dict[str, list[dict[str, Any]]]) -> None:
+    def __init__(
+        self,
+        answers: dict[str, list[dict[str, Any]]],
+        sleeps: dict[str, float] | None = None,
+    ) -> None:
         self.answers = answers
+        #: How long a step takes to answer: a step that burns the budget
+        #: makes the next step start too late.
+        self.sleeps = sleeps or {}
         self.steps: list[str] = []
+        #: The timeout every step was given, in order.
+        self.timeouts: list[float] = []
 
     async def __call__(self, script: str, timeout: float) -> Any:
         found = re.search(r'step: "([a-z_]+)"', script)
         assert found is not None, script
         step = found.group(1)
         self.steps.append(step)
+        self.timeouts.append(timeout)
+        delay = self.sleeps.get(step)
+        if delay:
+            await asyncio.sleep(delay)
         queue = self.answers.get(step)
         if not queue:
             return {"ok": False, "error": f"no answer for {step}"}
@@ -198,3 +211,57 @@ def test_a_rename_with_a_save_control_does_not_press_a_key() -> None:
 
     assert renamed is True
     assert pressed == []
+
+
+# -- the deadline is absolute -----------------------------------------------
+
+
+def test_a_deadline_that_is_gone_stops_the_rename() -> None:
+    """The rename entry is not taken once the budget is spent."""
+    port = FakeScripts({"menu": [{"ok": True}]}, sleeps={"menu": 0.1})
+
+    renamed = asyncio.run(
+        ConversationTitleUi(port).rename("#3373", "convo-1", time.monotonic() + 0.05)
+    )
+
+    assert renamed is False
+    assert port.steps == ["menu"], "the rename was started after the deadline"
+
+
+def test_a_deadline_that_is_gone_between_the_steps_stops_the_next_one() -> None:
+    """A timeout between the steps means the next step does not run."""
+    port = FakeScripts(
+        {
+            "menu": [{"ok": True}],
+            "rename": [{"ok": True}],
+            "set": [{"ok": True}],
+            "commit": [{"ok": True, "enter": False}],
+            "read": [{"title": "#3373"}],
+        },
+        sleeps={"set": 0.1},
+    )
+
+    renamed = asyncio.run(
+        ConversationTitleUi(port).rename("#3373", "convo-1", time.monotonic() + 0.05)
+    )
+
+    assert renamed is False
+    assert "commit" not in port.steps, "the title was committed after the deadline"
+
+
+def test_a_step_is_never_given_more_than_what_is_left() -> None:
+    """The browser gets the rest of the budget, not a floor of its own."""
+    port = FakeScripts(
+        {
+            "menu": [{"ok": True}],
+            "rename": [{"ok": True}],
+            "set": [{"ok": True}],
+            "commit": [{"ok": True, "enter": False}],
+            "read": [{"title": "#3373"}],
+        }
+    )
+
+    asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", time.monotonic() + 0.2))
+
+    assert port.timeouts
+    assert max(port.timeouts) <= 0.2, f"a step was given a budget of its own: {port.timeouts}"

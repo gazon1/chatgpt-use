@@ -190,12 +190,29 @@ Only a read-only probe is polled. A mutating step that is asked twice would
 click twice, so the retry of a mutating step is allowed only when the page
 says that nothing happened.
 
+The two waits are two different functions, not one wait with a flag
+(`adapters/browser/scripts.py`):
+
+| Wait | For | What it does when the deadline is gone |
+|---|---|---|
+| `until_read(deadline, attempt, done)` | a read-only observation | asks once anyway, then polls; a read changes nothing, and its answer is the one the caller has to report |
+| `step_once(deadline, attempt, done)` | a step that may change the page | does not start at all; the browser is not asked, and the step is never asked again after a result it cannot vouch for |
+
+`left(deadline)` is the real remainder and never invents one: with no time left
+it is `0`, and a step that needs time gets none. A read that has to answer
+anyway gets `READ_TIMEOUT` — a moment of its own, so that "not proven" is an
+answer and not a silent zero.
+
 Three rules keep the answers honest, and they hold for every step of both
 flows:
 
-- **A popup is found by what it holds.** The page can have several menus and
-  dialogs open at once, so the control is used only when exactly one popup
-  holds it. Two matches are ambiguous, and neither is used.
+- **A popup is owned by the action that opened it.** The page can have several
+  menus and dialogs open at once, so what a step uses is the popup that
+  became visible after that step's own click, and that the DOM ties to it
+  (`aria-controls`, `aria-owns`, `aria-labelledby`, nesting). A popup that
+  cannot be tied to the action is not used, even when it is the only one on
+  the page that holds the right text; two candidates are ambiguous, and
+  neither is used.
 - **Identity is proven, not assumed.** A conversation is the link whose path
   segment is exactly its id, on this site's origin, in the sidebar. A link
   that merely contains the id, or points at another site, is another
@@ -211,6 +228,71 @@ an untrusted event would look like it had saved the title while nothing
 changed. The conversation's row is marked while its menu is open, so that a
 field opened inline stays bound to that conversation.
 
+## The invariants
+
+These are the guarantees the browser flows are built to keep. They are stated
+here so that a later change to the DOM or to the adapter cannot weaken one of
+them quietly, and so that the tests have something concrete to assert.
+
+| Invariant | What has to be true |
+|---|---|
+| Exact identity | The operation touches only the conversation and the project whose exact ids are confirmed. |
+| UI ownership | A popup, a field and an action belong to the very action and object that started the operation. |
+| Unique target | Zero matches mean wait or failure, more than one means ambiguity, exactly one is the only case that may continue. |
+| No blind retry | An uncertain result of a mutation does not license repeating it. |
+| Fresh postcondition | Success is confirmed by the state after the action, not by a state that was there before it. |
+| Project-before-prompt | A required project membership is confirmed before the prompt is sent. |
+| Reuse preserves contract | Reopening a named conversation does not bypass the check for the expected project. |
+| Deadline is absolute | No step starts an action after the operation's deadline has passed. |
+| Immutable mapping | A conversation name cannot silently switch to another id. |
+| Truthful submission | `Submitted.no/yes/unknown` reports what really happened to the send, not the status of the last step. |
+| Dry-run isolation | A dry run opens no browser, creates no conversation, changes no mapping and runs no tools. |
+
+Three of them carry the weight.
+
+**Identity and ownership are two different proofs.** Finding the right
+conversation by id is not enough; the menu, the dialog and the control have to
+belong to that conversation as well.
+
+**A readback has to prove a transition.** A conversation that was already in
+the project before the move does not make a second reading a proof of the
+move. So the move reads the state it starts from first, and a membership
+that is already true ends the flow without moving anything.
+
+**A timeout does not mean the mutation did not happen.** A browser that never
+answered cannot be read as "nothing happened". The three cases are kept
+apart: the action certainly did not start, it certainly happened, and it may
+have happened with an unknown result — and the third case forbids the blind
+retry.
+
+### What proves a project membership
+
+A membership is proven by one of three witnesses, and by no weaker one:
+
+| Witness | What it says |
+|---|---|
+| The page's own URL | it carries both the conversation id and the project id. |
+| The conversation's page | it shows a link to the project, outside the project list and outside any popup. |
+| The project's page | the project list on it holds the conversation. |
+
+A link the app left behind in the sidebar is not a witness: a stale link
+survives a move that never happened. That is why the move reads the state it
+starts from — a conversation that already reads as a member is not moved
+again, and the proof is about the transition.
+
+### What a named conversation may not skip
+
+`--conversation` continues a context; it is not a way to open a URL that is
+known. So a run that reuses a named conversation checks the expected project
+before the prompt is sent:
+
+- a non-empty `--project` is required, and the membership is read back from
+  the page;
+- a membership that does not hold ends the run with `submitted=no`, before
+  the prompt and before the id is latched;
+- the conversation is **not** moved automatically — that would be a different
+  contract, and this one does not have it;
+- an empty `--project` means no project is required, and nothing is checked.
 ## Resource ownership
 
 Every resource has exactly one owner. The owner creates it, releases it, and

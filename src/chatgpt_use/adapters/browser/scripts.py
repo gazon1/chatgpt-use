@@ -9,7 +9,8 @@ should own twice:
   needs the browser itself;
 - the readers of an answer (`as_mapping`, `as_bool`, `as_int`,
   `as_text`), so a missing or odd answer is read the same way everywhere;
-- the polling helper (`until`, `left`) a UI flow waits with.
+- the polling helpers (`until_read`, `step_once`, `left`) a UI flow
+  waits with: one for reading the page, one for changing it.
 
 It is a leaf: it holds no project logic, opens no browser, and owns no
 timer — the deadline of a flow belongs to the flow's caller.
@@ -23,6 +24,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 __all__ = [
+    "READ_TIMEOUT",
     "STEP_WAIT",
     "ScriptRunner",
     "as_bool",
@@ -30,35 +32,62 @@ __all__ = [
     "as_mapping",
     "as_text",
     "left",
-    "until",
+    "read_budget",
+    "step_once",
+    "until_read",
 ]
 
 #: How long a step of a UI flow waits before it looks again.
 STEP_WAIT = 0.5
 
+#: The moment a read-only observation gets when the deadline has passed.
+READ_TIMEOUT = 1.0
+
 #: Runs one page script and returns what the page answered.
 ScriptRunner = Callable[[str, float], Awaitable[Any]]
 
 
-async def until(
+async def until_read(
     deadline: float,
     attempt: Callable[[], Awaitable[dict[str, Any]]],
     done: Callable[[dict[str, Any]], bool],
-    *,
-    once: bool = False,
 ) -> dict[str, Any]:
-    """Repeat `attempt` until it is `done`, or the deadline passes.
+    """Repeat a read-only observation until it is `done`, or the deadline passes.
 
-    The last answer is returned either way, so the caller can tell a step
-    that worked from one that never did. With `once`, the first attempt
-    happens even if the deadline has already passed: a lookup that was
-    never asked is not a lookup that found nothing.
+    The observation is made at least once: a lookup that was never asked
+    is not a lookup that found nothing. A read changes nothing, so the one
+    question after the deadline costs the page nothing.
+
+    The last answer is returned either way, so the caller can tell a
+    lookup that worked from one that never did.
     """
     data: dict[str, Any] = {}
     while True:
-        if not once and deadline - time.monotonic() <= 0:
+        data = await attempt()
+        if done(data):
             return data
-        once = False
+        if deadline - time.monotonic() <= 0:
+            return data
+        await asyncio.sleep(STEP_WAIT)
+
+
+async def step_once(
+    deadline: float,
+    attempt: Callable[[], Awaitable[dict[str, Any]]],
+    done: Callable[[dict[str, Any]], bool],
+) -> dict[str, Any]:
+    """Run one step that may change the page.
+
+    The deadline is absolute: the step is not started when it has already
+    passed, and the browser is not asked at all. A step that reports
+    `wait` has touched nothing, so it is asked again -- but only while
+    there is time left. A step that failed outright is not asked again: it
+    may have clicked something, and a second click would do it twice.
+    """
+    data: dict[str, Any] = {}
+    while True:
+        if left(deadline) <= 0:
+            return data
         data = await attempt()
         if done(data):
             return data
@@ -68,8 +97,21 @@ async def until(
 
 
 def left(deadline: float, cap: float = 15.0) -> float:
-    """The seconds left until `deadline`, capped, and never less than a moment."""
-    return max(0.5, min(cap, deadline - time.monotonic()))
+    """The seconds left until `deadline`, capped, and never negative.
+
+    There is no floor: a step that is given a budget the deadline does
+    not have is a step that runs past it.
+    """
+    return max(0.0, min(cap, deadline - time.monotonic()))
+
+
+def read_budget(deadline: float, cap: float = 15.0) -> float:
+    """The timeout a read-only observation gets.
+
+    A read that is asked after the deadline still gets a moment: it
+    changes nothing, and its answer is the one the caller has to report.
+    """
+    return left(deadline, cap) or READ_TIMEOUT
 
 
 def as_mapping(value: Any) -> dict[str, Any] | None:

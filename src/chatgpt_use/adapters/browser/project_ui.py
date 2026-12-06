@@ -9,21 +9,40 @@ The class holds no browser and no timer of its own: it takes the page's
 script port and the deadline of the operation it belongs to, and every step
 of the flow gets what is left of it.
 
-One rule holds the flow together: a step that changes the page is asked
-once. A step that reports `wait` has touched nothing — the control it
-needs is not on the page yet — and asking again is safe. A step that fails
-outright is not asked again: it may have clicked something, and a second
-click would do it twice.
+Two rules hold the flow together.
+
+A read and a change are not the same thing. A read may be asked once more
+after the deadline is gone -- it changes nothing, and its answer is what the
+caller has to report. A change is not started at all once the deadline is
+gone: a click that lands after the deadline is a click nobody asked for.
+
+A step that changes the page is asked once. A step that reports `wait` has
+touched nothing — the control it needs is not on the page yet — and asking
+again is safe. A step that fails outright is not asked again: it may have
+clicked something, and a second click would do it twice.
 """
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from .js_assets import json_value, render
-from .scripts import ScriptRunner, as_int, as_mapping, as_text, left, until
+from .scripts import (
+    ScriptRunner,
+    as_int,
+    as_mapping,
+    as_text,
+    left,
+    read_budget,
+    step_once,
+    until_read,
+)
 
 __all__ = ["ProjectUi", "js_project_ui"]
+
+#: How long a membership read waits for the page to settle.
+MEMBER_WINDOW = 10.0
 
 
 def js_project_ui(
@@ -93,6 +112,34 @@ class ProjectUi:
             return None
         return found, True
 
+    async def find_project(self, name: str, deadline: float) -> str | None:
+        """The id of the project called `name`, if the page's own list holds it.
+
+        A lookup, never a creation: this is what a caller that must not
+        change anything asks. `None` means the page does not show a
+        project of that name — which includes "the list has not rendered",
+        because neither state gives a project to work with.
+        """
+        found, ambiguous, _ = await self._await_list(name, deadline)
+        if ambiguous:
+            return None
+        return found
+
+    async def verify_membership(self, convo_id: str, name: str, deadline: float) -> bool:
+        """Is the conversation in the project called `name`?
+
+        The project is looked up, never created: a run that must not change
+        anything may not leave a new project behind. The membership itself
+        is read from the page, and only from a page that is actually about
+        this conversation and this project — a link the app left behind in
+        a sidebar is not proof (issue #72).
+        """
+        gizmo = await self.find_project(name, deadline)
+        if not gizmo:
+            return False
+        window = min(deadline, time.monotonic() + MEMBER_WINDOW)
+        return await self._member(window, convo_id=convo_id, gizmo_id=gizmo)
+
     async def file_into_project(
         self, convo_id: str, gizmo_id: str, name: str, deadline: float
     ) -> bool:
@@ -101,7 +148,13 @@ class ProjectUi:
         The chat's menu, its move-to-project entry, the project in the
         picker — and then the membership is read back. A move that cannot be
         seen is not a move, so the answer is false.
+
+        The membership is read BEFORE the move as well: a conversation that
+        is already in the project is not moved again, and a read-back that
+        cannot tell our move from a state we found is no proof at all.
         """
+        if await self._member_now(deadline, convo_id=convo_id, gizmo_id=gizmo_id):
+            return True
         if not await self._step("menu", deadline, convo_id=convo_id, gizmo_id=gizmo_id):
             return False
         if not await self._step("move", deadline, convo_id=convo_id, gizmo_id=gizmo_id):
@@ -123,12 +176,12 @@ class ProjectUi:
         """
 
         async def attempt() -> dict[str, Any]:
-            return await self._ui("lookup", deadline, name=name)
+            return await self._ui("lookup", deadline, True, name=name)
 
         def done(data: dict[str, Any]) -> bool:
             return bool(data.get("ok")) or as_int(data.get("count")) > 1 or bool(data.get("ready"))
 
-        data = await until(deadline, attempt, done, once=True)
+        data = await until_read(deadline, attempt, done)
         if data.get("ok"):
             return as_text(data.get("id")), False, True
         return None, as_int(data.get("count")) > 1, bool(data.get("ready"))
@@ -142,12 +195,12 @@ class ProjectUi:
         """
 
         async def attempt() -> dict[str, Any]:
-            return await self._ui("lookup", deadline, name=name)
+            return await self._ui("lookup", deadline, True, name=name)
 
         def done(data: dict[str, Any]) -> bool:
             return bool(data.get("ok")) or as_int(data.get("count")) > 1
 
-        data = await until(deadline, attempt, done, once=True)
+        data = await until_read(deadline, attempt, done)
         if data.get("ok"):
             return as_text(data.get("id")), False
         return None, as_int(data.get("count")) > 1
@@ -170,30 +223,65 @@ class ProjectUi:
     async def _step(self, step: str, deadline: float, **cfg: str) -> bool:
         """One step of the project flow.
 
-        A step that reports `wait` has touched nothing, so it is asked
-        again; a step that fails outright is not asked again — it may have
-        clicked something, and a second click would do it twice.
+        A step that may change the page is not started when the deadline is
+        gone, and the browser is not asked at all. A step that reports
+        `wait` has touched nothing, so it is asked again; a step that fails
+        outright is not asked again — it may have clicked something, and a
+        second click would do it twice.
         """
 
         async def attempt() -> dict[str, Any]:
-            return await self._ui(step, deadline, **cfg)
+            return await self._ui(step, deadline, False, **cfg)
 
         def done(data: dict[str, Any]) -> bool:
             return bool(data.get("ok")) or not data.get("wait")
 
-        data = await until(deadline, attempt, done, once=True)
+        data = await step_once(deadline, attempt, done)
         return bool(data.get("ok"))
 
     async def _member(self, deadline: float, **cfg: str) -> bool:
-        """Is the conversation in the project? Read back from the page."""
+        """Is the conversation in the project? Read back from the page.
+
+        A read: it waits for the page to show the membership, and it is
+        asked at least once even when the deadline is gone — a read changes
+        nothing, and its answer is the one the caller has to report.
+        """
 
         async def attempt() -> dict[str, Any]:
-            return await self._ui("member", deadline, **cfg)
+            return await self._ui("member", deadline, True, **cfg)
 
-        data = await until(deadline, attempt, lambda d: d.get("member") is True)
+        data = await until_read(deadline, attempt, lambda d: d.get("member") is True)
         return data.get("member") is True
 
-    async def _ui(self, step: str, deadline: float, **cfg: str) -> dict[str, Any]:
-        """One step of the project flow, and what the page said about it."""
-        value = await self._run(js_project_ui(step, **cfg), left(deadline))
+    async def _member_now(self, deadline: float, **cfg: str) -> bool:
+        """The membership as the page shows it right now: one read.
+
+        Used before a move, to know the state the move starts from. A
+        single read is enough there: the page is already showing, and a
+        wait would only delay the answer the caller needs.
+        """
+
+        async def attempt() -> dict[str, Any]:
+            return await self._ui("member", deadline, True, **cfg)
+
+        data = await attempt()
+        return data.get("member") is True
+
+    async def _ui(
+        self, step: str, deadline: float, read: bool = False, /, **cfg: str
+    ) -> dict[str, Any]:
+        """One step of the project flow, and what the page said about it.
+
+        A read gets the read budget — a moment even when the deadline is
+        gone. A change gets what is left of the deadline, and gets nothing
+        at all when there is nothing left: the page is not asked to do
+        something after the run is over.
+        """
+        if read:
+            timeout = read_budget(deadline)
+        else:
+            timeout = left(deadline)
+            if timeout <= 0:
+                return {}
+        value = await self._run(js_project_ui(step, **cfg), timeout)
         return as_mapping(value) or {}

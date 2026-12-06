@@ -12,6 +12,10 @@
 //   commit   the dialog's own save control, or the Enter that saves it
 //   read     the title the page shows for the conversation
 //
+// Every popup a step works in is the popup that step's own action
+// opened -- a menu, a dialog that was already on the page belongs to
+// somebody else, and is never used.
+//
 // The commit is a real key press, not a synthetic event: the page that
 // ignores an untrusted keydown would look like it saved the title while
 // nothing changed. So the step reports that an Enter is needed, and the
@@ -34,10 +38,10 @@ __CGU_DOM_HELPERS__
   const fail = (error, count) =>
     JSON.stringify({ok: false, error: error, count: count || 0});
   // Nothing was touched: the page is not ready for this step yet.
-  const wait = (error) => JSON.stringify({ok: false, error: error, wait: true});
+  const wait = (error) => JSON.stringify({ok: false, error: error, count: 0, wait: true});
 
   const usable = (n) =>
-    __cguVisible(n) &&
+    __cguOnScreen(n) &&
     !n.disabled &&
     !n.readOnly &&
     n.type !== 'search' &&
@@ -47,39 +51,52 @@ __CGU_DOM_HELPERS__
     /rename|title|name/i.test(n.getAttribute('placeholder') || '') ||
     /rename|title|name/i.test(__cguLabel(n));
 
+  // The dialog the rename opened, and only that one.
+  //
+  // A page can have another dialog open at the same time, and a field in
+  // it is not this rename's field. Two dialogs that both opened after the
+  // rename do not say which one is ours, so nothing is typed into either.
+  const rename_popup = () => {
+    const popups = __cguOwned('t-rename');
+    if (popups.length > 1) return {popup: null, ambiguous: popups.length};
+    return {popup: popups[0] || null, ambiguous: 0};
+  };
+
   // The field the rename opens.
   //
-  // The dialog that holds a title field is the one the rename opened: a
-  // page can have another dialog open at the same time, and a field in
-  // it is not this rename's field. A field that says what it is wins; a
-  // dialog with exactly one field is the fallback. Two candidates are
-  // ambiguous, and nothing is typed into either.
+  // The dialog that holds a title field is the one the rename opened. A
+  // field that says what it is wins; a dialog with exactly one field is
+  // the fallback. Two candidates are ambiguous, and nothing is typed into
+  // either.
   const title_field = () => {
+    const found = rename_popup();
+    if (found.ambiguous) return {field: null, ambiguous: found.ambiguous};
+    const scopes = [];
+    if (found.popup) {
+      scopes.push(found.popup);
+    } else {
+      // An inline rename: the field is in the conversation's own row.
+      // The row is the one the menu step marked -- an inline rename
+      // replaces the conversation's link, so the link cannot be the
+      // witness any more.
+      const rows = __cguMarkedRow(cfg.convo);
+      if (rows.length > 1) return {field: null, ambiguous: rows.length};
+      if (rows.length === 1) scopes.push(rows[0]);
+    }
     const named = [];
     const plain = [];
-    for (const popup of __cguPopups()) {
-      const fields = __cguAll('input, textarea', popup).filter(usable);
+    for (const scope of scopes) {
+      const fields = __cguAll('input, textarea', scope).filter(usable);
       const hits = fields.filter(titleish);
       if (hits.length > 1) return {field: null, ambiguous: hits.length};
       if (hits.length === 1) named.push(hits[0]);
       else if (fields.length === 1) plain.push(fields[0]);
+      else if (fields.length > 1) return {field: null, ambiguous: fields.length};
     }
     if (named.length > 1) return {field: null, ambiguous: named.length};
     if (named.length === 1) return {field: named[0], ambiguous: 0};
     if (plain.length > 1) return {field: null, ambiguous: plain.length};
     if (plain.length === 1) return {field: plain[0], ambiguous: 0};
-    // An inline rename: the field is in the conversation's own row.
-    // The row is the one the menu step marked -- an inline rename
-    // replaces the conversation's link, so the link cannot be the
-    // witness any more.
-    const rows = __cguMarkedRow(cfg.convo);
-    if (rows.length !== 1) return {field: null, ambiguous: 0};
-    const scope = rows[0];
-    const fields = __cguAll('input, textarea', scope).filter(usable);
-    const hits = fields.filter(titleish);
-    if (hits.length > 1) return {field: null, ambiguous: hits.length};
-    if (hits.length === 1) return {field: hits[0], ambiguous: 0};
-    if (fields.length === 1) return {field: fields[0], ambiguous: 0};
     return {field: null, ambiguous: 0};
   };
 
@@ -96,20 +113,32 @@ __CGU_DOM_HELPERS__
     // The row is marked, so that a field opened in it later is still
     // known to be this conversation's field.
     __cguMarkRow(cfg.convo, found.scope);
+    // The menu this click opens is ours; a menu that was already open
+    // belongs to somebody else.
+    __cguArm('t-menu', found.button, found.scope);
     found.button.click();
     return JSON.stringify({ok: true});
   }
 
   if (cfg.step === 'rename') {
-    // The rename entry, in the menu that holds it.
+    // The rename entry, in the menu this conversation opened.
+    const popups = __cguOwned('t-menu');
+    if (popups.length > 1) {
+      return fail(popups.length + ' menus could be the chat menu', popups.length);
+    }
+    const menu = popups[0];
+    if (!menu) return wait('the chat menu has not opened');
     const hits = __cguPopupHits(
+      menu,
       '[role="menuitem"], button, [role="option"]',
-      (n) => __cguVisible(n) && /^rename/i.test(__cguText(n) || __cguLabel(n)),
+      (n) => __cguOnScreen(n) && /^rename/i.test(__cguText(n) || __cguLabel(n)),
     );
-    if (hits.length === 0) return wait('the conversation menu has not opened');
+    if (hits.length === 0) return wait('the chat menu has not opened');
     if (hits.length > 1) {
       return fail(hits.length + ' entries offer to rename the chat', hits.length);
     }
+    // The dialog this entry opens is ours.
+    __cguArm('t-rename', hits[0], menu);
     hits[0].click();
     return JSON.stringify({ok: true});
   }
@@ -151,7 +180,7 @@ __CGU_DOM_HELPERS__
       field.parentElement;
     const buttons = __cguAll('button, [role="button"]', scope).filter(
       (n) =>
-        __cguVisible(n) &&
+        __cguOnScreen(n) &&
         !n.disabled &&
         /^(save|rename|done|ok|confirm|update)$/i.test(__cguText(n) || __cguLabel(n)),
     );
@@ -180,8 +209,8 @@ __CGU_DOM_HELPERS__
     if (__cguUrlIds(location.href || '').conversation !== cfg.convo) {
       return fail('the page shows no title for the conversation');
     }
-    const primary = __cguAll('h1, [data-testid*="title" i]').filter(__cguVisible);
-    const headings = primary.length ? primary : __cguAll('header').filter(__cguVisible);
+    const primary = __cguAll('h1, [data-testid*="title" i]').filter(__cguOnScreen);
+    const headings = primary.length ? primary : __cguAll('header').filter(__cguOnScreen);
     if (headings.length === 0) return fail('the page shows no title for the conversation');
     if (headings.length > 1) {
       return fail(headings.length + ' headings are on the page', headings.length);

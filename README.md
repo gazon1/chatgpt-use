@@ -439,7 +439,7 @@ than an error message:
 |---|---|
 | the page never reports the turn finished | ask the server; take the reply from the conversation record |
 | the page wedges mid-generation and the composer locks | reload the pinned conversation to free it |
-| the project page won't render | start in a plain chat, then file the conversation into the project through the page's own menu |
+| the project page won't render | the run stops before anything is sent — a project that cannot be opened is a failure, not a quiet plain chat |
 | the account is throttled | back off inside the deadline (20s / 45s / 90s) and keep asking the server — a turn that finished during the throttle is returned, not lost — then hold new runs back for a cooldown (see Request economy) |
 | the tab is closed or navigated away | reattach by conversation id; before the first turn has an id, start a fresh chat |
 
@@ -579,14 +579,18 @@ This is a clever hack on a surface that was never meant to be an API. We're upfr
     default. That silent fallback is the dangerous failure: it makes `work` lose every connector tool
     and then look like a model that just won't use its tools. Run without `--model` to accept
     whatever the account is set to.
-- **A broken ChatGPT page shouldn't cost you the feature.** ChatGPT's *project* page has been observed
+- **A broken ChatGPT page stops the run, and says so.** ChatGPT's *project* page has been observed
   failing account-wide for hours — every project rendering only a "Try again" button — while the rest
-  of the app worked. `--project` no longer gives up when that happens: it starts the conversation in
-  a plain chat and files it into the project through the page's own menu (the chat's menu → *Move to
-  project* → the project) once the conversation exists, and it checks that the conversation really is
-  in the project before it sends anything. You lose only *being born* inside the project, not the
-  filing. Entering the project directly is still the preferred route and is tried first. A project
-  that cannot be found or created through the UI is a failure, not a quiet plain chat.
+  of the app worked. `--project` does not fall back to a plain chat any more: a project that cannot be
+  opened, found or created through the UI ends the run **before the prompt is sent**, with the run
+  reported as not submitted. There is no plain-chat fallback to promise you anymore — the run either
+  happens in the project you asked for, or it does not happen at all.
+- **A named conversation keeps its project.** `--conversation` continues a context; it is not a way to
+  open a URL that happens to be known. When the conversation is reopened, the project you asked for is
+  checked against the page before anything is sent: if the conversation has been moved elsewhere, or is
+  no longer in any project, the run stops with nothing submitted. The conversation is **not** moved
+  automatically to put it back — that would be a different contract. With an empty `--project`, no
+  project is required and nothing is checked.
 - **Connector goes stale on `mcp` restart.** ChatGPT caches `tools/list`, so after you restart the
   server it may not see the tools until a manual Refresh. `chatgpt-use refresh` automates that click
   (live-verified against the settings UI); the closed loop is otherwise hands-off.

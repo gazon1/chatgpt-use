@@ -45,6 +45,7 @@ __all__ = [
     "WEB_PROJECT_URL",
     "Connected",
     "Conversation",
+    "check_reuse_project",
     "connect",
 ]
 
@@ -287,6 +288,7 @@ async def connect(
                 )
             ) and await conversation.wait_composer(deadline, 20):
                 say(f"reusing the open ChatGPT tab (conversation {convo_id})")
+                await check_reuse_project(page, convo_id, project, deadline, say)
                 conversation.latch(convo_id)
                 return Connected(chrome=chrome, page=page, conversation=conversation)
         elif await _in_place(
@@ -315,6 +317,7 @@ async def connect(
         if opened.ready:
             say(f"using {label}")
             if convo_id:
+                await check_reuse_project(page, convo_id, project, deadline, say)
                 conversation.latch(convo_id)
             else:
                 await enter_project(conversation, page, project, deadline, say)
@@ -335,6 +338,42 @@ async def connect(
         ErrorKind.session_unavailable,
         f"could not open ChatGPT through chrome-use (tried {len(candidates)} "
         f"candidate(s)). Last failure — {last_failure}\n\n  Check:  chrome-use status",
+    )
+
+
+async def check_reuse_project(
+    page: Page,
+    convo_id: str,
+    project: str,
+    deadline: Deadline,
+    say: Callable[[str], None] | None = None,
+) -> None:
+    """A reused conversation must really be in the project that was asked for.
+
+    A named conversation that has been moved to another project -- or that is
+    no longer in the project at all -- would answer a different question
+    than the one that was asked, so the run stops before the prompt and
+    nothing is sent.
+
+    The conversation is NOT moved back into the project: that is a change
+    the caller did not ask for, and it would file a conversation under a
+    project it may no longer belong to.
+    """
+    say = say or (lambda _message: None)
+    name = project.strip()
+    if not name:
+        # No project was asked for, so there is nothing to check.
+        return
+    if await page.verify_membership(convo_id, name, deadline.bounded(20.0, "checking the project")):
+        say(f"the conversation is in project {name!r}")
+        return
+    raise AppError(
+        ErrorKind.error,
+        f"the conversation {convo_id} is not in the ChatGPT project {name!r}, so it "
+        "would answer a different question than the one that was asked; nothing was "
+        "sent. File the conversation into that project first, or run without "
+        "--project.",
+        submitted=Submitted.no,
     )
 
 

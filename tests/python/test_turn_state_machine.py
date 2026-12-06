@@ -514,6 +514,12 @@ class FakePage:
     ) -> bool:
         return True
 
+    async def find_project(self, name: str, timeout: float) -> str | None:
+        return None
+
+    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> bool:
+        return True
+
     async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
         if self.server_final_error is not None:
             raise self.server_final_error

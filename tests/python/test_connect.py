@@ -14,6 +14,7 @@ try the next candidate.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,8 +22,10 @@ from typing import Any
 import pytest
 
 from chatgpt_use.adapters.browser import conversation as conversation_module
+from chatgpt_use.adapters.browser import project_ui as project_ui_module
+from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation import WEB_NEW_CHAT_URL, connect
-from chatgpt_use.domain.errors import AppError, ErrorKind
+from chatgpt_use.domain.errors import AppError, ErrorKind, Submitted
 
 
 @dataclass
@@ -39,6 +42,12 @@ class World:
     new_chat_delay: float = 0.0
     #: How long a navigation takes to answer.
     open_delay: float = 0.0
+    #: The id the page's own project list holds.
+    project_id: str = "gizmo-1"
+    #: Whether the page's own project list holds the project at all.
+    project_found: bool = True
+    #: Whether the conversation is in that project.
+    member: bool = True
 
 
 class FakeChrome:
@@ -382,44 +391,142 @@ def test_named_conversation_rejects_unsafe_id(rig: Rig) -> None:
         )
 
 
-def test_named_conversation_in_place_reopen_skips_project(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    opened: list[str | None] = []
+# -- the reused conversation and the project ------------------------------
+#
+# A named conversation that is reused keeps the place it has. The project it
+# was asked for has to be that place: a conversation that has been moved
+# elsewhere would answer a different question than the one that was asked.
+# The run stops before the prompt -- and it does not move the conversation
+# back, because that is a change nobody asked for.
 
-    class ConvoChrome(FakeChrome):
-        async def eval(self, js: str, *, timeout: float) -> Any:
-            self.calls.append(("eval", js))
-            self.timeouts.append((js, timeout))
-            if "__cguComposer" in js:
-                return {"composer": True, "limited": False}
-            if "123e4567-e89b-12d3-a456-426614174000" in js and "location" in js:
-                opened.append("in-place")
-                return {"ok": True}
-            return {"ok": False}
+#: The conversation the reuse tests talk about.
+NAMED_CONVO = "123e4567-e89b-12d3-a456-426614174000"
 
-    def factory(binary: Any, session: str, *, cancelled: Any = None) -> FakeChrome:
-        chrome = ConvoChrome(binary, session, cancelled=cancelled)
+
+class ProjectAwareChrome(FakeChrome):
+    """A browser whose page answers the project questions.
+
+    The step is read out of the script itself, so every answer belongs to
+    the step it answers.
+    """
+
+    def __init__(self, binary: Any, session: str, *, cancelled: Any = None) -> None:
+        super().__init__(binary, session, cancelled=cancelled)
+        #: The in-place switches the page was asked for.
+        self.opened: list[str] = []
+
+    async def eval(self, js: str, *, timeout: float) -> Any:
+        self.calls.append(("eval", js))
+        self.timeouts.append((js, timeout))
+        if "__cguComposer" in js:
+            return {"composer": True, "limited": False}
+        found = re.search(r'step: "([a-z_]+)"', js)
+        step = found.group(1) if found else ""
+        if step == "lookup":
+            if not self.world.project_found:
+                return {"ok": False, "error": "no project", "count": 0, "ready": True}
+            return {"ok": True, "id": self.world.project_id, "count": 1, "ready": True}
+        if step == "member":
+            return {"ok": True, "member": self.world.member}
+        if NAMED_CONVO in js and "location" in js:
+            self.opened.append("in-place")
+            return {"ok": True}
+        return {"ok": False}
+
+
+@pytest.fixture
+def project_rig(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Rig:
+    """The connect path, wired to a browser whose page answers the project steps."""
+
+    def factory(binary: Any, session: str, *, cancelled: Any = None) -> ProjectAwareChrome:
+        chrome = ProjectAwareChrome(binary, session, cancelled=cancelled)
         chrome.world = rig.world
         rig.chromes.append(chrome)
         return chrome
 
     monkeypatch.setattr(conversation_module, "ChromeUse", factory)
-    seen: list[str] = []
+    # The membership is a read: the tests do not wait for it.
+    monkeypatch.setattr(project_ui_module, "MEMBER_WINDOW", 0.05)
+    monkeypatch.setattr(scripts_module, "STEP_WAIT", 0.0)
+    return rig
+
+
+def _reuse(rig: Rig, project: str, seen: list[str]) -> None:
+    """Connect to a named conversation, under a project."""
     asyncio.run(
         connect(
             binary="/nonexistent/chrome-use",
             session="s",
             profile="relay",
             timeout=30.0,
-            project="MyProject",
-            conversation_id="123e4567-e89b-12d3-a456-426614174000",
+            project=project,
+            conversation_id=NAMED_CONVO,
             on_latch=seen.append,
         )
     )
-    assert opened == ["in-place"]
-    assert seen == ["123e4567-e89b-12d3-a456-426614174000"]
-    assert not any(c[0] == "open" for c in rig.chromes[0].calls)
+
+
+def test_a_reused_conversation_in_the_project_is_used(project_rig: Rig) -> None:
+    """The conversation is in the project that was asked for: it is reused."""
+    seen: list[str] = []
+
+    _reuse(project_rig, "MyProject", seen)
+
+    assert seen == [NAMED_CONVO]
+    chrome = project_rig.chromes[0]
+    assert isinstance(chrome, ProjectAwareChrome)
+    assert chrome.opened == ["in-place"], "the open tab was not reused"
+    assert not any(c[0] == "open" for c in chrome.calls)
+
+
+def test_a_reused_conversation_moved_to_another_project_is_refused(project_rig: Rig) -> None:
+    """It is not in the project any more: the run stops before the prompt."""
+    project_rig.world.member = False
+    seen: list[str] = []
+
+    with pytest.raises(AppError) as raised:
+        _reuse(project_rig, "MyProject", seen)
+
+    assert raised.value.submitted is Submitted.no
+    assert seen == [], "the conversation was latched anyway"
+
+
+def test_a_reused_conversation_no_longer_in_the_project_is_refused(project_rig: Rig) -> None:
+    """The project itself is not on the page: the conversation cannot be in it."""
+    project_rig.world.project_found = False
+    seen: list[str] = []
+
+    with pytest.raises(AppError) as raised:
+        _reuse(project_rig, "MyProject", seen)
+
+    assert raised.value.submitted is Submitted.no
+    assert seen == []
+
+
+def test_a_run_without_a_project_checks_nothing(project_rig: Rig) -> None:
+    """No project was asked for, so there is no project to check."""
+    seen: list[str] = []
+
+    _reuse(project_rig, "", seen)
+
+    assert seen == [NAMED_CONVO]
+    assert not any('step: "lookup"' in js for js in project_rig.evals()), "a project was looked up"
+
+
+def test_a_refused_reuse_sends_no_prompt(project_rig: Rig) -> None:
+    """The run stops before the prompt -- and a rerun stops the same way."""
+    project_rig.world.member = False
+    seen: list[str] = []
+
+    for _ in range(2):
+        with pytest.raises(AppError) as raised:
+            _reuse(project_rig, "MyProject", seen)
+        assert raised.value.submitted is Submitted.no
+
+    assert seen == [], "the conversation was latched anyway"
+    assert not any(call[0] == "click" for call in project_rig.chromes[0].calls), (
+        "something was pressed"
+    )
 
 
 def test_named_conversation_uses_explicit_profile(rig: Rig) -> None:

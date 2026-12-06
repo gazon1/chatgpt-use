@@ -20,6 +20,10 @@
 // outright is not asked again -- it may have clicked something, and a
 // second click would do it twice.
 //
+// Every popup a step works in is the popup that step's own action
+// opened -- a menu, a dialog, a picker that was already on the page
+// belongs to somebody else, and is never used.
+//
 // The configuration is baked into the script, except that a page that sets
 // `window.__cguProject` overrides it -- that is how the offline DOM
 // fixtures drive one probe through many cases.
@@ -36,33 +40,83 @@ __CGU_DOM_HELPERS__
   );
 
   const CLICKABLE = 'button, [role="button"], [role="menuitem"], [role="option"], a';
+  // The area the page keeps its project list in. The area is not the
+  // proof: what it holds is. An area without a project link and
+  // without the control that creates one is not the list.
+  const PROJECT_AREA = 'nav, aside, [role="navigation"], [data-testid*="sidebar" i]';
   const fail = (error, count, ready) =>
     JSON.stringify({ok: false, error: error, count: count || 0, ready: !!ready});
   // Nothing was touched: the page is not ready for this step yet.
-  const wait = (error) => JSON.stringify({ok: false, error: error, wait: true});
+  const wait = (error) => JSON.stringify({ok: false, error: error, count: 0, wait: true});
+  // The page's own links to its projects.
+  const project_links = () =>
+    __cguAll('a[href]').filter((a) => {
+      if (!__cguOnScreen(a)) return false;
+      const href = a.getAttribute('href') || '';
+      if (!/\/g\/[^/]+\/project\/?$/.test(__cguPath(href))) return false;
+      return !!__cguUrlIds(href).project;
+    });
+  // The page's own control that creates a project.
+  const create_controls = () =>
+    __cguAll(CLICKABLE).filter(
+      (n) =>
+        __cguOnScreen(n) &&
+        !n.disabled &&
+        /^(new|create)\s+project$/i.test(__cguLabel(n) || __cguText(n)),
+    );
+  // The one container the project list is in.
+  //
+  // The list is found by what it holds: the project's own links, or
+  // the control that creates one. A link elsewhere on the page is not
+  // a list, and a navigation area that holds neither is not one either.
+  // Two areas that both hold project links do not say which one is the
+  // list, so the list is not found at all.
+  const project_area = () => {
+    const linkAreas = [];
+    for (const a of project_links()) {
+      const area = a.closest(PROJECT_AREA);
+      if (area && linkAreas.indexOf(area) < 0) linkAreas.push(area);
+    }
+    if (linkAreas.length === 1) return linkAreas[0];
+    if (linkAreas.length > 1) return null;
+    const controlAreas = [];
+    for (const c of create_controls()) {
+      const area = c.closest(PROJECT_AREA);
+      if (area && controlAreas.indexOf(area) < 0) controlAreas.push(area);
+    }
+    return controlAreas.length === 1 ? controlAreas[0] : null;
+  };
   // The page's own list of projects, read as name and id.
-  const project_entries = () =>
-    __cguAll('a[href]')
-      .filter((a) => __cguVisible(a))
-      .map((a) => {
-        const href = a.getAttribute('href') || '';
-        if (!/\/g\/[^/]+\/project\/?$/.test(__cguPath(href))) return null;
-        const ids = __cguUrlIds(href);
-        if (!ids.project) return null;
-        return {id: ids.project, name: __cguText(a)};
-      })
-      .filter(Boolean);
+  const project_entries = () => {
+    const area = project_area();
+    if (!area) return [];
+    return project_links()
+      .filter((a) => area.contains(a))
+      .map((a) => ({
+        id: __cguUrlIds(a.getAttribute('href') || '').project,
+        name: __cguText(a),
+      }));
+  };
   // Has the page's own list of projects rendered?
   //
-  // A sidebar that has not rendered yet says nothing about the name asked
-  // for; a rendered one does. The list shows either a project or the
-  // control that creates one.
+  // A sidebar that has not rendered yet says nothing about the name
+  // asked for; a rendered one does. The list shows either a project or
+  // the control that creates one.
   const list_rendered = () => {
+    const area = project_area();
+    if (!area) return false;
     if (project_entries().length) return true;
-    return __cguAll(CLICKABLE).some(
-      (n) =>
-        __cguVisible(n) && /^(new|create)\s+project$/i.test(__cguLabel(n) || __cguText(n)),
-    );
+    return create_controls().some((c) => area.contains(c));
+  };
+  // The control that creates a project: the list's own, or -- when the
+  // list keeps it outside itself -- the only one on the page that is
+  // not in a popup of somebody else's.
+  const create_control = () => {
+    const area = project_area();
+    const controls = create_controls();
+    const inside = area ? controls.filter((c) => area.contains(c)) : [];
+    if (inside.length) return inside;
+    return controls.filter((c) => !__cguInPopup(c));
   };
 
   if (cfg.step === 'lookup') {
@@ -79,51 +133,45 @@ __CGU_DOM_HELPERS__
   }
 
   if (cfg.step === 'open_new') {
-    const buttons = __cguAll(CLICKABLE).filter(
-      (n) =>
-        __cguVisible(n) &&
-        !n.disabled &&
-        /^(new|create)\s+project$/i.test(__cguLabel(n) || __cguText(n)),
-    );
-    if (buttons.length > 1) {
-      return fail(buttons.length + ' new-project controls are on the page', buttons.length);
+    const controls = create_control();
+    if (controls.length > 1) {
+      return fail(controls.length + ' new-project controls are on the page', controls.length);
     }
-    if (buttons.length === 1) {
-      buttons[0].click();
-      return JSON.stringify({ok: true});
+    if (controls.length === 0) {
+      // The page's own list of projects has not rendered yet: the absence
+      // of the control says nothing, and asking again is safe.
+      if (!list_rendered()) return wait('the page has no project list yet');
+      return fail('the page has no new-project control');
     }
-    // The page's own list of projects has not rendered yet: the absence of
-    // the control says nothing, and asking again is safe.
-    if (!list_rendered()) return wait('the page has no project list yet');
-    return fail('the page has no new-project control');
+    // The dialog this control opens is ours: it is the one that appears
+    // after this click.
+    __cguArm('p-create', controls[0], null);
+    controls[0].click();
+    return JSON.stringify({ok: true});
   }
 
   if (cfg.step === 'name_field') {
-    // The dialog the new-project control opened: the popup that holds a
-    // name field. Two such popups are ambiguous, and neither is used.
-    const usable = (n) => __cguVisible(n) && !n.disabled && !n.readOnly;
+    // The dialog the new-project control opened -- and only that one.
+    const popups = __cguOwned('p-create');
+    if (popups.length > 1) {
+      return fail(popups.length + ' dialogs could be the new-project dialog', popups.length);
+    }
+    const popup = popups[0];
+    if (!popup) return wait('the new-project dialog has not opened');
+    const usable = (n) => __cguOnScreen(n) && !n.disabled && !n.readOnly;
     const named = (n) =>
       /name/i.test(n.getAttribute('placeholder') || '') || /name/i.test(__cguLabel(n));
-    const byPopup = [];
-    for (const popup of __cguPopups()) {
-      const fields = __cguAll('input, textarea', popup).filter(usable);
-      byPopup.push({fields: fields, names: fields.filter(named)});
+    const fields = __cguAll('input, textarea', popup).filter(usable);
+    const names = fields.filter(named);
+    if (names.length > 1) {
+      return fail(names.length + ' fields are named the project name', names.length);
     }
-    const withName = byPopup.filter((p) => p.names.length === 1);
-    if (withName.length > 1) {
-      return fail(withName.length + ' dialogs have a project name field', withName.length);
+    let field = names.length ? names[0] : null;
+    if (!field && fields.length > 1) {
+      return fail(fields.length + ' fields are in the new-project dialog', fields.length);
     }
-    let field = null;
-    if (withName.length === 1) {
-      field = withName[0].names[0];
-    } else {
-      const withOne = byPopup.filter((p) => p.names.length === 0 && p.fields.length === 1);
-      if (withOne.length > 1) {
-        return fail(withOne.length + ' dialogs have a project name field', withOne.length);
-      }
-      if (withOne.length === 1) field = withOne[0].fields[0];
-    }
-    if (!field) return wait('the new-project dialog has not opened');
+    if (!field && fields.length === 1) field = fields[0];
+    if (!field) return wait('the new-project dialog has not opened a name field');
     const proto =
       field.tagName === 'TEXTAREA'
         ? window.HTMLTextAreaElement.prototype
@@ -138,17 +186,22 @@ __CGU_DOM_HELPERS__
 
   if (cfg.step === 'confirm') {
     // The create control of the dialog that holds the name field.
-    const hits = __cguPopupHits(
-      'button, [role="button"]',
+    const popups = __cguOwned('p-create');
+    if (popups.length > 1) {
+      return fail(popups.length + ' dialogs could be the new-project dialog', popups.length);
+    }
+    const popup = popups[0];
+    if (!popup) return wait('the new-project dialog has not opened');
+    const buttons = __cguAll('button, [role="button"]', popup).filter(
       (n) =>
-        __cguVisible(n) &&
+        __cguOnScreen(n) &&
         /^(create|create project|save|done|ok)$/i.test(__cguText(n) || __cguLabel(n)),
     );
-    if (hits.length === 0) return wait('the new-project dialog has not opened');
-    if (hits.length > 1) {
-      return fail(hits.length + ' create-project controls are on the page', hits.length);
+    if (buttons.length === 0) return wait('the new-project dialog has no create control');
+    if (buttons.length > 1) {
+      return fail(buttons.length + ' create-project controls are in the dialog', buttons.length);
     }
-    const btn = hits[0];
+    const btn = buttons[0];
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
       return fail('the create-project control is disabled');
     }
@@ -168,29 +221,48 @@ __CGU_DOM_HELPERS__
     const found = __cguMenuButton(entries[0]);
     if (!found) return fail('the conversation has no menu of its own');
     __cguMarkRow(cfg.convo, found.scope);
+    // The menu this click opens is ours; a menu that was already open
+    // belongs to somebody else.
+    __cguArm('p-menu', found.button, found.scope);
     found.button.click();
     return JSON.stringify({ok: true});
   }
 
   if (cfg.step === 'move') {
-    // The move-to-project entry, in the menu that holds it.
+    // The move-to-project entry, in the menu this conversation opened.
+    const popups = __cguOwned('p-menu');
+    if (popups.length > 1) {
+      return fail(popups.length + ' menus could be the chat menu', popups.length);
+    }
+    const menu = popups[0];
+    if (!menu) return wait('the chat menu has not opened');
     const hits = __cguPopupHits(
+      menu,
       '[role="menuitem"], button, [role="option"]',
-      (n) => __cguVisible(n) && /move to project|add to project|move to/i.test(__cguText(n)),
+      (n) => __cguOnScreen(n) && /move to project|add to project|move to/i.test(__cguText(n)),
     );
     if (hits.length === 0) return wait('the chat menu has not opened');
     if (hits.length > 1) {
       return fail(hits.length + ' entries offer to move the chat', hits.length);
     }
+    // The picker this entry opens is ours.
+    __cguArm('p-move', hits[0], menu);
     hits[0].click();
     return JSON.stringify({ok: true});
   }
 
   if (cfg.step === 'pick') {
-    // The project in the picker, matched by exact name.
+    // The project in the picker the move opened, matched by exact name.
+    const popups = __cguOwned('p-move');
+    if (popups.length > 1) {
+      return fail(popups.length + ' pickers could be the project picker', popups.length);
+    }
+    const picker = popups[0];
+    if (!picker) return wait('the project picker has not opened');
     const hits = __cguPopupHits(
+      picker,
       CLICKABLE,
-      (n) => __cguVisible(n) && __cguText(n) === cfg.name,
+      (n) => __cguOnScreen(n) && __cguText(n) === cfg.name,
     );
     if (hits.length > 1) {
       return fail(hits.length + ' entries in the picker are named ' + JSON.stringify(cfg.name), hits.length);
@@ -202,27 +274,48 @@ __CGU_DOM_HELPERS__
     // A picker that has rendered and holds no project with that name is
     // evidence: another project is not this one. A picker that is still
     // empty says nothing, and asking again is safe.
-    const shown = __cguPopupHits(CLICKABLE, (n) => __cguVisible(n)).length;
+    const shown = __cguPopupHits(picker, CLICKABLE, (n) => __cguOnScreen(n)).length;
     if (shown === 0) return wait('the project picker has not opened');
     return fail('the picker holds no project named ' + JSON.stringify(cfg.name), 0);
   }
 
   if (cfg.step === 'member') {
-    // Membership is the conversation IN the project, and only two things
-    // are evidence of it: the active page's own state, and the
-    // conversation's own elements in the sidebar. A project page without
-    // the conversation says nothing, a conversation of another project
-    // says nothing, and a leftover link elsewhere in the document says
-    // nothing at all -- it may be from before the move (review P2).
+    // Membership is the conversation IN the project, and three things can
+    // prove it:
+    //
+    //   1. the page itself is the conversation in the project -- the URL
+    //      carries both ids;
+    //   2. the page is the conversation, and it shows the project it is
+    //      in -- a link to that project that is not the sidebar's own
+    //      entry and not in a popup;
+    //   3. the page is the project, and the project's own list holds the
+    //      conversation.
+    //
+    // A link the app left behind proves nothing: the page is not the
+    // project, so a link to the conversation in it is stale.
     if (!cfg.gizmo || !cfg.convo) return JSON.stringify({ok: true, member: false});
-    const inside = (href) => {
-      const ids = __cguUrlIds(href);
-      return ids.project === cfg.gizmo && ids.conversation === cfg.convo;
-    };
-    if (inside(location.href || '')) return JSON.stringify({ok: true, member: true});
-    const sidebar = __cguSidebarConvoLinks(cfg.convo);
-    if (sidebar.some((a) => inside(a.getAttribute('href') || ''))) {
+    const here = __cguUrlIds(location.href || '');
+    if (here.project === cfg.gizmo && here.conversation === cfg.convo) {
       return JSON.stringify({ok: true, member: true});
+    }
+    if (here.conversation === cfg.convo) {
+      const shows = __cguAll('a[href]').some((a) => {
+        if (!__cguOnScreen(a)) return false;
+        if (a.closest(PROJECT_AREA)) return false;
+        if (__cguInPopup(a)) return false;
+        const ids = __cguUrlIds(a.getAttribute('href') || '');
+        return ids.project === cfg.gizmo && !ids.conversation;
+      });
+      if (shows) return JSON.stringify({ok: true, member: true});
+    }
+    if (here.project === cfg.gizmo) {
+      const listed = __cguAll('a[href]').some((a) => {
+        if (!__cguOnScreen(a)) return false;
+        if (!a.closest('nav, aside, [role="navigation"]')) return false;
+        const ids = __cguUrlIds(a.getAttribute('href') || '');
+        return ids.project === cfg.gizmo && ids.conversation === cfg.convo;
+      });
+      if (listed) return JSON.stringify({ok: true, member: true});
     }
     return JSON.stringify({ok: true, member: false});
   }

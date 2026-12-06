@@ -30,15 +30,28 @@ JS_DIRS = [Path(page_module.__file__).parent / "js", Path(page_module.__file__).
 class FakeChrome:
     """A page that answers the project steps from a script."""
 
-    def __init__(self, answers: dict[str, list[dict[str, Any]]]) -> None:
+    def __init__(
+        self,
+        answers: dict[str, list[dict[str, Any]]],
+        sleeps: dict[str, float] | None = None,
+    ) -> None:
         self.answers = answers
+        #: How long a step takes to answer: a step that burns the budget
+        #: makes the next step start too late.
+        self.sleeps = sleeps or {}
         self.steps: list[str] = []
+        #: The timeout every step was given, in order.
+        self.timeouts: list[float] = []
 
     async def eval(self, js: str, *, timeout: float) -> Any:
         found = re.search(r'step: "([a-z_]+)"', js)
         assert found is not None, js
         step = found.group(1)
         self.steps.append(step)
+        self.timeouts.append(timeout)
+        delay = self.sleeps.get(step)
+        if delay:
+            await asyncio.sleep(delay)
         queue = self.answers.get(step)
         if not queue:
             return {"ok": False, "error": f"no answer for {step}"}
@@ -157,7 +170,10 @@ def test_a_filing_counts_only_when_the_membership_can_be_seen() -> None:
             "menu": [{"ok": True}],
             "move": [{"ok": True}],
             "pick": [{"ok": True, "count": 1}],
-            "member": [{"ok": True, "member": True}],
+            "member": [
+                {"ok": True, "member": False},
+                {"ok": True, "member": True},
+            ],
         }
     )
 
@@ -168,7 +184,9 @@ def test_a_filing_counts_only_when_the_membership_can_be_seen() -> None:
     )
 
     assert filed is True
-    assert chrome.steps == ["menu", "move", "pick", "member"]
+    # The membership is read first: a read-back that cannot tell our move
+    # from the state we found is no proof at all.
+    assert chrome.steps == ["member", "menu", "move", "pick", "member"]
 
 
 def test_a_step_that_touched_nothing_is_asked_again() -> None:
@@ -268,11 +286,75 @@ def test_a_membership_that_cannot_be_seen_is_not_a_filing() -> None:
 
     filed = asyncio.run(
         ChromeUsePage(chrome).file_into_project(  # type: ignore[arg-type]
-            "convo-1", "gizmo-1", "chatgpt-use", 0.01
+            "convo-1", "gizmo-1", "chatgpt-use", 0.05
         )
     )
 
     assert filed is False
+
+
+def test_a_conversation_already_in_the_project_is_not_moved_again() -> None:
+    """It is filed already, so there is nothing to move -- and a move would
+    make the read-back prove nothing."""
+    chrome = FakeChrome({"member": [{"ok": True, "member": True}]})
+
+    filed = asyncio.run(
+        ChromeUsePage(chrome).file_into_project(  # type: ignore[arg-type]
+            "convo-1", "gizmo-1", "chatgpt-use", 5.0
+        )
+    )
+
+    assert filed is True
+    assert chrome.steps == ["member"], "the conversation was moved again"
+
+
+# -- the deadline is absolute -----------------------------------------------
+
+
+def test_a_deadline_that_is_gone_stops_the_create() -> None:
+    """The new-project control is not clicked once the budget is spent."""
+    chrome = FakeChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]}
+    )
+
+    resolved = asyncio.run(
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.0)  # type: ignore[arg-type]
+    )
+
+    assert resolved is None
+    assert "open_new" not in chrome.steps, "the create control was clicked after the deadline"
+
+
+def test_a_deadline_that_is_gone_stops_the_dialog() -> None:
+    """The dialog's own create control is not clicked once the budget is spent."""
+    chrome = FakeChrome(
+        {
+            "lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}],
+            "open_new": [{"ok": True}],
+            "name_field": [{"ok": True, "value": "chatgpt-use"}],
+            "confirm": [{"ok": True}],
+        },
+        sleeps={"name_field": 0.1},
+    )
+
+    resolved = asyncio.run(
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.05)  # type: ignore[arg-type]
+    )
+
+    assert resolved is None
+    assert "confirm" not in chrome.steps, "the create control was clicked after the deadline"
+
+
+def test_a_step_is_never_given_more_than_what_is_left() -> None:
+    """The browser gets the rest of the budget, not a floor of its own."""
+    chrome = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-1", "count": 1}]})
+
+    asyncio.run(
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.2)  # type: ignore[arg-type]
+    )
+
+    assert chrome.timeouts
+    assert max(chrome.timeouts) <= 0.2, f"a step was given a budget of its own: {chrome.timeouts}"
 
 
 class FakeProjectPage:

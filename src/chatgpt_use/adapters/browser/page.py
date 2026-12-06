@@ -407,6 +407,23 @@ class Page(Protocol):
         """Move a conversation into a project, through the page's own UI."""
         ...
 
+    async def find_project(self, name: str, timeout: float) -> str | None:
+        """The id of the project called `name`, if the page's own list holds it.
+
+        A lookup, never a creation: a caller that must not change anything
+        may not leave a new project behind.
+        """
+        ...
+
+    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> bool:
+        """Is the conversation in the project called `name`?
+
+        Read from the page, and only from a page that is about this
+        conversation and this project: a link the app left behind in a
+        sidebar is not proof.
+        """
+        ...
+
     async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
         """What the conversation record says about the last turn."""
         ...
@@ -649,6 +666,16 @@ class ChromeUsePage:
         """Move a conversation into a project, through the page's own UI."""
         deadline = time.monotonic() + timeout
         return await self._projects.file_into_project(convo_id, gizmo_id, name, deadline)
+
+    async def find_project(self, name: str, timeout: float) -> str | None:
+        """The id of the project called `name`, if the page's own list holds it."""
+        deadline = time.monotonic() + timeout
+        return await self._projects.find_project(name, deadline)
+
+    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> bool:
+        """Is the conversation in the project called `name`?"""
+        deadline = time.monotonic() + timeout
+        return await self._projects.verify_membership(convo_id, name, deadline)
 
     async def set_title(self, title: str, timeout: float, convo_id: str) -> bool:
         """Set the visible title of the chat this tab is showing, and verify it."""
