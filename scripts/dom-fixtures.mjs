@@ -1871,6 +1871,77 @@ test("filing: a list that belongs to somebody else is not the project's list", (
   assert.equal(nestedAnswer.state, "member", JSON.stringify(nestedAnswer));
 });
 
+test("filing: a collection named by its id is the project's list", () => {
+  // The page names a container in three ways: its label, its test id and
+  // its id. A collection that is named by its id is named as well -- and
+  // the container the page marks as the project's own content is still
+  // required (review, round twelve).
+  const owned = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <section id="gizmo-1-conversations">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </section>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const ownedAnswer = project(owned, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(ownedAnswer.state, "member", JSON.stringify(ownedAnswer));
+
+  // The same, empty: a collection the page names -- by its id -- that
+  // belongs to this project and that holds no link has rendered and holds
+  // nothing.
+  const empty = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <section id="gizmo-1-conversations"></section>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const emptyAnswer = project(empty, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(emptyAnswer.state, "not_member", JSON.stringify(emptyAnswer));
+
+  // A ROW whose id happens to hold the words of a collection is a row of
+  // the list, not the list: it does not make the page show a list.
+  const row = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <a id="conversation-list-item" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const rowAnswer = project(row, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(rowAnswer.state, "unknown", JSON.stringify(rowAnswer));
+
+  // And the id of a collection of somebody ELSE says nothing about this
+  // project: the ownership is still required.
+  const foreign = page(
+    `<main><section id="other-project-conversations">
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const foreignAnswer = project(foreign, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(foreignAnswer.state, "unknown", JSON.stringify(foreignAnswer));
+});
+
 test("filing: a name that is not a collection is not a list", () => {
   // A block called 'conversation details' is one conversation and its
   // details -- not the list of the conversations of the project. The

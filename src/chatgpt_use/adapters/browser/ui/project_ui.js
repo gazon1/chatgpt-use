@@ -152,9 +152,22 @@ __CGU_DOM_HELPERS__
       }));
   };
   // Does the page name this container a collection of conversations?
+  //
+  // The page names a container by its label, its test id OR its id -- the
+  // three names NAMING lists -- and a collection that is named by its id
+  // is named as well (review, round twelve).
+  //
+  // A ROW is not a collection: a link (or a button, or a list item)
+  // whose id happens to hold the words of a collection is a row of the
+  // list, not the list.
+  const ROW = 'a, button, [role="button"], [role="menuitem"], [role="option"], li';
   const is_convo_collection = (n) => {
-    const label = n.getAttribute('aria-label') || n.getAttribute('data-testid') || '';
-    return CONVO_COLLECTION.test(label);
+    if (n.matches(ROW)) return false;
+    for (const attr of NAMING) {
+      const value = (n.getAttribute(attr) || '').trim();
+      if (value && CONVO_COLLECTION.test(value)) return true;
+    }
+    return false;
   };
   // The attributes that carry the IDENTITY of a project.
   //
@@ -331,7 +344,7 @@ __CGU_DOM_HELPERS__
   // of the project's own lists does not say which one it is.
   const empty_convo_list = () => {
     const candidates = [];
-    const seen = __cguAll('[aria-label], [data-testid]');
+    const seen = __cguAll('[aria-label], [data-testid], [id]');
     for (const n of seen) {
       if (candidates.indexOf(n) >= 0) continue;
       // The page has to say what the container is: a list it marks as one

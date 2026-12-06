@@ -779,6 +779,12 @@ class TurnRunner:
         a cleared composer, and it is not evidence that our press did
         anything: a failed read must never be dressed up as a receipt
         (review, round eleven).
+
+        And a composer that holds something ELSE is not a cleared one
+        either: the text changed, and the observation cannot say that our
+        press took our message out of it. Only an EMPTY composer says that
+        the page took the message, and only our own message, unchanged,
+        says that the press did nothing (review, round twelve).
         """
         want_n, want_h = composer_fingerprint(message)
         for attempt in range(2):
@@ -794,9 +800,21 @@ class TurnRunner:
                 return _Composer.unknown
             if got is None:
                 return _Composer.unknown
-            if not (got.n == want_n and got.h == want_h):
-                # The composer does not hold our message: the page took it.
+            ours = got.n == want_n and got.h == want_h
+            if ours:
+                # The composer still holds OUR message: the press did
+                # nothing, and the wait below asks the page once more.
+                pass
+            elif got.n == 0:
+                # The composer is EMPTY: the page took the message out of
+                # it. This is the one reading that says the submit landed.
                 return _Composer.cleared
+            else:
+                # The composer holds something else: our message was
+                # CHANGED, not taken. The observation cannot say that our
+                # press put the turn there, so it says nothing (review,
+                # round twelve).
+                return _Composer.unknown
             if attempt == 0:
                 # The page may empty the composer a moment after the turn
                 # renders, so the question is asked twice -- but the wait
@@ -1002,8 +1020,9 @@ class TurnRunner:
                         raise SubmitFailure(
                             SubmitFailureKind.ambiguous,
                             "a turn with the message that was sent appeared, but the "
-                            "composer could not be read, so the page cannot say that "
-                            "our press put it there -- the submit cannot be confirmed",
+                            "composer could not be read, or it does not hold that "
+                            "message any more, so the page cannot say that our press "
+                            "put it there -- the submit cannot be confirmed",
                         )
                     return True
                 if landed is None:

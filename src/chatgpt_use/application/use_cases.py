@@ -17,7 +17,7 @@ import json
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractContextManager as ContextManager
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -553,9 +553,19 @@ class _Write:
     def finish(self, error: Exception | None) -> None:
         """The write is over: say what it said."""
         self.error = error
-        if error is not None and self._on_error is not None:
-            self._on_error(error)
-        self._done.set()
+        try:
+            if error is not None and self._on_error is not None:
+                # The diagnostic callback is a WARNING, not a part of the
+                # write: a warning that fails must not keep the write from
+                # being over. A write that never finishes would hold the
+                # name lock for good (review, round twelve). The warning
+                # itself failed: the error the write said is still the
+                # error of the write, and the outcome says so. A broken
+                # stderr is not a second failure to report.
+                with suppress(Exception):
+                    self._on_error(error)
+        finally:
+            self._done.set()
 
     async def wait(self) -> None:
         """Wait for the write to be over.
