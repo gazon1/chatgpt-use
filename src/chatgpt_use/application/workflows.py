@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -224,9 +225,10 @@ async def run_review(
     #: What the title of the conversation is doing.
     title_state = _Title()
     try:
-        say(
+        _note(
+            say,
             f"reviewing {ws.changed_files} change(s) since {request.base} "
-            f"({ws.merge_base[:12]}) in {ws.dir}"
+            f"({ws.merge_base[:12]}) in {ws.dir}",
         )
         if ws.excluded:
             # The worktree is deliberately smaller than the working tree: an
@@ -235,9 +237,10 @@ async def run_review(
             # a review that quietly covered less than the tree claims coverage
             # it does not have, so the omission is named — once, up front,
             # where the user reads it — and repeated in the result.
-            say(
+            _note(
+                say,
                 f"NOT carried into the review worktree ({len(ws.excluded)}): "
-                + ", ".join(ws.excluded)
+                + ", ".join(ws.excluded),
             )
         if request.dry_run:
             # The preview of the FIRST message, built by the same functions the
@@ -369,13 +372,16 @@ def _dry_run(
     task = _review_task(request.base, ws.merge_base, request.focus)
     payload = system_prompt(specs, task)
     names = ", ".join(str(spec.get("name", "")) for spec in specs)
-    say(f"dry-run: repository {Path.cwd()}")
-    say(f"dry-run: base {request.base}, merge-base {ws.merge_base}")
-    say(f"dry-run: {ws.changed_files} changed file(s), {len(ws.excluded)} excluded")
+    _note(say, f"dry-run: repository {Path.cwd()}")
+    _note(say, f"dry-run: base {request.base}, merge-base {ws.merge_base}")
+    _note(say, f"dry-run: {ws.changed_files} changed file(s), {len(ws.excluded)} excluded")
     if ws.excluded:
-        say("dry-run: excluded " + ", ".join(ws.excluded))
-    say(f"dry-run: {len(specs)} tool(s): {names}")
-    say(f"dry-run: payload {len(payload)} characters, {len(payload.encode('utf-8'))} UTF-8 bytes")
+        _note(say, "dry-run: excluded " + ", ".join(ws.excluded))
+    _note(say, f"dry-run: {len(specs)} tool(s): {names}")
+    _note(
+        say,
+        f"dry-run: payload {len(payload)} characters, {len(payload.encode('utf-8'))} UTF-8 bytes",
+    )
     return CommandOutcome(status=RequestStatus.completed, text=payload)
 
 
@@ -544,7 +550,7 @@ def _cleanup(
     failures: list[str] = []
     for ws in workspaces:
         if keep:
-            say(f"kept the review worktree at {ws.dir}")
+            _note(say, f"kept the review worktree at {ws.dir}")
             continue
         try:
             workspace.cleanup(ws)
@@ -553,8 +559,23 @@ def _cleanup(
             # on stderr, so the payload of a dry run stays exactly the
             # payload -- and it reaches the outcome as a failure.
             failures.append(f"could not remove the review worktree at {ws.dir}: {exc}")
-            say(failures[-1])
+            # The note is a DIAGNOSTIC: a stderr that fails must not take the
+            # failure with it, or the run reports a broken pipe instead of
+            # the directory that is still on the disk (review, round
+            # fourteen).
+            _note(say, failures[-1])
     return failures
+
+
+def _note(say: Callable[[str], None], line: str) -> None:
+    """A diagnostic, said if the stderr can take it.
+
+    The stderr is not the outcome of a command: a closed pipe must not turn
+    a run that did its work into a run that failed, and it must not hide the
+    failure the run really has (review, round fourteen).
+    """
+    with suppress(Exception):
+        say(line)
 
 
 def _cleanup_failure(
@@ -786,10 +807,11 @@ def _unconfirmable(say: Callable[[str], None]) -> bool:
     trust, and the two review rounds that tried it found the guess wrong in both
     directions — a confident fake passed, and a real one-line result failed.
     """
-    say(
+    _note(
+        say,
         "work: the connector returns no request-correlated record of tool "
         "execution, so this run cannot confirm that anything ran; reporting "
-        "incomplete (issue #62)"
+        "incomplete (issue #62)",
     )
     return True
 
@@ -876,7 +898,7 @@ async def _drive_work(
     limit = max(1, max_turns)
     while not _status_is_done(reply) and turn < limit:
         turn += 1
-        say(f"loop: turn {turn}/{max_turns} — sending continue")
+        _note(say, f"loop: turn {turn}/{max_turns} — sending continue")
         cont = (
             "Continue the TASK — keep calling your `chatgpt-use` tools to make real progress, "
             "do not repeat already-finished steps, and report what you did this turn. "
@@ -885,9 +907,10 @@ async def _drive_work(
         reply = await _send_once(session, cont)
         transcript += "\n\n---\n\n" + reply
 
-    say(
+    _note(
+        say,
         f"loop: stopping after {turn} turn(s); no state this side can confirm, because "
-        "the connector returns no request-correlated record of tool execution (#62)"
+        "the connector returns no request-correlated record of tool execution (#62)",
     )
     return transcript, True
 
@@ -987,11 +1010,11 @@ async def run_handoff(
             ),
         )
 
-    say(f"=== HANDOFF: executing via {executor_name} ===")
-    say(f"Working directory: {cwd}")
-    say("--- instruction ---")
-    say(instruction)
-    say("--- end instruction ---")
+    _note(say, f"=== HANDOFF: executing via {executor_name} ===")
+    _note(say, f"Working directory: {cwd}")
+    _note(say, "--- instruction ---")
+    _note(say, instruction)
+    _note(say, "--- end instruction ---")
     import anyio
 
     # The flag this call passes to the runner. A cancelled request must stop

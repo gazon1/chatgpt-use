@@ -158,12 +158,17 @@ __CGU_DOM_HELPERS__
   // is named as well (review, round twelve).
   //
   // A ROW is not a collection: a link, a button, a list item -- an
-  // HTML one or one the page marks with role="listitem" -- whose id
-  // happens to hold the words of a collection is a row of the list, not
-  // the list (review, round thirteen).
+  // HTML one or one the page marks with a row-like role (listitem, row,
+  // gridcell, treeitem, ...) -- whose id happens to hold the words of a
+  // collection is a row of the list, not the list (review, rounds thirteen
+  // and fourteen).
   const ROW =
-    'a, button, [role="button"], [role="menuitem"], [role="option"], ' +
-    '[role="listitem"], li';
+    'a, button, li, ' +
+    '[role="button"], [role="link"], [role="menuitem"], ' +
+    '[role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], ' +
+    '[role="listitem"], [role="row"], [role="rowgroup"], [role="gridcell"], ' +
+    '[role="cell"], [role="treeitem"], [role="tab"], [role="switch"], ' +
+    '[role="radio"], [role="checkbox"]';
   const is_convo_collection = (n) => {
     if (n.matches(ROW)) return false;
     for (const attr of NAMING) {
@@ -193,17 +198,34 @@ __CGU_DOM_HELPERS__
     'data-testid',
     'id',
   ];
-  // The name of the project we are asking about, as a word.
+  // The words the page uses for a COLLECTION of conversations.
+  //
+  // A name of the project followed by these words is still the name of the
+  // project: "chatgpt-use conversations" is the list of the conversations of
+  // the project "chatgpt-use".
+  const COLLECTION_WORD = /^(conversations?|list|history|collection|items|chats|index)$/i;
+  // Does this name name the project we are asking about?
   //
   // The name of the project is what the page shows of it, and it is what a
-  // container that belongs to the project carries. It is matched as a
-  // whole word: a project called "Work" is not the project called
-  // "Homework", and a container that names the other one is not ours.
-  const project_name_re = () => {
+  // container that belongs to the project carries. It is matched WHOLE: the
+  // name is the name of the project, or the name of the project followed by
+  // the words of a collection of it.
+  //
+  // A name that merely HOLDS the name of the project is not that: the
+  // project "Work" is not the project "Work Archive", and a container of
+  // "Work Archive" that says "Work Archive conversations" is not a
+  // container of "Work" (review, round fourteen).
+  const names_the_project = (value) => {
     const name = (cfg.name || '').trim();
-    if (name.length < 3) return null;
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp('(^|[^\\p{L}\\p{N}])' + escaped + '([^\\p{L}\\p{N}]|$)', 'iu');
+    if (name.length < 3) return false;
+    const v = (value || '').trim();
+    if (!v) return false;
+    const lower = v.toLowerCase();
+    const wanted = name.toLowerCase();
+    if (lower === wanted) return true;
+    if (!lower.startsWith(wanted)) return false;
+    const words = lower.slice(wanted.length).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    return words.length > 0 && words.every((w) => COLLECTION_WORD.test(w));
   };
   // Is this container one the page marks as the project's OWN content?
   //
@@ -220,12 +242,11 @@ __CGU_DOM_HELPERS__
   // eleven).
   const is_project_content = (area) => {
     const gizmo = (cfg.gizmo || '').trim();
-    const named = project_name_re();
     for (const attr of NAMING) {
       const value = (area.getAttribute(attr) || '').trim();
       if (!value) continue;
       if (gizmo && value === gizmo) return true;
-      if (named && named.test(value)) return true;
+      if (names_the_project(value)) return true;
     }
     return false;
   };
@@ -250,26 +271,37 @@ __CGU_DOM_HELPERS__
   const belongs_to_project = (n) => {
     const gizmo = (cfg.gizmo || '').trim();
     const name = (cfg.name || '').trim();
-    const named = project_name_re();
     for (let area = n; area && area !== document.body; area = area.parentElement) {
       if (area.matches(PROJECT_AREA)) return false;
       // The identity of the project: an exact match, on the container or on
       // an ancestor the page marks as the project's own content.
+      let ours = false;
+      let foreign = false;
       for (const attr of IDENTITY) {
         const value = (area.getAttribute(attr) || '').trim();
         if (!value) continue;
+        if ((gizmo && value === gizmo) || (name && value.toLowerCase() === name.toLowerCase())) {
+          ours = true;
+        } else {
+          foreign = true;
+        }
+      }
+      if (ours) {
         // An ancestor's identity counts only when the page marks that
         // ancestor as the project's own content.
-        if (area !== n && !is_project_content(area)) continue;
-        if (gizmo && value === gizmo) return true;
-        if (name && value.toLowerCase() === name.toLowerCase()) return true;
+        if (area === n || is_project_content(area)) return true;
+      } else if (foreign) {
+        // The identity of ANOTHER project: this container belongs to
+        // somebody else, and a name that holds our name does not make it
+        // ours (review, round fourteen).
+        return false;
       }
       // A name: only the container itself may be named after the project.
       if (area === n) {
         for (const attr of NAMING) {
           const value = area.getAttribute(attr) || '';
           if (!value) continue;
-          if (named && named.test(value)) return true;
+          if (names_the_project(value)) return true;
         }
       }
     }

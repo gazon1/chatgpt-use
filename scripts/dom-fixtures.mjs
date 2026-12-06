@@ -1945,6 +1945,39 @@ test("filing: a collection named by its id is the project's list", () => {
   });
   assert.equal(rowItemAnswer.state, "unknown", JSON.stringify(rowItemAnswer));
 
+  // The other row-like role of ARIA: a row of a grid is a row as well.
+  const gridRow = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <div role="row" id="gizmo-1-conversation-list">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </div>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const gridRowAnswer = project(gridRow, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(gridRowAnswer.state, "unknown", JSON.stringify(gridRowAnswer));
+
+  // And the same, empty: a row that holds nothing says nothing about what
+  // the project holds.
+  const gridRowEmpty = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <div role="row" id="gizmo-1-conversation-list"></div>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const gridRowEmptyAnswer = project(gridRowEmpty, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(gridRowEmptyAnswer.state, "unknown", JSON.stringify(gridRowEmptyAnswer));
+
   // The same, empty: a row that holds nothing is still a row, and says
   // nothing about what the project holds.
   const rowItemEmpty = page(
@@ -1960,6 +1993,71 @@ test("filing: a collection named by its id is the project's list", () => {
     gizmo: "gizmo-1",
   });
   assert.equal(rowItemEmptyAnswer.state, "unknown", JSON.stringify(rowItemEmptyAnswer));
+
+  // The project "Work" is not the project "Work Archive": a name that
+  // HOLDS the name of the project is not the name of the project, and a
+  // collection of the other one says nothing about this one (review, round
+  // fourteen).
+  const archive = page(
+    `<main><section id="Work-Archive-conversations" data-project-id="gizmo-2">
+      <a href="/g/gizmo-2/c/${CHAT_CONVO}">The chat</a>
+    </section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const archiveAnswer = project(archive, {
+    step: "member",
+    name: "Work",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(archiveAnswer.state, "unknown", JSON.stringify(archiveAnswer));
+
+  // The same, empty: the list of the other project, rendered and empty, is
+  // not the list of this one.
+  const archiveEmpty = page(
+    `<main><section id="Work-Archive-conversations" data-project-id="gizmo-2"></section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const archiveEmptyAnswer = project(archiveEmpty, {
+    step: "member",
+    name: "Work",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(archiveEmptyAnswer.state, "unknown", JSON.stringify(archiveEmptyAnswer));
+
+  // The same, with no identity at all: the NAME is what says it, and a
+  // name that holds the name of the project is not the name of the
+  // project.
+  const archiveOnly = page(
+    `<main><section id="Work-Archive-conversations">
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const archiveOnlyAnswer = project(archiveOnly, {
+    step: "member",
+    name: "Work",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(archiveOnlyAnswer.state, "unknown", JSON.stringify(archiveOnlyAnswer));
+
+  // And a container that carries the identity of ANOTHER project is not
+  // ours, even when its name is exactly the name of ours.
+  const namesake = page(
+    `<main><section id="Work-conversations" data-project-id="gizmo-2">
+      <a href="/g/gizmo-2/c/${CHAT_CONVO}">The chat</a>
+    </section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const namesakeAnswer = project(namesake, {
+    step: "member",
+    name: "Work",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(namesakeAnswer.state, "unknown", JSON.stringify(namesakeAnswer));
 
   // And the id of a collection of somebody ELSE says nothing about this
   // project: the ownership is still required.

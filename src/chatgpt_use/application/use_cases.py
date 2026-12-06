@@ -674,14 +674,18 @@ async def _saved_or_failed(
     if saved.error is None:
         return outcome
     if saved.conversation_id is not None:
-        try:
+        # The write is tried once more: a disk that was busy for a moment is
+        # not a disk that is broken. When the retry fails as well, the FIRST
+        # failure is the honest one -- it is the write that lost the name,
+        # and the retry only says that the disk is still unhappy. The error
+        # of the write is kept, and the message below reports it (review,
+        # round fourteen).
+        with suppress(Exception):
             await anyio.to_thread.run_sync(
                 convo.ensure,  # ty: ignore[missing-attribute]
                 saved.conversation_id,
             )
             return outcome
-        except Exception as exc:
-            saved.error = exc
     message = (
         f"the conversation name {name!r} could not be saved: {saved.error}. The "
         "name on disk was not changed."
@@ -852,16 +856,27 @@ def _asked(outcome: CommandOutcome, request: AskRequest) -> CommandOutcome:
     """The shape the CLI prints: an envelope for `--json`, text otherwise."""
     if request.json_output or request.output_schema is not None:
         return outcome
-    if outcome.status is RequestStatus.completed and outcome.result is not None:
-        text = outcome.result.get("text")
-        if isinstance(text, str):
-            return CommandOutcome(status=outcome.status, text=text)
+    reply: str | None = None
+    if outcome.result is not None:
+        value = outcome.result.get("text")
+        if isinstance(value, str):
+            reply = value
+    if outcome.status is RequestStatus.completed and reply is not None:
+        return CommandOutcome(status=outcome.status, text=reply)
     message = (
         outcome.error.message
         if outcome.error is not None
         else f"ask ended with status {outcome.status}"
     )
-    return CommandOutcome(status=outcome.status, error=outcome.error, stderr=f"error: {message}")
+    # A run that failed but has a reply says both: the answer that came
+    # back, and the failure that is really there. The answer is not thrown
+    # away because something else went wrong (review, round fourteen).
+    return CommandOutcome(
+        status=outcome.status,
+        error=outcome.error,
+        stderr=f"error: {message}",
+        text=reply,
+    )
 
 
 def _failure_of(exc: BaseException) -> CommandOutcome:
@@ -972,31 +987,89 @@ async def _ask_once(
             # (review, round thirteen).
             with suppress(Exception):
                 say(f"warning: the conversation name could not be saved: {write.error}")
-    if request.conversation is not None and convo is not None and channel.conversation_id:
+    named = request.conversation is not None and convo is not None
+    # The name reaches the disk through the write that latched the id.
+    # That write is tried ONCE more when it failed -- a disk that was busy
+    # for a moment is not a disk that is broken -- and NOT at all when it
+    # worked: a second fsync that nobody asked for is a chance to fail for
+    # nothing, and a failure there would report a save that did happen as
+    # one that did not (review, round fourteen).
+    needs_write = bool(save_error) or not writes.writes
+    if named and channel.conversation_id and needs_write:
+        first = save_error[0] if save_error else None
         try:
             await anyio.to_thread.run_sync(
                 convo.ensure,  # ty: ignore[missing-attribute]
                 channel.conversation_id,
             )
         except Exception as exc:
-            if not save_error:
-                # The warning is a diagnostic, and a diagnostic that fails
-                # must not replace the outcome that says what really
-                # happened (review, round thirteen).
-                with suppress(Exception):
-                    say(f"warning: the conversation name could not be saved: {exc}")
-            if outcome.status is RequestStatus.completed:
-                return CommandOutcome(
-                    status=RequestStatus.failed,
-                    error=ErrorInfo(
-                        kind=ErrorKind.error,
-                        message=(
-                            "the reply was received but the conversation name could not be "
-                            f"saved: {exc}"
-                        ),
-                        submitted=Submitted.yes,
-                    ),
-                    conversation_id=outcome.conversation_id or channel.conversation_id,
-                    request_id=outcome.request_id or request.request_id,
-                )
+            # The retry failed too. The FIRST failure is the honest one:
+            # it is the write that lost the name, and the retry only says
+            # that the disk is still unhappy. The outcome reports the
+            # first (review, round fourteen).
+            if first is None:
+                first = exc
+            # The warning is a diagnostic, and a diagnostic that fails
+            # must not replace the outcome that says what really
+            # happened (review, round thirteen).
+            with suppress(Exception):
+                say(f"warning: the conversation name could not be saved: {first}")
+            # The failure of the name reaches the outcome whatever the
+            # turn did: a reply that could not be parsed, a schema that
+            # did not validate, an incomplete answer -- the prompt was
+            # sent, and the name is not on the disk, and the caller has
+            # to hear both (review, round fourteen).
+            return _asked(
+                _name_not_saved(outcome, request, channel.conversation_id, first),
+                request,
+            )
     return _asked(outcome, request)
+
+
+def _name_not_saved(
+    outcome: CommandOutcome,
+    request: AskRequest,
+    conversation_id: str | None,
+    error: Exception,
+) -> CommandOutcome:
+    """The outcome of an ask whose name could not be saved.
+
+    The turn happened and the reply is what it is; what was lost is the
+    local binding to the name. The outcome says both: the answer that came
+    back, and the failure that is really there -- a caller that reads only
+    the status would otherwise think that a reply came back and that the
+    name was kept (review, round fourteen).
+
+    `submitted` is what really happened to the prompt: a reply came back,
+    so it was sent; a turn that did not get that far keeps its own answer
+    about it.
+    """
+    message = f"the conversation name could not be saved: {error}"
+    if outcome.error is not None:
+        message = f"{outcome.error.message}; {message}"
+    submitted = _submitted_by(outcome)
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        result=outcome.result,
+        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=submitted),
+        conversation_id=outcome.conversation_id or conversation_id,
+        request_id=outcome.request_id or request.request_id,
+        extra=outcome.extra,
+    )
+
+
+def _submitted_by(outcome: CommandOutcome) -> Submitted:
+    """Did the prompt reach ChatGPT, according to the turn's own outcome?
+
+    A reply that came back is a reply: an unparseable or a schema-invalid
+    answer is still an answer, so the prompt was sent. A turn that failed
+    before that keeps its own answer about it, and a turn that says nothing
+    says `unknown` -- never `yes`, and never `no`.
+    """
+    if outcome.status is RequestStatus.completed:
+        return Submitted.yes
+    if outcome.status in (RequestStatus.unparseable, RequestStatus.schema_violation):
+        return Submitted.yes
+    if outcome.error is not None and outcome.error.submitted is not None:
+        return outcome.error.submitted
+    return Submitted.unknown
