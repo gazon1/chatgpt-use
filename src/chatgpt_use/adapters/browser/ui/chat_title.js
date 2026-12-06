@@ -104,6 +104,8 @@ __CGU_DOM_HELPERS__
   };
 
   if (cfg.step === 'menu') {
+    // The menu control is already with the browser.
+    if (__cguActed('t-menu:' + cfg.convo)) return JSON.stringify({ok: true});
     // The conversation's own row, and the control inside it: the menu of
     // another conversation is never the one that gets renamed.
     const entries = __cguSidebarConvoLinks(cfg.convo);
@@ -116,14 +118,16 @@ __CGU_DOM_HELPERS__
     // The row is marked, so that a field opened in it later is still
     // known to be this conversation's field.
     __cguMarkRow(cfg.convo, found.scope);
-    // The menu this click opens is ours; a menu that was already open
-    // belongs to somebody else.
+    // The menu this press opens is ours; a menu that was already open
+    // belongs to somebody else. The button itself is the browser's to
+    // press.
     __cguArm('t-menu', found.button, found.scope);
-    found.button.click();
-    return JSON.stringify({ok: true});
+    return __cguAct('t-menu:' + cfg.convo, found.button);
   }
 
   if (cfg.step === 'rename') {
+    // The entry is already with the browser.
+    if (__cguActed('t-rename:' + cfg.convo)) return JSON.stringify({ok: true});
     // The rename entry, in the menu this conversation opened.
     const popups = __cguOwned('t-menu');
     if (popups.length > 1) {
@@ -140,10 +144,9 @@ __CGU_DOM_HELPERS__
     if (hits.length > 1) {
       return fail(hits.length + ' entries offer to rename the chat', hits.length);
     }
-    // The dialog this entry opens is ours.
+    // The dialog this press opens is ours.
     __cguArm('t-rename', hits[0], menu);
-    hits[0].click();
-    return JSON.stringify({ok: true});
+    return __cguAct('t-rename:' + cfg.convo, hits[0]);
   }
 
   if (cfg.step === 'set') {
@@ -176,34 +179,37 @@ __CGU_DOM_HELPERS__
   }
 
   if (cfg.step === 'commit') {
+    // The save control is already with the browser.
+    if (__cguActed('t-commit:' + cfg.convo)) return JSON.stringify({ok: true, enter: false});
     const found = title_field();
     if (found.ambiguous) {
       return fail(found.ambiguous + ' title fields are on the page', found.ambiguous);
     }
     const field = found.field;
     if (!field) return fail('the title field is gone');
-    // The save control of the dialog that holds the field -- and of
-    // nothing else.
-    const scope =
-      field.closest('[role="dialog"], [role="alertdialog"]') ||
-      field.closest('div, li, form') ||
-      field.parentElement;
-    const buttons = __cguAll('button, [role="button"]', scope).filter(
-      (n) =>
-        __cguOnScreen(n) &&
-        !n.disabled &&
-        /^(save|rename|done|ok|confirm|update)$/i.test(__cguText(n) || __cguLabel(n)),
-    );
+    // The save control of the DIALOG that holds the field -- and of
+    // nothing else. The nearest div is not a proof that a button belongs
+    // to this rename: a button in some other div of the page is another
+    // dialog's save control. So the scope is the dialog or the form the
+    // field is in, and without one there is no save control to press.
+    const scope = field.closest('[role="dialog"], [role="alertdialog"], form');
+    const buttons = scope
+      ? __cguAll('button, [role="button"]', scope).filter(
+          (n) =>
+            __cguPressable(n) &&
+            /^(save|rename|done|ok|confirm|update)$/i.test(__cguText(n) || __cguLabel(n)),
+        )
+      : [];
     if (buttons.length > 1) {
       return fail(buttons.length + ' save controls are on the rename dialog', buttons.length);
     }
     if (buttons.length === 1) {
-      buttons[0].click();
-      return JSON.stringify({ok: true, enter: false});
+      return __cguAct('t-commit:' + cfg.convo, buttons[0]);
     }
-    // No save control: the Enter key saves it, and the caller presses it
-    // for real.
-    return JSON.stringify({ok: true, enter: true});
+    // No save control of its own: the Enter key saves it, and the
+    // browser presses it IN THE FIELD the rename opened -- not wherever
+    // the focus happens to be.
+    return JSON.stringify({ok: true, enter: true, selector: __cguTarget(field)});
   }
 
   if (cfg.step === 'read') {

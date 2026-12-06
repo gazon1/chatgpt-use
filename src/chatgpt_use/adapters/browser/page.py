@@ -369,8 +369,8 @@ class Page(Protocol):
         """Is the composer the project's own composer?"""
         ...
 
-    async def press(self, key: str, timeout: float) -> None:
-        """Press a key."""
+    async def press(self, key: str, timeout: float, selector: str | None = None) -> None:
+        """Press a key, in a control when the focus may have moved."""
         ...
 
     async def type_text(self, text: str, timeout: float) -> None:
@@ -448,10 +448,11 @@ class ChromeUsePage:
         self.chrome = chrome
         # The two UI flows work through this page's script port; neither
         # opens a browser of its own.
-        self._projects = ProjectUi(self._run_script)
-        # The title flow needs one more thing than a script: the key press
-        # that saves a rename the dialog has no save button for.
-        self._titles = ConversationTitleUi(self._run_script, self.press)
+        self._projects = ProjectUi(self._run_script, self.click)
+        # The title flow needs two more things than a script: the key press
+        # that saves a rename the dialog has no save button for, and the
+        # browser that presses the control a step chose.
+        self._titles = ConversationTitleUi(self._run_script, self.press, self.click)
 
     async def composer(self, timeout: float) -> ComposerState:
         value = await self.chrome.eval(JS_COMPOSER, timeout=timeout)
@@ -622,8 +623,8 @@ class ChromeUsePage:
         data = as_mapping(value) or {}
         return as_bool(data.get("composer")) and as_bool(data.get("in_project"))
 
-    async def press(self, key: str, timeout: float) -> None:
-        await self.chrome.press(key, timeout=timeout)
+    async def press(self, key: str, timeout: float, selector: str | None = None) -> None:
+        await self.chrome.press(key, timeout=timeout, selector=selector)
 
     async def type_text(self, text: str, timeout: float) -> None:
         # `insert_text` is `execCommand('insertText')`, not keystrokes: the

@@ -18,6 +18,7 @@ import pytest
 from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation_title import ConversationTitleUi
 from chatgpt_use.adapters.browser.project_ui import ProjectUi
+from chatgpt_use.domain.errors import AppError, ErrorKind
 
 
 def _deadline() -> float:
@@ -200,17 +201,17 @@ def test_a_step_that_may_have_clicked_is_not_asked_again() -> None:
 
 def test_a_rename_without_a_save_control_is_saved_by_a_real_enter() -> None:
     """The Enter is pressed through the browser, not faked inside the page."""
-    pressed: list[str] = []
+    pressed: list[tuple[str, str]] = []
 
-    async def press(key: str, timeout: float) -> None:
-        pressed.append(key)
+    async def press(key: str, timeout: float, selector: str) -> None:
+        pressed.append((key, selector))
 
     port = FakeScripts(
         {
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
             "set": [{"ok": True, "value": "#3373"}],
-            "commit": [{"ok": True, "enter": True}],
+            "commit": [{"ok": True, "enter": True, "selector": '[data-cgu-target="a3"]'}],
             "read": [{"title": "#3373"}],
         }
     )
@@ -218,7 +219,7 @@ def test_a_rename_without_a_save_control_is_saved_by_a_real_enter() -> None:
     renamed = asyncio.run(ConversationTitleUi(port, press).rename("#3373", "convo-1", _deadline()))
 
     assert renamed is True
-    assert pressed == ["Enter"]
+    assert pressed == [("Enter", '[data-cgu-target="a3"]')], "the Enter went to the named field"
 
 
 def test_a_rename_that_needs_a_key_and_cannot_press_one_is_not_a_rename() -> None:
@@ -241,24 +242,34 @@ def test_a_rename_that_needs_a_key_and_cannot_press_one_is_not_a_rename() -> Non
 def test_a_rename_with_a_save_control_does_not_press_a_key() -> None:
     """The dialog's own save control saves it, so no key press is needed."""
     pressed: list[str] = []
+    clicks: list[str] = []
 
-    async def press(key: str, timeout: float) -> None:
+    async def press(key: str, timeout: float, selector: str) -> None:
         pressed.append(key)
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
 
     port = FakeScripts(
         {
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
             "set": [{"ok": True, "value": "#3373"}],
-            "commit": [{"ok": True, "enter": False}],
+            "commit": [
+                {"ok": False, "act": {"selector": '[data-cgu-target="a2"]', "kind": "click"}},
+                {"ok": True, "enter": False},
+            ],
             "read": [{"title": "#3373"}],
         }
     )
 
-    renamed = asyncio.run(ConversationTitleUi(port, press).rename("#3373", "convo-1", _deadline()))
+    renamed = asyncio.run(
+        ConversationTitleUi(port, press, click).rename("#3373", "convo-1", _deadline())
+    )
 
     assert renamed is True
     assert pressed == []
+    assert clicks == ['[data-cgu-target="a2"]'], "the browser pressed the dialog's own save control"
 
 
 # -- the deadline is absolute -----------------------------------------------
@@ -313,3 +324,100 @@ def test_a_step_is_never_given_more_than_what_is_left() -> None:
 
     assert port.timeouts
     assert max(port.timeouts) <= 0.2, f"a step was given a budget of its own: {port.timeouts}"
+
+
+# -- the browser is the one that presses ------------------------------------
+
+
+def test_a_control_the_browser_pressed_continues_its_step() -> None:
+    """The page names the control; the browser presses it; the step goes on."""
+    clicks: list[str] = []
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
+
+    port = FakeScripts(
+        {
+            "menu": [
+                {"ok": False, "act": {"selector": '[data-cgu-target="a1"]', "kind": "click"}},
+                {"ok": True},
+            ],
+            "rename": [{"ok": True}],
+            "set": [{"ok": True, "value": "#3373"}],
+            "commit": [{"ok": True, "enter": False}],
+            "read": [{"title": "#3373"}],
+        }
+    )
+
+    renamed = asyncio.run(
+        ConversationTitleUi(port, None, click).rename("#3373", "convo-1", _deadline())
+    )
+
+    assert renamed is True
+    assert clicks == ['[data-cgu-target="a1"]'], "the browser pressed the control the page chose"
+    assert port.steps == ["menu", "menu", "rename", "set", "commit", "read"]
+
+
+def test_a_control_the_browser_refused_is_not_pressed_again() -> None:
+    """A browser that refuses says so, and the control is not pressed twice."""
+    clicks: list[str] = []
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
+        raise AppError(ErrorKind.error, "the control is covered")
+
+    port = FakeScripts(
+        {
+            "menu": [{"ok": False, "act": {"selector": '[data-cgu-target="a1"]', "kind": "click"}}],
+        }
+    )
+
+    with pytest.raises(AppError):
+        asyncio.run(ConversationTitleUi(port, None, click).rename("#3373", "convo-1", _deadline()))
+
+    assert clicks == ['[data-cgu-target="a1"]'], "the control was pressed a second time"
+
+
+def test_a_step_that_has_no_browser_to_press_it_fails() -> None:
+    """Without a browser to press it, the step changes nothing and is not retried."""
+    port = FakeScripts(
+        {
+            "menu": [{"ok": False, "act": {"selector": '[data-cgu-target="a1"]', "kind": "click"}}],
+        }
+    )
+
+    renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is False
+    assert port.steps == ["menu"], "the step was asked again after the press did not happen"
+
+
+def test_the_project_controls_are_pressed_by_the_browser() -> None:
+    """The create control and the dialog's own create control are the browser's."""
+    clicks: list[str] = []
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
+
+    port = FakeScripts(
+        {
+            "lookup": [
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ],
+            "open_new": [
+                {"ok": False, "act": {"selector": '[data-cgu-target="a1"]', "kind": "click"}},
+                {"ok": True},
+            ],
+            "name_field": [{"ok": True, "value": "chatgpt-use"}],
+            "confirm": [
+                {"ok": False, "act": {"selector": '[data-cgu-target="a2"]', "kind": "click"}},
+                {"ok": True},
+            ],
+        }
+    )
+
+    resolved = asyncio.run(ProjectUi(port, click).ensure_project("chatgpt-use", _deadline()))
+
+    assert resolved == ("gizmo-2", True)
+    assert clicks == ['[data-cgu-target="a1"]', '[data-cgu-target="a2"]']

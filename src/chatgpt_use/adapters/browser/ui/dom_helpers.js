@@ -9,11 +9,12 @@
   // control the user can use, and clicking it acts on nothing.
   //
   // This is NOT a full visibility check, and it does not claim to be one:
-  // an element with no size, one covered by another element, one with
-  // pointer-events:none, or one that is still moving passes it. The clicks
-  // are `.click()` calls, which do not go through the browser's hit
-  // testing. Only the live smoke test can say whether a control the page
-  // shows is the one a user would really press.
+  // an element with no size, one covered by another element, or one that is
+  // still moving passes it. Those are the browser's own questions: the
+  // control is pressed by the browser, not by a scripted event, so the
+  // browser answers them when it presses it. What this code checks is
+  // what the page can say: is the control there, and can the page take
+  // it out of the user's reach.
   const __cguOnScreen = (n) => {
     if (!n || !n.getAttribute) return false;
     for (let p = n; p; p = p.parentElement) {
@@ -25,6 +26,23 @@
       if (style.display === 'none') return false;
       if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
     }
+    return true;
+  };
+  // A control a user could press.
+  //
+  // On screen, not disabled, and it takes pointer events: a control that
+  // does not take pointer events cannot be pressed by a user, and pressing
+  // it anyway would act on something the page has taken out of reach.
+  // The rest -- the size of the box, what covers it, whether it is still
+  // moving -- is the browser's own answer when it presses the element,
+  // and this code does not guess at it.
+  const __cguPressable = (n) => {
+    if (!__cguOnScreen(n)) return false;
+    if (!n || !n.getAttribute) return false;
+    if (n.disabled) return false;
+    if (n.getAttribute('aria-disabled') === 'true') return false;
+    const style = getComputedStyle(n);
+    if (style && style.pointerEvents === 'none') return false;
     return true;
   };
   // The path of a link, when it is a link of this site.
@@ -78,21 +96,27 @@
   // The control that opens ONE conversation's own menu, and the row it
   // sits in.
   //
-  // It sits next to the entry, in the same list row -- a few levels up,
-  // because the app wraps the entry in its own divs. The walk stops at a
-  // scope that holds several conversations: that is the sidebar's list,
-  // and a menu found there could belong to another conversation.
+  // The button has to be in the conversation's own ROW: an ancestor that
+  // holds exactly one conversation and exactly one menu control. The
+  // sidebar itself is not a row -- a sidebar that holds one conversation
+  // and one "More" button of its own would look like a row, and the
+  // button would be the sidebar's, not the conversation's. So the walk
+  // stops before the sidebar, and a conversation whose row cannot be
+  // found has no menu of its own: the flow says so instead of pressing
+  // somebody else's button.
   const __cguMenuButton = (entry) => {
-    let scope = entry;
+    const root = entry.closest('nav, aside, [role="navigation"]');
+    let scope = entry.parentElement;
     for (let depth = 0; depth < 4 && scope; depth += 1) {
+      if (scope === root) return null;
       const convos = __cguAll('a[href]', scope).filter(
         (a) => __cguUrlIds(a.getAttribute('href') || '').conversation,
       );
+      // A scope that holds several conversations is the list, not a row.
       if (convos.length > 1) return null;
       const buttons = __cguAll('button, [role="button"]', scope).filter(
         (n) =>
-          __cguOnScreen(n) &&
-          !n.disabled &&
+          __cguPressable(n) &&
           (/^(more|more options|more actions|options|open chat menu|conversation menu|chat menu|open menu)$/i.test(
             __cguLabel(n),
           ) ||
@@ -141,8 +165,11 @@
   // on the window to be of use to the next one.
   const __cguState = () => {
     const state = window.__cguState;
-    if (state && typeof state === 'object') return state;
-    const fresh = {seq: 0, owners: {}};
+    if (state && typeof state === 'object') {
+      if (!state.acted) state.acted = {};
+      return state;
+    }
+    const fresh = {seq: 0, owners: {}, acted: {}};
     window.__cguState = fresh;
     return fresh;
   };
@@ -214,6 +241,39 @@
     const fresh = __cguPopups().filter((p) => before.indexOf(__cguPopupName(p)) < 0);
     return fresh.filter((p) => __cguRelated(p, armed.trigger, armed.scope));
   };
+  // The control the BROWSER has to press.
+  //
+  // The page finds the control and proves whose it is; the browser
+  // presses it. `element.click()` dispatches an event without the
+  // browser's hit testing, so it can act on a control that is covered,
+  // has no size, or does not take pointer events -- a control no user
+  // could press, and for a project or a title that is the wrong thing
+  // to change. So the step hands the target over: it marks the one
+  // element it chose, and the caller presses that element through the
+  // browser, which does the hit testing and refuses what a user could
+  // not press.
+  const __cguTarget = (el) => {
+    const state = __cguState();
+    for (const node of __cguAll('[data-cgu-target]')) {
+      node.removeAttribute('data-cgu-target');
+    }
+    state.seq += 1;
+    const token = 'a' + state.seq;
+    el.setAttribute('data-cgu-target', token);
+    return '[data-cgu-target="' + token + '"]';
+  };
+  // Hand a control this step chose to the browser.
+  //
+  // The step does not press it itself: the caller presses it through the
+  // browser and then asks the step again, and the step reports what the
+  // page shows after that.
+  const __cguAct = (owner, target) => {
+    const state = __cguState();
+    state.acted[owner] = true;
+    return JSON.stringify({ok: false, act: {selector: __cguTarget(target), kind: 'click'}});
+  };
+  // Has this step already handed a control to the browser?
+  const __cguActed = (owner) => !!__cguState().acted[owner];
   // The controls a step needs, in ONE popup.
   //
   // The popup is the one the action opened -- never "the only one on the

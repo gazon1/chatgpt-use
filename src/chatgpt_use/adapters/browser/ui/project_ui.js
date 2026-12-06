@@ -69,8 +69,7 @@ __CGU_DOM_HELPERS__
   const create_controls = () =>
     __cguAll(CLICKABLE).filter(
       (n) =>
-        __cguOnScreen(n) &&
-        !n.disabled &&
+        __cguPressable(n) &&
         /^(new|create)\s+project$/i.test(__cguLabel(n) || __cguText(n)),
     );
   // The one container the project list is in.
@@ -142,6 +141,9 @@ __CGU_DOM_HELPERS__
   }
 
   if (cfg.step === 'open_new') {
+    // The control is already with the browser: what the page shows now
+    // is what the press did.
+    if (__cguActed('p-create')) return JSON.stringify({ok: true});
     const controls = create_control();
     if (controls.length > 1) {
       return fail(controls.length + ' new-project controls are on the page', controls.length);
@@ -153,10 +155,9 @@ __CGU_DOM_HELPERS__
       return fail('the page has no new-project control');
     }
     // The dialog this control opens is ours: it is the one that appears
-    // after this click.
+    // after this press. The control itself is the browser's to press.
     __cguArm('p-create', controls[0], null);
-    controls[0].click();
-    return JSON.stringify({ok: true});
+    return __cguAct('p-create', controls[0]);
   }
 
   if (cfg.step === 'name_field') {
@@ -201,6 +202,8 @@ __CGU_DOM_HELPERS__
   }
 
   if (cfg.step === 'confirm') {
+    // The create control is already with the browser.
+    if (__cguActed('p-confirm')) return JSON.stringify({ok: true});
     // The create control of the dialog that holds the name field.
     const popups = __cguOwned('p-create');
     if (popups.length > 1) {
@@ -221,11 +224,12 @@ __CGU_DOM_HELPERS__
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
       return fail('the create-project control is disabled');
     }
-    btn.click();
-    return JSON.stringify({ok: true});
+    return __cguAct('p-confirm', btn);
   }
 
   if (cfg.step === 'menu') {
+    // The menu control is already with the browser.
+    if (__cguActed('p-menu:' + cfg.convo)) return JSON.stringify({ok: true});
     // The menu of THIS conversation: the sidebar entry of that
     // conversation, and the control inside its own row. Another
     // conversation's menu is never the one that gets filed.
@@ -237,14 +241,16 @@ __CGU_DOM_HELPERS__
     const found = __cguMenuButton(entries[0]);
     if (!found) return fail('the conversation has no menu of its own');
     __cguMarkRow(cfg.convo, found.scope);
-    // The menu this click opens is ours; a menu that was already open
-    // belongs to somebody else.
+    // The menu this press opens is ours; a menu that was already open
+    // belongs to somebody else. The button itself is the browser's to
+    // press.
     __cguArm('p-menu', found.button, found.scope);
-    found.button.click();
-    return JSON.stringify({ok: true});
+    return __cguAct('p-menu:' + cfg.convo, found.button);
   }
 
   if (cfg.step === 'move') {
+    // The entry is already with the browser.
+    if (__cguActed('p-move:' + cfg.convo)) return JSON.stringify({ok: true});
     // The move-to-project entry, in the menu this conversation opened.
     const popups = __cguOwned('p-menu');
     if (popups.length > 1) {
@@ -261,13 +267,14 @@ __CGU_DOM_HELPERS__
     if (hits.length > 1) {
       return fail(hits.length + ' entries offer to move the chat', hits.length);
     }
-    // The picker this entry opens is ours.
+    // The picker this press opens is ours.
     __cguArm('p-move', hits[0], menu);
-    hits[0].click();
-    return JSON.stringify({ok: true});
+    return __cguAct('p-move:' + cfg.convo, hits[0]);
   }
 
   if (cfg.step === 'pick') {
+    // The project is already with the browser.
+    if (__cguActed('p-pick:' + cfg.convo)) return JSON.stringify({ok: true});
     // The project in the picker the move opened, matched by exact name.
     const popups = __cguOwned('p-move');
     if (popups.length > 1) {
@@ -284,8 +291,7 @@ __CGU_DOM_HELPERS__
       return fail(hits.length + ' entries in the picker are named ' + JSON.stringify(cfg.name), hits.length);
     }
     if (hits.length === 1) {
-      hits[0].click();
-      return JSON.stringify({ok: true, count: 1});
+      return __cguAct('p-pick:' + cfg.convo, hits[0]);
     }
     // A picker that has rendered and holds no project with that name is
     // evidence: another project is not this one. A picker that is still

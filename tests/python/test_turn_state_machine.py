@@ -457,7 +457,7 @@ class FakePage:
     async def project_ready(self, gizmo_id: str, timeout: float) -> bool:
         return True
 
-    async def press(self, key: str, timeout: float) -> None:
+    async def press(self, key: str, timeout: float, selector: str | None = None) -> None:
         self.presses += 1
         self.timeouts.append(timeout)
         if self.press_delay:

@@ -26,6 +26,7 @@ from typing import Any
 __all__ = [
     "READ_TIMEOUT",
     "STEP_WAIT",
+    "BrowserAction",
     "ScriptRunner",
     "as_bool",
     "as_int",
@@ -45,6 +46,14 @@ READ_TIMEOUT = 1.0
 
 #: Runs one page script and returns what the page answered.
 ScriptRunner = Callable[[str, float], Awaitable[Any]]
+
+#: Presses the control a page chose, through the browser.
+#:
+#: The page finds the control and proves whose it is; the browser presses
+#: it. The seam is one selector and one timeout: the browser does the hit
+#: testing, so a control that is covered, has no size, or does not take
+#: pointer events is refused by the browser instead of being acted on.
+BrowserAction = Callable[[str, float], Awaitable[None]]
 
 
 async def until_read(

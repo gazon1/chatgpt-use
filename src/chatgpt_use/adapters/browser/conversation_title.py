@@ -24,6 +24,7 @@ from typing import Any
 
 from .js_assets import json_value, render
 from .scripts import (
+    BrowserAction,
     ScriptRunner,
     as_mapping,
     as_text,
@@ -35,8 +36,8 @@ from .scripts import (
 
 __all__ = ["ConversationTitleUi", "KeyPresser", "js_chat_title"]
 
-#: Presses a key on the page, through the browser.
-KeyPresser = Callable[[str, float], Awaitable[None]]
+#: Presses a key on the page, through the browser, in a given control.
+KeyPresser = Callable[[str, float, str], Awaitable[None]]
 
 
 def js_chat_title(step: str, title: str = "", convo_id: str = "") -> str:
@@ -57,9 +58,17 @@ def js_chat_title(step: str, title: str = "", convo_id: str = "") -> str:
 class ConversationTitleUi:
     """The rename flow of the visible chat title."""
 
-    def __init__(self, run: ScriptRunner, press: KeyPresser | None = None) -> None:
+    def __init__(
+        self,
+        run: ScriptRunner,
+        press: KeyPresser | None = None,
+        click: BrowserAction | None = None,
+    ) -> None:
         self._run = run
         self._press = press
+        # The browser presses the control a step chose: the page finds it
+        # and proves whose it is, and the browser does the pressing.
+        self._click = click
 
     async def rename(self, title: str, convo_id: str, deadline: float) -> bool:
         """Set the visible title of the chat this tab is showing, and verify it.
@@ -81,22 +90,32 @@ class ConversationTitleUi:
     async def _commit(self, title: str, convo_id: str, deadline: float) -> bool:
         """Save the title: the dialog's own save control, or a real Enter.
 
-        The page says which of the two it has. The Enter is pressed through
-        the browser, so the page gets a key event it can trust — and a
-        rename that only looked saved is not a rename.
+        The page says which of the two it has. A save control is the
+        browser's to press: the page proved it belongs to the rename's own
+        dialog, and the browser presses it. The Enter is pressed through
+        the browser too, and IN the field the rename opened -- not wherever
+        the focus happens to be -- so the page gets a key event it can
+        trust, in the field it means. A rename that only looked saved is
+        not a rename.
 
         A press is a change: it is not made once the deadline is gone.
         """
         data = await self._ui("commit", deadline, title=title, convo_id=convo_id)
+        act = as_mapping(data.get("act"))
+        if act is not None:
+            if not await self._press_target(act, deadline):
+                return False
+            data = await self._ui("commit", deadline, title=title, convo_id=convo_id)
         if not data.get("ok"):
             return False
         if not data.get("enter"):
             return True
-        if self._press is None:
+        selector = as_text(data.get("selector"))
+        if self._press is None or not selector:
             return False
         if left(deadline) <= 0:
             return False
-        await self._press("Enter", left(deadline))
+        await self._press("Enter", left(deadline), selector)
         return True
 
     async def _read_back(self, title: str, convo_id: str, deadline: float) -> bool:
@@ -131,6 +150,15 @@ class ConversationTitleUi:
         """
 
         async def attempt() -> dict[str, Any]:
+            data = await self._ui(step, deadline, False, **cfg)
+            act = as_mapping(data.get("act"))
+            if act is None:
+                return data
+            # The page found the control and handed it over. The browser
+            # presses it, and the step is asked again: what it says now
+            # is what the page shows after that press.
+            if not await self._press_target(act, deadline):
+                return {"ok": False, "error": "the browser could not press the control"}
             return await self._ui(step, deadline, False, **cfg)
 
         def done(data: dict[str, Any]) -> bool:
@@ -142,6 +170,23 @@ class ConversationTitleUi:
         if expect is None:
             return True
         return as_text(data.get("value")) == expect
+
+    async def _press_target(self, act: dict[str, Any], deadline: float) -> bool:
+        """Let the browser press the control the page chose.
+
+        The page proved the control's identity; the browser decides whether
+        it can be pressed at all. A browser that refuses -- the control is
+        gone, covered, or has no size -- says so, and the step fails: a
+        press that may have happened is never pressed a second time.
+        """
+        selector = as_text(act.get("selector"))
+        if not selector or self._click is None:
+            return False
+        budget = left(deadline)
+        if budget <= 0:
+            return False
+        await self._click(selector, budget)
+        return True
 
     async def _ui(
         self, step: str, deadline: float, read: bool = False, /, **cfg: str

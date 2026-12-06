@@ -184,11 +184,22 @@ things happened:
 |---|---|---|
 | `{"ok": true, ...}` | the page did what was asked | the flow goes on |
 | `{"ok": false, "wait": true}` | nothing was touched: the control is not on the page yet | the step is asked again |
+| `{"ok": false, "act": {"selector": ...}}` | the page found the control, proved whose it is, and handed it to the browser | the browser presses it, and the step is asked again for what the page shows after that press |
 | `{"ok": false, ...}` | the step failed, and may have clicked | the flow stops; the step is never asked again |
 
 Only a read-only probe is polled. A mutating step that is asked twice would
 click twice, so the retry of a mutating step is allowed only when the page
 says that nothing happened.
+
+The page does not press anything itself. `element.click()` dispatches an
+event without the browser's hit testing, so it can act on a control that is
+covered, has no size, or does not take pointer events -- a control no user
+could press. So a mutating step marks the one element it chose
+(`data-cgu-target`), names it in the answer, and the flow asks the browser
+to press it: `chrome-use click <selector>`. The browser answers the
+questions the page cannot: the size of the box, what covers it, whether it is
+still moving. A browser that refuses says so, and the step fails: a press
+that may have happened is never pressed a second time.
 
 The two waits are two different functions, not one wait with a flag
 (`adapters/browser/scripts.py`):
@@ -228,6 +239,13 @@ an untrusted event would look like it had saved the title while nothing
 changed. The conversation's row is marked while its menu is open, so that a
 field opened inline stays bound to that conversation.
 
+The save control has to belong to the rename: the scope is the dialog or the
+form the field is in, and the nearest div is no proof of anything. Without a
+proven scope there is no save control to press, and the rename is saved by
+the Enter instead. That Enter is pressed in the field the rename opened --
+the page names the control, and the browser presses the key in it -- so that
+the key goes where it is meant to and not wherever the focus happens to be.
+
 ## The invariants
 
 These are the guarantees the browser flows are built to keep. They are stated
@@ -239,6 +257,8 @@ them quietly, and so that the tests have something concrete to assert.
 | Exact identity | The operation touches only the conversation and the project whose exact ids are confirmed. |
 | UI ownership | A popup, a field and an action belong to the very action and object that started the operation. The DOM has to say so: a popup that merely appeared after the click is not owned. |
 | Unique target | Zero matches mean wait or failure, more than one means ambiguity, exactly one is the only case that may continue. |
+| Browser actionability | A mutating control is pressed by the browser, with its own hit testing; the page only proves which control it is. |
+| Row-bound trigger | A conversation's own menu control has to sit in the conversation's own row; a control of the sidebar is never used for it. |
 | No blind retry | An uncertain result of a mutation does not license repeating it. |
 | Fresh postcondition | Success is confirmed by the state after the action, not by a state that was there before it. |
 | Exact input readback | A value that was set is saved only when the page holds exactly the value that was asked for. |
@@ -249,7 +269,7 @@ them quietly, and so that the tests have something concrete to assert.
 | Truthful submission | `Submitted.no/yes/unknown` reports what really happened to the send, not the status of the last step. |
 | Dry-run isolation | A dry run opens no browser, creates no conversation, changes no mapping and runs no tools. |
 
-Three of them carry the weight.
+Four of them carry the weight.
 
 **Identity and ownership are two different proofs.** Finding the right
 conversation by id is not enough; the menu, the dialog and the control have to
@@ -269,6 +289,15 @@ answered cannot be read as "nothing happened". The three cases are kept
 apart: the action certainly did not start, it certainly happened, and it may
 have happened with an unknown result — and the third case forbids the blind
 retry.
+
+**A press is the browser's, and the target is the row's.** The page proves
+which control it chose; the browser decides whether that control can be
+pressed at all, and a control no user could reach is not pressed. The
+control also has to be the conversation's own: the menu button has to sit in
+the conversation's own row, and a "More" button of the sidebar -- or of the
+toolbar -- is never taken for it, even when the sidebar holds one
+conversation and one button and looks like a row. When the row cannot be
+proven, the step says so instead of pressing somebody else's button.
 
 ### What proves a project membership
 

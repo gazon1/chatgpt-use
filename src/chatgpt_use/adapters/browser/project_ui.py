@@ -29,6 +29,7 @@ from typing import Any
 
 from .js_assets import json_value, render
 from .scripts import (
+    BrowserAction,
     ScriptRunner,
     as_int,
     as_mapping,
@@ -71,8 +72,12 @@ def js_project_ui(
 class ProjectUi:
     """The Project operations, through the page's own controls."""
 
-    def __init__(self, run: ScriptRunner) -> None:
+    def __init__(self, run: ScriptRunner, click: BrowserAction | None = None) -> None:
         self._run = run
+        # The browser presses the control a step chose. The page finds it
+        # and proves whose it is; the browser does the pressing, with its
+        # own hit testing.
+        self._click = click
 
     async def ensure_project(self, name: str, deadline: float) -> tuple[str, bool] | None:
         """The id of the project called `name`, created through the UI if needed.
@@ -238,6 +243,15 @@ class ProjectUi:
         """
 
         async def attempt() -> dict[str, Any]:
+            data = await self._ui(step, deadline, False, **cfg)
+            act = as_mapping(data.get("act"))
+            if act is None:
+                return data
+            # The page found the control and handed it over. The browser
+            # presses it, and the step is asked again: what it says now
+            # is what the page shows after that press.
+            if not await self._press_target(act, deadline):
+                return {"ok": False, "error": "the browser could not press the control"}
             return await self._ui(step, deadline, False, **cfg)
 
         def done(data: dict[str, Any]) -> bool:
@@ -249,6 +263,23 @@ class ProjectUi:
         if expect is None:
             return True
         return as_text(data.get("value")) == expect
+
+    async def _press_target(self, act: dict[str, Any], deadline: float) -> bool:
+        """Let the browser press the control the page chose.
+
+        The page proved the control's identity; the browser decides whether
+        it can be pressed at all. A browser that refuses -- the control is
+        gone, covered, or has no size -- says so, and the step fails: a
+        press that may have happened is never pressed a second time.
+        """
+        selector = as_text(act.get("selector"))
+        if not selector or self._click is None:
+            return False
+        budget = left(deadline)
+        if budget <= 0:
+            return False
+        await self._click(selector, budget)
+        return True
 
     async def _member(self, deadline: float, **cfg: str) -> bool:
         """Is the conversation in the project? Read back from the page.

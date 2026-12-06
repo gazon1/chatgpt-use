@@ -40,7 +40,26 @@ function page(html, url) {
   // jsdom has no execCommand: record what the probe asked for, against which node.
   dom.window.eval(`document.execCommand = (cmd, ui, value) => {
     (window.__exec = window.__exec || []).push([cmd, value === undefined ? null : value]); return true; };`);
-  const run = (name) => JSON.parse(dom.window.eval(probe(name)));
+  // The probes hand a control to the browser instead of pressing it
+  // themselves: `element.click()` dispatches an event without the
+  // browser's hit testing, so it can act on a control no user could
+  // press. The fixture plays the browser: it presses the control the
+  // probe chose, and asks the probe again for what the page shows after
+  // that press.
+  const run = (name) => {
+    const source = probe(name);
+    let answer = JSON.parse(dom.window.eval(source));
+    for (let i = 0; i < 4 && answer && answer.act; i += 1) {
+      const el = dom.window.document.querySelector(answer.act.selector);
+      if (!el) {
+        answer = {ok: false, error: "the control is gone before the browser pressed it"};
+        break;
+      }
+      el.click();
+      answer = JSON.parse(dom.window.eval(source));
+    }
+    return answer;
+  };
   run.doc = dom.window.document;
   run.window = dom.window;
   return run;
@@ -1970,6 +1989,110 @@ test("a title field that is gone after the value was set is not a title", () => 
   });
   const filled = chatTitle(run, {step: "set", title: "#3373"});
   assert.equal(filled.ok, false, JSON.stringify(filled));
+});
+
+test("a sidebar-level More button is not the conversation's menu", () => {
+  // One conversation in the sidebar, and a "More" button of the
+  // sidebar's own. The button is not in the conversation's row, so it
+  // is not the conversation's menu -- and the conversation has no menu
+  // of its own, which is what the step has to say.
+  const run = page(`<nav>
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More">…</button>
+    </nav>`);
+  let clicks = 0;
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => clicks++);
+  const answer = chatTitle(run, {step: "menu"});
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.equal(clicks, 0, "the sidebar's own button was not pressed");
+});
+
+test("a control that does not take pointer events is not pressed", () => {
+  // The page has taken the control out of the user's reach: it cannot
+  // be pressed, so it is not pressed.
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More" style="pointer-events: none">…</button>
+    </div></nav>`);
+  let clicks = 0;
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => clicks++);
+  const answer = chatTitle(run, {step: "menu"});
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.equal(clicks, 0, "a control that takes no pointer events is not pressed");
+});
+
+test("the Enter is pressed in the field the rename opened", () => {
+  const run = titledChat();
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename"}).ok, true);
+  assert.equal(chatTitle(run, {step: "set", title: "#3373"}).ok, true);
+  const commit = chatTitle(run, {step: "commit", title: "#3373"});
+  assert.equal(commit.enter, true, "the row has no save control: the Enter saves it");
+  assert.ok(commit.selector, "the commit names the control the Enter goes to");
+  const field = run.doc.querySelector(commit.selector);
+  assert.ok(field, "the control the Enter goes to is on the page");
+  assert.equal(field.tagName, "INPUT", "the Enter goes to the field, not to the page");
+});
+
+test("a save control of another dialog is not the rename's save control", () => {
+  // The rename's own dialog has no save control, and another dialog on
+  // the page has one. That button belongs to the other dialog: it is
+  // not in the scope that proves the ownership of a control, so it is
+  // not pressed, and the Enter saves the rename.
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">Old title</a>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
+    </div></nav>
+    <div role="menu" id="chat-menu" hidden><button role="menuitem" aria-controls="rename-dialog">Rename</button></div>
+    <div role="dialog" id="rename-dialog" hidden><input placeholder="Title"/></div>
+    <div role="dialog" id="other-dialog"><input placeholder="Note"/><button>Save</button></div>`);
+  let clicks = 0;
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    run.doc.querySelector("#chat-menu").removeAttribute("hidden");
+  });
+  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => {
+    run.doc.querySelector("#chat-menu").setAttribute("hidden", "");
+    run.doc.querySelector("#rename-dialog").removeAttribute("hidden");
+  });
+  run.doc.querySelector("#other-dialog button").addEventListener("click", () => {
+    clicks += 1;
+  });
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename"}).ok, true);
+  assert.equal(chatTitle(run, {step: "set", title: "#3373"}).ok, true);
+  const commit = chatTitle(run, {step: "commit", title: "#3373"});
+  assert.equal(commit.enter, true, "the rename's own dialog has no save control");
+  assert.equal(clicks, 0, "the other dialog's save control was not pressed");
+});
+
+test("a save control in a plain div is not proved to be the rename's", () => {
+  // The field sits in a plain div, and a Save button sits beside it. A
+  // div is no proof that the button belongs to this rename: the scope
+  // has to be the dialog or the form the field is in. So the Enter saves
+  // it, and the button is not pressed.
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">Old title</a>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
+    </div></nav>
+    <div role="menu" id="chat-menu" hidden><button role="menuitem">Rename</button></div>`);
+  let clicks = 0;
+  const row = run.doc.querySelector(".row");
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    run.doc.querySelector("#chat-menu").removeAttribute("hidden");
+  });
+  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => {
+    run.doc.querySelector("#chat-menu").setAttribute("hidden", "");
+    row.innerHTML = '<input value="Old title"/><button>Save</button>';
+    row.querySelector("button").addEventListener("click", () => {
+      clicks += 1;
+    });
+  });
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename"}).ok, true);
+  assert.equal(chatTitle(run, {step: "set", title: "#3373"}).ok, true);
+  const commit = chatTitle(run, {step: "commit", title: "#3373"});
+  assert.equal(commit.enter, true, "a plain div proves nothing about the button");
+  assert.equal(clicks, 0, "the save control was not pressed");
 });
 
 let failed = 0;

@@ -93,8 +93,8 @@ class FakeChrome:
     async def click(self, selector: str, *, timeout: float) -> None:
         self.calls.append(("click", selector))
 
-    async def press(self, key: str, *, timeout: float) -> None:
-        self.calls.append(("press", key))
+    async def press(self, key: str, *, timeout: float, selector: str | None = None) -> None:
+        self.calls.append(("press", key, selector))
 
     async def upload(self, paths: Any, *, timeout: float) -> None:
         self.calls.append(("upload", tuple(paths)))

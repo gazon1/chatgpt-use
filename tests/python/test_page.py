@@ -106,7 +106,7 @@ class FakeChrome:
     async def click(self, selector: str, *, timeout: float) -> None:
         return None
 
-    async def press(self, key: str, *, timeout: float) -> None:
+    async def press(self, key: str, *, timeout: float, selector: str | None = None) -> None:
         return None
 
     async def open(self, url: str, *, timeout: float, profile: str | None = None) -> None:
