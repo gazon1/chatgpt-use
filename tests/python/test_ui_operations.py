@@ -299,3 +299,20 @@ def test_a_target_without_a_visible_proof_is_not_pressed() -> None:
 
     assert renamed is False
     assert clicks == [], "a control the page did not show was pressed"
+
+
+def test_a_target_without_a_proof_of_identity_is_not_pressed() -> None:
+    """A proof that says nothing about the identification is no proof."""
+    clicks: list[str] = []
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
+
+    evidence = proof(TARGET)
+    del evidence["why"]
+    port = _menu_with(TARGET, evidence)
+
+    renamed = asyncio.run(ConversationTitleUi(port, None, click).rename("#3373", "c", _deadline()))
+
+    assert renamed is False
+    assert clicks == [], "a control without a proof of its identity was pressed"

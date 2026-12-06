@@ -511,6 +511,9 @@ def test_a_reused_conversation_the_page_cannot_place_is_refused(project_rig: Rig
     assert raised.value.submitted is Submitted.no
     assert seen == [], "the conversation was latched anyway"
     assert "could not tell" in raised.value.message, raised.value.message
+    assert not any(call[0] == "click" for call in project_rig.chromes[0].calls), (
+        "something was pressed"
+    )
 
 
 def test_a_reused_conversation_no_longer_in_the_project_is_refused(project_rig: Rig) -> None:
