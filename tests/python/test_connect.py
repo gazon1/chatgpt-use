@@ -46,8 +46,9 @@ class World:
     project_id: str = "gizmo-1"
     #: Whether the page's own project list holds the project at all.
     project_found: bool = True
-    #: Whether the conversation is in that project.
-    member: bool = True
+    #: Where the page says the conversation lives: "member", "not_member"
+    #: or "unknown" -- three answers, not two.
+    membership: str = "member"
 
 
 class FakeChrome:
@@ -427,7 +428,11 @@ class ProjectAwareChrome(FakeChrome):
                 return {"ok": False, "error": "no project", "count": 0, "ready": True}
             return {"ok": True, "id": self.world.project_id, "count": 1, "ready": True}
         if step == "member":
-            return {"ok": True, "member": self.world.member}
+            return {
+                "ok": True,
+                "member": self.world.membership == "member",
+                "state": self.world.membership,
+            }
         if NAMED_CONVO in js and "location" in js:
             self.opened.append("in-place")
             return {"ok": True}
@@ -481,7 +486,7 @@ def test_a_reused_conversation_in_the_project_is_used(project_rig: Rig) -> None:
 
 def test_a_reused_conversation_moved_to_another_project_is_refused(project_rig: Rig) -> None:
     """It is not in the project any more: the run stops before the prompt."""
-    project_rig.world.member = False
+    project_rig.world.membership = "not_member"
     seen: list[str] = []
 
     with pytest.raises(AppError) as raised:
@@ -489,6 +494,23 @@ def test_a_reused_conversation_moved_to_another_project_is_refused(project_rig: 
 
     assert raised.value.submitted is Submitted.no
     assert seen == [], "the conversation was latched anyway"
+
+
+def test_a_reused_conversation_the_page_cannot_place_is_refused(project_rig: Rig) -> None:
+    """A page that cannot say where the conversation lives is refused too.
+
+    It is refused, but it is not refused as if the page had said the
+    conversation is elsewhere: the message says what is actually known.
+    """
+    project_rig.world.membership = "unknown"
+    seen: list[str] = []
+
+    with pytest.raises(AppError) as raised:
+        _reuse(project_rig, "MyProject", seen)
+
+    assert raised.value.submitted is Submitted.no
+    assert seen == [], "the conversation was latched anyway"
+    assert "could not tell" in raised.value.message, raised.value.message
 
 
 def test_a_reused_conversation_no_longer_in_the_project_is_refused(project_rig: Rig) -> None:
@@ -515,7 +537,7 @@ def test_a_run_without_a_project_checks_nothing(project_rig: Rig) -> None:
 
 def test_a_refused_reuse_sends_no_prompt(project_rig: Rig) -> None:
     """The run stops before the prompt -- and a rerun stops the same way."""
-    project_rig.world.member = False
+    project_rig.world.membership = "not_member"
     seen: list[str] = []
 
     for _ in range(2):

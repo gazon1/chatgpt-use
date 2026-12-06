@@ -344,6 +344,8 @@ identification.
 | I5 | Truthful submission | `Submitted.no/yes/unknown` reports what really happened to the send. `no` is said only when the prompt was not sent -- a dry run, a failure before the prompt, a membership that does not hold -- and a required membership is confirmed before the prompt goes out. |
 | I6 | A new conversation gets its title | A conversation that has just been given an id is titled at the latch, so a review that breaks later still leaves a named chat behind. |
 | I7 | A reused conversation keeps its title | Reopening a named conversation sets the title again and reads it back; a title that is already there is not a reason to skip the check for the expected project. |
+| I22 | No id, no rename | A title is set only on a conversation that has an id. Without one there is nothing to rename: the outcome keeps its own state, and no title failure is invented for a conversation that does not exist. |
+| I23 | A title failure does not change the submission | The state of the prompt is the outcome's own answer. A rename that failed does not turn a sent prompt into an unsent one, and does not turn an unsent one into a sent one. |
 
 ### The UI operation
 
@@ -356,6 +358,12 @@ identification.
 | I12 | A target selector cannot be reused | Every target token carries the operation id and a per-operation sequence number, so a selector of one operation cannot name the control of another. |
 | I13 | Cleanup takes only its own | The cleanup removes its own state, its own target markers and its own popup names, and leaves the state of another operation alone. It runs after a failure as well, and a cleanup that fails does not fail the operation. |
 | I14 | Membership is three-valued | A membership is `member`, `not_member` or `unknown`. `unknown` is not `not_member`: it never moves a conversation and never reports a move that did not happen. |
+| I19 | An unknown is never a "no" | `not_member` is said only when the page in front of us proves the conversation is somewhere else -- another project's URL, or a breadcrumb that names another project. A link the app left behind in the sidebar proves neither membership nor its absence. |
+| I20 | The three values cross the boundary | `Membership` is an enum from the page script to the caller. No boolean is squeezed out of it on the way: a caller that cannot tell "elsewhere" from "silent" would move a conversation on the strength of a page that said nothing. |
+| I21 | The global navigation is not a project list | The sidebar is on every page and lists the conversations of every project, so a link in it says nothing about what the project in front of us holds. On a project's own page only the content of that page is a witness of its list. |
+| I24 | The action and the evidence are about one target | The control the browser presses is the control the proof describes: the same selector, a proven owner, a reason why the identification is trustworthy, and a control on the screen. A proof of another control, a proof without an owner, a proof without visibility, or a selector of another operation is not a proof of this one -- and the browser presses nothing. |
+| I25 | Nothing is pressed twice | A step that may have pressed something is not asked again; a step that reports "wait" has touched nothing and is asked again. |
+| I26 | An unknown structure is a safe refusal | A structure the page does not describe is not guessed at: no container is picked by counting links, and no control is taken for another one. The step reports what it could not prove and changes nothing. |
 
 ### Identification and action
 
@@ -409,13 +417,21 @@ A membership is proven by one of three witnesses, and by no weaker one:
 A link the app left behind in the sidebar is not a witness: a stale link
 survives a move that never happened. A link in the body of the chat is not a
 witness either: a message may mention a project the conversation is not in.
+The sidebar is not a witness at all -- it is on every page and lists the
+conversations of every project, so on a project's own page it says nothing
+about what that project holds; only the content of that page is a witness of
+its list.
+
 The witnesses give three answers, not two. A page that shows the
 conversation under the project in its own list, or a breadcrumb that names the
 project, says **member**. A page that shows the conversation somewhere else
-altogether says **not_member**. A page that says neither -- no breadcrumb, no
+altogether says **not_member**: another project's URL, or a breadcrumb that
+names another project. A page that says neither -- no breadcrumb, no
 project-scoped link, nothing to read -- says **unknown**, and an unknown is
 not a not_member: it does not move the conversation and it does not report a
-move that did not happen. The run stops before the prompt in that case too.
+move that did not happen. The run stops before the prompt in that case too,
+and it says so in those words: a page that says nothing is not a page that
+says no.
 That is why the move reads the state it starts from — a conversation that
 already reads as a member is not moved again, and the proof is about the
 transition.
@@ -430,6 +446,9 @@ before the prompt is sent:
   the page;
 - a membership that does not hold ends the run with `submitted=no`, before
   the prompt and before the id is latched;
+- a membership the page cannot tell ends the run the same way, and says
+  that the page could not tell -- a page that says nothing is not a page
+  that says no;
 - the conversation is **not** moved automatically — that would be a different
   contract, and this one does not have it;
 - an empty `--project` means no project is required, and nothing is checked.

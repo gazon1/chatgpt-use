@@ -19,7 +19,7 @@ from chatgpt_use.application import workflows
 from chatgpt_use.application.requests import ReviewRequest
 from chatgpt_use.application.use_cases import AgentWorkflowPorts, Ports
 from chatgpt_use.application.use_cases import execute as execute_request
-from chatgpt_use.domain.errors import RequestStatus, Submitted
+from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from chatgpt_use.domain.packets import ToolOutcome, ToolResult
 from chatgpt_use.infrastructure.conversations import ConversationStore
 from chatgpt_use.infrastructure.paths import Paths
@@ -47,7 +47,9 @@ class FakeTurn:
         conversation_id: str | None = None,
         order: list[str] | None = None,
         latch_id: str | None = None,
+        late_id: str | None = None,
         raise_on_call: int | None = None,
+        not_submitted_on_call: int | None = None,
         latch_budget: float | None = None,
     ) -> None:
         self.replies = list(replies)
@@ -55,7 +57,9 @@ class FakeTurn:
         self.conversation_id = conversation_id
         self.order = order if order is not None else []
         self.latch_id = latch_id
+        self.late_id = late_id
         self.raise_on_call = raise_on_call
+        self.not_submitted_on_call = not_submitted_on_call
         self.latch_budget = latch_budget
         self._hooks: list[Any] = []
 
@@ -65,6 +69,12 @@ class FakeTurn:
     async def run(self, message: str, *, budget: float | None = None, images: Any = ()) -> str:
         self.sent.append(message)
         self.order.append("prompt")
+        if self.not_submitted_on_call is not None and len(self.sent) == self.not_submitted_on_call:
+            raise AppError(
+                ErrorKind.not_submitted,
+                "the prompt was not sent: the page was closed",
+                submitted=Submitted.no,
+            )
         if self.raise_on_call is not None and len(self.sent) == self.raise_on_call:
             raise RuntimeError("the turn died")
         if self.conversation_id is None and self.latch_id is not None:
@@ -76,7 +86,13 @@ class FakeTurn:
                 left = 30.0 if budget is None else float(budget)
             for hook in self._hooks:
                 await hook(self.latch_id, left)
-        return self.replies[min(len(self.sent), len(self.replies)) - 1]
+        reply = self.replies[min(len(self.sent), len(self.replies)) - 1]
+        if self.late_id is not None and self.conversation_id is None:
+            # The id shows up AFTER the last turn, without a latch: the
+            # conversation exists, but nothing announced it while it was
+            # being born.
+            self.conversation_id = self.late_id
+        return reply
 
 
 class FakeSession:
@@ -484,7 +500,9 @@ def test_a_title_that_cannot_be_set_after_the_review_keeps_the_review(
     """The review happened; the title is what failed, and both are reported."""
     monkeypatch.chdir(repo)
     order: list[str] = []
-    session = FakeSession(FakeTurn(REVIEW_REPLIES, order=order), order=order, title_ok=False)
+    session = FakeSession(
+        FakeTurn(REVIEW_REPLIES, order=order, late_id="c-late"), order=order, title_ok=False
+    )
     outcome = asyncio.run(
         workflows.run_review(
             ReviewRequest(base="main", chat_title="#3373"),
@@ -499,6 +517,81 @@ def test_a_title_that_cannot_be_set_after_the_review_keeps_the_review(
     assert outcome.error is not None
     assert outcome.error.submitted is Submitted.yes
     assert outcome.text == "the review"
+
+
+def test_a_send_that_failed_never_reaches_the_title(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt that was never sent has no conversation to name.
+
+    The rename is not attempted: there is nothing to rename, and the
+    failure it would report is a failure of a conversation that does not
+    exist.
+    """
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(
+        FakeTurn(REVIEW_REPLIES, order=order, not_submitted_on_call=1), order=order
+    )
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="#3373"),
+            channel_factory=lambda _options: FakeChannel(session),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert outcome.error.submitted is Submitted.no, "the prompt was never sent"
+    assert session.titles == [], "there was no conversation to name"
+
+
+def test_a_review_without_a_conversation_id_never_renames(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No id, no rename: the outcome of the review is left as it is."""
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(FakeTurn(REVIEW_REPLIES, order=order), order=order)
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="#3373"),
+            channel_factory=lambda _options: FakeChannel(session),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert session.titles == [], "a conversation without an id cannot be renamed"
+    assert outcome.status is RequestStatus.completed, outcome.error
+
+
+def test_a_rename_that_failed_does_not_send_the_prompt_again(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed rename is not a reason to send anything again."""
+    monkeypatch.chdir(repo)
+    order: list[str] = []
+    session = FakeSession(
+        FakeTurn(REVIEW_REPLIES, order=order, late_id="c-late"), order=order, title_ok=False
+    )
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", chat_title="#3373"),
+            channel_factory=lambda _options: FakeChannel(session),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=worktree.GitWorktree(),
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert len(session.turn.sent) == len(REVIEW_REPLIES), "the prompt was sent once"
+    assert len(session.titles) == 1, "the title was tried once, not in a loop"
 
 
 def test_a_review_that_breaks_after_the_id_still_leaves_a_named_conversation(

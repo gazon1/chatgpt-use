@@ -21,6 +21,7 @@ import pytest
 
 from chatgpt_use.adapters.browser.conversation import Conversation
 from chatgpt_use.adapters.browser.page import SEND_BUTTON_SELECTOR
+from chatgpt_use.adapters.browser.project_ui import Membership
 from chatgpt_use.adapters.browser.turn import (
     EXPIRED_DIALOG_WINDOW,
     EXPIRED_RECOVERY_GRACE,
@@ -517,8 +518,8 @@ class FakePage:
     async def find_project(self, name: str, timeout: float) -> str | None:
         return None
 
-    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> bool:
-        return True
+    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> Membership:
+        return Membership.MEMBER
 
     async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
         if self.server_final_error is not None:

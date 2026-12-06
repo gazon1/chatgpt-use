@@ -19,8 +19,24 @@ from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation_title import ConversationTitleUi
 from chatgpt_use.adapters.browser.project_ui import ProjectUi
 
-#: The proof a step sends with the control it chose.
-PROOF = {"found": True, "unique": True, "owner": "the conversation", "why": "the only one"}
+#: The selector of a target, with the operation's id in it. The id is
+#: random, so the answers write a placeholder and the port fills in the
+#: id of the operation the call belonged to.
+TARGET = '[data-cgu-target="a{op}-1"]'
+
+
+def proof(selector: str, **overrides: Any) -> dict[str, Any]:
+    """The proof of the control a step chose."""
+    found = {
+        "found": True,
+        "unique": True,
+        "visible": True,
+        "owner": "the conversation",
+        "why": "the only one",
+        "selector": selector,
+    }
+    found.update(overrides)
+    return found
 
 
 def _deadline() -> float:
@@ -52,7 +68,23 @@ class RecordingPort:
         queue = self.answers.get(step.group(1))
         if not queue:
             return {"ok": False, "error": f"no answer for {step.group(1)}"}
-        return queue.pop(0) if len(queue) > 1 else queue[0]
+        return _with_op(queue.pop(0) if len(queue) > 1 else queue[0], op.group(1))
+
+
+def _with_op(answer: Any, op_id: str) -> Any:
+    """Put the operation's id into the selectors the answer names.
+
+    A selector of another operation is never pressed, so the answers
+    write a placeholder and the port fills in the id of the operation the
+    call belonged to.
+    """
+    if isinstance(answer, dict):
+        return {key: _with_op(value, op_id) for key, value in answer.items()}
+    if isinstance(answer, list):
+        return [_with_op(value, op_id) for value in answer]
+    if isinstance(answer, str):
+        return answer.replace("{op}", op_id)
+    return answer
 
 
 @pytest.fixture(autouse=True)
@@ -168,8 +200,8 @@ def test_a_control_the_page_cannot_see_is_not_pressed() -> None:
             "menu": [
                 {
                     "ok": False,
-                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
-                    "evidence": dict(PROOF, visible=False),
+                    "act": {"selector": TARGET, "action": "click"},
+                    "evidence": proof(TARGET, visible=False),
                 }
             ]
         }
@@ -179,3 +211,91 @@ def test_a_control_the_page_cannot_see_is_not_pressed() -> None:
 
     assert renamed is False
     assert clicks == [], "a control the page cannot see was pressed anyway"
+
+
+def _menu_with(target: str, evidence: dict[str, Any]) -> RecordingPort:
+    """A port whose menu step hands the browser one target."""
+    return RecordingPort(
+        {
+            "menu": [
+                {
+                    "ok": False,
+                    "act": {"selector": target, "action": "click"},
+                    "evidence": evidence,
+                }
+            ]
+        }
+    )
+
+
+def test_a_target_of_another_operation_is_not_pressed() -> None:
+    """A selector of another operation is not this operation's control.
+
+    The operation's id is in the name of every target it leaves on the
+    page, so a control of another operation cannot be picked up by
+    accident -- and a target that says so is not pressed.
+    """
+    clicks: list[str] = []
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
+
+    # A target of a different operation: its name carries another id.
+    other = '[data-cgu-target="a' + "elsewhere" + '1-1"]'
+    port = _menu_with(other, proof(other))
+
+    renamed = asyncio.run(ConversationTitleUi(port, None, click).rename("#3373", "c", _deadline()))
+
+    assert renamed is False
+    assert clicks == [], "a control of another operation was pressed"
+
+
+def test_a_proof_of_another_control_is_not_pressed() -> None:
+    """The proof has to be about the control the action names.
+
+    A page that proves one control and hands over another has proved
+    nothing about the control that is about to be pressed.
+    """
+    clicks: list[str] = []
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
+
+    port = _menu_with(TARGET, proof('[data-cgu-target="a{op}-2"]'))
+
+    renamed = asyncio.run(ConversationTitleUi(port, None, click).rename("#3373", "c", _deadline()))
+
+    assert renamed is False
+    assert clicks == [], "a control without a proof of its own was pressed"
+
+
+def test_a_target_without_an_owner_is_not_pressed() -> None:
+    """A control nobody owns is not pressed."""
+    clicks: list[str] = []
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
+
+    port = _menu_with(TARGET, proof(TARGET, owner=""))
+
+    renamed = asyncio.run(ConversationTitleUi(port, None, click).rename("#3373", "c", _deadline()))
+
+    assert renamed is False
+    assert clicks == [], "a control without an owner was pressed"
+
+
+def test_a_target_without_a_visible_proof_is_not_pressed() -> None:
+    """A proof that does not say the control is on the screen is no proof."""
+    clicks: list[str] = []
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
+
+    evidence = proof(TARGET)
+    del evidence["visible"]
+    port = _menu_with(TARGET, evidence)
+
+    renamed = asyncio.run(ConversationTitleUi(port, None, click).rename("#3373", "c", _deadline()))
+
+    assert renamed is False
+    assert clicks == [], "a control the page did not show was pressed"

@@ -475,53 +475,59 @@ __CGU_DOM_HELPERS__
         const area = n.closest(PROJECT_AREA);
         return !area || area === n;
       });
-      const shows = crumbs.some((crumb) =>
+      const project_link = (crumb) =>
         __cguAll('a[href]', crumb).some((a) => {
           if (!__cguOnScreen(a)) return false;
           if (__cguInPopup(a)) return false;
           const ids = __cguUrlIds(a.getAttribute('href') || '');
-          return ids.project === cfg.gizmo && !ids.conversation;
-        }),
-      );
-      if (shows) return answer('member');
-      if (crumbs.length) {
-        // The breadcrumb is there and it does not name our project: the
-        // conversation is in another project, or in none.
+          return !!ids.project && !ids.conversation;
+        });
+      if (crumbs.some(project_link)) {
+        const ours = crumbs.some((crumb) =>
+          __cguAll('a[href]', crumb).some((a) => {
+            if (!__cguOnScreen(a)) return false;
+            if (__cguInPopup(a)) return false;
+            const ids = __cguUrlIds(a.getAttribute('href') || '');
+            return ids.project === cfg.gizmo && !ids.conversation;
+          }),
+        );
+        if (ours) return answer('member');
+        // The breadcrumb names another project: the page itself says
+        // where the conversation lives, and it is not ours.
         return answer('not_member');
       }
       if (here.project) {
         // The app opened the conversation under another project.
         return answer('not_member');
       }
-      // No breadcrumb, and no project in the URL: the page has not said
-      // where the conversation lives. It says so only once it has shown
-      // the conversation itself -- and even then a link into our project
-      // is not proof that it is there, only that it may be.
-      const entries = __cguSidebarConvoLinks(cfg.convo);
-      if (!entries.length) return answer('unknown');
-      const ours = entries.some((a) => {
-        const ids = __cguUrlIds(a.getAttribute('href') || '');
-        return ids.project === cfg.gizmo;
-      });
-      return answer(ours ? 'unknown' : 'not_member');
+      // Nothing on the page says where the conversation lives. The
+      // sidebar is not a witness: a link the app left behind there is
+      // stale after a move, and its absence proves nothing either. A
+      // page that says nothing says UNKNOWN -- and an unknown is not a
+      // not_member, so nothing is moved on the strength of it.
+      return answer('unknown');
     }
     if (here.project === cfg.gizmo) {
       // The page is the project: its own list holds the conversation, or
-      // it does not -- but only once that list has rendered.
-      const listed = __cguAll('a[href]').some((a) => {
-        if (!__cguOnScreen(a)) return false;
-        if (!a.closest('nav, aside, [role="navigation"]')) return false;
+      // it does not -- but only once that list has rendered. The list is
+      // the page's own content: the sidebar is on every page and lists
+      // the conversations of every project, so a link in it says
+      // nothing about what THIS project shows.
+      const ours = __cguContentLinks().filter((a) => {
         const ids = __cguUrlIds(a.getAttribute('href') || '');
-        return ids.project === cfg.gizmo && ids.conversation === cfg.convo;
+        return ids.project === cfg.gizmo && !!ids.conversation;
       });
-      if (listed) return answer('member');
-      const rendered = __cguAll('nav, aside, [role="navigation"]').some((area) =>
-        __cguAll('a[href]', area).some((a) => {
-          if (!__cguOnScreen(a)) return false;
-          return !!__cguUrlIds(a.getAttribute('href') || '').conversation;
-        }),
-      );
-      return answer(rendered ? 'not_member' : 'unknown');
+      if (ours.some((a) => __cguUrlIds(a.getAttribute('href') || '').conversation === cfg.convo)) {
+        return answer('member');
+      }
+      if (ours.length) {
+        // The project's own list has rendered, and it does not hold the
+        // conversation: it is somewhere else.
+        return answer('not_member');
+      }
+      // The list of this project has not rendered, or the page shows
+      // nothing of it: the absence of the conversation proves nothing.
+      return answer('unknown');
     }
     // The page is about neither of them: it cannot say anything.
     return answer('unknown');

@@ -110,6 +110,20 @@
   // conversation's place, and is no evidence of where it lives.
   const __cguSidebarConvoLinks = (convoId) =>
     __cguConvoLinks(convoId).filter((a) => a.closest('nav, aside, [role="navigation"]'));
+  // The links of the page's OWN content -- not the app's navigation.
+  //
+  // The sidebar is a navigation area on every page, and it lists the
+  // conversations of every project. A link in it is not the list of THIS
+  // project, so it cannot say whether this project has rendered its own
+  // list: the sidebar is where the app remembers what it knows, not
+  // where a project shows what it holds.
+  const __cguContentLinks = () =>
+    __cguAll('a[href]').filter((a) => {
+      if (!__cguOnScreen(a)) return false;
+      if (__cguInPopup(a)) return false;
+      if (a.closest('nav, aside, [role="navigation"]')) return false;
+      return true;
+    });
   // The control that opens ONE conversation's own menu, and the row it
   // sits in.
   //

@@ -47,7 +47,7 @@ from ...domain.turn import (
 from .chrome_use import ChromeUse
 from .conversation_title import ConversationTitleUi
 from .js_assets import json_value, render
-from .project_ui import ProjectUi
+from .project_ui import Membership, ProjectUi
 from .scripts import as_bool, as_int, as_mapping, as_text
 
 __all__ = [
@@ -415,12 +415,17 @@ class Page(Protocol):
         """
         ...
 
-    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> bool:
-        """Is the conversation in the project called `name`?
+    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> Membership:
+        """Where the page says the conversation lives, in the project `name`.
 
         Read from the page, and only from a page that is about this
         conversation and this project: a link the app left behind in a
         sidebar is not proof.
+
+        The answer keeps its three values: a page that says the
+        conversation is elsewhere and a page that says nothing are
+        different facts, and the caller has to be able to tell them
+        apart.
         """
         ...
 
@@ -673,8 +678,8 @@ class ChromeUsePage:
         deadline = time.monotonic() + timeout
         return await self._projects.find_project(name, deadline)
 
-    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> bool:
-        """Is the conversation in the project called `name`?"""
+    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> Membership:
+        """Where the page says the conversation lives, in the project `name`."""
         deadline = time.monotonic() + timeout
         return await self._projects.verify_membership(convo_id, name, deadline)
 

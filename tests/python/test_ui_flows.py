@@ -20,10 +20,36 @@ from chatgpt_use.adapters.browser.conversation_title import ConversationTitleUi
 from chatgpt_use.adapters.browser.project_ui import ProjectUi
 from chatgpt_use.domain.errors import AppError, ErrorKind
 
+
 #: The proof a step sends with the control it chose. The flow checks it
 #: before the browser presses anything: a mutation without a proof of what
 #: it mutates is a mutation of the wrong object.
-PROOF = {"found": True, "unique": True, "owner": "the conversation", "why": "the only one"}
+def proof(selector: str, **overrides: Any) -> dict[str, Any]:
+    """The proof of the control a step chose.
+
+    The proof is about THAT control: the same selector, a proven owner, a
+    reason why the identification is trustworthy, and a control that is on
+    the screen. A proof that names another control is not a proof of this
+    one, and the browser presses nothing.
+    """
+    found = {
+        "found": True,
+        "unique": True,
+        "visible": True,
+        "owner": "the conversation",
+        "why": "the only one",
+        "selector": selector,
+    }
+    found.update(overrides)
+    return found
+
+
+#: The selector of a target, with the operation's id in it. The id is
+#: random, so the answers write a placeholder and the port fills in the
+#: id of the operation the call belonged to.
+TARGET = '[data-cgu-target="a{op}-1"]'
+#: The next target of the same operation.
+TARGET2 = '[data-cgu-target="a{op}-2"]'
 
 
 def _deadline() -> float:
@@ -46,12 +72,17 @@ class FakeScripts:
         self.steps: list[str] = []
         #: The timeout every step was given, in order.
         self.timeouts: list[float] = []
+        #: The operation every call belonged to, in order.
+        self.ops: list[str] = []
 
     async def __call__(self, script: str, timeout: float) -> Any:
         found = re.search(r'step: "([a-z_]+)"', script)
         assert found is not None, script
         step = found.group(1)
+        op = re.search(r'op: "([a-z0-9]*)"', script)
+        assert op is not None, script
         self.steps.append(step)
+        self.ops.append(op.group(1))
         self.timeouts.append(timeout)
         delay = self.sleeps.get(step)
         if delay:
@@ -59,7 +90,23 @@ class FakeScripts:
         queue = self.answers.get(step)
         if not queue:
             return {"ok": False, "error": f"no answer for {step}"}
-        return queue.pop(0) if len(queue) > 1 else queue[0]
+        return _with_op(queue.pop(0) if len(queue) > 1 else queue[0], op.group(1))
+
+
+def _with_op(answer: Any, op_id: str) -> Any:
+    """Put the operation's id into the selectors the answer names.
+
+    A selector of another operation is never pressed, so the answers
+    write a placeholder and the port fills in the id of the operation the
+    call belonged to.
+    """
+    if isinstance(answer, dict):
+        return {key: _with_op(value, op_id) for key, value in answer.items()}
+    if isinstance(answer, list):
+        return [_with_op(value, op_id) for value in answer]
+    if isinstance(answer, str):
+        return answer.replace("{op}", op_id)
+    return answer
 
 
 @pytest.fixture(autouse=True)
@@ -220,8 +267,8 @@ def test_a_rename_without_a_save_control_is_saved_by_a_real_enter() -> None:
                 {
                     "ok": True,
                     "enter": True,
-                    "selector": '[data-cgu-target="a3"]',
-                    "evidence": PROOF,
+                    "selector": TARGET,
+                    "evidence": proof(TARGET),
                 }
             ],
             "read": [{"title": "#3373"}],
@@ -231,7 +278,9 @@ def test_a_rename_without_a_save_control_is_saved_by_a_real_enter() -> None:
     renamed = asyncio.run(ConversationTitleUi(port, press).rename("#3373", "convo-1", _deadline()))
 
     assert renamed is True
-    assert pressed == [("Enter", '[data-cgu-target="a3"]')], "the Enter went to the named field"
+    assert pressed == [("Enter", f'[data-cgu-target="a{port.ops[0]}-1"]')], (
+        "the Enter went to the named field"
+    )
 
 
 def test_a_rename_that_needs_a_key_and_cannot_press_one_is_not_a_rename() -> None:
@@ -245,8 +294,8 @@ def test_a_rename_that_needs_a_key_and_cannot_press_one_is_not_a_rename() -> Non
                 {
                     "ok": True,
                     "enter": True,
-                    "selector": '[data-cgu-target="a3"]',
-                    "evidence": PROOF,
+                    "selector": TARGET,
+                    "evidence": proof(TARGET),
                 }
             ],
         }
@@ -283,8 +332,8 @@ def test_a_rename_with_a_save_control_does_not_press_a_key() -> None:
             "commit": [
                 {
                     "ok": False,
-                    "act": {"selector": '[data-cgu-target="a2"]', "action": "click"},
-                    "evidence": PROOF,
+                    "act": {"selector": TARGET, "action": "click"},
+                    "evidence": proof(TARGET),
                 },
                 {"ok": True, "enter": False},
             ],
@@ -298,7 +347,9 @@ def test_a_rename_with_a_save_control_does_not_press_a_key() -> None:
 
     assert renamed is True
     assert pressed == []
-    assert clicks == ['[data-cgu-target="a2"]'], "the browser pressed the dialog's own save control"
+    assert clicks == [f'[data-cgu-target="a{port.ops[0]}-1"]'], (
+        "the browser pressed the dialog's own save control"
+    )
 
 
 # -- the deadline is absolute -----------------------------------------------
@@ -370,8 +421,8 @@ def test_a_control_the_browser_pressed_continues_its_step() -> None:
             "menu": [
                 {
                     "ok": False,
-                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
-                    "evidence": PROOF,
+                    "act": {"selector": TARGET, "action": "click"},
+                    "evidence": proof(TARGET),
                 },
                 {"ok": True},
             ],
@@ -387,7 +438,9 @@ def test_a_control_the_browser_pressed_continues_its_step() -> None:
     )
 
     assert renamed is True
-    assert clicks == ['[data-cgu-target="a1"]'], "the browser pressed the control the page chose"
+    assert clicks == [f'[data-cgu-target="a{port.ops[0]}-1"]'], (
+        "the browser pressed the control the page chose"
+    )
     assert port.steps == ["menu", "menu", "rename", "set", "commit", "read", "cleanup"]
 
 
@@ -404,8 +457,8 @@ def test_a_control_the_browser_refused_is_not_pressed_again() -> None:
             "menu": [
                 {
                     "ok": False,
-                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
-                    "evidence": PROOF,
+                    "act": {"selector": TARGET, "action": "click"},
+                    "evidence": proof(TARGET),
                 }
             ],
         }
@@ -414,7 +467,9 @@ def test_a_control_the_browser_refused_is_not_pressed_again() -> None:
     with pytest.raises(AppError):
         asyncio.run(ConversationTitleUi(port, None, click).rename("#3373", "convo-1", _deadline()))
 
-    assert clicks == ['[data-cgu-target="a1"]'], "the control was pressed a second time"
+    assert clicks == [f'[data-cgu-target="a{port.ops[0]}-1"]'], (
+        "the control was pressed a second time"
+    )
 
 
 def test_a_step_that_has_no_browser_to_press_it_fails() -> None:
@@ -424,8 +479,8 @@ def test_a_step_that_has_no_browser_to_press_it_fails() -> None:
             "menu": [
                 {
                     "ok": False,
-                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
-                    "evidence": PROOF,
+                    "act": {"selector": TARGET, "action": "click"},
+                    "evidence": proof(TARGET),
                 }
             ],
         }
@@ -453,8 +508,8 @@ def test_the_project_controls_are_pressed_by_the_browser() -> None:
             "open_new": [
                 {
                     "ok": False,
-                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
-                    "evidence": PROOF,
+                    "act": {"selector": TARGET, "action": "click"},
+                    "evidence": proof(TARGET),
                 },
                 {"ok": True},
             ],
@@ -462,8 +517,8 @@ def test_the_project_controls_are_pressed_by_the_browser() -> None:
             "confirm": [
                 {
                     "ok": False,
-                    "act": {"selector": '[data-cgu-target="a2"]', "action": "click"},
-                    "evidence": PROOF,
+                    "act": {"selector": TARGET2, "action": "click"},
+                    "evidence": proof(TARGET2),
                 },
                 {"ok": True},
             ],
@@ -473,7 +528,10 @@ def test_the_project_controls_are_pressed_by_the_browser() -> None:
     resolved = asyncio.run(ProjectUi(port, click).ensure_project("chatgpt-use", _deadline()))
 
     assert resolved == ("gizmo-2", True)
-    assert clicks == ['[data-cgu-target="a1"]', '[data-cgu-target="a2"]']
+    assert clicks == [
+        f'[data-cgu-target="a{port.ops[0]}-1"]',
+        f'[data-cgu-target="a{port.ops[0]}-2"]',
+    ]
 
 
 def test_a_target_the_page_did_not_prove_is_not_pressed() -> None:
@@ -493,7 +551,7 @@ def test_a_target_the_page_did_not_prove_is_not_pressed() -> None:
             "menu": [
                 {
                     "ok": False,
-                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
+                    "act": {"selector": TARGET, "action": "click"},
                     "evidence": {"found": False, "unique": False, "kind": "ownership_unproven"},
                 }
             ],
@@ -524,7 +582,7 @@ def test_an_enter_the_page_did_not_prove_is_not_pressed() -> None:
                 {
                     "ok": True,
                     "enter": True,
-                    "selector": '[data-cgu-target="a3"]',
+                    "selector": TARGET,
                     "evidence": {"found": False, "unique": False, "kind": "not_found"},
                 }
             ],

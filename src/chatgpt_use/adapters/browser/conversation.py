@@ -36,6 +36,7 @@ from ...domain.turn import Deadline, convo_drift
 from .chrome_use import ChromeUse, is_explicit_profile, profile_candidates
 from .page import ChromeUsePage, Page
 from .profiles import detect_logged_in_profiles
+from .project_ui import Membership
 
 __all__ = [
     "RATE_LIMIT_MSG",
@@ -364,15 +365,31 @@ async def check_reuse_project(
     if not name:
         # No project was asked for, so there is nothing to check.
         return
-    if await page.verify_membership(convo_id, name, deadline.bounded(20.0, "checking the project")):
+    state = await page.verify_membership(
+        convo_id, name, deadline.bounded(20.0, "checking the project")
+    )
+    if state is Membership.MEMBER:
         say(f"the conversation is in project {name!r}")
         return
+    if state is Membership.NOT_MEMBER:
+        raise AppError(
+            ErrorKind.error,
+            f"the conversation {convo_id} is not in the ChatGPT project {name!r}, so it "
+            "would answer a different question than the one that was asked; nothing was "
+            "sent. File the conversation into that project first, or run without "
+            "--project.",
+            submitted=Submitted.no,
+        )
+    # The page could not say where the conversation lives. That is not the
+    # same as the page saying it is elsewhere, and it is not said as if it
+    # were: an unknown membership stops the run before the prompt, but the
+    # message says what is actually known.
     raise AppError(
         ErrorKind.error,
-        f"the conversation {convo_id} is not in the ChatGPT project {name!r}, so it "
-        "would answer a different question than the one that was asked; nothing was "
-        "sent. File the conversation into that project first, or run without "
-        "--project.",
+        f"the page could not tell whether the conversation {convo_id} is in the "
+        f"ChatGPT project {name!r}, so nothing was sent: a page that says nothing "
+        "is not a page that says no. Check the conversation in the browser, or run "
+        "without --project.",
         submitted=Submitted.no,
     )
 

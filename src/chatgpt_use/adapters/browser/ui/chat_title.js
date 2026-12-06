@@ -295,6 +295,9 @@ __CGU_DOM_HELPERS__
     const selector = __cguTarget(cfg.op, field);
     const proof = __cguEvidence('the rename field', 'the only title field of the rename');
     proof.selector = selector;
+    // The state of the field when it was chosen: a field the user cannot
+    // see is not a field the Enter goes into.
+    proof.visible = __cguOnScreen(field);
     return JSON.stringify({ok: true, enter: true, selector: selector, evidence: proof});
   }
 

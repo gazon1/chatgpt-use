@@ -161,22 +161,27 @@ class ProjectUi(UiSteps):
                 return None
             return found
 
-    async def verify_membership(self, convo_id: str, name: str, deadline: float) -> bool:
-        """Is the conversation in the project called `name`?
+    async def verify_membership(self, convo_id: str, name: str, deadline: float) -> Membership:
+        """Where the page says the conversation lives, in the project `name`.
 
         The project is looked up, never created: a run that must not change
         anything may not leave a new project behind. The membership itself
         is read from the page, and only from a page that is actually about
         this conversation and this project -- a link the app left behind in
         a sidebar is not proof (issue #72).
+
+        The answer is the three-valued one, and it stays three-valued on
+        the way out: "not in the project" and "the page cannot say" are
+        different facts, and a caller that cannot tell them apart moves a
+        conversation on the strength of a page that said nothing.
         """
         gizmo = await self.find_project(name, deadline)
         if not gizmo:
-            return False
+            return Membership.UNKNOWN
         window = min(deadline, time.monotonic() + MEMBER_WINDOW)
         async with self.operation(window) as op:
             state = await self._membership_of(op, window, convo_id=convo_id, gizmo_id=gizmo)
-        return state is Membership.MEMBER
+        return state
 
     async def file_into_project(
         self, convo_id: str, gizmo_id: str, name: str, deadline: float

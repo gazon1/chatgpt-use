@@ -31,7 +31,6 @@ from .js_assets import json_value, render
 from .scripts import (
     BrowserAction,
     ScriptRunner,
-    as_bool,
     as_mapping,
     as_text,
     left,
@@ -121,11 +120,11 @@ class ConversationTitleUi(UiSteps):
         if not data.get("enter"):
             return True
         # The Enter is a mutation too: the field it goes to has to be
-        # proven, not merely named.
+        # proven, not merely named -- and by the same rules as a click.
         evidence = as_mapping(data.get("evidence")) or {}
-        if not as_bool(evidence.get("found")) or not as_bool(evidence.get("unique")):
-            return False
         selector = as_text(data.get("selector"))
+        if op.target_proof({"selector": selector}, evidence) is not None:
+            return False
         if op.press is None or not selector:
             return False
         if left(deadline) <= 0:

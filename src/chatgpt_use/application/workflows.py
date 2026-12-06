@@ -275,9 +275,22 @@ async def run_review(
                     evidence=review_evidence(_readable_paths(ws)),
                 ),
             )
-            if title and not title_state.titled and title_state.error is None:
-                # The latch never fired: the title is set now, so that a
-                # title that was asked for is a title that is there.
+            if (
+                title
+                and not title_state.titled
+                and title_state.error is None
+                and _conversation_id(session) is not None
+            ):
+                # The latch never fired, but the conversation HAS an id: the
+                # title is set now, so that a title that was asked for is a
+                # title that is there.
+                #
+                # Without an id there is nothing to rename. The latch never
+                # fired, so the prompt never reached a conversation of its
+                # own; renaming then would burn the title budget looking for
+                # a conversation that is not there, and would report the
+                # failure of a conversation that does not exist. The outcome
+                # keeps its own submission state instead.
                 ok, detail = await _set_title(session, title, request, _title_budget(request))
                 if ok:
                     title_state.titled = True
@@ -285,12 +298,12 @@ async def run_review(
                     title_state.error = detail
         outcome = _with_exclusions(outcome, ws.excluded)
         if title_state.error is not None:
-            return _title_failure(outcome, title_state.error)
+            return _title_failure(outcome, title_state.error, _submission_state(outcome))
         return outcome
     except Exception as exc:
         outcome = CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
         if title_state.error is not None:
-            return _title_failure(outcome, title_state.error)
+            return _title_failure(outcome, title_state.error, _submission_state(outcome))
         return outcome
     finally:
         # `finally`, not an except arm: a cancelled run raises
@@ -407,12 +420,24 @@ def _title_on_first_id(
     register(fire)
 
 
-def _title_failure(outcome: CommandOutcome, detail: str) -> CommandOutcome:
+def _submission_state(outcome: CommandOutcome) -> Submitted:
+    """What is known about the prompt: the outcome's own answer, or `yes`.
+
+    A rename only happens on a conversation that EXISTS -- the title is
+    set once the conversation has an id -- so the prompt did reach
+    ChatGPT. The outcome's own answer is kept when it has one: a run that
+    never sent its prompt must not claim it did because a title failed.
+    """
+    if outcome.error is not None and outcome.error.submitted is not None:
+        return outcome.error.submitted
+    return Submitted.yes
+
+
+def _title_failure(outcome: CommandOutcome, detail: str, submitted: Submitted) -> CommandOutcome:
     """A title that did not stick: the review is reported, and so is the title.
 
-    The conversation existed when the rename was tried, so the prompt had
-    already been sent: the failure says `submitted`, not "nothing
-    happened".
+    The submission state is the one the caller knows, not a fixed `yes`:
+    a title failing does not change whether the prompt reached ChatGPT.
     """
     message = f"the chat title could not be set: {detail}"
     if outcome.error is not None:
@@ -420,7 +445,7 @@ def _title_failure(outcome: CommandOutcome, detail: str) -> CommandOutcome:
     return CommandOutcome(
         status=RequestStatus.failed,
         text=outcome.text or "",
-        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=Submitted.yes),
+        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=submitted),
         conversation_id=outcome.conversation_id,
         request_id=outcome.request_id,
     )

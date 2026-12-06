@@ -81,6 +81,39 @@ class UiOperation:
         value = await self.run(self.render(step, self.operation_id, cfg), timeout)
         return as_mapping(value) or {}
 
+    def target_proof(self, action: dict[str, Any], evidence: dict[str, Any]) -> str | None:
+        """Why this control may not be pressed -- or None when it may.
+
+        The page hands a control over with the proof of what it is. The
+        proof has to be about THAT control: the same selector, a proven
+        owner, a reason why the identification is trustworthy, and a
+        control that is on the screen. A proof that names another
+        control, a proof without an owner, or a selector of another
+        operation is not a proof of this one -- and the browser presses
+        nothing.
+
+        The same rules hold for the click and for the Enter: both are
+        mutations, and both are made on the page's own controls.
+        """
+        selector = as_text(action.get("selector"))
+        if not selector:
+            return "the action names no control"
+        if not as_bool(evidence.get("found")):
+            return "the control was not found"
+        if not as_bool(evidence.get("unique")):
+            return "the control was not unique"
+        if not as_bool(evidence.get("visible")):
+            return "the control is not on the screen"
+        if not as_text(evidence.get("owner")):
+            return "the control has no proven owner"
+        if not as_text(evidence.get("why")):
+            return "the control has no proof of identity"
+        if as_text(evidence.get("selector")) != selector:
+            return "the proof describes another control"
+        if ("a" + self.operation_id + "-") not in selector:
+            return "the control belongs to another operation"
+        return None
+
     async def press_target(self, act: dict[str, Any], evidence: dict[str, Any]) -> bool:
         """Let the browser press the control the page chose.
 
@@ -95,9 +128,7 @@ class UiOperation:
         object, and the browser cannot undo it. A control the page could
         not see is not pressed either.
         """
-        if not as_bool(evidence.get("found")) or not as_bool(evidence.get("unique")):
-            return False
-        if evidence.get("visible") is False:
+        if self.target_proof(act, evidence) is not None:
             return False
         selector = as_text(act.get("selector"))
         if not selector or self.click is None:

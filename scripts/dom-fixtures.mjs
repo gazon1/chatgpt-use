@@ -1261,37 +1261,44 @@ test("filing: a conversation without a menu of its own is reported", () => {
 });
 
 test("filing: the membership needs the project AND the conversation", () => {
-  // A project page without the conversation says nothing about it.
+  // A project page whose own list has not rendered says nothing about the
+  // conversation: a page that says nothing is not a page that says no.
   const projectPage = page(
-    `<a href="/g/gizmo-1/project">chatgpt-use</a>`,
+    `<main><a href="/g/gizmo-1/project">chatgpt-use</a></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const onProject = project(projectPage, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(onProject.member, false, JSON.stringify(onProject));
+  assert.equal(onProject.state, "unknown", JSON.stringify(onProject));
 
   // Another conversation of the same project is not this conversation.
   const otherChat = page(`<nav><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Other</a></nav>`);
   const other = project(otherChat, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(other.member, false, JSON.stringify(other));
+  assert.equal(other.state, "unknown", JSON.stringify(other));
 
-  // This conversation in another project is not in this project.
-  const otherProject = page(`<nav><a href="/g/gizmo-2/c/${CHAT_CONVO}">The chat</a></nav>`);
+  // The page IS this conversation under another project: the page itself
+  // says where the conversation lives, and it is not ours.
+  const otherProject = page(
+    `<nav><a href="/g/gizmo-2/c/${CHAT_CONVO}">The chat</a></nav>`,
+    "https://chatgpt.com/g/gizmo-2/c/" + CHAT_CONVO,
+  );
   const elsewhere = project(otherProject, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(elsewhere.member, false, JSON.stringify(elsewhere));
+  assert.equal(elsewhere.state, "not_member", JSON.stringify(elsewhere));
 
   // A sidebar link is not proof: the page is not the project, so a link
   // the app left behind says nothing about where the conversation lives.
   const inside = page(`<nav><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></nav>`);
   const member = project(inside, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(member.member, false, JSON.stringify(member));
+  assert.equal(member.state, "unknown", JSON.stringify(member));
 
-  // The project's own page, listing the conversation, is proof.
+  // The project's own page, listing the conversation in the page's own
+  // content, is proof. The sidebar is not: it is on every page and lists
+  // the conversations of every project.
   const listed = page(
-    `<nav><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></nav>`,
+    `<main><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const inList = project(listed, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(inList.member, true, JSON.stringify(inList));
+  assert.equal(inList.state, "member", JSON.stringify(inList));
 
   // The conversation's own page, with the breadcrumb that shows the
   // project it is in, is proof.
@@ -1300,7 +1307,7 @@ test("filing: the membership needs the project AND the conversation", () => {
      <nav aria-label="Breadcrumb"><a href="/g/gizmo-1/project">chatgpt-use</a></nav>`,
   );
   const inProject = project(shows, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(inProject.member, true, JSON.stringify(inProject));
+  assert.equal(inProject.state, "member", JSON.stringify(inProject));
 
   // And the active page says so: the page IS the conversation in the project.
   const moved = page(
@@ -1308,7 +1315,76 @@ test("filing: the membership needs the project AND the conversation", () => {
     "https://chatgpt.com/g/gizmo-1/c/" + CHAT_CONVO,
   );
   const onIt = project(moved, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(onIt.member, true, JSON.stringify(onIt));
+  assert.equal(onIt.state, "member", JSON.stringify(onIt));
+});
+
+test("filing: a page that says nothing says unknown, never not_member", () => {
+  // A stale link to ANOTHER project in the sidebar: the page is the
+  // conversation, and the sidebar is not a witness. Nothing says where
+  // the conversation lives, so nothing is concluded.
+  const stale = page(`<nav><a href="/g/gizmo-2/c/${CHAT_CONVO}">The chat</a></nav>`);
+  const staleAnswer = project(stale, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(staleAnswer.state, "unknown", JSON.stringify(staleAnswer));
+
+  // A sidebar that lists OTHER conversations says nothing about this one.
+  const others = page(
+    `<nav><a href="/c/aaaaaaaa-1111-2222-3333-444444444444">Other</a></nav>`,
+  );
+  const othersAnswer = project(others, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(othersAnswer.state, "unknown", JSON.stringify(othersAnswer));
+
+  // The project's own page, whose list has not rendered yet: the absence
+  // of the conversation proves nothing.
+  const notRendered = page(`<main><h1>chatgpt-use</h1></main>`, "https://chatgpt.com/g/gizmo-1/project");
+  const notRenderedAnswer = project(notRendered, {
+    step: "member",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(notRenderedAnswer.state, "unknown", JSON.stringify(notRenderedAnswer));
+
+  // A breadcrumb without a link to a project names no project.
+  const bareCrumb = page(
+    `<nav aria-label="Breadcrumb"><span>The chat</span></nav>`,
+  );
+  const bareCrumbAnswer = project(bareCrumb, {
+    step: "member",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(bareCrumbAnswer.state, "unknown", JSON.stringify(bareCrumbAnswer));
+
+  // A breadcrumb that names ANOTHER project is proof that the
+  // conversation is somewhere else.
+  const otherCrumb = page(
+    `<nav aria-label="Breadcrumb"><a href="/g/gizmo-2/project">other</a></nav>`,
+  );
+  const otherCrumbAnswer = project(otherCrumb, {
+    step: "member",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(otherCrumbAnswer.state, "not_member", JSON.stringify(otherCrumbAnswer));
+
+  // The page IS the conversation under another project.
+  const underOther = page(
+    `<nav><a href="/g/gizmo-2/c/${CHAT_CONVO}">The chat</a></nav>`,
+    "https://chatgpt.com/g/gizmo-2/c/" + CHAT_CONVO,
+  );
+  const underOtherAnswer = project(underOther, {
+    step: "member",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(underOtherAnswer.state, "not_member", JSON.stringify(underOtherAnswer));
+
+  // The page IS the conversation in the project: the exact URL is proof.
+  const exact = page(
+    `<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>`,
+    "https://chatgpt.com/g/gizmo-1/c/" + CHAT_CONVO,
+  );
+  const exactAnswer = project(exact, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(exactAnswer.state, "member", JSON.stringify(exactAnswer));
 });
 
 test("filing: a stale sidebar link is not a membership", () => {
@@ -1319,7 +1395,7 @@ test("filing: a stale sidebar link is not a membership", () => {
       <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
     </div></nav>`);
   const member = project(run, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(member.member, false, JSON.stringify(member));
+  assert.equal(member.state, "unknown", JSON.stringify(member));
 });
 
 test("filing: a stale link is not evidence of a move", () => {
@@ -1330,7 +1406,7 @@ test("filing: a stale link is not evidence of a move", () => {
     <footer><a href="/g/gizmo-1/c/${CHAT_CONVO}">an old link</a></footer>
     <div hidden><a href="/g/gizmo-1/c/${CHAT_CONVO}">another old link</a></div>`);
   const answer = project(run, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(answer.member, false, JSON.stringify(answer));
+  assert.equal(answer.state, "unknown", JSON.stringify(answer));
 });
 
 test("project lookup: a list that has not rendered is not an empty list", () => {
@@ -1417,7 +1493,7 @@ test("filing: a membership that cannot be seen is not a membership", () => {
   const run = page(`<main>a plain chat</main>`);
   const member = project(run, {step: "member", name: "chatgpt-use", convo: "c-1", gizmo: "gizmo-9"});
   assert.equal(member.ok, true);
-  assert.equal(member.member, false);
+  assert.equal(member.state, "unknown", JSON.stringify(member));
 });
 
 
@@ -1818,30 +1894,30 @@ test("filing: the membership is proved by the breadcrumb, not by a link in the c
       <a href="/g/gizmo-1/project">chatgpt-use</a>
     </div></main>`);
   const inMessage = project(mentioned, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(inMessage.member, false, JSON.stringify(inMessage));
+  assert.equal(inMessage.state, "unknown", JSON.stringify(inMessage));
 
   // A link in an arbitrary block of the page is not a place either.
   const block = page(`<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>
     <main><div class="block"><a href="/g/gizmo-1/project">chatgpt-use</a></div></main>`);
   const inBlock = project(block, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(inBlock.member, false, JSON.stringify(inBlock));
+  assert.equal(inBlock.state, "unknown", JSON.stringify(inBlock));
 
   // The breadcrumb of the conversation's own page is the place.
   const crumb = page(`<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>
     <nav aria-label="Breadcrumb"><a href="/g/gizmo-1/project">chatgpt-use</a></nav>`);
   const breadcrumb = project(crumb, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(breadcrumb.member, true, JSON.stringify(breadcrumb));
+  assert.equal(breadcrumb.state, "member", JSON.stringify(breadcrumb));
 
   // A breadcrumb of another project is not this one.
   const other = page(`<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>
     <nav aria-label="Breadcrumb"><a href="/g/gizmo-2/project">other</a></nav>`);
   const elsewhere = project(other, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(elsewhere.member, false, JSON.stringify(elsewhere));
+  assert.equal(elsewhere.state, "not_member", JSON.stringify(elsewhere));
 
   // No breadcrumb at all: nothing says where the conversation lives.
   const bare = page(`<nav><a href="/c/${CHAT_CONVO}">The chat</a></nav>`);
   const none = project(bare, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(none.member, false, JSON.stringify(none));
+  assert.equal(none.state, "unknown", JSON.stringify(none));
 });
 
 test("a popup that appeared after the click is not ours without a DOM link", () => {
