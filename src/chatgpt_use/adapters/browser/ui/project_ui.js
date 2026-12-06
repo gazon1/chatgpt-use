@@ -189,19 +189,45 @@ __CGU_DOM_HELPERS__
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return new RegExp('(^|[^\\p{L}\\p{N}])' + escaped + '([^\\p{L}\\p{N}]|$)', 'iu');
   };
+  // Is this container one the page marks as the project's OWN content?
+  //
+  // An identity attribute on an ancestor is only a proof when the ancestor
+  // is a container the page means by the project, and the page says that by
+  // NAMING it: a wrapper that is named after the project and that carries
+  // the project's identity is the project's own content, and a collection
+  // inside it is the project's list.
+  //
+  // A container that merely carries the identity is not enough: the page
+  // never said what that container IS. It may be an unrelated panel that
+  // happens to hold the id -- and then a stale link in it, or its
+  // emptiness, would decide whether a conversation is moved (review, round
+  // eleven).
+  const is_project_content = (area) => {
+    const gizmo = (cfg.gizmo || '').trim();
+    const named = project_name_re();
+    for (const attr of NAMING) {
+      const value = (area.getAttribute(attr) || '').trim();
+      if (!value) continue;
+      if (gizmo && value === gizmo) return true;
+      if (named && named.test(value)) return true;
+    }
+    return false;
+  };
   // Does this container belong to the project we are asking about?
   //
   // The page has to SAY so, and it says it in one of two ways:
   //
-  // - the container, or an ancestor that the page marks as the project's
-  //   own content, carries the IDENTITY of the project -- an exact match of
+  // - the container, or an ancestor the page marks as the project's own
+  //   content, carries the IDENTITY of the project -- an exact match of
   //   the project's id or name;
   // - the container ITSELF is named after the project.
   //
   // An ancestor that merely mentions the project -- an id like
   // "archive-gizmo-1-wrapper", or a wrapper whose label happens to hold the
   // project's name -- is not a proof: the page never said that this is the
-  // project's content (review, round ten).
+  // project's content (review, round ten). And an ancestor that carries
+  // the project's identity but that the page names as something else is
+  // not a proof either (review, round eleven).
   //
   // The global navigation is never the project's own list: it is on every
   // page and lists the conversations of every project.
@@ -216,6 +242,9 @@ __CGU_DOM_HELPERS__
       for (const attr of IDENTITY) {
         const value = (area.getAttribute(attr) || '').trim();
         if (!value) continue;
+        // An ancestor's identity counts only when the page marks that
+        // ancestor as the project's own content.
+        if (area !== n && !is_project_content(area)) continue;
         if (gizmo && value === gizmo) return true;
         if (name && value.toLowerCase() === name.toLowerCase()) return true;
       }
@@ -238,12 +267,14 @@ __CGU_DOM_HELPERS__
   // not enough: an unrelated list of the page -- one that holds a
   // conversation of this project, say -- is a list of something else, and
   // the conversation it does not hold proves nothing.
+  //
+  // A collection that is not the project's own does not end the search: a
+  // generic list nested INSIDE the project's own list is not a list of the
+  // project, and the list around it is (review, round eleven).
   const project_collection = (n) => {
     for (let area = n; area && area !== document.body; area = area.parentElement) {
       if (area.matches(PROJECT_AREA)) return null;
-      if (is_convo_collection(area)) {
-        return belongs_to_project(area) ? area : null;
-      }
+      if (is_convo_collection(area) && belongs_to_project(area)) return area;
     }
     return null;
   };

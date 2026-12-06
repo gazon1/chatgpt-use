@@ -1375,7 +1375,10 @@ def test_a_budget_that_runs_out_after_enter_is_an_ambiguous_submit() -> None:
     runner = _runner(page)
 
     with pytest.raises(AppError) as caught:
-        asyncio.run(runner.run("hello", budget=0.05))
+        # The budget has to be above the floor of the browser adapter: a
+        # press that starts below it is not started at all, and then nothing
+        # was sent (review, round eleven).
+        asyncio.run(runner.run("hello", budget=0.2))
 
     assert caught.value.kind is ErrorKind.timeout
     assert caught.value.submitted is Submitted.unknown

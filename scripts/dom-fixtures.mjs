@@ -1777,20 +1777,98 @@ test("filing: a list that belongs to somebody else is not the project's list", (
   assert.equal(wrapperAnswer.state, "unknown", JSON.stringify(wrapperAnswer));
 
   // The same collection, inside a container the page marks as the
-  // project's own content: that IS the project's list, and it says the
-  // project holds no conversations.
+  // project's own content: the container carries the project's identity
+  // AND is named after the project, so the page said whose content it is.
+  // That IS the project's list, and it says the project holds no
+  // conversations.
   const owned = page(
-    `<main><div data-gizmo-id="gizmo-1">
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
       <section aria-label="Conversations"></section>
     </div></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const ownedAnswer = project(owned, {
     step: "member",
+    name: "chatgpt-use",
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
   assert.equal(ownedAnswer.state, "not_member", JSON.stringify(ownedAnswer));
+
+  // An ancestor that carries the project's identity but that the page
+  // names as something else is not the project's content: the page never
+  // said whose content it is. It may hold a stale link, and its emptiness
+  // proves nothing either -- so the project says unknown, and nothing is
+  // moved (review, round eleven).
+  const unrelated = page(
+    `<main><div aria-label="Unrelated panel" data-project-id="gizmo-1">
+      <section aria-label="Conversations">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </section>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const unrelatedAnswer = project(unrelated, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(unrelatedAnswer.state, "unknown", JSON.stringify(unrelatedAnswer));
+
+  // The same, with an EMPTY collection: an unrelated panel that happens to
+  // hold the project's id says nothing about what the project holds.
+  const unrelatedEmpty = page(
+    `<main><div aria-label="Unrelated panel" data-project-id="gizmo-1">
+      <section aria-label="Conversations"></section>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const unrelatedEmptyAnswer = project(unrelatedEmpty, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(unrelatedEmptyAnswer.state, "unknown", JSON.stringify(unrelatedEmptyAnswer));
+
+  // An ancestor that carries the identity and that the page does not name
+  // at all: the page said which project, but never said what the
+  // container is, so it is not the project's content either.
+  const unnamed = page(
+    `<main><div data-gizmo-id="gizmo-1">
+      <section aria-label="Conversations">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </section>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const unnamedAnswer = project(unnamed, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(unnamedAnswer.state, "unknown", JSON.stringify(unnamedAnswer));
+
+  // A generic list nested INSIDE the project's own list: the inner one is
+  // not the project's list, and the list around it is (review, round
+  // eleven).
+  const nested = page(
+    `<main><section aria-label="chatgpt-use conversations">
+      <div aria-label="Conversations">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </div>
+    </section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const nestedAnswer = project(nested, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(nestedAnswer.state, "member", JSON.stringify(nestedAnswer));
 });
 
 test("filing: a name that is not a collection is not a list", () => {

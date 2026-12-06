@@ -67,6 +67,7 @@ from .recovery import (
 from .recovery import (
     SETTLE_POLL as RECOVERY_SETTLE_POLL,
 )
+from .scripts import MIN_BUDGET
 
 __all__ = [
     "EXPIRED_DIALOG_WINDOW",
@@ -178,6 +179,22 @@ class _Idle(StrEnum):
     idle = "idle"
     busy = "busy"
     unreadable = "unreadable"
+
+
+class _Composer(StrEnum):
+    """What the composer says about the message that was sent.
+
+    Three answers, not two. A composer that still holds the message says
+    that our press did nothing; a composer that does not hold it says that
+    the page took the message out — it may be on the server now. And a
+    composer that could not be read says NOTHING: an unreadable composer
+    is not a cleared one, and it is not a full one either (review, round
+    eleven).
+    """
+
+    holds = "holds"
+    cleared = "cleared"
+    unknown = "unknown"
 
 
 class _FatalPreparationError(AppError):
@@ -743,8 +760,8 @@ class TurnRunner:
                 "refusing to submit a scrambled prompt",
             )
 
-    async def _composer_still_holds(self, message: str, deadline: Deadline) -> bool:
-        """Does the composer still hold the message that was sent?
+    async def _composer_observation(self, message: str, deadline: Deadline) -> _Composer:
+        """What does the composer say about the message that was sent?
 
         The receipt of a submit is a correlation: the turn that appeared
         holds the message, but the page cannot say that OUR press put it
@@ -756,23 +773,40 @@ class TurnRunner:
         The page may empty the composer a moment after the turn renders, so
         the question is asked twice before it is believed.
 
-        A composer that cannot be read says nothing: the receipt stands as
-        it is, and a probe that failed is not evidence about the prompt.
+        The answer has three values, and the third one is not the first:
+        a composer that could not be read — or a deadline that ran out
+        before it could be read — says NOTHING about the prompt. It is not
+        a cleared composer, and it is not evidence that our press did
+        anything: a failed read must never be dressed up as a receipt
+        (review, round eleven).
         """
         want_n, want_h = composer_fingerprint(message)
         for attempt in range(2):
             try:
                 got = await self.page.fingerprint(deadline.remaining("reading the composer"))
-            except AppError:
-                return False
+            except AppError as exc:
+                if exc.kind is ErrorKind.cancelled:
+                    # The user asked to stop: that is not an observation
+                    # about the composer, and it must not become one.
+                    raise
+                # The page did not answer, or the deadline ran out: the
+                # composer says nothing.
+                return _Composer.unknown
             if got is None:
-                return False
+                return _Composer.unknown
             if not (got.n == want_n and got.h == want_h):
                 # The composer does not hold our message: the page took it.
-                return False
+                return _Composer.cleared
             if attempt == 0:
-                await asyncio.sleep(_COMPOSER_SETTLE)
-        return True
+                # The page may empty the composer a moment after the turn
+                # renders, so the question is asked twice -- but the wait
+                # is bounded by the deadline, and a deadline that is gone
+                # leaves the answer unknown (review, round eleven).
+                left = deadline.left()
+                if left <= 0:
+                    return _Composer.unknown
+                await asyncio.sleep(min(_COMPOSER_SETTLE, left))
+        return _Composer.holds
 
     async def _submit(self, message: str, baseline_users: UserTurns, deadline: Deadline) -> None:
         """Submit the prompt, with the fallback ladder.
@@ -788,14 +822,30 @@ class TurnRunner:
         A deadline that ran out *before* Enter is a timeout, not an ambiguous
         submit: nothing was sent, and the caller may send it again.
         """
-        # The budget is asked for before the try on purpose: a deadline that
-        # ran out before Enter is a timeout (nothing was sent), not an
-        # ambiguous submit.
-        budget = deadline.remaining("submitting the message")
+        # A deadline that ran out before Enter is a timeout, not an
+        # ambiguous submit: nothing was sent, and the caller may send it
+        # again. The budget is asked for before the try on purpose, so that
+        # an expired deadline is a timeout and not an ambiguous submit
+        # below.
+        deadline.remaining("submitting the message")
         # What the page already said, read before Enter: a refusal can only
         # appear after it, so a phrase that was there beforehand is a previous
         # turn's and must not reduce this one (corpus case 8.2).
-        self._rejection_before = await self._rejection_reading()
+        self._rejection_before = await self._rejection_reading(deadline)
+        # The budget of the press is measured again, right before the press:
+        # the rejection read took time, and a press that is handed a stale
+        # budget may land after the deadline of the turn -- and it may send
+        # a paid prompt after the caller's budget is gone. The browser
+        # adapter raises every budget below its floor to that floor, so a
+        # press is not started below the floor at all (review, round
+        # eleven).
+        budget = deadline.remaining("pressing Enter")
+        if budget < MIN_BUDGET:
+            raise AppError(
+                ErrorKind.timeout,
+                "the turn's budget is nearly spent, so the message is not sent",
+                submitted=Submitted.no,
+            )
         try:
             await self.page.press("Enter", budget)
             await self._ladder(message, baseline_users, deadline)
@@ -842,7 +892,7 @@ class TurnRunner:
         # remaining rungs pointless — ChatGPT will refuse them too. Asking
         # again from a fresh composer could not help; less context could
         # (issue #33).
-        rejected = await self._rejection()
+        rejected = await self._rejection(deadline)
         if rejected is not None:
             raise rejected
         # The composer says whether our press did anything. A composer that
@@ -852,17 +902,22 @@ class TurnRunner:
         # message -- the prompt may be on its way, and a rung that sends
         # again would post it twice. Waiting is allowed; sending is not
         # (review, round ten).
-        if await self._composer_still_holds(message, deadline):
+        #
+        # A composer that could not be read says nothing, and nothing is
+        # not a yes: the rung is not taken on it. The page may have sent the
+        # prompt already, and a second send is a second paid prompt
+        # (review, round eleven).
+        if await self._composer_observation(message, deadline) is _Composer.holds:
             await self._ignore(
                 self.page.click(SEND_BUTTON_SELECTOR, deadline.remaining("clicking send"))
             )
         if await self._await_user_turn(message, baseline_users, second, deadline):
             return
-        if await self._composer_still_holds(message, deadline):
+        if await self._composer_observation(message, deadline) is _Composer.holds:
             await self._ignore(self.page.dispatch_enter(deadline.remaining("pressing enter")))
         if await self._await_user_turn(message, baseline_users, third, deadline):
             return
-        rejected = await self._rejection()
+        rejected = await self._rejection(deadline)
         if rejected is not None:
             raise rejected
         raise SubmitFailure(
@@ -929,13 +984,26 @@ class TurnRunner:
                     # composer that still holds our text says that our
                     # press did nothing, and the turn that appeared is
                     # somebody else's (review, round ten).
-                    if await self._composer_still_holds(message, deadline):
+                    #
+                    # A composer that could not be read says nothing at
+                    # all, and it is not a cleared one: the turn cannot be
+                    # attributed to our press, and the submit is unknown
+                    # (review, round eleven).
+                    seen = await self._composer_observation(message, deadline)
+                    if seen is _Composer.holds:
                         raise SubmitFailure(
                             SubmitFailureKind.ambiguous,
                             "a turn with the message that was sent appeared, but the "
                             "composer still holds that message -- our press did not "
                             "submit it, so the turn is not ours and the submit cannot "
                             "be confirmed",
+                        )
+                    if seen is _Composer.unknown:
+                        raise SubmitFailure(
+                            SubmitFailureKind.ambiguous,
+                            "a turn with the message that was sent appeared, but the "
+                            "composer could not be read, so the page cannot say that "
+                            "our press put it there -- the submit cannot be confirmed",
                         )
                     return True
                 if landed is None:
@@ -1511,7 +1579,7 @@ class TurnRunner:
                 raise
             return ""
 
-    async def _rejection(self) -> PromptRejectedTooLong | None:
+    async def _rejection(self, deadline: Deadline) -> PromptRejectedTooLong | None:
         """The too-long refusal this attempt's page is showing, if any.
 
         Only a phrase that was not there before this message was typed counts:
@@ -1520,14 +1588,14 @@ class TurnRunner:
         not evidence of a rejection, so nothing is retried on it.
         """
         rejection = classify_rejection(
-            await self._rejection_reading(), baseline=self._rejection_before
+            await self._rejection_reading(deadline), baseline=self._rejection_before
         )
         if rejection is None:
             return None
         self.progress(f"ChatGPT refused the message as too long: {rejection.evidence!r}")
         return rejection.error()
 
-    async def _rejection_reading(self) -> RejectionReading:
+    async def _rejection_reading(self, deadline: Deadline) -> RejectionReading:
         """What the page says back about a message, best effort.
 
         A read that fails is "the page said nothing": a timeout here is not a
@@ -1541,7 +1609,13 @@ class TurnRunner:
         `_blocking_dialog` already have exactly this policy.
         """
         try:
-            return await self.page.rejection(_REJECTION_READ)
+            # The read is bounded by the turn's deadline: a window of its
+            # own would let the page be asked for more time than the turn
+            # has left, and the answer would arrive after the deadline of
+            # the turn it belongs to (review, round eleven).
+            return await self.page.rejection(
+                deadline.bounded(_REJECTION_READ, "reading the refusal")
+            )
         except AppError as exc:
             if exc.kind is ErrorKind.cancelled:
                 raise

@@ -471,11 +471,11 @@ class _Writes:
     """
 
     def __init__(self) -> None:
-        self.futures: list[asyncio.Future[None]] = []
+        self.writes: list[_Write] = []
 
-    def add(self, future: asyncio.Future[None]) -> None:
+    def add(self, write: _Write) -> None:
         """Remember a write that was started."""
-        self.futures.append(future)
+        self.writes.append(write)
 
     async def wait(self) -> None:
         """Wait for every write, even when the caller was cancelled.
@@ -485,10 +485,10 @@ class _Writes:
         cancelled.
         """
         cancelled: asyncio.CancelledError | None = None
-        for future in self.futures:
-            while not future.done():
+        for write in self.writes:
+            while not write.done():
                 try:
-                    await asyncio.shield(future)
+                    await write.wait()
                 except asyncio.CancelledError as exc:
                     # The caller was cancelled, but the write must finish:
                     # the name is released only when the mapping is on the
@@ -520,30 +520,90 @@ class _Saved:
         self.writes = _Writes()
 
 
-def _save_in_background(convo: object, conversation_id: str) -> asyncio.Future[None]:
+class _Write:
+    """One write of a conversation id, running in a worker thread.
+
+    The write is waited for twice, and the two waits need different things:
+    the outcome has to know what the write said, and the name lock must not
+    be released before the worker thread is really done.
+
+    The completion is therefore tracked in the THREAD, not in the asyncio
+    wrapper the executor hands back. A cancelled caller cancels that
+    wrapper, and a wrapper that says "done" is not a disk that has the
+    mapping: the name would be released while the worker is still writing,
+    and the next request of that name would read a mapping that is not
+    there yet (review, round eleven).
+    """
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> None:
+        self._loop = loop
+        self._on_error = on_error
+        self._done = asyncio.Event()
+        #: What the write said, once it is over.
+        self.error: Exception | None = None
+
+    def done(self) -> bool:
+        """Is the worker thread really through with the write?"""
+        return self._done.is_set()
+
+    def finish(self, error: Exception | None) -> None:
+        """The write is over: say what it said."""
+        self.error = error
+        if error is not None and self._on_error is not None:
+            self._on_error(error)
+        self._done.set()
+
+    async def wait(self) -> None:
+        """Wait for the write to be over.
+
+        A cancellation of the caller is not a cancellation of the write: the
+        write is waited for, and the cancellation is the caller's own.
+        """
+        await self._done.wait()
+
+    def __await__(self) -> Any:
+        return self.wait().__await__()
+
+
+def _save_in_background(
+    convo: object,
+    conversation_id: str,
+    on_error: Callable[[Exception], None] | None = None,
+) -> _Write:
     """The write of the id, in a worker thread.
 
     A file write with an fsync in it can take a while, and the event loop of
     a server that serves other requests must keep running while it does
-    (review, round nine). The future is awaited before the outcome is built:
+    (review, round nine). The write is awaited before the outcome is built:
     the write is not fire-and-forget -- a save that failed is reported.
     """
     loop = asyncio.get_running_loop()
-    return loop.run_in_executor(
-        None,
-        convo.ensure,  # ty: ignore[missing-attribute]
-        conversation_id,
-    )
+    write = _Write(loop, on_error)
+
+    def work() -> None:
+        try:
+            convo.ensure(conversation_id)  # ty: ignore[missing-attribute]
+        except BaseException as exc:
+            # A write that failed is reported; a write that died is a
+            # failure too, and it is reported as one.
+            failure = exc if isinstance(exc, Exception) else RuntimeError(repr(exc))
+            loop.call_soon_threadsafe(write.finish, failure)
+            return
+        loop.call_soon_threadsafe(write.finish, None)
+
+    loop.run_in_executor(None, work)
+    return write
 
 
-def _warn_on_failure(say: Callable[[str], None]) -> Callable[[asyncio.Future[None]], None]:
+def _warn_on_failure(say: Callable[[str], None]) -> Callable[[Exception], None]:
     """Say what the background write said, when it said something."""
 
-    def report(future: asyncio.Future[None]) -> None:
-        try:
-            future.result()
-        except Exception as exc:
-            say(f"warning: the conversation name could not be saved: {exc}")
+    def report(error: Exception) -> None:
+        say(f"warning: the conversation name could not be saved: {error}")
 
     return report
 
@@ -573,9 +633,8 @@ def _pinned(
             # worker thread, so a server that serves other requests keeps
             # serving them while the disk is busy. The outcome waits for the
             # write -- a save that failed is reported, not forgotten.
-            pending = _save_in_background(convo, cid)
-            saved.writes.add(pending)
-            pending.add_done_callback(_warn_on_failure(say))
+            write = _save_in_background(convo, cid, _warn_on_failure(say))
+            saved.writes.add(write)
 
         return factory(options, conversation_id=conversation_id, on_latch=on_latch)
 
@@ -598,11 +657,10 @@ async def _saved_or_failed(
     """
     # The write of the id is waited for: it may still be running, and what
     # it says is part of the outcome.
-    for future in saved.writes.futures:
-        try:
-            await future
-        except Exception as exc:
-            saved.error = exc
+    for write in saved.writes.writes:
+        await write.wait()
+        if write.error is not None and saved.error is None:
+            saved.error = write.error
     if saved.error is None:
         return outcome
     if saved.conversation_id is not None:
@@ -893,12 +951,11 @@ async def _ask_once(
             say=say,
         ),
     )
-    for future in writes.futures:
-        try:
-            await future
-        except Exception as exc:  # pragma: no cover - exercised through ask flow
-            save_error.append(exc)
-            say(f"warning: the conversation name could not be saved: {exc}")
+    for write in writes.writes:
+        await write.wait()
+        if write.error is not None:  # pragma: no cover - exercised through ask flow
+            save_error.append(write.error)
+            say(f"warning: the conversation name could not be saved: {write.error}")
     if request.conversation is not None and convo is not None and channel.conversation_id:
         try:
             await anyio.to_thread.run_sync(
