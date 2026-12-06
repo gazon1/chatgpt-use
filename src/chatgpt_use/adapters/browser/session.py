@@ -59,6 +59,16 @@ class BrowserSession:
         """Open the connector's settings page and click its Refresh button."""
         return await self.connected.page.refresh(connector, url, timeout=timeout)
 
+    async def set_title(self, title: str, *, timeout: float) -> bool:
+        """Set the visible title of the chat this tab is showing, and verify it.
+
+        The title is renamed through the page's own controls and read back:
+        a rename that cannot be seen is a failure the caller has to report.
+        """
+        return await self.connected.page.set_title(
+            title, timeout, self.connected.conversation.convo_id or ""
+        )
+
 
 class BrowserOpener:
     """What opens the browser session."""

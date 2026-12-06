@@ -345,6 +345,23 @@ def test_an_invalid_request_id_is_refused(request_id: str, monkeypatch: pytest.M
     assert "invalid request id" in result.output
 
 
+@pytest.mark.parametrize("value", ["", "   "])
+def test_an_empty_chat_title_is_refused(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A title that is only whitespace is refused, not taken for no title."""
+    captured: list[CommandRequest] = []
+
+    async def record(request: CommandRequest) -> CommandOutcome:
+        captured.append(request)
+        return CommandOutcome(status=RequestStatus.completed)
+
+    runtime = Runtime(execute=record)
+    monkeypatch.setattr(cli, "build_runtime", lambda: runtime)
+    result = runner.invoke(cli.app, ["review", "--chat-title", value])
+    assert result.exit_code == 1, result.output
+    assert "the title must not be empty" in result.output
+    assert captured == [], "the run must not start"
+
+
 def test_a_valid_request_id_reaches_the_request(monkeypatch: pytest.MonkeyPatch) -> None:
     request = run_command("ask", "hello", "--request-id", "req-1.2_x", monkeypatch=monkeypatch)
     assert isinstance(request, AskRequest)

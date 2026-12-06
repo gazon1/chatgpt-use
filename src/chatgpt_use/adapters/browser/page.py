@@ -7,7 +7,10 @@ the conversation adapter's and the turn state machine's business.
 The probes below are the JavaScript of the Rust reference, byte for byte.
 They are behaviour, not cosmetics: a selector that changes is a selector that
 silently stops finding the composer. They live in the `js/` directory next to
-this module — one file per probe — and `js_assets` renders them.
+this module — one file per probe — and `js_assets` renders them. The two UI
+flows of #70 and #71 have their own scripts in `ui/` and their own modules
+(`project_ui.py`, `conversation_title.py`); this module runs the scripts
+and delegates to them.
 
 The `Page` protocol is what the turn state machine talks to. It is small
 enough to be faked — the failure corpus is decided by a fake page, with no
@@ -23,6 +26,7 @@ builds its recovery policy on this boundary, without reopening it.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Protocol
 
@@ -41,7 +45,10 @@ from ...domain.turn import (
     UserTurns,
 )
 from .chrome_use import ChromeUse
+from .conversation_title import ConversationTitleUi
 from .js_assets import json_value, render
+from .project_ui import Membership, ProjectUi
+from .scripts import as_bool, as_int, as_mapping, as_text
 
 __all__ = [
     "JS_ASSISTANT_COUNT",
@@ -67,8 +74,6 @@ __all__ = [
     "ChromeUsePage",
     "Page",
     "js_connector_pill",
-    "js_ensure_project",
-    "js_file_into_project",
     "js_insert_text",
     "js_mention_menu",
     "js_open_and_refresh",
@@ -174,10 +179,6 @@ JS_DISMISS_DIALOG = render("dismiss_dialog.js", __CGU_RATE_LIMIT__=RATE_LIMIT_RE
 #: is `domain.turn.composer_fingerprint`; the two must agree.
 JS_COMPOSER_FINGERPRINT = render("composer_fingerprint.js", __CGU_PILLS__=PILL_SELECTOR)
 
-#: The access token of the signed-in session, cached in the page for five
-#: minutes.
-JS_TOKEN_PRELUDE = render("token_prelude.js")
-
 #: Open a fresh chat through the app's own "New chat" control — one backend
 #: request instead of the forty-five a navigation costs.
 JS_NEW_CHAT_IN_PLACE = render("new_chat_in_place.js")
@@ -258,24 +259,6 @@ def js_server_final(convo_id: str) -> str:
     previous turn's reply from being reported as this turn's answer.
     """
     return render("server_final.js", __CGU_CONVO_ID__=json_value(convo_id))
-
-
-def js_file_into_project(convo_id: str, gizmo_id: str) -> str:
-    """Move an existing conversation into a Project, server-side.
-
-    The escape hatch for when ChatGPT's project PAGE will not render: the
-    conversation can be created in a plain chat and filed afterwards.
-    """
-    return render(
-        "file_into_project.js",
-        __CGU_CONVO_ID__=json_value(convo_id),
-        __CGU_GIZMO_ID__=json_value(gizmo_id),
-    )
-
-
-def js_ensure_project(name: str) -> str:
-    """Resolve or create a ChatGPT Project by exact display name."""
-    return render("ensure_project.js", __CGU_NAME__=json_value(name))
 
 
 class Page(Protocol):
@@ -386,8 +369,8 @@ class Page(Protocol):
         """Is the composer the project's own composer?"""
         ...
 
-    async def press(self, key: str, timeout: float) -> None:
-        """Press a key."""
+    async def press(self, key: str, timeout: float, selector: str | None = None) -> None:
+        """Press a key, in a control when the focus may have moved."""
         ...
 
     async def type_text(self, text: str, timeout: float) -> None:
@@ -415,11 +398,35 @@ class Page(Protocol):
         ...
 
     async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
-        """The id of the project called `name`, creating it if needed."""
+        """The id of the project called `name`, creating it through the UI."""
         ...
 
-    async def file_into_project(self, convo_id: str, gizmo_id: str, timeout: float) -> bool:
-        """Move a conversation into a project, server-side."""
+    async def file_into_project(
+        self, convo_id: str, gizmo_id: str, name: str, timeout: float
+    ) -> bool:
+        """Move a conversation into a project, through the page's own UI."""
+        ...
+
+    async def find_project(self, name: str, timeout: float) -> str | None:
+        """The id of the project called `name`, if the page's own list holds it.
+
+        A lookup, never a creation: a caller that must not change anything
+        may not leave a new project behind.
+        """
+        ...
+
+    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> Membership:
+        """Where the page says the conversation lives, in the project `name`.
+
+        Read from the page, and only from a page that is about this
+        conversation and this project: a link the app left behind in a
+        sidebar is not proof.
+
+        The answer keeps its three values: a page that says the
+        conversation is elsewhere and a page that says nothing are
+        different facts, and the caller has to be able to tell them
+        apart.
+        """
         ...
 
     async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
@@ -444,13 +451,20 @@ class ChromeUsePage:
 
     def __init__(self, chrome: ChromeUse) -> None:
         self.chrome = chrome
+        # The two UI flows work through this page's script port; neither
+        # opens a browser of its own.
+        self._projects = ProjectUi(self._run_script, self.click)
+        # The title flow needs two more things than a script: the key press
+        # that saves a rename the dialog has no save button for, and the
+        # browser that presses the control a step chose.
+        self._titles = ConversationTitleUi(self._run_script, self.press, self.click)
 
     async def composer(self, timeout: float) -> ComposerState:
         value = await self.chrome.eval(JS_COMPOSER, timeout=timeout)
-        data = _mapping(value) or {}
+        data = as_mapping(value) or {}
         return ComposerState(
-            composer=_bool(data.get("composer")),
-            limited=_bool(data.get("limited")),
+            composer=as_bool(data.get("composer")),
+            limited=as_bool(data.get("limited")),
         )
 
     async def state(self, timeout: float) -> PageReading:
@@ -467,30 +481,30 @@ class ChromeUsePage:
             if "driving is gone" in exc.message:
                 return PageReading(kind=ReadingKind.detached, detail=exc.message)
             raise
-        data = _mapping(value)
+        data = as_mapping(value)
         if data is None:
             return PageReading(kind=ReadingKind.unreadable)
         return PageReading(
             kind=ReadingKind.ok,
             state=PageState(
-                stop=_bool(data.get("stop")),
-                tool_active=_bool(data.get("tool_active")),
-                convo=_text(data.get("convo")),
-                user_count=_int(data.get("user_count")),
-                assistant_count=_int(data.get("assistant_count")),
-                limited=_bool(data.get("limited")),
-                atext=_text(data.get("atext")),
+                stop=as_bool(data.get("stop")),
+                tool_active=as_bool(data.get("tool_active")),
+                convo=as_text(data.get("convo")),
+                user_count=as_int(data.get("user_count")),
+                assistant_count=as_int(data.get("assistant_count")),
+                limited=as_bool(data.get("limited")),
+                atext=as_text(data.get("atext")),
             ),
         )
 
     async def chat_loading(self, timeout: float) -> ChatLoading:
         """Is this chat refusing to load with the temporary limit?"""
         value = await self.chrome.eval(JS_CHAT_LOADING, timeout=timeout)
-        data = _mapping(value) or {}
+        data = as_mapping(value) or {}
         return ChatLoading(
-            loading=_bool(data.get("loading")),
-            message=_text(data.get("message")),
-            retry=_bool(data.get("retry")),
+            loading=as_bool(data.get("loading")),
+            message=as_text(data.get("message")),
+            retry=as_bool(data.get("retry")),
         )
 
     async def click_retry(self, timeout: float) -> ChatLoading:
@@ -501,11 +515,11 @@ class ChromeUsePage:
         usable control, and does not spend its attempt on it.
         """
         value = await self.chrome.eval(JS_CLICK_RETRY, timeout=timeout)
-        data = _mapping(value) or {}
+        data = as_mapping(value) or {}
         return ChatLoading(
-            loading=bool(_text(data.get("message"))),
-            message=_text(data.get("message")),
-            retry=_bool(data.get("clicked")),
+            loading=bool(as_text(data.get("message"))),
+            message=as_text(data.get("message")),
+            retry=as_bool(data.get("clicked")),
         )
 
     async def user_turns(self, timeout: float) -> UserTurns:
@@ -516,21 +530,22 @@ class ChromeUsePage:
         would say the prompt never landed.
         """
         value = await self.chrome.eval(JS_USER_TURNS, timeout=timeout)
-        data = _mapping(value)
+        data = as_mapping(value)
         if data is None:
             raise AppError(ErrorKind.error, "the page did not answer with its user turns")
         return UserTurns(
-            count=_int(data.get("count")),
-            ids=tuple(_text(item) for item in _list(data.get("ids"))),
-            known=tuple(_text(item) for item in _list(data.get("known"))),
+            count=as_int(data.get("count")),
+            ids=tuple(as_text(item) for item in _list(data.get("ids"))),
+            known=tuple(as_text(item) for item in _list(data.get("known"))),
+            texts=tuple(as_text(item) for item in _list(data.get("texts"))),
         )
 
     async def fingerprint(self, timeout: float) -> Fingerprint | None:
         value = await self.chrome.eval(JS_COMPOSER_FINGERPRINT, timeout=timeout)
-        data = _mapping(value)
+        data = as_mapping(value)
         if data is None:
             return None
-        return Fingerprint(n=_int(data.get("n")), h=_int(data.get("h")))
+        return Fingerprint(n=as_int(data.get("n")), h=as_int(data.get("h")))
 
     async def login(self, timeout: float) -> LoginProbe:
         try:
@@ -547,75 +562,75 @@ class ChromeUsePage:
             return LoginProbe(readable=False)
         except Exception:
             return LoginProbe(readable=False)
-        data = _mapping(value)
+        data = as_mapping(value)
         if data is None:
             return LoginProbe(readable=False)
         return LoginProbe(
-            login=_bool(data.get("login")),
-            path=_text(data.get("path")),
-            title=_text(data.get("title")),
+            login=as_bool(data.get("login")),
+            path=as_text(data.get("path")),
+            title=as_text(data.get("title")),
         )
 
     async def blocking_dialog(self, timeout: float) -> str:
         value = await self.chrome.eval(JS_BLOCKING_DIALOG, timeout=timeout)
-        data = _mapping(value) or {}
-        return _text(data.get("text"))
+        data = as_mapping(value) or {}
+        return as_text(data.get("text"))
 
     async def rejection(self, timeout: float) -> RejectionReading:
         value = await self.chrome.eval(JS_REJECTION, timeout=timeout)
-        data = _mapping(value) or {}
+        data = as_mapping(value) or {}
         return RejectionReading(
-            text=_text(data.get("text")),
+            text=as_text(data.get("text")),
             counts=_int_map(data.get("counts")),
             rewrites=_int_map(data.get("rewrites")),
         )
 
     async def tag_upload(self, timeout: float) -> bool:
         value = await self.chrome.eval(JS_TAG_UPLOAD, timeout=timeout)
-        data = _mapping(value) or {}
-        return _bool(data.get("ok"))
+        data = as_mapping(value) or {}
+        return as_bool(data.get("ok"))
 
     async def upload_state(self, names: Sequence[str], timeout: float) -> Mapping[str, Any]:
         value = await self.chrome.eval(js_upload_state(names), timeout=timeout)
-        return _mapping(value) or {}
+        return as_mapping(value) or {}
 
     async def upload(self, paths: Sequence[str], timeout: float) -> None:
         await self.chrome.upload(paths, timeout=timeout)
 
     async def last_assistant(self, timeout: float) -> str:
         value = await self.chrome.eval(JS_LAST_ASSISTANT, timeout=timeout)
-        return _text(value)
+        return as_text(value)
 
     async def convo_id(self, timeout: float) -> str:
         value = await self.chrome.eval(JS_CONVO_ID, timeout=timeout)
-        return _text(value)
+        return as_text(value)
 
     async def insert_text(self, text: str, timeout: float) -> bool:
         value = await self.chrome.eval(js_insert_text(text), timeout=timeout)
-        return _bool((_mapping(value) or {}).get("ok"))
+        return as_bool((as_mapping(value) or {}).get("ok"))
 
     async def clear_composer(self, timeout: float) -> bool:
         value = await self.chrome.eval(JS_CLEAR_COMPOSER, timeout=timeout)
-        return _bool((_mapping(value) or {}).get("ok"))
+        return as_bool((as_mapping(value) or {}).get("ok"))
 
     async def dispatch_enter(self, timeout: float) -> bool:
         value = await self.chrome.eval(JS_DISPATCH_ENTER, timeout=timeout)
-        return _bool((_mapping(value) or {}).get("ok"))
+        return as_bool((as_mapping(value) or {}).get("ok"))
 
     async def click(self, selector: str, timeout: float) -> None:
         await self.chrome.click(selector, timeout=timeout)
 
     async def click_stop(self, timeout: float) -> bool:
         value = await self.chrome.eval(JS_CLICK_STOP, timeout=timeout)
-        return _bool((_mapping(value) or {}).get("clicked"))
+        return as_bool((as_mapping(value) or {}).get("clicked"))
 
     async def project_ready(self, gizmo_id: str, timeout: float) -> bool:
         value = await self.chrome.eval(js_project_ready(gizmo_id), timeout=timeout)
-        data = _mapping(value) or {}
-        return _bool(data.get("composer")) and _bool(data.get("in_project"))
+        data = as_mapping(value) or {}
+        return as_bool(data.get("composer")) and as_bool(data.get("in_project"))
 
-    async def press(self, key: str, timeout: float) -> None:
-        await self.chrome.press(key, timeout=timeout)
+    async def press(self, key: str, timeout: float, selector: str | None = None) -> None:
+        await self.chrome.press(key, timeout=timeout, selector=selector)
 
     async def type_text(self, text: str, timeout: float) -> None:
         # `insert_text` is `execCommand('insertText')`, not keystrokes: the
@@ -626,50 +641,73 @@ class ChromeUsePage:
 
     async def mention_menu(self, name: str, timeout: float) -> Mapping[str, Any]:
         value = await self.chrome.eval(js_mention_menu(name), timeout=timeout)
-        return _mapping(value) or {}
+        return as_mapping(value) or {}
 
     async def connector_pill(self, name: str, timeout: float) -> Mapping[str, Any]:
         value = await self.chrome.eval(js_connector_pill(name), timeout=timeout)
-        return _mapping(value) or {}
+        return as_mapping(value) or {}
 
     async def new_chat_in_place(self, timeout: float) -> bool:
         value = await self.chrome.eval(JS_NEW_CHAT_IN_PLACE, timeout=timeout)
-        return _bool((_mapping(value) or {}).get("ok"))
+        return as_bool((as_mapping(value) or {}).get("ok"))
 
     async def open_convo_in_place(self, convo_id: str, timeout: float) -> bool:
         value = await self.chrome.eval(js_open_convo_in_place(convo_id), timeout=timeout)
-        return _bool((_mapping(value) or {}).get("ok"))
+        return as_bool((as_mapping(value) or {}).get("ok"))
 
     async def open_project_in_place(self, gizmo_id: str, timeout: float) -> bool:
         value = await self.chrome.eval(js_open_project_in_place(gizmo_id), timeout=timeout)
-        return _bool((_mapping(value) or {}).get("ok"))
+        return as_bool((as_mapping(value) or {}).get("ok"))
 
     async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
-        value = await self.chrome.eval(js_ensure_project(name), timeout=timeout)
-        data = _mapping(value)
-        if data is None or not _bool(data.get("ok")):
-            return None
-        return _text(data.get("id")), _bool(data.get("created"))
+        """The id of the project called `name`, created through the UI.
 
-    async def file_into_project(self, convo_id: str, gizmo_id: str, timeout: float) -> bool:
-        value = await self.chrome.eval(js_file_into_project(convo_id, gizmo_id), timeout=timeout)
-        return _bool((_mapping(value) or {}).get("ok"))
+        The flow itself belongs to `ProjectUi`; the page runs its scripts
+        and gives the operation one deadline to spend.
+        """
+        return await self._projects.ensure_project(name, time.monotonic() + timeout)
+
+    async def file_into_project(
+        self, convo_id: str, gizmo_id: str, name: str, timeout: float
+    ) -> bool:
+        """Move a conversation into a project, through the page's own UI."""
+        deadline = time.monotonic() + timeout
+        return await self._projects.file_into_project(convo_id, gizmo_id, name, deadline)
+
+    async def find_project(self, name: str, timeout: float) -> str | None:
+        """The id of the project called `name`, if the page's own list holds it."""
+        deadline = time.monotonic() + timeout
+        return await self._projects.find_project(name, deadline)
+
+    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> Membership:
+        """Where the page says the conversation lives, in the project `name`."""
+        deadline = time.monotonic() + timeout
+        return await self._projects.verify_membership(convo_id, name, deadline)
+
+    async def set_title(self, title: str, timeout: float, convo_id: str) -> bool:
+        """Set the visible title of the chat this tab is showing, and verify it."""
+        deadline = time.monotonic() + timeout
+        return await self._titles.rename(title, convo_id, deadline)
+
+    async def _run_script(self, script: str, timeout: float) -> Any:
+        """Run one page script and hand back what the page answered."""
+        return await self.chrome.eval(script, timeout=timeout)
 
     async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
         value = await self.chrome.eval(js_server_final(convo_id), timeout=timeout)
-        data = _mapping(value)
-        if data is None or not _bool(data.get("ok")):
+        data = as_mapping(value)
+        if data is None or not as_bool(data.get("ok")):
             return None
         return ServerTurn(
-            done=_bool(data.get("done")),
-            text=_text(data.get("text")),
-            finish=_text(data.get("finish")) or None,
-            reason=_text(data.get("reason")) or None,
+            done=as_bool(data.get("done")),
+            text=as_text(data.get("text")),
+            finish=as_text(data.get("finish")) or None,
+            reason=as_text(data.get("reason")) or None,
         )
 
     async def dismiss_dialog(self, timeout: float) -> bool:
         value = await self.chrome.eval(JS_DISMISS_DIALOG, timeout=timeout)
-        return _bool((_mapping(value) or {}).get("ok"))
+        return as_bool((as_mapping(value) or {}).get("ok"))
 
     async def open(self, url: str, timeout: float, *, profile: str | None = None) -> None:
         await self.chrome.open(url, timeout=timeout, profile=profile)
@@ -686,17 +724,17 @@ class ChromeUsePage:
         seconds = max(5.0, min(30.0, timeout))
         await self.open(url, seconds)
         value = await self.chrome.eval(js_open_and_refresh(connector), timeout=seconds)
-        data = _mapping(value) or {}
-        if _bool(data.get("ok")):
+        data = as_mapping(value) or {}
+        if as_bool(data.get("ok")):
             return RefreshOutcome(
                 ok=True,
-                connector=_text(data.get("connector")),
-                refresh=_text(data.get("refresh")) or "Refresh",
+                connector=as_text(data.get("connector")),
+                refresh=as_text(data.get("refresh")) or "Refresh",
             )
         return RefreshOutcome(
             ok=False,
-            step=_text(data.get("step")) or "unknown",
-            controls=tuple(_text(item) for item in _list(data.get("controls"))),
+            step=as_text(data.get("step")) or "unknown",
+            controls=tuple(as_text(item) for item in _list(data.get("controls"))),
         )
 
 
@@ -750,25 +788,6 @@ def upload_step(state: Mapping[str, Any], want: int) -> UploadStep:
 def json_value_list(values: Sequence[str]) -> str:
     """A list of strings as a JavaScript literal."""
     return json.dumps(list(values), ensure_ascii=False)
-
-
-def _mapping(value: Any) -> dict[str, Any] | None:
-    """The value as an object, or `None` when it is not one."""
-    if isinstance(value, dict):
-        return value
-    return None
-
-
-def _bool(value: Any) -> bool:
-    return bool(value) if isinstance(value, bool) else False
-
-
-def _int(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
-
-
-def _text(value: Any) -> str:
-    return value if isinstance(value, str) else ""
 
 
 def _int_map(value: Any) -> dict[str, int]:

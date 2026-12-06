@@ -3,8 +3,8 @@
 The tool specs/catalog, implementations, and permission/approval policy are
 separate responsibilities inside this boundary. `executor.py` is the facade
 that dispatches; the work lives in `filesystem`, `search`, `shell`, `skills`
-and `git`. Only the catalog, the executor and the skill roots are exported
-here.
+and `worktree`, and git runs in the sibling facade `adapters/git`. Only the
+catalog, the executor and the skill roots are exported here.
 """
 
 from .catalog import (

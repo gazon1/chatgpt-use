@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from chatgpt_use.adapters.browser.conversation_title import js_chat_title
 from chatgpt_use.adapters.browser.page import (
     JS_ASSISTANT_COUNT,
     JS_CHAT_LOADING,
@@ -36,6 +37,7 @@ from chatgpt_use.adapters.browser.page import (
     js_mention_menu,
     js_upload_state,
 )
+from chatgpt_use.adapters.browser.project_ui import js_project_ui
 
 #: The probe name the DOM fixtures use -> the Python probe behind it.
 #: The names are the Rust ones, so one fixture file serves both sets.
@@ -59,6 +61,14 @@ PROBES: dict[str, str] = {
     # The connector flow: the `@`-mention menu, and the pill it leaves.
     "mention_menu": js_mention_menu("chatgpt-use"),
     "connector_pill": js_connector_pill("chatgpt-use"),
+    # The Project operations (issue #70): the page's own list of projects,
+    # its new-project dialog and the chat menu that files a conversation
+    # into a project. One probe, several steps.
+    "project_ui": js_project_ui("lookup", "chatgpt-use"),
+    # The visible chat title (issue #71): the conversation's own menu, its
+    # rename entry, the name field and the read-back. One probe, several
+    # steps.
+    "chat_title": js_chat_title("set", "#3373", "11111111-2222-3333-4444-555555555555"),
 }
 
 

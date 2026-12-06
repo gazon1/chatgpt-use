@@ -11,12 +11,14 @@ the gate (`mise run check`). This test only checks the shape.
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
 import pytest
 
-PACKAGE = Path(__file__).resolve().parents[2] / "src" / "chatgpt_use"
-MAP_PATH = Path(__file__).resolve().parents[2] / "docs" / "architecture.md"
+ROOT = Path(__file__).resolve().parents[2]
+PACKAGE = ROOT / "src" / "chatgpt_use"
+MAP_PATH = ROOT / "docs" / "architecture.md"
 
 #: The layers of the map, and whether each one is a package (a directory) or
 #: a module (a file).
@@ -65,3 +67,37 @@ def test_the_boundary_map_records_the_resource_ownership() -> None:
         "cancellation marker",
     ):
         assert resource in text, resource
+
+
+def test_the_map_names_every_enforced_contract() -> None:
+    """The contract table of the map is the contract table of `pyproject.toml`.
+
+    `pyproject.toml` is the authority; the map is its readable copy. A row
+    that says something else is prose that has drifted from what
+    `lint-imports` enforces — the failure issue #69 was about.
+    """
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    names = [contract["name"] for contract in config["tool"]["importlinter"]["contracts"]]
+    text = MAP_PATH.read_text(encoding="utf-8")
+    for name in names:
+        assert f"| {name} |" in text, f"{name} is not in the map's contract table"
+
+
+def test_the_map_names_the_tool_adapters_allowed_imports() -> None:
+    """Every place that describes `adapters/tools` names the same imports.
+
+    The diagram, the layer table and the contract table each describe what the
+    tools may import; they have to agree with each other and with the import
+    graph, or one of them is lying about the boundary.
+    """
+    text = MAP_PATH.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    diagram = next(line for line in lines if "adapters/tools" in line and "►" in line)
+    table = next(line for line in lines if line.startswith("| `adapters/tools` |"))
+    # The diagram writes module paths with dots, the table with slashes; the
+    # boundary is the same, so both are read the same way.
+    diagram = diagram.replace("/", ".")
+    table = table.replace("/", ".")
+    for allowed in ("domain", "application.ports", "adapters.git", "adapters.process.output"):
+        assert allowed in diagram, f"the diagram omits {allowed}"
+        assert allowed in table, f"the layer table omits {allowed}"

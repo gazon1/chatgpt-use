@@ -53,6 +53,7 @@ __all__ = [
     "is_transient",
     "judge_record",
     "observe",
+    "prompt_landed",
     "reattach_after",
     "strip_private_markers",
     "unpinned_page_lost",
@@ -156,6 +157,9 @@ class UserTurns:
     count: int = 0
     ids: tuple[str, ...] = ()
     known: tuple[str, ...] = ()
+    #: The text of the last few user turns, newest last. The identity of a
+    #: turn says that a turn appeared; its text says which message it is.
+    texts: tuple[str, ...] = ()
 
 
 def user_turn_rose(base: UserTurns, now: UserTurns) -> bool:
@@ -170,6 +174,35 @@ def user_turn_rose(base: UserTurns, now: UserTurns) -> bool:
         return now.count > base.count
     seen = set(base.ids) | set(base.known)
     return any(turn_id not in seen for turn_id in now.ids)
+
+
+def _squash(text: str) -> str:
+    """The text without any whitespace.
+
+    The composer fingerprint compares the same shape (the characters that are
+    not whitespace, in order), so a message and the turn that shows it are
+    compared the way the composer was verified.
+    """
+    return "".join(text.split())
+
+
+def prompt_landed(now: UserTurns, message: str) -> bool | None:
+    """Did the prompt that was sent land on the page?
+
+    True when one of the user turns the page shows holds the message that was
+    sent. False when the turns the page shows do not hold it. None when the
+    page does not say what its turns contain -- there is no evidence either
+    way, and evidence that is missing is not evidence of absence.
+
+    A new user turn on its own proves that *something* was submitted: it may
+    be a turn of another session, a prompt of another tool, or a message the
+    user typed in the browser. The submit evidence is therefore bound to the
+    text of the prompt (review, round four).
+    """
+    want = _squash(message)
+    if not want or not now.texts:
+        return None
+    return any(want in _squash(text) for text in now.texts)
 
 
 @dataclass(frozen=True, slots=True)

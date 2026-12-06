@@ -108,6 +108,14 @@ class Session(Protocol):
         """Re-sync a connector in the ChatGPT settings page."""
         ...
 
+    async def set_title(self, title: str, *, timeout: float) -> bool:
+        """Set the visible title of the conversation, through the page's own UI.
+
+        False when the title could not be set or could not be read back: a
+        rename that cannot be seen is not a rename.
+        """
+        ...
+
 
 class SessionOpener(Protocol):
     """What opens a session."""

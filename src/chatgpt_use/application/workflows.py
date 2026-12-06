@@ -10,9 +10,9 @@ Transcribed from the Rust reference: `src/cmd/run.rs`, `review.rs`, `work.rs`,
 
 from __future__ import annotations
 
-import contextlib
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -24,6 +24,8 @@ from ..domain.packets import DelegationPacket, DelegationVerdict
 from . import delegation
 from .agent_loop import RUN_EVIDENCE, AgentPorts, Send, review_evidence, run_agent_loop
 from .ports import ProcessRunner, ReviewWorkspace, ReviewWorkspacePort
+from .requests import validate_chat_title
+from .tool_protocol import system_prompt
 
 __all__ = [
     "ChannelFactory",
@@ -35,6 +37,10 @@ __all__ = [
     "run_work",
 ]
 
+#: The seconds a title operation may spend on its own. It never exceeds
+#: what is left of the operation the title belongs to.
+TITLE_BUDGET = 30.0
+
 
 class Session(Protocol):
     """One held browser session: the turn that runs messages in it."""
@@ -43,6 +49,10 @@ class Session(Protocol):
     def turn(self) -> Any: ...
 
     async def stop(self, conversation_id: str, *, budget: float) -> None: ...
+
+    async def set_title(self, title: str, *, timeout: float) -> bool:
+        """Set the visible title of the conversation, and report whether it stuck."""
+        ...
 
 
 class ChannelLike(Protocol):
@@ -152,6 +162,17 @@ async def run_review(
     below are inside the try, so a failure in one of them still cleans up
     (review P2.2).
     """
+    asked_title = getattr(request, "chat_title", None)
+    if asked_title is not None:
+        try:
+            validate_chat_title(asked_title)
+        except ValueError as exc:
+            # An empty title is a bad value, not a run to do: it is refused
+            # before a browser opens or a worktree is prepared (review P2).
+            return CommandOutcome(
+                status=RequestStatus.failed,
+                error=ErrorInfo(kind=ErrorKind.error, message=str(exc), submitted=Submitted.no),
+            )
     import anyio
 
     cancel = threading.Event()
@@ -188,6 +209,20 @@ async def run_review(
             error=ErrorInfo(kind=ErrorKind.error, message="the review workspace was not prepared"),
         )
     ws = prepared[0]
+    #: Whether the worktree has already been removed. The cleanup happens on
+    #: every exit path, and the outcome has to know what it left behind --
+    #: so it happens once, and the outcome is built from what it said.
+    cleaned = False
+
+    def _finish(outcome: CommandOutcome, submitted: Submitted) -> CommandOutcome:
+        """Remove the worktree, and report what that left behind."""
+        nonlocal cleaned
+        failures = _cleanup([ws], request.keep, say, workspace)
+        cleaned = True
+        return _cleanup_failure(outcome, failures, submitted)
+
+    #: What the title of the conversation is doing.
+    title_state = _Title()
     try:
         say(
             f"reviewing {ws.changed_files} change(s) since {request.base} "
@@ -204,6 +239,15 @@ async def run_review(
                 f"NOT carried into the review worktree ({len(ws.excluded)}): "
                 + ", ".join(ws.excluded)
             )
+        if request.dry_run:
+            # The preview of the FIRST message, built by the same functions the
+            # real run uses: the same merge-base, the same task, the same
+            # read-only catalog. Nothing is sent, so no channel is built and no
+            # tool runs (issue #72).
+            return _finish(
+                _dry_run(request, ws, specs_for_profile, say),
+                Submitted.no,
+            )
         executor = tool_executor(
             cwd=ws.dir,
             permission_mode=PermissionMode.safe,
@@ -211,7 +255,39 @@ async def run_review(
             profile="read-only",
         )
         channel = channel_factory(request.channel)
+        #: When the window was opened. Everything the run does shares the
+        #: caller's budget, and what is left of it is what a later step
+        #: may spend -- a step that starts after the budget is gone does
+        #: not get a budget of its own.
+        opened = time.monotonic()
         async with channel.hold() as session:
+            title = request.chat_title
+            if title and _conversation_id(session) is not None:
+                # A REUSED conversation already exists, so it can be named
+                # before the review starts: the chat the reviewer fills is
+                # already the one the caller asked for. A title that cannot
+                # be set fails the run here, before any prompt is sent.
+                budget = _title_budget(request, opened)
+                ok, detail = await _set_title(session, title, request, budget)
+                if not ok:
+                    return _finish(
+                        CommandOutcome(
+                            status=RequestStatus.failed,
+                            error=ErrorInfo(
+                                kind=ErrorKind.error,
+                                message=f"the chat title could not be set: {detail}",
+                                submitted=Submitted.no,
+                            ),
+                        ),
+                        Submitted.no,
+                    )
+                title_state.titled = True
+            elif title:
+                # A NEW conversation gets its id with its first turn, and
+                # the title is set the moment that id appears — the turn's
+                # own latch says when. The review is not repeated and the
+                # prompt is not sent again.
+                _title_on_first_id(session, title, request, title_state)
             outcome = await run_agent_loop(
                 _review_task(request.base, ws.merge_base, request.focus),
                 specs_for_profile("read-only"),
@@ -223,14 +299,206 @@ async def run_review(
                     evidence=review_evidence(_readable_paths(ws)),
                 ),
             )
-        return _with_exclusions(outcome, ws.excluded)
+            if (
+                title
+                and not title_state.titled
+                and title_state.error is None
+                and _conversation_id(session) is not None
+            ):
+                # The latch never fired, but the conversation HAS an id: the
+                # title is set now, so that a title that was asked for is a
+                # title that is there.
+                #
+                # Without an id there is nothing to rename. The latch never
+                # fired, so the prompt never reached a conversation of its
+                # own; renaming then would burn the title budget looking for
+                # a conversation that is not there, and would report the
+                # failure of a conversation that does not exist. The outcome
+                # keeps its own submission state instead.
+                #
+                # The rename spends what is LEFT of the caller's budget: a
+                # rename that starts after the review has used the budget
+                # up does not get a fresh one, and a budget that is spent
+                # is reported -- a title that was asked for is either there
+                # or it is a failure of the run.
+                budget = _title_budget(request, opened)
+                if budget <= 0:
+                    title_state.error = "the budget was spent before the chat could be named"
+                else:
+                    ok, detail = await _set_title(session, title, request, budget)
+                    if ok:
+                        title_state.titled = True
+                    else:
+                        title_state.error = detail
+        outcome = _with_exclusions(outcome, ws.excluded)
+        if title_state.error is not None:
+            return _finish(
+                _title_failure(outcome, title_state.error, _submission_state(outcome)),
+                _submission_state(outcome),
+            )
+        return _finish(outcome, _submission_state(outcome))
     except Exception as exc:
-        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+        outcome = CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+        if title_state.error is not None:
+            return _finish(
+                _title_failure(outcome, title_state.error, _submission_state(outcome)),
+                _submission_state(outcome),
+            )
+        return _finish(outcome, _submission_state(outcome))
     finally:
         # `finally`, not an except arm: a cancelled run raises
         # `asyncio.CancelledError`, which is a `BaseException` and would slip
         # past `except Exception`, leaving the worktree registered on disk.
-        _cleanup([ws], request.keep, say, workspace)
+        if not cleaned:
+            _cleanup([ws], request.keep, say, workspace)
+
+
+def _dry_run(
+    request: Any,
+    ws: ReviewWorkspace,
+    specs_for_profile: SpecsForProfile,
+    say: Callable[[str], None],
+) -> CommandOutcome:
+    """The exact first message a review would send, as the whole result.
+
+    The payload is the text the agent loop sends as its first turn, built by
+    the same system_prompt and the same read-only catalog — so what the
+    caller inspects is what ChatGPT would receive, not a copy of it.
+    """
+    specs = specs_for_profile("read-only")
+    task = _review_task(request.base, ws.merge_base, request.focus)
+    payload = system_prompt(specs, task)
+    names = ", ".join(str(spec.get("name", "")) for spec in specs)
+    say(f"dry-run: repository {Path.cwd()}")
+    say(f"dry-run: base {request.base}, merge-base {ws.merge_base}")
+    say(f"dry-run: {ws.changed_files} changed file(s), {len(ws.excluded)} excluded")
+    if ws.excluded:
+        say("dry-run: excluded " + ", ".join(ws.excluded))
+    say(f"dry-run: {len(specs)} tool(s): {names}")
+    say(f"dry-run: payload {len(payload)} characters, {len(payload.encode('utf-8'))} UTF-8 bytes")
+    return CommandOutcome(status=RequestStatus.completed, text=payload)
+
+
+def _conversation_id(session: Any) -> str | None:
+    """The conversation the session is in, once ChatGPT has given it one."""
+    turn = getattr(session, "turn", None)
+    conversation_id = getattr(turn, "conversation_id", None)
+    return conversation_id if isinstance(conversation_id, str) and conversation_id else None
+
+
+async def _set_title(session: Any, title: str, request: Any, budget: float) -> tuple[bool, str]:
+    """Set the visible title of the conversation, through the page's own UI.
+
+    `budget` is what is left of the operation the title belongs to: the
+    rename runs inside a turn, and a budget of its own would overrun the
+    turn it is part of. The budget is never made larger: a turn that has
+    no time left gets no rename at all.
+
+    The second value is what went wrong, for the caller that has to report
+    it: a title that could not be set is a failure of this run, not
+    something to try again silently.
+    """
+    left_over = float(budget)
+    if left_over <= 0:
+        # The turn is over: the rename is not started at all. A minimum
+        # would give the title time the turn does not have.
+        return False, "the turn had no time left for the title"
+    try:
+        ok = await session.set_title(title, timeout=min(TITLE_BUDGET, left_over))
+    except AppError as exc:
+        return False, exc.message
+    except Exception as exc:  # pragma: no cover - the adapter's own failure
+        return False, str(exc)
+    if ok:
+        return True, ""
+    return False, f"the page did not show the title {title!r} after the rename"
+
+
+def _title_budget(request: Any, opened: float | None = None) -> float:
+    """The seconds a title operation may spend when nothing else bounds it.
+
+    The caller's budget is the whole of it: what is LEFT of it is what a
+    rename may spend. A rename that starts after the run has used the
+    budget up does not get a fresh budget of its own -- and the seconds it
+    would have got are the seconds the run had left.
+    """
+    budget = float(request.channel.timeout)
+    if opened is not None:
+        budget -= time.monotonic() - opened
+    return max(0.0, min(TITLE_BUDGET, budget))
+
+
+class _Title:
+    """What the title of the conversation is doing.
+
+    A title that was asked for is either there or it is a failure of the
+    run: a chat the caller cannot find by name is not the chat it asked
+    for (issue #71).
+    """
+
+    def __init__(self) -> None:
+        self.titled = False
+        self.error: str | None = None
+
+
+def _title_on_first_id(
+    session: Any,
+    title: str,
+    request: Any,
+    state: _Title,
+) -> None:
+    """Set the title the moment the conversation gets its id.
+
+    A new conversation has no id until ChatGPT has persisted its first
+    turn, and that is the first moment it can be named. The turn's own
+    latch says when that happened (issue #71), so the title is set there
+    and not after the whole review: a review that fails later still leaves
+    a named conversation behind.
+    """
+    turn = getattr(session, "turn", None)
+    register = getattr(turn, "on_latch", None)
+    if register is None:
+        return
+
+    async def fire(_convo_id: str, budget: float) -> None:
+        ok, detail = await _set_title(session, title, request, budget)
+        if ok:
+            state.titled = True
+        else:
+            state.error = detail
+
+    register(fire)
+
+
+def _submission_state(outcome: CommandOutcome) -> Submitted:
+    """What is known about the prompt: the outcome's own answer, or `yes`.
+
+    A rename only happens on a conversation that EXISTS -- the title is
+    set once the conversation has an id -- so the prompt did reach
+    ChatGPT. The outcome's own answer is kept when it has one: a run that
+    never sent its prompt must not claim it did because a title failed.
+    """
+    if outcome.error is not None and outcome.error.submitted is not None:
+        return outcome.error.submitted
+    return Submitted.yes
+
+
+def _title_failure(outcome: CommandOutcome, detail: str, submitted: Submitted) -> CommandOutcome:
+    """A title that did not stick: the review is reported, and so is the title.
+
+    The submission state is the one the caller knows, not a fixed `yes`:
+    a title failing does not change whether the prompt reached ChatGPT.
+    """
+    message = f"the chat title could not be set: {detail}"
+    if outcome.error is not None:
+        message = f"{outcome.error.message}; {message}"
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        text=outcome.text or "",
+        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=submitted),
+        conversation_id=outcome.conversation_id,
+        request_id=outcome.request_id,
+    )
 
 
 def _with_exclusions(outcome: CommandOutcome, excluded: Sequence[str]) -> CommandOutcome:
@@ -262,19 +530,59 @@ def _cleanup(
     keep: bool,
     say: Callable[[str], None],
     workspace: ReviewWorkspacePort,
-) -> None:
+) -> list[str]:
     """Remove the worktrees, on every exit path.
 
     A LIST, not one workspace: the preparation may finish AFTER this workflow
     was cancelled, and the worktree it produced has to be removed too (review
     P2.1).
+
+    A worktree that could not be removed is a failure of the run, and it is
+    returned as one: the outcome says so, and the caller does not report a
+    clean run over a directory that is still on the disk.
     """
+    failures: list[str] = []
     for ws in workspaces:
         if keep:
             say(f"kept the review worktree at {ws.dir}")
             continue
-        with contextlib.suppress(Exception):
+        try:
             workspace.cleanup(ws)
+        except Exception as exc:
+            # The worktree is still on the disk. That is said out loud --
+            # on stderr, so the payload of a dry run stays exactly the
+            # payload -- and it reaches the outcome as a failure.
+            failures.append(f"could not remove the review worktree at {ws.dir}: {exc}")
+            say(failures[-1])
+    return failures
+
+
+def _cleanup_failure(
+    outcome: CommandOutcome, failures: Sequence[str], submitted: Submitted
+) -> CommandOutcome:
+    """The outcome of a run whose worktree could not be removed.
+
+    The result of the run is kept -- the payload of a dry run is still the
+    payload, byte for byte -- but the run is reported as failed: a clean
+    preview is never claimed over a directory that is still on the disk.
+    """
+    if not failures:
+        return outcome
+    message = "; ".join(failures)
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        result=outcome.result,
+        error=ErrorInfo(
+            kind=ErrorKind.error,
+            message=message,
+            submitted=submitted,
+        ),
+        conversation_id=outcome.conversation_id,
+        request_id=outcome.request_id,
+        text=outcome.text,
+        stderr=message,
+        extra=outcome.extra,
+    )
 
 
 def _readable_paths(ws: ReviewWorkspace) -> tuple[str, ...]:

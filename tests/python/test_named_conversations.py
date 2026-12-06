@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,6 +18,7 @@ from chatgpt_use.application.use_cases import execute as execute_request
 from chatgpt_use.domain.errors import RequestStatus, Submitted
 from chatgpt_use.domain.models import ConversationStoreError, ErrorInfo
 from chatgpt_use.domain.turn import Deadline
+from chatgpt_use.infrastructure import atomic
 from chatgpt_use.infrastructure.conversations import ConversationStore, validate_conversation_name
 from chatgpt_use.infrastructure.filelock import LockTimeoutError
 from chatgpt_use.infrastructure.paths import Paths
@@ -92,6 +94,9 @@ class FakeSession:
     async def refresh(self, connector: str, url: str, *, timeout: float):
         raise AssertionError("not used")
 
+    async def set_title(self, title: str, *, timeout: float) -> bool:
+        raise AssertionError("not used")
+
 
 class FakeOpener:
     def __init__(self, prompt: FakePrompt) -> None:
@@ -160,11 +165,57 @@ def test_conversation_store_persists_and_reuses(paths: Paths) -> None:
     with store.locked("code-review") as convo:
         assert convo.load() is None
         first = convo.ensure("c-1")
-        second = convo.ensure("c-2")
+        again = convo.ensure("c-1")
     assert first.conversation_id == "c-1"
-    assert second.conversation_id == "c-1"
+    assert again.conversation_id == "c-1"
     on_disk = json.loads(store.path("code-review").read_text(encoding="utf-8"))
     assert on_disk == {"name": "code-review", "conversation_id": "c-1"}
+
+
+def test_a_name_bound_to_another_conversation_is_a_conflict(paths: Paths) -> None:
+    """The mapping belongs to whoever wrote it: it is never overwritten."""
+    store = ConversationStore(paths)
+    with store.locked("code-review") as convo:
+        convo.ensure("c-1")
+        with pytest.raises(ConversationStoreError):
+            convo.ensure("c-2")
+    on_disk = json.loads(store.path("code-review").read_text(encoding="utf-8"))
+    assert on_disk == {"name": "code-review", "conversation_id": "c-1"}
+
+
+def test_a_mapping_that_exists_is_not_proof_of_a_durable_write(
+    paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that is there is not a write that survived.
+
+    The rename went through and the sync of the directory failed: the
+    mapping is on the disk, but its durability was never confirmed. A
+    retry that takes the file's existence for a durable write reports a
+    success that did not happen -- so the retry confirms the durability
+    itself, and fails while the disk still refuses.
+    """
+    store = ConversationStore(paths)
+    real = atomic.fsync_dir
+
+    def refuse(directory: Path) -> None:
+        if directory == store.path("code-review").parent:
+            raise OSError("the disk refused the sync")
+        real(directory)
+
+    monkeypatch.setattr(atomic, "fsync_dir", refuse)
+    with store.locked("code-review") as convo:
+        with pytest.raises(ConversationStoreError):
+            convo.ensure("c-1")
+        # The rename left the mapping behind, so the retry finds it -- and
+        # the retry must not read that as a durable write.
+        with pytest.raises(ConversationStoreError):
+            convo.ensure("c-1")
+
+    # When the disk syncs again, the mapping is durable and the retry
+    # says so.
+    monkeypatch.setattr(atomic, "fsync_dir", real)
+    with store.locked("code-review") as convo:
+        assert convo.ensure("c-1").conversation_id == "c-1"
 
 
 def test_conversation_store_rejects_unsafe_name(paths: Paths) -> None:
@@ -494,3 +545,71 @@ def test_save_failure_after_submission_does_not_resend(paths: Paths) -> None:
     assert "conversation name could not be saved" in outcome.error.message
     assert len(sent) == 1
     assert store.load("review").conversation_id == "c-first"  # ty: ignore[missing-union-attribute]
+
+
+def test_waiting_for_the_name_lock_does_not_block_the_event_loop(paths: Paths) -> None:
+    """A request that waits for the name lock must not stop the loop.
+
+    The lock is an OS-level flock: another process may hold it for a while,
+    and waiting for it is a blocking wait. It used to happen on the event
+    loop, so a second request in the same loop stood still until the first
+    one was through — the loop that was serving other requests stopped
+    serving them.
+    """
+    store = ConversationStore(paths)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        with store.locked("review"):
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert holding.wait(10), "the other holder never took the lock"
+
+    def factory(options, *, conversation_id=None, on_latch=None):
+        prompt = FakePrompt("ok", conversation="c-first")
+        channel = Channel(surface=FakeSurface(), opener=FakeOpener(prompt), timeout=30.0)
+        channel.last_turn = prompt
+        if on_latch is not None:
+            on_latch("c-first")
+        return channel
+
+    async def run() -> tuple[RequestStatus, int]:
+        ticks = 0
+
+        async def heartbeat() -> None:
+            nonlocal ticks
+            while True:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        beat = asyncio.create_task(heartbeat())
+        try:
+            outcome = await execute_request(
+                AskRequest(
+                    prompt="hello",
+                    conversation="review",
+                    channel=ChannelOptions(timeout=10),
+                ),
+                channel=factory,
+                ports=_ports(),
+                conversations=store,
+            )
+        finally:
+            beat.cancel()
+        return outcome.status, ticks
+
+    timer = threading.Timer(0.4, release.set)
+    timer.start()
+    try:
+        status, ticks = asyncio.run(run())
+    finally:
+        release.set()
+        timer.join()
+        holder.join(timeout=10)
+
+    assert status is RequestStatus.completed
+    assert ticks > 5, "the event loop stood still while the name lock was taken"

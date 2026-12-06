@@ -21,6 +21,7 @@ import pytest
 
 from chatgpt_use.adapters.browser.conversation import Conversation
 from chatgpt_use.adapters.browser.page import SEND_BUTTON_SELECTOR
+from chatgpt_use.adapters.browser.project_ui import Membership
 from chatgpt_use.adapters.browser.turn import (
     EXPIRED_DIALOG_WINDOW,
     EXPIRED_RECOVERY_GRACE,
@@ -50,6 +51,7 @@ from chatgpt_use.domain.turn import (
     composer_fingerprint,
     convo_drift,
     judge_record,
+    prompt_landed,
     reattach_after,
     user_turn_rose,
 )
@@ -137,6 +139,23 @@ def test_a_new_user_turn_is_the_evidence_that_a_prompt_was_sent() -> None:
     assert user_turn_rose(UserTurns(count=1, ids=("u1",)), UserTurns(count=2, ids=("u1",)))
 
 
+def test_a_new_user_turn_is_the_evidence_only_when_it_holds_the_message() -> None:
+    """A new turn says that *something* was submitted; its text says what."""
+    # The turn holds the message that was sent.
+    assert prompt_landed(UserTurns(count=1, texts=("review this",)), "review this") is True
+    # Whitespace is not part of the message: the page renders it its own way.
+    assert prompt_landed(UserTurns(count=1, texts=("review\n  this",)), "review this") is True
+    # The turn holds somebody else's message: that is not our prompt.
+    assert prompt_landed(UserTurns(count=1, texts=("what is 2 + 2?",)), "review this") is False
+    # The page does not say what its turns hold: there is no evidence either
+    # way, and evidence that is missing is not evidence of absence.
+    assert prompt_landed(UserTurns(count=1), "review this") is None
+    # The prompt is among the last turns, even if another turn came after it.
+    assert (
+        prompt_landed(UserTurns(count=2, texts=("review this", "and this")), "review this") is True
+    )
+
+
 # ---------------------------------------------------------------------------
 # The state machine, over a fake page
 # ---------------------------------------------------------------------------
@@ -160,6 +179,9 @@ class FakePage:
         self.composer_present = True
         self.text = ""
         self.user_count = 0
+        #: The text of the user turns the page shows. The submit evidence is
+        #: bound to it: a turn that holds another message is not our prompt.
+        self.user_texts: list[str] = []
         self.presses = 0
         self.inserts = 0
         self.stops = 0
@@ -353,7 +375,7 @@ class FakePage:
                 raise _detached_error()
             if self.visible_users is not None:
                 return self.visible_users(self._user_reads)
-        return UserTurns(count=self.user_count)
+        return UserTurns(count=self.user_count, texts=tuple(self.user_texts[-3:]))
 
     async def fingerprint(self, timeout: float) -> Fingerprint:
         self.timeouts.append(timeout)
@@ -457,7 +479,7 @@ class FakePage:
     async def project_ready(self, gizmo_id: str, timeout: float) -> bool:
         return True
 
-    async def press(self, key: str, timeout: float) -> None:
+    async def press(self, key: str, timeout: float, selector: str | None = None) -> None:
         self.presses += 1
         self.timeouts.append(timeout)
         if self.press_delay:
@@ -509,8 +531,16 @@ class FakePage:
     async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
         return None
 
-    async def file_into_project(self, convo_id: str, gizmo_id: str, timeout: float) -> bool:
+    async def file_into_project(
+        self, convo_id: str, gizmo_id: str, name: str, timeout: float
+    ) -> bool:
         return True
+
+    async def find_project(self, name: str, timeout: float) -> str | None:
+        return None
+
+    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> Membership:
+        return Membership.MEMBER
 
     async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
         if self.server_final_error is not None:
@@ -543,6 +573,7 @@ class FakePage:
         self._sent = True
         self.prompts_sent += 1
         self.user_count += 1
+        self.user_texts.append(self.text)
         if not self.reply_on_submit:
             return
         self.assistant_count += 1
@@ -793,6 +824,42 @@ def test_case_3_3_the_send_button_is_inert_once_the_prompt_is_on_the_server() ->
     # and neither of them posted the prompt again.
     assert SEND_BUTTON_SELECTOR in page.clicks
     assert page.dispatches == 1
+
+
+def test_a_new_user_turn_that_holds_another_message_is_not_a_submit() -> None:
+    """A turn that is not our prompt is not a receipt for our prompt.
+
+    Somebody else's turn may appear while the prompt is sent -- another
+    session, another tool, a message typed in the browser. The submit is
+    then not confirmed: the outcome says so, and the prompt is not sent a
+    second time to find out.
+    """
+    page = FakePage()
+    page.visible_users = lambda reads: UserTurns(count=1, texts=("somebody else's turn",))
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.submitted is Submitted.unknown
+    assert page.prompts_sent == 1
+
+
+def test_a_user_turn_the_page_does_not_read_is_not_a_receipt_either() -> None:
+    """A turn whose text the page does not show confirms nothing.
+
+    The turn may be our prompt and it may not be: the submit is unknown, and
+    it is never repeated on the strength of a turn nobody read.
+    """
+    page = FakePage()
+    page.visible_users = lambda reads: UserTurns(count=1)
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.submitted is Submitted.unknown
+    assert page.prompts_sent == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1295,7 +1362,10 @@ def test_case_4_2_a_slow_react_clear_is_not_a_failed_submit() -> None:
     """4.2 — the page renders the new user turn slowly: the submit is not a
     failure, and the prompt is not sent a second time."""
     page = FakePage()
-    page.visible_users = lambda reads: UserTurns(count=0 if reads < 3 else 1)
+    page.visible_users = lambda reads: UserTurns(
+        count=0 if reads < 3 else 1,
+        texts=() if reads < 3 else ("hello",),
+    )
     runner = _runner(page)
 
     reply = asyncio.run(runner.run("hello", budget=30.0))
