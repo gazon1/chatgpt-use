@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -16,7 +17,13 @@ from pathlib import Path
 
 import pytest
 
-from chatgpt_use.adapters.process.output import DRAIN_GRACE, End, drain, run_bounded
+from chatgpt_use.adapters.process.output import (
+    DRAIN_GRACE,
+    End,
+    drain,
+    kill_tree,
+    run_bounded,
+)
 
 
 def test_a_clean_run_is_its_own_end() -> None:
@@ -144,6 +151,19 @@ def test_a_descendant_that_leaves_the_process_group_does_not_hang_the_runner() -
     # The reader is a thread of this process: it must END, not stay blocked
     # in a read for as long as the descendant lives.
     assert _live_drains() <= before, "a drain thread outlived the run"
+
+
+def test_killing_a_tree_that_already_exited_is_not_an_error() -> None:
+    """The fallback kill of a child that exited on its own (review R13).
+
+    The tree is gone, so the group kill raises `ProcessLookupError` and the
+    runner falls back to the single process — which may itself have exited
+    between the check and the signal. `Popen.kill()` swallows that race
+    (CPython bpo-40550), so the call must come back quietly.
+    """
+    proc = subprocess.Popen(["true"], start_new_session=True)
+    proc.wait()
+    kill_tree(proc)
 
 
 def test_the_reader_closes_the_pipe_it_read() -> None:
