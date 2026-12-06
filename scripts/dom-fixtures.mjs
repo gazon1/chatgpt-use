@@ -2161,6 +2161,219 @@ test("the evidence says what was found, whose it is and why", () => {
   assert.equal(answer.evidence.selector, answer.act.selector);
 });
 
+// A conversation whose row keeps its own controls, so that a second
+// rename can happen in the same tab.
+const renamableChat = () => {
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">Old title</a>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
+    </div></nav>
+    <div role="menu" id="chat-menu" hidden><button role="menuitem" aria-controls="rename-dialog">Rename</button></div>
+    <div role="dialog" id="rename-dialog" hidden><input placeholder="Title"/><button>Save</button></div>`);
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    run.doc.querySelector("#chat-menu").removeAttribute("hidden");
+  });
+  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => {
+    run.doc.querySelector("#chat-menu").setAttribute("hidden", "");
+    run.doc.querySelector("#rename-dialog").removeAttribute("hidden");
+  });
+  run.doc.querySelector("#rename-dialog button").addEventListener("click", () => {
+    const value = run.doc.querySelector("#rename-dialog input").value;
+    run.doc.querySelector(".row a").textContent = value;
+    run.doc.querySelector("#rename-dialog").setAttribute("hidden", "");
+  });
+  return run;
+};
+
+// The page's own new-project control, and the dialog it opens. The
+// dialog goes away when the project is made, the way a real one does.
+const projectPage = () => {
+  const run = page(`<nav><button aria-label="New project" aria-controls="new-project">+</button></nav>`);
+  run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => {
+    run.doc.body.insertAdjacentHTML("beforeend",
+      '<div role="dialog" id="new-project"><input placeholder="Name"/><button>Create</button></div>');
+  });
+  run.doc.addEventListener("click", (event) => {
+    if (event.target.textContent !== "Create") return;
+    run.doc.querySelector("#new-project").remove();
+    run.doc.querySelector("nav").insertAdjacentHTML(
+      "beforeend", '<a href="/g/new1/project">chatgpt-use</a>');
+  });
+  return run;
+};
+
+// The chat's own menu. The page renders a NEW menu every time it opens
+// one -- the way an app that re-renders its menus does.
+const filingPage = () => {
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
+    </div></nav>
+    <div role="menu" id="chat-menu" hidden><button role="menuitem">Rename</button></div>`);
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    const old = run.doc.querySelector("#chat-menu");
+    const fresh = old.cloneNode(true);
+    fresh.removeAttribute("hidden");
+    // The move entry is in the menu from the second opening on.
+    if (run.doc.body.dataset.opened) {
+      fresh.insertAdjacentHTML("afterbegin", '<button role="menuitem">Move to project</button>');
+    }
+    run.doc.body.dataset.opened = "yes";
+    old.replaceWith(fresh);
+  });
+  return run;
+};
+
+// -- the state of one operation -----------------------------------------
+//
+// Every step is a separate script, so what one step learns has to live on
+// the page to be of use to the next one. That state belongs to ONE
+// operation: a second rename in the same tab starts from nothing, and one
+// operation's cleanup does not take another one's state with it.
+//
+// The operation's id is baked into the script, so the page can tell the
+// operations apart -- and so can these fixtures, which drive them with
+// the id in the configuration.
+
+test("the state of one rename is not the state of the next", () => {
+  const run = renamableChat();
+  // The first rename, in its own operation.
+  assert.equal(chatTitle(run, {step: "menu", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "set", title: "#3373", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "commit", title: "#3373", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "cleanup", op: "op1"}).ok, true);
+  // The second rename asks for the menu of its own: the first rename's
+  // press is not the second rename's.
+  run.window.__cguTitle = {convo: CHAT_CONVO, step: "menu", op: "op2"};
+  const answer = JSON.parse(run.window.eval(probe("chat_title")));
+  assert.ok(answer.act, "the second rename asks for its own menu: " + JSON.stringify(answer));
+  assert.equal(answer.evidence.found, true, JSON.stringify(answer.evidence));
+});
+
+test("the state of one project workflow is not the state of the next", () => {
+  const run = projectPage();
+  assert.equal(project(run, {step: "open_new", name: "chatgpt-use", op: "op1"}).ok, true);
+  assert.equal(project(run, {step: "name_field", name: "chatgpt-use", op: "op1"}).ok, true);
+  assert.equal(project(run, {step: "confirm", name: "chatgpt-use", op: "op1"}).ok, true);
+  assert.equal(project(run, {step: "cleanup", op: "op1"}).ok, true);
+  // The second workflow asks for the control of its own.
+  run.window.__cguProject = {step: "open_new", name: "chatgpt-use", op: "op2"};
+  const answer = JSON.parse(run.window.eval(probe("project_ui")));
+  assert.ok(answer.act, "the second workflow asks for its own control: " + JSON.stringify(answer));
+});
+
+test("one conversation in two projects is two operations", () => {
+  const run = filingPage();
+  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO, op: "op1"}).ok, true);
+  assert.equal(project(run, {step: "cleanup", op: "op1"}).ok, true);
+  // The second filing asks for the menu control of its own: the
+  // conversation's id is the same, and the operation's id is not.
+  run.window.__cguProject = {step: "menu", convo: CHAT_CONVO, op: "op2"};
+  const answer = JSON.parse(run.window.eval(probe("project_ui")));
+  assert.ok(answer.act, "the second filing asks for its own menu: " + JSON.stringify(answer));
+});
+
+test("a workflow that failed after the menu was opened does not stop the next one", () => {
+  const run = filingPage();
+  // The first workflow opens the menu -- and finds no move entry in it.
+  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO, op: "op1"}).ok, true);
+  const failed = project(run, {step: "move", convo: CHAT_CONVO, op: "op1"});
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(project(run, {step: "cleanup", op: "op1"}).ok, true);
+  // The second workflow goes through: the menu the page rendered is a
+  // new one, and the move entry is in it.
+  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO, op: "op2"}).ok, true);
+  const move = project(run, {step: "move", convo: CHAT_CONVO, op: "op2"});
+  assert.equal(move.ok, true, JSON.stringify(move));
+});
+
+test("a popup another operation left open is not this operation's", () => {
+  // The menu is on the page before anybody presses anything.
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
+    </div></nav>
+    <div role="menu" id="chat-menu"><button role="menuitem">Move to project</button></div>`);
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {});
+  let clicks = 0;
+  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => clicks++);
+  // The first operation presses the menu control -- and the menu it finds
+  // is the one that was already open, which is not its own.
+  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO, op: "op1"}).ok, true);
+  const first = project(run, {step: "move", convo: CHAT_CONVO, op: "op1"});
+  assert.equal(first.ok, false, JSON.stringify(first));
+  assert.equal(project(run, {step: "cleanup", op: "op1"}).ok, true);
+  // The second operation is no more allowed to use it.
+  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO, op: "op2"}).ok, true);
+  const second = project(run, {step: "move", convo: CHAT_CONVO, op: "op2"});
+  assert.equal(second.ok, false, JSON.stringify(second));
+  assert.equal(clicks, 0, "the menu another operation left open was not used");
+});
+
+test("the cleanup of one operation leaves the state of another alone", () => {
+  const run = renamableChat();
+  // Two operations on the page: each of them marks the row it found.
+  assert.equal(chatTitle(run, {step: "menu", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "menu", op: "op2"}).ok, true);
+  const state = run.window.__cguState;
+  assert.ok(state.ops.op1 && state.ops.op2, "the two operations keep their own state");
+  assert.ok(state.ops.op2.rows[CHAT_CONVO], "the second operation marked the row");
+  // The first operation gives its own state back -- and only its own.
+  assert.equal(chatTitle(run, {step: "cleanup", op: "op1"}).ok, true);
+  const left = run.window.__cguState;
+  assert.equal(left.ops.op1, undefined, "the operation's own state is gone");
+  assert.ok(left.ops.op2, "the other operation's state is still there");
+  assert.ok(left.ops.op2.rows[CHAT_CONVO], "the other operation's row is still there");
+});
+
+
+// -- the transparency of a control -----------------------------------------
+//
+// A control the page has made transparent is not a control a user can
+// press: the effective transparency of an element is the product of its
+// own opacity and its ancestors'. The browser does the hit testing; this
+// is the page's own answer about whether the control is in the user's
+// reach at all.
+
+test("a control the page made transparent is not a control", () => {
+  const run = page(`<nav><button aria-label="New project" style="opacity: 0">+</button></nav>`);
+  let clicks = 0;
+  run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => clicks++);
+  const answer = project(run, {step: "open_new", name: "chatgpt-use"});
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.equal(clicks, 0, "a transparent control is not pressed");
+});
+
+test("a control under a transparent parent is not a control", () => {
+  const run = page(`<nav style="opacity: 0"><button aria-label="New project">+</button></nav>`);
+  let clicks = 0;
+  run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => clicks++);
+  const answer = project(run, {step: "open_new", name: "chatgpt-use"});
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.equal(clicks, 0, "a control under a transparent parent is not pressed");
+});
+
+test("a visible control is pressed", () => {
+  const run = page(`<nav><button aria-label="New project">+</button></nav>`);
+  let clicks = 0;
+  run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => clicks++);
+  const answer = project(run, {step: "open_new", name: "chatgpt-use"});
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(clicks, 1, "the browser pressed the visible control");
+});
+
+test("a control that is still fading in is a control", () => {
+  // Half visible is visible: the control is in the user's reach, and the
+  // browser is the one that has the last word on it.
+  const run = page(`<nav><button aria-label="New project" style="opacity: 0.5">+</button></nav>`);
+  let clicks = 0;
+  run.doc.querySelector('[aria-label="New project"]').addEventListener("click", () => clicks++);
+  const answer = project(run, {step: "open_new", name: "chatgpt-use"});
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(clicks, 1, "a control that is still visible is pressed");
+});
+
 let failed = 0;
 let skipped = 0;
 for (const [name, fn] of cases) {

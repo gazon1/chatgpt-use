@@ -74,7 +74,7 @@ def test_the_project_flow_asks_the_page_through_one_port() -> None:
     resolved = asyncio.run(ProjectUi(port).ensure_project("chatgpt-use", _deadline()))
 
     assert resolved == ("gizmo-1", False)
-    assert port.steps == ["lookup"]
+    assert port.steps == ["lookup", "cleanup"], "the operation gives its state back"
 
 
 def test_a_project_that_the_page_does_not_show_is_not_created() -> None:
@@ -101,7 +101,7 @@ def test_the_rename_flow_asks_the_page_through_one_port() -> None:
     renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
 
     assert renamed is True
-    assert port.steps == ["menu", "rename", "set", "commit", "read"]
+    assert port.steps == ["menu", "rename", "set", "commit", "read", "cleanup"]
 
 
 def test_a_title_the_page_does_not_show_is_not_a_rename() -> None:
@@ -189,7 +189,7 @@ def test_a_step_that_touched_nothing_is_asked_again() -> None:
     renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
 
     assert renamed is True
-    assert port.steps == ["menu", "menu", "rename", "set", "commit", "read"]
+    assert port.steps == ["menu", "menu", "rename", "set", "commit", "read", "cleanup"]
 
 
 def test_a_step_that_may_have_clicked_is_not_asked_again() -> None:
@@ -201,7 +201,7 @@ def test_a_step_that_may_have_clicked_is_not_asked_again() -> None:
     renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
 
     assert renamed is False
-    assert port.steps == ["menu"], "the failed step must not be tried again"
+    assert port.steps == ["menu", "cleanup"], "the failed step must not be tried again"
 
 
 def test_a_rename_without_a_save_control_is_saved_by_a_real_enter() -> None:
@@ -255,7 +255,13 @@ def test_a_rename_that_needs_a_key_and_cannot_press_one_is_not_a_rename() -> Non
     renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
 
     assert renamed is False
-    assert port.steps == ["menu", "rename", "set", "commit"], "the title is not read back"
+    assert port.steps == [
+        "menu",
+        "rename",
+        "set",
+        "commit",
+        "cleanup",
+    ], "the title is not read back"
 
 
 def test_a_rename_with_a_save_control_does_not_press_a_key() -> None:
@@ -307,7 +313,7 @@ def test_a_deadline_that_is_gone_stops_the_rename() -> None:
     )
 
     assert renamed is False
-    assert port.steps == ["menu"], "the rename was started after the deadline"
+    assert port.steps == ["menu", "cleanup"], "the rename was started after the deadline"
 
 
 def test_a_deadline_that_is_gone_between_the_steps_stops_the_next_one() -> None:
@@ -382,7 +388,7 @@ def test_a_control_the_browser_pressed_continues_its_step() -> None:
 
     assert renamed is True
     assert clicks == ['[data-cgu-target="a1"]'], "the browser pressed the control the page chose"
-    assert port.steps == ["menu", "menu", "rename", "set", "commit", "read"]
+    assert port.steps == ["menu", "menu", "rename", "set", "commit", "read", "cleanup"]
 
 
 def test_a_control_the_browser_refused_is_not_pressed_again() -> None:
@@ -428,7 +434,7 @@ def test_a_step_that_has_no_browser_to_press_it_fails() -> None:
     renamed = asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline()))
 
     assert renamed is False
-    assert port.steps == ["menu"], "the step was asked again after the press did not happen"
+    assert port.steps == ["menu", "cleanup"], "the step was asked again after the press"
 
 
 def test_the_project_controls_are_pressed_by_the_browser() -> None:

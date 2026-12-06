@@ -168,6 +168,7 @@ their own scripts.
 | `adapters/browser/project_ui.py` | `ProjectUi`: look a project up, create it, file a conversation into it, and read the membership back. | Open a browser, or own a timer. |
 | `adapters/browser/conversation_title.py` | `ConversationTitleUi`: rename the chat, and read the title back. | Open a browser, or own a timer. |
 | `adapters/browser/scripts.py` | The script port, the readers of an answer, and the polling helper the flows wait with. | Know what a flow means. |
+| `adapters/browser/ui_steps.py` | `UiOperation` (one operation id, one deadline, one cleanup) and `UiSteps`: the read-only probe, the single mutation step, the evidence check, the press through the browser and the read-back. | Know what a flow means, or keep a state of its own. |
 
 The two are not merged back into `page.py`: a project and a rename have
 different rules of identification and different postconditions, and one
@@ -179,6 +180,29 @@ what is left of it. There is one deadline system -- the helpers of
 scheduler, clock or polling framework beside it. The scripts they walk live in
 `adapters/browser/ui/`; the probes of the turn and the conversation stay in
 `adapters/browser/js/`.
+
+The two flows share the mechanism, not the rules. `ui_steps.py` holds the part
+that is the same in both: the read-only probe, one mutation step, the check
+of the evidence, the press of the named selector through the browser, the
+read-back and the deadline. `ProjectUi` and `ConversationTitleUi` keep their
+own steps, their own order and their own rules of transition -- there is no
+generic UI workflow engine here, and the two modules are not merged back
+into `page.py`.
+
+Every UI operation runs inside its own context. `UiOperation` carries the
+operation id, the deadline, the script port, the browser action and the
+cleanup; each public operation creates one, and the context manager cleans it
+up on the way out -- after a failure as well.
+
+The state of the page belongs to the operation, not to the tab.
+`window.__cguState` is a versioned namespace:
+`{version, ops: {<operation id>: {seq, owners, acted, rows}}}`, and an object
+that does not carry that version and that shape is not taken for the
+library's state. Every popup name (`p<operation id>-<sequence>`) and every
+target token (`a<operation id>-<sequence>`) carries the id of the operation
+that made it, so a second run in the same tab cannot pick up the popup, the
+press or the row of the first one -- and the cleanup of one operation removes
+its own state and its own markers only.
 
 #### What a step of a UI flow may answer
 
@@ -299,22 +323,48 @@ These are the guarantees the browser flows are built to keep. They are stated
 here so that a later change to the DOM or to the adapter cannot weaken one of
 them quietly, and so that the tests have something concrete to assert.
 
-| Invariant | What has to be true |
-|---|---|
-| Exact identity | The operation touches only the conversation and the project whose exact ids are confirmed. |
-| UI ownership | A popup, a field and an action belong to the very action and object that started the operation. The DOM has to say so: a popup that merely appeared after the click is not owned. |
-| Unique target | Zero matches mean wait or failure, more than one means ambiguity, exactly one is the only case that may continue. |
-| Browser actionability | A mutating control is pressed by the browser, with its own hit testing; the page only proves which control it is. |
-| Row-bound trigger | A conversation's own menu control has to sit in the conversation's own row; a control of the sidebar is never used for it. |
-| No blind retry | An uncertain result of a mutation does not license repeating it. |
-| Fresh postcondition | Success is confirmed by the state after the action, not by a state that was there before it. |
-| Exact input readback | A value that was set is saved only when the page holds exactly the value that was asked for. |
-| Project-before-prompt | A required project membership is confirmed before the prompt is sent. |
-| Reuse preserves contract | Reopening a named conversation does not bypass the check for the expected project. |
-| Deadline is absolute | No step starts an action after the operation's deadline has passed. |
-| Immutable mapping | A conversation name cannot silently switch to another id. |
-| Truthful submission | `Submitted.no/yes/unknown` reports what really happened to the send, not the status of the last step. |
-| Dry-run isolation | A dry run opens no browser, creates no conversation, changes no mapping and runs no tools. |
+The invariants are numbered, because the test plan names them: a test that
+guards one of them says which one it guards. They are grouped by what they
+are about -- the durable state, the title, the UI operation and the
+identification.
+
+### Persistence
+
+| Id | Invariant | What has to be true |
+|---|---|---|
+| I1 | One name, one id | A name maps to exactly one conversation id, and the mapping is created once. |
+| I2 | The mapping is not overwritten | A second, different id for the same name is refused, not written over the old one. |
+| I3 | Concurrent processes | Two processes with one name produce one conversation and one mapping: the per-name lock is what holds them. |
+| I4 | A write error is not hidden | A failed write reaches the outcome. The run fails and says that the prompt was sent, instead of warning on stderr only. |
+
+### Title and submission
+
+| Id | Invariant | What has to be true |
+|---|---|---|
+| I5 | Truthful submission | `Submitted.no/yes/unknown` reports what really happened to the send. `no` is said only when the prompt was not sent -- a dry run, a failure before the prompt, a membership that does not hold -- and a required membership is confirmed before the prompt goes out. |
+| I6 | A new conversation gets its title | A conversation that has just been given an id is titled at the latch, so a review that breaks later still leaves a named chat behind. |
+| I7 | A reused conversation keeps its title | Reopening a named conversation sets the title again and reads it back; a title that is already there is not a reason to skip the check for the expected project. |
+
+### The UI operation
+
+| Id | Invariant | What has to be true |
+|---|---|---|
+| I8 | One operation, one id, one deadline | Every UI operation gets its own operation id and works inside one deadline; every step of it gets what is left of that deadline, and no step starts after it is gone. |
+| I9 | The state of an operation is not shared | The page state is a versioned namespace per operation. A second run in the same tab does not see the `acted` set, the owners or the rows of the first one, and a foreign object on `window.__cguState` is not taken for the library's state. |
+| I10 | A popup belongs to the operation that opened it | A popup is used only when the DOM ties it to the trigger of this operation. A popup that merely appeared after the click, or that another operation left open, is not used. |
+| I11 | A repeated workflow does not reuse an old press | The `acted` set of an earlier run never silences a step of a later one: two renames in the same tab are two renames. |
+| I12 | A target selector cannot be reused | Every target token carries the operation id and a per-operation sequence number, so a selector of one operation cannot name the control of another. |
+| I13 | Cleanup takes only its own | The cleanup removes its own state, its own target markers and its own popup names, and leaves the state of another operation alone. It runs after a failure as well, and a cleanup that fails does not fail the operation. |
+| I14 | Membership is three-valued | A membership is `member`, `not_member` or `unknown`. `unknown` is not `not_member`: it never moves a conversation and never reports a move that did not happen. |
+
+### Identification and action
+
+| Id | Invariant | What has to be true |
+|---|---|---|
+| I15 | Exact identity, row-bound | The operation touches only the conversation and the project whose exact ids are confirmed, and a conversation's own menu control has to sit in the conversation's own row. A control of the sidebar is never used for it. |
+| I16 | A unique target | Zero matches mean wait or failure, more than one means ambiguity, exactly one is the only case that may continue. A target without proven evidence is not pressed at all. |
+| I17 | The press is the browser's | The page only proves which control it is; the browser presses it, with its own hit testing. A control that is not on screen -- fully transparent, or under a transparent parent -- is not offered to the browser, and a press that may have happened is never repeated. |
+| I18 | One change, one read-back | A change is asked once, read back from the object it changed -- exactly the value that was asked for -- and the postcondition is the state after the action, not a state that was there before it. |
 
 Four of them carry the weight.
 
@@ -359,10 +409,16 @@ A membership is proven by one of three witnesses, and by no weaker one:
 A link the app left behind in the sidebar is not a witness: a stale link
 survives a move that never happened. A link in the body of the chat is not a
 witness either: a message may mention a project the conversation is not in.
-When the page shows no breadcrumb, the membership is not proven, and the run
-stops before the prompt. That is why the move reads the state it
-starts from — a conversation that already reads as a member is not moved
-again, and the proof is about the transition.
+The witnesses give three answers, not two. A page that shows the
+conversation under the project in its own list, or a breadcrumb that names the
+project, says **member**. A page that shows the conversation somewhere else
+altogether says **not_member**. A page that says neither -- no breadcrumb, no
+project-scoped link, nothing to read -- says **unknown**, and an unknown is
+not a not_member: it does not move the conversation and it does not report a
+move that did not happen. The run stops before the prompt in that case too.
+That is why the move reads the state it starts from — a conversation that
+already reads as a member is not moved again, and the proof is about the
+transition.
 
 ### What a named conversation may not skip
 

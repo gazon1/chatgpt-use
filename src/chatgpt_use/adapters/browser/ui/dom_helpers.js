@@ -1,6 +1,13 @@
   const __cguAll = (sel, root) => [...(root || document).querySelectorAll(sel)];
   const __cguText = (n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
   const __cguLabel = (n) => (n.getAttribute('aria-label') || '').trim();
+  // The key of ONE operation.
+  //
+  // The operations are told apart by their id, and the id travels in
+  // every name an operation leaves on the page: its state, its targets,
+  // its popups, its rows. A name of one operation is never the name of
+  // another, so one flow cannot pick up what another left behind.
+  const __cguOpKey = (opId) => (opId ? String(opId) : 'default');
   // Is this element on the page, as the user sees it?
   //
   // Not on the page: the hidden attribute, aria-hidden, an inert subtree,
@@ -17,6 +24,7 @@
   // it out of the user's reach.
   const __cguOnScreen = (n) => {
     if (!n || !n.getAttribute) return false;
+    let opacity = 1;
     for (let p = n; p; p = p.parentElement) {
       if (p.hasAttribute('hidden')) return false;
       if (p.getAttribute('aria-hidden') === 'true') return false;
@@ -25,8 +33,17 @@
       if (!style) continue;
       if (style.display === 'none') return false;
       if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+      // The effective transparency of an element is the product of its own
+      // opacity and its ancestors': a control under a transparent parent is
+      // as invisible as a transparent control, even though it still takes
+      // pointer events.
+      const own = parseFloat(style.opacity);
+      if (!isNaN(own)) opacity *= own;
     }
-    return true;
+    // A control the user cannot see is not a control the user can use. A
+    // control that is half transparent is still visible -- the rest is
+    // the browser's answer, when it presses the element.
+    return opacity > 0;
   };
   // A control a user could press.
   //
@@ -154,21 +171,17 @@
   // the link is gone by the time the field is typed into. The mark is
   // what keeps the field and the conversation together: it is put on the
   // row, and it survives the row's own content changing.
-  const __cguMarkRow = (convoId, row) => {
+  const __cguMarkRow = (opId, convoId, row) => {
     if (!convoId || !row) return;
-    for (const node of __cguAll('[data-cgu-convo-row]')) {
-      if (node.getAttribute('data-cgu-convo-row') !== convoId) {
-        node.removeAttribute('data-cgu-convo-row');
-      }
-    }
-    row.setAttribute('data-cgu-convo-row', convoId);
+    const state = __cguState(opId);
+    if (!state.rows) state.rows = {};
+    state.rows[convoId] = row;
   };
-  const __cguMarkedRow = (convoId) =>
-    convoId
-      ? __cguAll('[data-cgu-convo-row]').filter(
-          (n) => n.getAttribute('data-cgu-convo-row') === convoId,
-        )
-      : [];
+  const __cguMarkedRow = (opId, convoId) => {
+    const state = __cguState(opId);
+    const row = state.rows ? state.rows[convoId || ''] : null;
+    return row ? [row] : [];
+  };
   // The open popups of the page: menus, pickers and dialogs.
   const __cguPopups = () =>
     __cguAll('[role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"]').filter(
@@ -181,25 +194,66 @@
   //
   // Every step is a separate script, so what one step learns has to live
   // on the window to be of use to the next one.
-  const __cguState = () => {
-    const state = window.__cguState;
-    if (state && typeof state === 'object') {
-      if (!state.acted) state.acted = {};
-      return state;
+  const __cguStateVersion = 3;
+  // The state of ONE operation.
+  //
+  // Every step is a separate script, so what one step learns has to live
+  // on the window to be of use to the next one -- but only to the steps of
+  // the SAME operation. The state is therefore kept per operation id: a
+  // second rename in the same tab starts from nothing, and the state of
+  // the first rename cannot be mistaken for its own.
+  //
+  // The state carries its version and its shape. The window may hold an
+  // object of its own under the same name, and an object that is not ours
+  // -- another version, another shape -- is not adopted as ours.
+  const __cguState = (opId) => {
+    const root = window.__cguState;
+    const ours =
+      root &&
+      typeof root === 'object' &&
+      root.version === __cguStateVersion &&
+      root.ops &&
+      typeof root.ops === 'object'
+        ? root
+        : null;
+    const state = ours || {version: __cguStateVersion, ops: {}};
+    if (!ours) window.__cguState = state;
+    const key = __cguOpKey(opId);
+    if (!state.ops[key]) state.ops[key] = {seq: 0, owners: {}, acted: {}, rows: {}};
+    return state.ops[key];
+  };
+  // The operation's state, and its marks on the page, are gone.
+  //
+  // An operation gives back what it left behind when it ends: the state it
+  // owns, the controls it marked, the popups it named. Another operation's
+  // state is not touched -- it belongs to another flow, and that flow may
+  // still be running.
+  const __cguCleanup = (opId) => {
+    const key = __cguOpKey(opId);
+    const root = window.__cguState;
+    if (root && root.ops && typeof root.ops === 'object') delete root.ops[key];
+    for (const node of __cguAll('[data-cgu-target]')) {
+      const token = node.getAttribute('data-cgu-target') || '';
+      if (token.indexOf('a' + key + '-') === 0) node.removeAttribute('data-cgu-target');
     }
-    const fresh = {seq: 0, owners: {}, acted: {}};
-    window.__cguState = fresh;
-    return fresh;
+    for (const node of __cguAll('[data-cgu-popup]')) {
+      const name = node.getAttribute('data-cgu-popup') || '';
+      if (name.indexOf('p' + key + '-') === 0) node.removeAttribute('data-cgu-popup');
+    }
+    return true;
   };
   // A stable name for a popup, so that it can be recognised from one step
   // to the next.
-  const __cguPopupName = (popup) => {
+  const __cguPopupName = (opId, popup) => {
     if (!popup) return '';
-    let name = popup.getAttribute('data-cgu-popup');
-    if (!name) {
-      const state = __cguState();
+    const prefix = 'p' + __cguOpKey(opId) + '-';
+    let name = popup.getAttribute('data-cgu-popup') || '';
+    // A name of another operation is not this operation's name: the
+    // popup is named again, and the name says whose it is.
+    if (!name || name.indexOf(prefix) !== 0) {
+      const state = __cguState(opId);
       state.seq += 1;
-      name = 'p' + state.seq;
+      name = prefix + state.seq;
       popup.setAttribute('data-cgu-popup', name);
     }
     return name;
@@ -211,9 +265,13 @@
   // among them. The control that is clicked is remembered too, so that a
   // real DOM link (aria-controls, aria-labelledby, nesting) can be used
   // as the proof of ownership.
-  const __cguArm = (owner, trigger, scope) => {
-    const state = __cguState();
-    const before = __cguPopups().map(__cguPopupName);
+  const __cguArm = (opId, owner, trigger, scope) => {
+    const state = __cguState(opId);
+    // The popups that are ON the page now are the ones that were there
+    // before the press. They are remembered as they are -- the same
+    // elements -- because a page that re-renders its menus hands out new
+    // ones, and a new one is not the popup that was already open.
+    const before = __cguPopups();
     state.owners[owner] = {before: before, trigger: trigger || null, scope: scope || null};
   };
   // Does the DOM say that this popup belongs to this control?
@@ -252,12 +310,16 @@
   //
   // A popup that was already on the page is never the one this action
   // opened -- so a menu somebody else left open is not ours to click.
-  const __cguOwned = (owner) => {
-    const armed = __cguState().owners[owner];
+  const __cguOwned = (opId, owner) => {
+    const armed = __cguState(opId).owners[owner];
     if (!armed) return [];
     const before = armed.before || [];
-    const fresh = __cguPopups().filter((p) => before.indexOf(__cguPopupName(p)) < 0);
-    return fresh.filter((p) => __cguRelated(p, armed.trigger, armed.scope));
+    const fresh = __cguPopups().filter((p) => before.indexOf(p) < 0);
+    const owned = fresh.filter((p) => __cguRelated(p, armed.trigger, armed.scope));
+    // The popups this operation owns are named after it: the name says
+    // whose popup it is, and the cleanup takes it back.
+    for (const popup of owned) __cguPopupName(opId, popup);
+    return owned;
   };
   // The evidence of an identification: what was found, and why it is
   // the one that is meant.
@@ -300,13 +362,17 @@
   // element it chose, and the caller presses that element through the
   // browser, which does the hit testing and refuses what a user could
   // not press.
-  const __cguTarget = (el) => {
-    const state = __cguState();
+  const __cguTarget = (opId, el) => {
+    const state = __cguState(opId);
+    const prefix = 'a' + __cguOpKey(opId) + '-';
     for (const node of __cguAll('[data-cgu-target]')) {
-      node.removeAttribute('data-cgu-target');
+      const token = node.getAttribute('data-cgu-target') || '';
+      if (token.indexOf(prefix) === 0) node.removeAttribute('data-cgu-target');
     }
     state.seq += 1;
-    const token = 'a' + state.seq;
+    // The token carries the operation's id, so a selector of one
+    // operation can never be the selector of another.
+    const token = prefix + state.seq;
     el.setAttribute('data-cgu-target', token);
     return '[data-cgu-target="' + token + '"]';
   };
@@ -315,12 +381,15 @@
   // The step does not press it itself: the caller presses it through the
   // browser and then asks the step again, and the step reports what the
   // page shows after that.
-  const __cguAct = (owner, target, evidence) => {
-    const state = __cguState();
+  const __cguAct = (opId, owner, target, evidence) => {
+    const state = __cguState(opId);
     state.acted[owner] = true;
-    const selector = __cguTarget(target);
+    const selector = __cguTarget(opId, target);
     const proof = Object.assign({}, evidence || {});
     proof.selector = selector;
+    // The state of the target when it was chosen: a control that was
+    // already out of the user's reach is not pressed.
+    proof.visible = __cguOnScreen(target);
     return JSON.stringify({
       ok: false,
       act: {selector: selector, action: 'click'},
@@ -328,7 +397,7 @@
     });
   };
   // Has this step already handed a control to the browser?
-  const __cguActed = (owner) => !!__cguState().acted[owner];
+  const __cguActed = (opId, owner) => !!__cguState(opId).acted[owner];
   // The controls a step needs, in ONE popup.
   //
   // The popup is the one the action opened -- never "the only one on the

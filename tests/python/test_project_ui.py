@@ -72,7 +72,7 @@ def test_an_existing_project_is_reused_and_nothing_is_created() -> None:
     )
 
     assert resolved == ("gizmo-1", False)
-    assert chrome.steps == ["lookup"]
+    assert chrome.steps == ["lookup", "cleanup"], "the operation gives its state back"
 
 
 def test_a_missing_project_is_created_and_read_back() -> None:
@@ -93,7 +93,7 @@ def test_a_missing_project_is_created_and_read_back() -> None:
     )
 
     assert resolved == ("gizmo-2", True)
-    assert chrome.steps == ["lookup", "open_new", "name_field", "confirm", "lookup"]
+    assert chrome.steps == ["lookup", "open_new", "name_field", "confirm", "lookup", "cleanup"]
 
 
 def test_two_projects_with_one_name_are_ambiguous_and_not_a_project() -> None:
@@ -161,6 +161,7 @@ def test_the_lookup_waits_for_the_list_to_render() -> None:
         "name_field",
         "confirm",
         "lookup",
+        "cleanup",
     ]
 
 
@@ -171,8 +172,8 @@ def test_a_filing_counts_only_when_the_membership_can_be_seen() -> None:
             "move": [{"ok": True}],
             "pick": [{"ok": True, "count": 1}],
             "member": [
-                {"ok": True, "member": False},
-                {"ok": True, "member": True},
+                {"ok": True, "member": False, "state": "not_member"},
+                {"ok": True, "member": True, "state": "member"},
             ],
         }
     )
@@ -186,7 +187,7 @@ def test_a_filing_counts_only_when_the_membership_can_be_seen() -> None:
     assert filed is True
     # The membership is read first: a read-back that cannot tell our move
     # from the state we found is no proof at all.
-    assert chrome.steps == ["member", "menu", "move", "pick", "member"]
+    assert chrome.steps == ["member", "menu", "move", "pick", "member", "cleanup"]
 
 
 def test_a_step_that_touched_nothing_is_asked_again() -> None:
@@ -211,7 +212,15 @@ def test_a_step_that_touched_nothing_is_asked_again() -> None:
     )
 
     assert resolved == ("gizmo-2", True)
-    assert chrome.steps == ["lookup", "open_new", "open_new", "name_field", "confirm", "lookup"]
+    assert chrome.steps == [
+        "lookup",
+        "open_new",
+        "open_new",
+        "name_field",
+        "confirm",
+        "lookup",
+        "cleanup",
+    ]
 
 
 def test_a_step_that_may_have_clicked_is_not_asked_again() -> None:
@@ -228,7 +237,11 @@ def test_a_step_that_may_have_clicked_is_not_asked_again() -> None:
     )
 
     assert resolved is None
-    assert chrome.steps == ["lookup", "open_new"], "the failed step must not be tried again"
+    assert chrome.steps == [
+        "lookup",
+        "open_new",
+        "cleanup",
+    ], "the failed step must not be tried again"
 
 
 def test_a_created_project_is_waited_for_and_never_created_twice() -> None:
@@ -252,7 +265,15 @@ def test_a_created_project_is_waited_for_and_never_created_twice() -> None:
 
     assert resolved == ("gizmo-2", True)
     assert chrome.steps.count("open_new") == 1, "a project is created once"
-    assert chrome.steps == ["lookup", "open_new", "name_field", "confirm", "lookup", "lookup"]
+    assert chrome.steps == [
+        "lookup",
+        "open_new",
+        "name_field",
+        "confirm",
+        "lookup",
+        "lookup",
+        "cleanup",
+    ]
 
 
 def test_a_created_project_the_page_never_shows_is_not_a_project() -> None:
@@ -274,13 +295,39 @@ def test_a_created_project_the_page_never_shows_is_not_a_project() -> None:
     assert chrome.steps.count("open_new") == 1, "the create is not repeated"
 
 
+def test_a_membership_the_page_cannot_say_moves_nothing() -> None:
+    """An unknown membership is not a "not in the project".
+
+    The page has not shown where the conversation lives. It may be in the
+    project already, so nothing is moved: a move on that ground would
+    change something the run cannot vouch for.
+    """
+    chrome = FakeChrome(
+        {
+            "menu": [{"ok": True}],
+            "move": [{"ok": True}],
+            "pick": [{"ok": True, "count": 1}],
+            "member": [{"ok": True, "member": False, "state": "unknown"}],
+        }
+    )
+
+    filed = asyncio.run(
+        ChromeUsePage(chrome).file_into_project(  # ty: ignore[invalid-argument-type]
+            "convo-1", "gizmo-1", "chatgpt-use", 5.0
+        )
+    )
+
+    assert filed is False
+    assert "menu" not in chrome.steps, "the conversation was moved on an unknown membership"
+
+
 def test_a_membership_that_cannot_be_seen_is_not_a_filing() -> None:
     chrome = FakeChrome(
         {
             "menu": [{"ok": True}],
             "move": [{"ok": True}],
             "pick": [{"ok": True, "count": 1}],
-            "member": [{"ok": True, "member": False}],
+            "member": [{"ok": True, "member": False, "state": "not_member"}],
         }
     )
 
@@ -296,7 +343,7 @@ def test_a_membership_that_cannot_be_seen_is_not_a_filing() -> None:
 def test_a_conversation_already_in_the_project_is_not_moved_again() -> None:
     """It is filed already, so there is nothing to move -- and a move would
     make the read-back prove nothing."""
-    chrome = FakeChrome({"member": [{"ok": True, "member": True}]})
+    chrome = FakeChrome({"member": [{"ok": True, "member": True, "state": "member"}]})
 
     filed = asyncio.run(
         ChromeUsePage(chrome).file_into_project(  # ty: ignore[invalid-argument-type]
@@ -305,7 +352,7 @@ def test_a_conversation_already_in_the_project_is_not_moved_again() -> None:
     )
 
     assert filed is True
-    assert chrome.steps == ["member"], "the conversation was moved again"
+    assert chrome.steps == ["member", "cleanup"], "the conversation was moved again"
 
 
 def test_a_name_the_page_rewrote_is_not_a_project() -> None:

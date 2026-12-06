@@ -34,6 +34,7 @@ __CGU_DOM_HELPERS__
       step: __CGU_STEP__,
       title: __CGU_TITLE__,
       convo: __CGU_CONVO_ID__,
+      op: __CGU_OP_ID__,
     },
     window.__cguTitle || {},
   );
@@ -79,7 +80,7 @@ __CGU_DOM_HELPERS__
   // it is not this rename's field. Two dialogs that both opened after the
   // rename do not say which one is ours, so nothing is typed into either.
   const rename_popup = () => {
-    const popups = __cguOwned('t-rename');
+    const popups = __cguOwned(cfg.op, 't-rename');
     if (popups.length > 1) return {popup: null, ambiguous: popups.length};
     return {popup: popups[0] || null, ambiguous: 0};
   };
@@ -101,7 +102,7 @@ __CGU_DOM_HELPERS__
       // The row is the one the menu step marked -- an inline rename
       // replaces the conversation's link, so the link cannot be the
       // witness any more.
-      const rows = __cguMarkedRow(cfg.convo);
+      const rows = __cguMarkedRow(cfg.op, cfg.convo);
       if (rows.length > 1) return {field: null, ambiguous: rows.length};
       if (rows.length === 1) scopes.push(rows[0]);
     }
@@ -124,7 +125,7 @@ __CGU_DOM_HELPERS__
 
   if (cfg.step === 'menu') {
     // The menu control is already with the browser.
-    if (__cguActed('t-menu:' + cfg.convo)) return JSON.stringify({ok: true});
+    if (__cguActed(cfg.op, 't-menu:' + cfg.convo)) return JSON.stringify({ok: true});
     // The conversation's own row, and the control inside it: the menu of
     // another conversation is never the one that gets renamed.
     const entries = __cguSidebarConvoLinks(cfg.convo);
@@ -146,12 +147,13 @@ __CGU_DOM_HELPERS__
     }
     // The row is marked, so that a field opened in it later is still
     // known to be this conversation's field.
-    __cguMarkRow(cfg.convo, found.scope);
+    __cguMarkRow(cfg.op, cfg.convo, found.scope);
     // The menu this press opens is ours; a menu that was already open
     // belongs to somebody else. The button itself is the browser's to
     // press.
-    __cguArm('t-menu', found.button, found.scope);
+    __cguArm(cfg.op, 't-menu', found.button, found.scope);
     return __cguAct(
+      cfg.op,
       't-menu:' + cfg.convo,
       found.button,
       __cguEvidence('the conversation ' + cfg.convo, found.why),
@@ -160,9 +162,9 @@ __CGU_DOM_HELPERS__
 
   if (cfg.step === 'rename') {
     // The entry is already with the browser.
-    if (__cguActed('t-rename:' + cfg.convo)) return JSON.stringify({ok: true});
+    if (__cguActed(cfg.op, 't-rename:' + cfg.convo)) return JSON.stringify({ok: true});
     // The rename entry, in the menu this conversation opened.
-    const popups = __cguOwned('t-menu');
+    const popups = __cguOwned(cfg.op, 't-menu');
     if (popups.length > 1) {
       return fail(
         'ambiguous',
@@ -189,8 +191,9 @@ __CGU_DOM_HELPERS__
       return fail('not_actionable', 'the rename entry cannot be pressed');
     }
     // The dialog this press opens is ours.
-    __cguArm('t-rename', hits[0], menu);
+    __cguArm(cfg.op, 't-rename', hits[0], menu);
     return __cguAct(
+      cfg.op,
       't-rename:' + cfg.convo,
       hits[0],
       __cguEvidence('the chat menu', 'the only entry that offers to rename the chat'),
@@ -239,7 +242,7 @@ __CGU_DOM_HELPERS__
 
   if (cfg.step === 'commit') {
     // The save control is already with the browser.
-    if (__cguActed('t-commit:' + cfg.convo)) return JSON.stringify({ok: true, enter: false});
+    if (__cguActed(cfg.op, 't-commit:' + cfg.convo)) return JSON.stringify({ok: true, enter: false});
     const found = title_field();
     if (found.ambiguous) {
       return fail(
@@ -278,6 +281,7 @@ __CGU_DOM_HELPERS__
         return fail('not_actionable', 'the save control cannot be pressed');
       }
       return __cguAct(
+        cfg.op,
         't-commit:' + cfg.convo,
         buttons[0],
         __cguEvidence('the rename dialog', 'the only save control of that dialog'),
@@ -288,7 +292,7 @@ __CGU_DOM_HELPERS__
     // the focus happens to be. The field is the target, and the evidence
     // says so: it is the rename's own field, and it is the one the Enter
     // goes to.
-    const selector = __cguTarget(field);
+    const selector = __cguTarget(cfg.op, field);
     const proof = __cguEvidence('the rename field', 'the only title field of the rename');
     proof.selector = selector;
     return JSON.stringify({ok: true, enter: true, selector: selector, evidence: proof});
@@ -320,6 +324,14 @@ __CGU_DOM_HELPERS__
       return fail('ambiguous', headings.length + ' headings are on the page', headings.length);
     }
     return JSON.stringify({ok: true, title: __cguText(headings[0])});
+  }
+
+  if (cfg.step === 'cleanup') {
+    // The operation is over: the state it left on the page goes with it.
+    // Only its own state goes -- the markers of another operation are not
+    // ours to remove.
+    __cguCleanup(cfg.op);
+    return JSON.stringify({ok: true});
   }
 
   return fail('unknown_step', 'unknown title step: ' + cfg.step);
