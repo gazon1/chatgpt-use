@@ -63,10 +63,15 @@ __CGU_DOM_HELPERS__
   // has to hold the project's conversations. Everything else says
   // nothing, and nothing is not a no.
   const LIST = 'ul, ol, [role="list"]';
-  // A container the page NAMES as a list of conversations. The name is
-  // the page's own word for it, and it is what tells an empty list from
-  // a list that has not rendered yet.
-  const NAMED_LIST = '[aria-label*="conversation" i]';
+  // The name of a COLLECTION of conversations.
+  //
+  // The name has to describe a collection: a block called 'conversation
+  // details' is one conversation and its details, and a row called
+  // 'conversation' is a row. Neither of them is the list of the
+  // conversations, and a container that says nothing about itself is not
+  // a list either.
+  const CONVO_COLLECTION =
+    /conversations\b|conversation[-_ ]?(list|history|collection|items|chats|index)/i;
   // A MESSAGE of the chat. A link in a message is a mention: the message
   // talks about the conversation, it does not list it.
   const MESSAGE = '[data-message-author-role]';
@@ -147,9 +152,14 @@ __CGU_DOM_HELPERS__
         name: __cguText(a),
       }));
   };
-  // Is this container a list? The page says so: it marks the container as
-  // a list, or it names it as a list of conversations.
-  const is_list = (area) => area.matches(LIST) || area.matches(NAMED_LIST);
+  // Is this container a list of conversations? The page says so: it marks
+  // the container as a list, or it names it as a collection of them.
+  const is_list = (area) => area.matches(LIST) || is_convo_collection(area);
+  // Does the page name this container a collection of conversations?
+  const is_convo_collection = (n) => {
+    const label = n.getAttribute('aria-label') || n.getAttribute('data-testid') || '';
+    return CONVO_COLLECTION.test(label);
+  };
   // The one list of a project's own conversations, when the page shows one.
   //
   // The list is what the page says it is: a container the page marks as a
@@ -166,12 +176,10 @@ __CGU_DOM_HELPERS__
       // of the project's list.
       return !a.closest(MESSAGE);
     });
-    if (!links.length) {
-      // The list may have rendered and be empty. Only a list the page
-      // NAMES says so: an empty container that says nothing about itself
-      // is a list that has not rendered yet, and it says nothing either.
-      return empty_convo_list() ? [] : null;
-    }
+    // The list may have rendered and be empty: a list the page marks as
+    // one, or names as a collection of conversations, that holds no link
+    // at all.
+    if (!links.length) return empty_convo_list() ? [] : null;
     // The list of every link: the container the page marks as a list.
     const areas = [];
     for (const a of links) {
@@ -188,18 +196,24 @@ __CGU_DOM_HELPERS__
   };
   // The list of a project's conversations, rendered and empty.
   //
-  // A list the page names as a list of conversations, that holds no link
-  // at all, has rendered and holds nothing. A list that holds something
-  // else is not the list of this project's conversations, and a container
-  // that says nothing about itself is not known to be a list at all.
+  // A list the page marks as a list -- or names as a collection of
+  // conversations -- that holds no link at all has rendered and holds
+  // nothing: the project holds no conversations. A container that says
+  // nothing about itself is not known to be a list at all, and a page with
+  // more than one such list does not say which one it is.
   const empty_convo_list = () => {
-    const named = __cguAll(NAMED_LIST).filter((n) => {
-      if (!__cguOnScreen(n)) return false;
-      if (__cguInPopup(n)) return false;
-      if (n.closest(PROJECT_AREA)) return false;
-      return !__cguAll('a[href]', n).length;
-    });
-    return named.length === 1;
+    const candidates = [];
+    const seen = __cguAll(LIST).concat(__cguAll('[aria-label], [data-testid]'));
+    for (const n of seen) {
+      if (candidates.indexOf(n) >= 0) continue;
+      if (!is_list(n)) continue;
+      if (!__cguOnScreen(n)) continue;
+      if (__cguInPopup(n)) continue;
+      if (n.closest(PROJECT_AREA)) continue;
+      if (__cguAll('a[href]', n).length) continue;
+      candidates.push(n);
+    }
+    return candidates.length === 1;
   };
   // Has the page's own list of projects rendered?
   //

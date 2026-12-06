@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AbstractContextManager as ContextManager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -105,7 +107,9 @@ class LockedConversation(Protocol):
 
 
 class ConversationRepository(Protocol):
-    def locked(self, name: str, *, timeout: float | None = None) -> object: ...
+    def locked(
+        self, name: str, *, timeout: float | None = None
+    ) -> ContextManager[LockedConversation]: ...
 
 
 class ReceiptStore(Protocol):
@@ -387,8 +391,7 @@ async def _review_command(
             )
         )
     try:
-        lock = conversations.locked(name, timeout=float(request.channel.timeout))
-        with lock as convo:  # ty: ignore[invalid-context-manager]
+        async with _named_lock(conversations, name, float(request.channel.timeout)) as convo:
             record = convo.load()
             conversation_id = record.conversation_id if record is not None else None
             saved = _Saved()
@@ -411,6 +414,34 @@ async def _review_command(
         )
     except (AppError, OSError, ConversationStoreError, ValueError) as exc:
         return _failure_of(exc)
+
+
+@asynccontextmanager
+async def _named_lock(
+    conversations: ConversationRepository,
+    name: str,
+    timeout: float,
+) -> AsyncGenerator[LockedConversation]:
+    """Hold the name lock without blocking the event loop.
+
+    The lock is the repository's own file lock: an OS-level flock that keeps
+    other *processes* out. Waiting for it is a blocking wait, and this code
+    runs on the event loop of a server that may be serving other requests —
+    so the wait happens in a worker thread and the loop keeps running
+    (review, round four: a second request in the same loop must not be
+    blocked by a first one waiting for the name lock).
+    """
+    import anyio
+
+    lock = conversations.locked(name, timeout=timeout)
+    convo = await anyio.to_thread.run_sync(lock.__enter__)
+    try:
+        yield convo
+    finally:
+        # The lock releases itself; it never swallows an exception, so the
+        # exit is resumed plainly and the error in flight keeps its own
+        # traceback.
+        await anyio.to_thread.run_sync(lock.__exit__, None, None, None)
 
 
 class _Saved:
@@ -622,8 +653,7 @@ async def _ask(
     # name race.
     name = request.conversation
     try:
-        lock = conversations.locked(name, timeout=float(request.channel.timeout))
-        with lock as convo:  # ty: ignore[invalid-context-manager]
+        async with _named_lock(conversations, name, float(request.channel.timeout)) as convo:
             record = convo.load()
             conversation_id = record.conversation_id if record is not None else None
             return await _ask_once(

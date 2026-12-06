@@ -537,6 +537,7 @@ class ChromeUsePage:
             count=as_int(data.get("count")),
             ids=tuple(as_text(item) for item in _list(data.get("ids"))),
             known=tuple(as_text(item) for item in _list(data.get("known"))),
+            texts=tuple(as_text(item) for item in _list(data.get("texts"))),
         )
 
     async def fingerprint(self, timeout: float) -> Fingerprint | None:

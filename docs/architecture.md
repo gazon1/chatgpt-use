@@ -361,17 +361,19 @@ identification.
 | I19 | An unknown is never a "no" | `not_member` is said only when the page in front of us proves the conversation is somewhere else -- another project's URL, or a breadcrumb that names another project. A link the app left behind in the sidebar proves neither membership nor its absence. |
 | I20 | The three values cross the boundary | `Membership` is an enum from the page script to the caller. No boolean is squeezed out of it on the way: a caller that cannot tell "elsewhere" from "silent" would move a conversation on the strength of a page that said nothing. |
 | I21 | The global navigation is not a project list | The sidebar is on every page and lists the conversations of every project, so a link in it says nothing about what the project in front of us holds. On a project's own page only the content of that page is a witness of its list. |
-| I24 | The action and the evidence are about one target | The control the browser presses is the control the proof describes: the same selector, a proven owner, a reason why the identification is trustworthy, and a control on the screen. A proof of another control, a proof without an owner, a proof without visibility, or a selector of another operation is not a proof of this one -- and the browser presses nothing. |
+| I24 | The action and the evidence are about one target | The control the browser presses is the control the proof describes: the same selector, a proven owner, a reason why the identification is trustworthy, and a control on the screen. A proof of another control, a proof without an owner, a proof without visibility, or a selector of another operation is not a proof of this one -- and the browser presses nothing. The scope of this contract is stated below. |
 | I25 | Nothing is pressed twice | A step that may have pressed something is not asked again; a step that reports "wait" has touched nothing and is asked again. |
 | I26 | An unknown structure is a safe refusal | A structure the page does not describe is not guessed at: no container is picked by counting links, and no control is taken for another one. The step reports what it could not prove and changes nothing. |
 | I27 | The project's list is the only witness on the project's page | A container the page marks as a list (`ul`, `ol`, `[role="list"]`) or names as a list of conversations, that holds the project's conversation links, is the list. A link that stands alone -- in a message, in an unrelated block, left over from an earlier render -- is not a list: it proves neither that the conversation is in the project nor that it is not. |
 | I28 | A cleanup is a change | The cleanup gives the page back what the operation made, and that is a change of the page: it is not started once the deadline is gone. What is left behind then stays, and it is safe -- every target and every popup carries the id of the operation that made it. |
 | I29 | A file that exists is not a durable write | A rename that was never synced did not survive a crash, so the mapping's existence is not proof of it. A write that failed after the rename is confirmed again: the retry syncs the directory, and a disk that still refuses is reported as a failure of the run. |
 | I30 | A fallback opens no budget of its own | The rename that follows a review spends what is LEFT of the caller's budget. A rename that would start after the budget is gone does not start, and the title that was asked for is reported as the failure it is. |
-| I31 | A list is what the page says it is | A block of the page that happens to hold links is not a list: only a container the page marks as one (`ul`, `ol`, `[role="list"]`) or names as one (`aria-label` that says "conversation") is. A message that mentions two conversations of the project, and an unrelated block that holds two links, are both not the list -- and both say `unknown`, never `not_member`. |
-| I32 | A lone link is not a list | A container that says nothing about itself, and holds one link, cannot be told apart from a leftover of an earlier render. It is not a list: the project says `unknown` and nothing is moved. The same goes for an empty container that says nothing about itself: an empty list and a list that has not rendered yet look the same. A list the page NAMES is recognized even when it holds one item, and a named list that holds nothing at all has rendered and is empty. |
+| I31 | A list is what the page says it is | A block of the page that happens to hold links is not a list: only a container the page marks as one (`ul`, `ol`, `[role="list"]`) or names as a COLLECTION of conversations (`aria-label` or `data-testid` that says "conversations", "conversation list", "conversation history" and the like) is. A name that is not a collection is not a list: "conversation details" is one conversation and its details, and "conversation" is a row. A message that mentions two conversations of the project, and an unrelated block that holds two links, are both not the list -- and both say `unknown`, never `not_member`. |
+| I32 | A lone link is not a list | A container that says nothing about itself, and holds one link, cannot be told apart from a leftover of an earlier render. It is not a list: the project says `unknown` and nothing is moved. The same goes for an empty container that says nothing about itself: an empty list and a list that has not rendered yet look the same. A list the page MARKS or NAMES is recognized even when it holds one item, and such a list that holds nothing at all has rendered and is empty -- the project holds no conversations. |
 | I33 | A change needs a budget the browser can take | The browser adapter raises every budget below its floor to that floor, so a change started with less than the floor would run past the deadline it was given. No change -- no step, no press, no cleanup, no Enter -- starts below the floor, and the budget of a press is measured once and handed over as it is. |
 | I34 | A leftover is reported | A worktree that could not be removed is said out loud, on stderr, so the payload of a dry run stays exactly the payload. A clean preview is never claimed over a directory that is still on the disk. |
+| I35 | The receipt is bound to the message | A new user turn is the evidence that *something* was submitted; the text of that turn is the evidence that it was *our* prompt. A turn that holds another message is not a receipt, and a turn whose text the page does not show is not a receipt either: the submit is `unknown`, and the prompt is not sent again to find out. |
+| I36 | A waiting lock does not stop the loop | The name lock is an OS-level flock, and waiting for it is a blocking wait. The wait happens off the event loop, so a request that waits for the name does not stop the requests the same loop is serving. |
 
 ### Identification and action
 
@@ -411,6 +413,24 @@ the conversation's own row, and a "More" button of the sidebar -- or of the
 toolbar -- is never taken for it, even when the sidebar holds one
 conversation and one button and looks like a row. When the row cannot be
 proven, the step says so instead of pressing somebody else's button.
+
+### What the target proof covers
+
+The proof contract of I24 is the contract of the flows this change adds: the
+project flows and the title flows, the ones that look for a control in the
+page and press it. Every control they press is proved first -- found, unique,
+on screen, owned, and with the same selector the action uses -- and nothing
+is pressed without that proof.
+
+The submission path is not part of that contract, and this change does not
+make it one. It is the ported behaviour of the reference: a composer that is
+checked against what was typed, a fixed send selector, and a ladder of
+fallbacks. What that path guarantees is stated elsewhere: the composer is
+verified before the prompt is sent (I5), the receipt is bound to the message
+that was sent (I35), and the reply is read back from the page (I18).
+Re-proving the
+reference's own protocol here would be a second browser protocol, and this
+change is not that.
 
 ### What proves a project membership
 

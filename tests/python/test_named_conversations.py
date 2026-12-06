@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -544,3 +545,71 @@ def test_save_failure_after_submission_does_not_resend(paths: Paths) -> None:
     assert "conversation name could not be saved" in outcome.error.message
     assert len(sent) == 1
     assert store.load("review").conversation_id == "c-first"  # ty: ignore[missing-union-attribute]
+
+
+def test_waiting_for_the_name_lock_does_not_block_the_event_loop(paths: Paths) -> None:
+    """A request that waits for the name lock must not stop the loop.
+
+    The lock is an OS-level flock: another process may hold it for a while,
+    and waiting for it is a blocking wait. It used to happen on the event
+    loop, so a second request in the same loop stood still until the first
+    one was through — the loop that was serving other requests stopped
+    serving them.
+    """
+    store = ConversationStore(paths)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        with store.locked("review"):
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert holding.wait(10), "the other holder never took the lock"
+
+    def factory(options, *, conversation_id=None, on_latch=None):
+        prompt = FakePrompt("ok", conversation="c-first")
+        channel = Channel(surface=FakeSurface(), opener=FakeOpener(prompt), timeout=30.0)
+        channel.last_turn = prompt
+        if on_latch is not None:
+            on_latch("c-first")
+        return channel
+
+    async def run() -> tuple[RequestStatus, int]:
+        ticks = 0
+
+        async def heartbeat() -> None:
+            nonlocal ticks
+            while True:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        beat = asyncio.create_task(heartbeat())
+        try:
+            outcome = await execute_request(
+                AskRequest(
+                    prompt="hello",
+                    conversation="review",
+                    channel=ChannelOptions(timeout=10),
+                ),
+                channel=factory,
+                ports=_ports(),
+                conversations=store,
+            )
+        finally:
+            beat.cancel()
+        return outcome.status, ticks
+
+    timer = threading.Timer(0.4, release.set)
+    timer.start()
+    try:
+        status, ticks = asyncio.run(run())
+    finally:
+        release.set()
+        timer.join()
+        holder.join(timeout=10)
+
+    assert status is RequestStatus.completed
+    assert ticks > 5, "the event loop stood still while the name lock was taken"

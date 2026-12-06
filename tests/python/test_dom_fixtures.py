@@ -123,6 +123,12 @@ def test_the_probes_agree_with_the_dom_fixtures(tmp_path: Path, jsdom: Path) -> 
 #: A divergence here is a decision, so it is listed rather than tolerated: the
 #: parity test below stays strict for everything else.
 DELIBERATE_DIVERGENCE = {
+    "user_turns.js": (
+        "the reference reports only the identities of the user turns; the "
+        "port reports the text of the last ones as well, because the submit "
+        "evidence is bound to the message that was sent -- a new turn alone "
+        "says that something was submitted, not that it was ours"
+    ),
     "tag_upload.js": (
         "the reference clears existing attachment tiles; the port refuses a "
         "non-empty composer instead, because it cannot tell a user's files "

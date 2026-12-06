@@ -72,6 +72,27 @@ function page(html, url) {
   return run;
 }
 
+// The user turns of a page. The port's probe also reports the text of the
+// last turns: the submit evidence is bound to the message that was sent, and
+// a new turn alone says only that SOMETHING was submitted. The baseline
+// probe does not report it, so the text is asserted for the port only -- the
+// same per-set rule the attachment difference uses.
+const userTurns = (run) => {
+  const {texts, ...turns} = run("user_turns");
+  return {turns, texts};
+};
+
+const assertUserTurns = (run, turns, texts) => {
+  const got = userTurns(run);
+  assert.deepEqual(got.turns, turns);
+  if (PORT) assert.deepEqual(got.texts, texts);
+};
+
+// A case that is about a probe only the port has.
+const portOnly = () => {
+  if (!PORT) throw new MissingProbe("user turn texts");
+};
+
 const cases = [];
 const test = (name, fn) => cases.push([name, fn]);
 
@@ -81,7 +102,7 @@ test("author-role renderer", () => {
     <article data-turn-id="t2" data-turn-id-container="t2"><div data-message-author-role="assistant">a1</div></article>
     <article data-turn-id="t3" data-turn-id-container="t3"><div data-message-author-role="user">q2</div></article>
     <article data-turn-id="t4" data-turn-id-container="t4"><div data-message-author-role="assistant">a2</div></article>`);
-  assert.deepEqual(run("user_turns"), { count: 2, ids: ["t1", "t3"], known: ["t1", "t2", "t3", "t4"] });
+  assertUserTurns(run, { count: 2, ids: ["t1", "t3"], known: ["t1", "t2", "t3", "t4"] }, ["q1", "q2"]);
   assert.equal(run("assistant_count"), 2);
   assert.equal(run("last_assistant"), "a2");
   const st = run("state");
@@ -122,7 +143,7 @@ test("grouped renderer: one turn-key per exchange, no author roles", () => {
     <div data-turn-key="k1"><div data-user-message-bubble>hello</div><div data-conversation-role="assistant">one</div></div>
     <div data-turn-key="k2"><div data-user-message-bubble>q2</div>
       <div data-conversation-role="assistant">part A</div><div data-conversation-role="assistant">part B</div></div>`);
-  assert.deepEqual(run("user_turns"), { count: 2, ids: ["group:k1", "group:k2"], known: ["group:k1", "group:k2"] });
+  assertUserTurns(run, { count: 2, ids: ["group:k1", "group:k2"], known: ["group:k1", "group:k2"] }, ["hello", "q2"]);
   assert.equal(run("assistant_count"), 2);
   assert.equal(run("last_assistant"), "part A\n\npart B");
 });
@@ -152,7 +173,7 @@ test("search-unit rows outside any turn-key", () => {
     <div data-chatgpt-search-unit-key="a:user">q1</div>
     <div data-chatgpt-search-unit-key="b:assistant">r1</div>
     <div data-chatgpt-search-unit-key="c:user">q2</div>`);
-  assert.deepEqual(run("user_turns"), { count: 2, ids: ["unit:a:user", "unit:c:user"], known: [] });
+  assertUserTurns(run, { count: 2, ids: ["unit:a:user", "unit:c:user"], known: [] }, ["q1", "q2"]);
   assert.equal(run("assistant_count"), 1);
 });
 
@@ -220,7 +241,39 @@ test("virtualized turns stay known by their container", () => {
   const run = page(`
     <div data-turn-id-container="old1"></div>
     <article data-turn-id="t2" data-turn-id-container="t2"><div data-message-author-role="user">q</div></article>`);
-  assert.deepEqual(run("user_turns"), { count: 1, ids: ["t2"], known: ["old1", "t2"] });
+  assertUserTurns(run, { count: 1, ids: ["t2"], known: ["old1", "t2"] }, ["q"]);
+});
+
+test("the text of a user turn is the message, not the answer next to it", () => {
+  portOnly();
+  // A grouped turn holds the question AND the answer. The answer must not
+  // be mistaken for the message that was sent: the answer may well repeat
+  // the question, and then every turn would look like our prompt.
+  const run = page(`
+    <div data-turn-key="k1"><div data-user-message-bubble>what is 2 + 2?</div>
+      <div data-conversation-role="assistant">what is 2 + 2? it is 4</div></div>`);
+  assert.deepEqual(userTurns(run).texts, ["what is 2 + 2?"]);
+});
+
+test("the buttons of a user turn are not the message", () => {
+  portOnly();
+  const run = page(`
+    <article data-turn-id="t1"><div data-message-author-role="user">the message
+      <button type="button">Copy</button><button type="button">Edit</button>
+    </div></article>`);
+  assert.deepEqual(userTurns(run).texts, ["the message"]);
+});
+
+test("the text of the last turns is what the page shows", () => {
+  portOnly();
+  const run = page(`
+    <article data-turn-id="t1"><div data-message-author-role="user">first</div></article>
+    <article data-turn-id="t2"><div data-message-author-role="user">second</div></article>
+    <article data-turn-id="t3"><div data-message-author-role="user">third</div></article>
+    <article data-turn-id="t4"><div data-message-author-role="user">fourth</div></article>`);
+  // Only the last few turns are reported: the window is what tells our
+  // prompt from a turn that arrived after it.
+  assert.deepEqual(userTurns(run).texts, ["second", "third", "fourth"]);
 });
 
 test("streaming vs done: each stop-button form is seen and clickable", () => {
@@ -1496,11 +1549,10 @@ test("filing: a list the page names is a list, whatever it holds", () => {
   const emptyAnswer = project(empty, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
   assert.equal(emptyAnswer.state, "not_member", JSON.stringify(emptyAnswer));
 
-  // An empty container that says nothing about itself is a list that has
-  // not rendered yet: an empty list and a list that is not there yet look
-  // the same, and it says nothing.
+  // An empty container that says nothing about itself is not known to be a
+  // list at all, and it says nothing.
   const unnamed = page(
-    `<main><ul></ul></main>`,
+    `<main><div class="list"></div></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const unnamedAnswer = project(unnamed, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
@@ -1517,6 +1569,53 @@ test("filing: a list the page names is a list, whatever it holds", () => {
   );
   const loneAnswer = project(lone, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
   assert.equal(loneAnswer.state, "unknown", JSON.stringify(loneAnswer));
+});
+
+test("filing: a name that is not a collection is not a list", () => {
+  // A block called 'conversation details' is one conversation and its
+  // details -- not the list of the conversations of the project. The
+  // page says nothing about what the project holds.
+  const details = page(
+    `<main><div aria-label="Conversation details">
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const detailAnswer = project(details, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(detailAnswer.state, "unknown", JSON.stringify(detailAnswer));
+
+  // The same name on a block that holds nothing says nothing either: it is
+  // not the list of the conversations of the project.
+  const emptyDetails = page(
+    `<main><div aria-label="Conversation details"></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const emptyDetailAnswer = project(emptyDetails, {
+    step: "member",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(emptyDetailAnswer.state, "unknown", JSON.stringify(emptyDetailAnswer));
+});
+
+test("filing: an empty list the page marks is a list that holds nothing", () => {
+  // The page marks the container as a list, there is exactly one of them,
+  // and it holds nothing: the list has rendered and the project holds no
+  // conversations.
+  const empty = page(
+    `<main><ul></ul></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const emptyAnswer = project(empty, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(emptyAnswer.state, "not_member", JSON.stringify(emptyAnswer));
+
+  // Two empty lists do not say which one is the list of the project.
+  const two = page(
+    `<main><ul></ul><ol></ol></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const twoAnswer = project(two, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(twoAnswer.state, "unknown", JSON.stringify(twoAnswer));
 });
 
 test("filing: a stale sidebar link is not a membership", () => {

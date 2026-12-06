@@ -243,11 +243,12 @@ def test_a_dry_run_that_fails_removes_its_workspace(
 def test_a_dry_run_that_cannot_remove_its_workspace_says_so(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A worktree that stays on the disk is said out loud, not hidden.
+    """A worktree that stays on the disk is a failure of the run, not a clean one.
 
     The payload of the preview is still the payload -- the diagnostic goes
-    to stderr, and the outcome of the preview does not change -- but the
-    run does not claim a clean preview while its worktree is still there.
+    to stderr, and stdout stays byte for byte what it was -- but the run is
+    reported as failed: automation must not read a clean preview over a
+    directory that is still on the disk.
     """
     monkeypatch.chdir(repo)
     said: list[str] = []
@@ -274,7 +275,11 @@ def test_a_dry_run_that_cannot_remove_its_workspace_says_so(
             say=said.append,
         )
     )
-    assert outcome.status is RequestStatus.completed
+    assert outcome.status is RequestStatus.failed
+    assert outcome.text, "the payload of the preview is still the payload"
+    assert outcome.exit_code != 0, "a failed run does not exit zero"
+    assert outcome.error is not None
+    assert "could not remove the review worktree" in outcome.error.message
     assert any("could not remove the review worktree" in line for line in said), said
 
 

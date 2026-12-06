@@ -209,6 +209,18 @@ async def run_review(
             error=ErrorInfo(kind=ErrorKind.error, message="the review workspace was not prepared"),
         )
     ws = prepared[0]
+    #: Whether the worktree has already been removed. The cleanup happens on
+    #: every exit path, and the outcome has to know what it left behind --
+    #: so it happens once, and the outcome is built from what it said.
+    cleaned = False
+
+    def _finish(outcome: CommandOutcome, submitted: Submitted) -> CommandOutcome:
+        """Remove the worktree, and report what that left behind."""
+        nonlocal cleaned
+        failures = _cleanup([ws], request.keep, say, workspace)
+        cleaned = True
+        return _cleanup_failure(outcome, failures, submitted)
+
     #: What the title of the conversation is doing.
     title_state = _Title()
     try:
@@ -232,7 +244,10 @@ async def run_review(
             # real run uses: the same merge-base, the same task, the same
             # read-only catalog. Nothing is sent, so no channel is built and no
             # tool runs (issue #72).
-            return _dry_run(request, ws, specs_for_profile, say)
+            return _finish(
+                _dry_run(request, ws, specs_for_profile, say),
+                Submitted.no,
+            )
         executor = tool_executor(
             cwd=ws.dir,
             permission_mode=PermissionMode.safe,
@@ -255,13 +270,16 @@ async def run_review(
                 budget = _title_budget(request, opened)
                 ok, detail = await _set_title(session, title, request, budget)
                 if not ok:
-                    return CommandOutcome(
-                        status=RequestStatus.failed,
-                        error=ErrorInfo(
-                            kind=ErrorKind.error,
-                            message=f"the chat title could not be set: {detail}",
-                            submitted=Submitted.no,
+                    return _finish(
+                        CommandOutcome(
+                            status=RequestStatus.failed,
+                            error=ErrorInfo(
+                                kind=ErrorKind.error,
+                                message=f"the chat title could not be set: {detail}",
+                                submitted=Submitted.no,
+                            ),
                         ),
+                        Submitted.no,
                     )
                 title_state.titled = True
             elif title:
@@ -314,18 +332,25 @@ async def run_review(
                         title_state.error = detail
         outcome = _with_exclusions(outcome, ws.excluded)
         if title_state.error is not None:
-            return _title_failure(outcome, title_state.error, _submission_state(outcome))
-        return outcome
+            return _finish(
+                _title_failure(outcome, title_state.error, _submission_state(outcome)),
+                _submission_state(outcome),
+            )
+        return _finish(outcome, _submission_state(outcome))
     except Exception as exc:
         outcome = CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
         if title_state.error is not None:
-            return _title_failure(outcome, title_state.error, _submission_state(outcome))
-        return outcome
+            return _finish(
+                _title_failure(outcome, title_state.error, _submission_state(outcome)),
+                _submission_state(outcome),
+            )
+        return _finish(outcome, _submission_state(outcome))
     finally:
         # `finally`, not an except arm: a cancelled run raises
         # `asyncio.CancelledError`, which is a `BaseException` and would slip
         # past `except Exception`, leaving the worktree registered on disk.
-        _cleanup([ws], request.keep, say, workspace)
+        if not cleaned:
+            _cleanup([ws], request.keep, say, workspace)
 
 
 def _dry_run(
@@ -505,13 +530,18 @@ def _cleanup(
     keep: bool,
     say: Callable[[str], None],
     workspace: ReviewWorkspacePort,
-) -> None:
+) -> list[str]:
     """Remove the worktrees, on every exit path.
 
     A LIST, not one workspace: the preparation may finish AFTER this workflow
     was cancelled, and the worktree it produced has to be removed too (review
     P2.1).
+
+    A worktree that could not be removed is a failure of the run, and it is
+    returned as one: the outcome says so, and the caller does not report a
+    clean run over a directory that is still on the disk.
     """
+    failures: list[str] = []
     for ws in workspaces:
         if keep:
             say(f"kept the review worktree at {ws.dir}")
@@ -521,8 +551,38 @@ def _cleanup(
         except Exception as exc:
             # The worktree is still on the disk. That is said out loud --
             # on stderr, so the payload of a dry run stays exactly the
-            # payload -- and it is not hidden behind a clean outcome.
-            say(f"could not remove the review worktree at {ws.dir}: {exc}")
+            # payload -- and it reaches the outcome as a failure.
+            failures.append(f"could not remove the review worktree at {ws.dir}: {exc}")
+            say(failures[-1])
+    return failures
+
+
+def _cleanup_failure(
+    outcome: CommandOutcome, failures: Sequence[str], submitted: Submitted
+) -> CommandOutcome:
+    """The outcome of a run whose worktree could not be removed.
+
+    The result of the run is kept -- the payload of a dry run is still the
+    payload, byte for byte -- but the run is reported as failed: a clean
+    preview is never claimed over a directory that is still on the disk.
+    """
+    if not failures:
+        return outcome
+    message = "; ".join(failures)
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        result=outcome.result,
+        error=ErrorInfo(
+            kind=ErrorKind.error,
+            message=message,
+            submitted=submitted,
+        ),
+        conversation_id=outcome.conversation_id,
+        request_id=outcome.request_id,
+        text=outcome.text,
+        stderr=message,
+        extra=outcome.extra,
+    )
 
 
 def _readable_paths(ws: ReviewWorkspace) -> tuple[str, ...]:

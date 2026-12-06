@@ -5,9 +5,10 @@ test. It is a small, explicit state machine over three things:
 
 - **the submit.** A prompt is typed, the composer is checked against what
   was typed, and the prompt is submitted with a *ladder* of fallbacks. The
-  evidence of a submit is a new user turn in the page, never an empty
-  composer: an empty composer races React's clear and misreads in both
-  directions.
+  evidence of a submit is a new user turn in the page that holds the prompt
+  that was sent, never an empty composer: an empty composer races React's
+  clear and misreads in both directions, and a new turn alone says that
+  *something* was submitted, not that it was ours.
 - **the observation.** The page is polled until the reply has settled: no
   stop button, no active tool, a NEW assistant turn, and text that stopped
   changing.
@@ -45,6 +46,7 @@ from ...domain.turn import (
     composer_fingerprint,
     is_transient,
     judge_record,
+    prompt_landed,
     reattach_after,
     strip_private_markers,
     unpinned_page_lost,
@@ -307,7 +309,9 @@ class TurnRunner:
                 # conversation is on the server, so the turn reattaches to it
                 # and keeps observing — the prompt is never sent again (corpus
                 # case 3.4).
-                recovered = await self._recover_a_lost_tab(failure, baseline_users, deadline)
+                recovered = await self._recover_a_lost_tab(
+                    failure, message, baseline_users, deadline
+                )
                 if recovered is None:
                     raise failure.into_error() from None
                 baseline_users = recovered
@@ -330,10 +334,20 @@ class TurnRunner:
                 else:
                     await self.conversation.reopen_fresh(deadline)
                 users_now = await self._user_turns(deadline)
-                if self.conversation.convo_id is not None and user_turn_rose(
-                    baseline_users, users_now
-                ):
+                rose = user_turn_rose(baseline_users, users_now)
+                landed = prompt_landed(users_now, message) if rose else None
+                if self.conversation.convo_id is not None and landed is True:
                     self.progress("the message had already been submitted; observing that turn")
+                elif rose and landed is None:
+                    # A turn appeared, but the page does not say what it
+                    # holds: the prompt may be on the server and it may not
+                    # be. It is never sent again on a guess.
+                    raise SubmitFailure(
+                        SubmitFailureKind.ambiguous,
+                        "a user turn appeared, but the page does not show what it "
+                        "says, so the submit cannot be confirmed — the prompt may "
+                        "already be on the server",
+                    ).into_error() from None
                 else:
                     try:
                         await self._fill_and_submit(message, users_now, deadline)
@@ -392,10 +406,14 @@ class TurnRunner:
                     "message was never typed in",
                 ) from exc
             raise SubmitFailure(SubmitFailureKind.before_submit, exc.message, exc) from None
-        await self._submit(baseline_users, deadline)
+        await self._submit(message, baseline_users, deadline)
 
     async def _recover_a_lost_tab(
-        self, failure: SubmitFailure, baseline_users: UserTurns, deadline: Deadline
+        self,
+        failure: SubmitFailure,
+        message: str,
+        baseline_users: UserTurns,
+        deadline: Deadline,
     ) -> UserTurns | None:
         """The tab went away between Enter and the receipt: reattach and observe.
 
@@ -440,6 +458,11 @@ class TurnRunner:
             # The prompt is not on the server after all: nothing was sent, but
             # the port cannot prove it, and a resend of a prompt that may have
             # landed is not a retry.
+            return None
+        if prompt_landed(users_now, message) is not True:
+            # A turn appeared, and it is not the prompt that was sent (or the
+            # page does not say what it holds). The prompt's fate is unknown,
+            # and it is never sent again on a guess.
             return None
         return users_now
 
@@ -712,7 +735,7 @@ class TurnRunner:
                 "refusing to submit a scrambled prompt",
             )
 
-    async def _submit(self, baseline_users: UserTurns, deadline: Deadline) -> None:
+    async def _submit(self, message: str, baseline_users: UserTurns, deadline: Deadline) -> None:
         """Submit the prompt, with the fallback ladder.
 
         The send button is never skipped: it is *naturally inert* once the
@@ -736,7 +759,7 @@ class TurnRunner:
         self._rejection_before = await self._rejection_reading()
         try:
             await self.page.press("Enter", budget)
-            await self._ladder(baseline_users, deadline)
+            await self._ladder(message, baseline_users, deadline)
         except SubmitFailure:
             raise
         except PromptRejectedTooLong:
@@ -759,7 +782,7 @@ class TurnRunner:
                 f"{type(exc).__name__}: {exc}",
             ) from None
 
-    async def _ladder(self, baseline_users: UserTurns, deadline: Deadline) -> None:
+    async def _ladder(self, message: str, baseline_users: UserTurns, deadline: Deadline) -> None:
         """The fallbacks, once Enter has been pressed.
 
         Each rung is taken only on *positive* evidence that the prompt has
@@ -773,7 +796,7 @@ class TurnRunner:
         taking and the refusal is raised as it is (issue #33).
         """
         first, second, third = self.submit_windows
-        if await self._await_user_turn(baseline_users, first, deadline):
+        if await self._await_user_turn(message, baseline_users, first, deadline):
             return
         # No user turn, but the page may be saying WHY: an explicit refusal is
         # evidence about this attempt, and it is the one thing that makes the
@@ -786,30 +809,34 @@ class TurnRunner:
         await self._ignore(
             self.page.click(SEND_BUTTON_SELECTOR, deadline.remaining("clicking send"))
         )
-        if await self._await_user_turn(baseline_users, second, deadline):
+        if await self._await_user_turn(message, baseline_users, second, deadline):
             return
         await self._ignore(self.page.dispatch_enter(deadline.remaining("pressing enter")))
-        if await self._await_user_turn(baseline_users, third, deadline):
+        if await self._await_user_turn(message, baseline_users, third, deadline):
             return
         rejected = await self._rejection()
         if rejected is not None:
             raise rejected
         raise SubmitFailure(
             SubmitFailureKind.ambiguous,
-            "the message was never submitted: no new user turn appeared after pressing "
-            "Enter, clicking the send button, and dispatching fallback Enter. The "
-            "composer may be disabled (rate limit, expired session) or the page "
-            "layout changed.",
+            "the message was never submitted: no user turn holding it appeared after "
+            "pressing Enter, clicking the send button, and dispatching fallback "
+            "Enter. The composer may be disabled (rate limit, expired session) or "
+            "the page layout changed.",
         )
 
     async def _await_user_turn(
-        self, baseline: UserTurns, within: float, deadline: Deadline
+        self, message: str, baseline: UserTurns, within: float, deadline: Deadline
     ) -> bool:
-        """Did a new user turn appear within `within` seconds?
+        """Did the prompt land within `within` seconds?
 
-        True when it did. False when the page answered and no new user turn
-        appeared. A page that could not be read is not an answer: the ladder
-        stops there, because the prompt may already be on the server.
+        True when the prompt that was sent is on the page. False when the page
+        answered and no turn holds it — the prompt has not landed, and the
+        ladder may take its next rung. A page that could not be read is not
+        an answer: the ladder stops there, because the prompt may already be
+        on the server. A page that shows a new turn but does not say what the
+        turn holds is not an answer either: it may be our prompt, and it may
+        not be, so the submit is reported as unknown and never repeated.
         """
         until = min(time.monotonic() + within, deadline.at)
         while True:
@@ -828,7 +855,18 @@ class TurnRunner:
                     exc,
                 ) from None
             if user_turn_rose(baseline, now):
-                return True
+                landed = prompt_landed(now, message)
+                if landed is True:
+                    return True
+                if landed is None:
+                    raise SubmitFailure(
+                        SubmitFailureKind.ambiguous,
+                        "a new user turn appeared, but the page does not show what "
+                        "it says, so the submit cannot be confirmed — the prompt may "
+                        "already be on the server",
+                    )
+                # The turn that appeared is not the prompt that was sent: the
+                # prompt has not landed, so the ladder may take its next rung.
             if time.monotonic() >= until:
                 return False
             await asyncio.sleep(0.3)

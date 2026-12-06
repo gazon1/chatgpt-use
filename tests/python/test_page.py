@@ -58,6 +58,7 @@ FIXTURE_USER_TURNS = {
     "count": 2,
     "ids": ["t1", "t3"],
     "known": ["t1", "t2", "t3", "t4"],
+    "texts": ["q1", "q2"],
 }
 
 FIXTURE_STATE = {
@@ -126,12 +127,21 @@ def _page(**payloads: Any) -> ChromeUsePage:
 
 
 def test_the_user_turns_are_read_as_a_count_and_identities() -> None:
-    """The submit evidence is a new user turn, so its identity matters."""
+    """The submit evidence is a new user turn, so its identity matters.
+
+    Its text matters too: the evidence is bound to the message that was
+    sent, and a turn that holds another message is not our prompt.
+    """
     page = _page(**{"__cguUserIds": FIXTURE_USER_TURNS})
 
     turns = asyncio.run(page.user_turns(10.0))
 
-    assert turns == UserTurns(count=2, ids=("t1", "t3"), known=("t1", "t2", "t3", "t4"))
+    assert turns == UserTurns(
+        count=2,
+        ids=("t1", "t3"),
+        known=("t1", "t2", "t3", "t4"),
+        texts=("q1", "q2"),
+    )
 
 
 def test_the_page_state_is_read_as_it_is_observed() -> None:
