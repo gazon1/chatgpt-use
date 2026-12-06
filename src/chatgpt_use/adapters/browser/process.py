@@ -69,6 +69,7 @@ from typing import Any, cast
 
 from ...domain.errors import AppError, ErrorKind, Submitted
 from ...infrastructure.lifecycle import coordinator
+from .scripts import MIN_BUDGET
 
 __all__ = [
     "MAX_OUTPUT",
@@ -112,7 +113,12 @@ MAX_OUTPUT = 4 * 1024 * 1024
 _CHUNK = 64 * 1024
 
 #: The shortest deadline that is still a deadline.
-MIN_TIMEOUT = 0.1
+#:
+#: It is the floor of every budget the browser adapter is given, and the
+#: flows that spend a budget know it: a change that is started below the
+#: floor would be raised to it, and would run past the deadline it was
+#: given.
+MIN_TIMEOUT = MIN_BUDGET
 
 
 class ProcessError(AppError):

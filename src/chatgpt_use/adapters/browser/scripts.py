@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 __all__ = [
+    "MIN_BUDGET",
     "READ_TIMEOUT",
     "STEP_WAIT",
     "BrowserAction",
@@ -37,6 +38,15 @@ __all__ = [
     "step_once",
     "until_read",
 ]
+
+#: The shortest budget that is still a budget.
+#:
+#: A browser process cannot be asked to do something in less than this:
+#: the adapter raises every smaller budget to it, so a caller that has
+#: 20 milliseconds left and asks for 20 milliseconds gets 100. A change
+#: that is started below this floor therefore runs PAST the deadline it
+#: was given, and a change is never started below it.
+MIN_BUDGET = 0.1
 
 #: How long a step of a UI flow waits before it looks again.
 STEP_WAIT = 0.5

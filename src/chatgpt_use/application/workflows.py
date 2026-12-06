@@ -10,7 +10,6 @@ Transcribed from the Rust reference: `src/cmd/run.rs`, `review.rs`, `work.rs`,
 
 from __future__ import annotations
 
-import contextlib
 import sys
 import threading
 import time
@@ -517,8 +516,13 @@ def _cleanup(
         if keep:
             say(f"kept the review worktree at {ws.dir}")
             continue
-        with contextlib.suppress(Exception):
+        try:
             workspace.cleanup(ws)
+        except Exception as exc:
+            # The worktree is still on the disk. That is said out loud --
+            # on stderr, so the payload of a dry run stays exactly the
+            # payload -- and it is not hidden behind a clean outcome.
+            say(f"could not remove the review worktree at {ws.dir}: {exc}")
 
 
 def _readable_paths(ws: ReviewWorkspace) -> tuple[str, ...]:

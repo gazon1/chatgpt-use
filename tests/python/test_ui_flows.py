@@ -366,7 +366,7 @@ def test_a_deadline_that_is_gone_stops_the_rename() -> None:
     port = FakeScripts({"menu": [{"ok": True}]}, sleeps={"menu": 0.1})
 
     renamed = asyncio.run(
-        ConversationTitleUi(port).rename("#3373", "convo-1", time.monotonic() + 0.05)
+        ConversationTitleUi(port).rename("#3373", "convo-1", time.monotonic() + 0.15)
     )
 
     assert renamed is False

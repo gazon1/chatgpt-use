@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -237,6 +238,44 @@ def test_a_dry_run_that_fails_removes_its_workspace(
     )
     assert outcome.status is RequestStatus.failed
     assert not _workspace_of(said).exists()
+
+
+def test_a_dry_run_that_cannot_remove_its_workspace_says_so(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worktree that stays on the disk is said out loud, not hidden.
+
+    The payload of the preview is still the payload -- the diagnostic goes
+    to stderr, and the outcome of the preview does not change -- but the
+    run does not claim a clean preview while its worktree is still there.
+    """
+    monkeypatch.chdir(repo)
+    said: list[str] = []
+
+    class BusyWorkspace:
+        """A worktree that cannot be removed."""
+
+        def __init__(self) -> None:
+            self.inner = worktree.GitWorktree()
+
+        def prepare(self, cwd: Path, base: str, *, cancelled: threading.Event | None = None) -> Any:
+            return self.inner.prepare(cwd, base, cancelled=cancelled)
+
+        def cleanup(self, workspace: Any) -> None:
+            raise RuntimeError("the worktree is busy")
+
+    outcome = asyncio.run(
+        workflows.run_review(
+            ReviewRequest(base="main", dry_run=True),
+            channel_factory=lambda _options: pytest.fail("no channel may be built"),
+            tool_executor=lambda **_kw: RecordingExecutor(),
+            specs_for_profile=lambda profile: SPECS,
+            workspace=BusyWorkspace(),
+            say=said.append,
+        )
+    )
+    assert outcome.status is RequestStatus.completed
+    assert any("could not remove the review worktree" in line for line in said), said
 
 
 def test_the_dry_run_keeps_the_workspace_with_keep(

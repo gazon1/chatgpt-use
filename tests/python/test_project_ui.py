@@ -288,7 +288,7 @@ def test_a_created_project_the_page_never_shows_is_not_a_project() -> None:
     )
 
     resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.05)  # ty: ignore[invalid-argument-type]
+        ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.5)  # ty: ignore[invalid-argument-type]
     )
 
     assert resolved is None

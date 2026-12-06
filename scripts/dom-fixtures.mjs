@@ -1449,6 +1449,76 @@ test("filing: the project's own list is the only witness on the project's page",
   assert.equal(staleAnswer.state, "unknown", JSON.stringify(staleAnswer));
 });
 
+test("filing: a block of the page that holds links is not the project's list", () => {
+  // A message that mentions two conversations of the project is not the
+  // project's list: the message talks about them, it does not list them.
+  const inMessage = page(
+    `<main><div data-message-author-role="user"><p>see
+      <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">this</a> and
+      <a href="/g/gizmo-1/c/bbbbbbbb-1111-2222-3333-444444444444">that</a>
+    </p></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const mentioned = project(inMessage, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(mentioned.state, "unknown", JSON.stringify(mentioned));
+
+  // An unrelated block that holds two links is not a list either: the page
+  // never said that it was one.
+  const inBlock = page(
+    `<main><div class="block">
+      <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">one</a>
+      <a href="/g/gizmo-1/c/bbbbbbbb-1111-2222-3333-444444444444">two</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const blocked = project(inBlock, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(blocked.state, "unknown", JSON.stringify(blocked));
+});
+
+test("filing: a list the page names is a list, whatever it holds", () => {
+  // The page names the container as a list of conversations: that is the
+  // page's own word for it, and one item is still an item of a list.
+  const named = page(
+    `<main><div aria-label="Conversations">
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const inIt = project(named, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(inIt.state, "member", JSON.stringify(inIt));
+
+  // A list the page names and that holds nothing at all has rendered and
+  // holds nothing: the project holds no conversations.
+  const empty = page(
+    `<main><div aria-label="Conversations"></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const emptyAnswer = project(empty, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(emptyAnswer.state, "not_member", JSON.stringify(emptyAnswer));
+
+  // An empty container that says nothing about itself is a list that has
+  // not rendered yet: an empty list and a list that is not there yet look
+  // the same, and it says nothing.
+  const unnamed = page(
+    `<main><ul></ul></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const unnamedAnswer = project(unnamed, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(unnamedAnswer.state, "unknown", JSON.stringify(unnamedAnswer));
+
+  // A link that stands alone in a container that says nothing about itself
+  // is not a list: it cannot be told apart from a leftover of an earlier
+  // render, so the page says nothing rather than no.
+  const lone = page(
+    `<main><div class="row">
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const loneAnswer = project(lone, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(loneAnswer.state, "unknown", JSON.stringify(loneAnswer));
+});
+
 test("filing: a stale sidebar link is not a membership", () => {
   // The Move never happened: the page stayed on the conversation, and the
   // sidebar still links it into the project it was in before. A link is

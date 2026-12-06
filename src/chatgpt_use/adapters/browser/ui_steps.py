@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .scripts import (
+    MIN_BUDGET,
     BrowserAction,
     ScriptRunner,
     as_bool,
@@ -71,12 +72,18 @@ class UiOperation:
         gone. A change gets what is left of the deadline, and gets nothing
         at all when there is nothing left: the page is not asked to do
         something after the run is over.
+
+        A change is not started below the floor either. The browser cannot
+        be asked for less than the floor -- it would be raised to it, and the
+        change would run past the deadline it was given. What is left of a
+        deadline that is nearly gone is not enough for a change, and the
+        change is not started.
         """
         if read:
             timeout = read_budget(self.deadline)
         else:
             timeout = left(self.deadline)
-            if timeout <= 0:
+            if timeout < MIN_BUDGET:
                 return {}
         value = await self.run(self.render(step, self.operation_id, cfg), timeout)
         return as_mapping(value) or {}
@@ -126,7 +133,9 @@ class UiOperation:
         whose identity was not proven is not pressed at all. A mutation
         without a proof of what it mutates is a mutation of the wrong
         object, and the browser cannot undo it. A control the page could
-        not see is not pressed either.
+        not see is not pressed either, and neither is a control that would
+        be pressed with less than the floor: the browser raises such a
+        budget to the floor, and the press would land after the deadline.
         """
         if self.target_proof(act, evidence) is not None:
             return False
@@ -134,7 +143,7 @@ class UiOperation:
         if not selector or self.click is None:
             return False
         budget = left(self.deadline)
-        if budget <= 0:
+        if budget < MIN_BUDGET:
             return False
         await self.click(selector, budget)
         return True
@@ -186,11 +195,12 @@ class UiOperation:
         next one starts from its own state.
 
         A cleanup is a change of the page, and a change is not started
-        once the deadline is gone: the page is not asked to do something
-        after the run is over. What the operation leaves behind then stays
-        -- and that is safe, because every target and every popup carries
-        the id of the operation that made it, so the next operation does
-        not take it for its own.
+        once the deadline is gone -- nor with what is left of a deadline
+        that is nearly gone: the page is not asked to do something after
+        the run is over. What the operation leaves behind then stays -- and
+        that is safe, because every target and every popup carries the id
+        of the operation that made it, so the next operation does not take
+        it for its own.
         """
         if left(self.deadline) <= 0:
             return

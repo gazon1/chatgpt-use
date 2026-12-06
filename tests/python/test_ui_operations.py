@@ -15,9 +15,12 @@ from typing import Any
 
 import pytest
 
+from chatgpt_use.adapters.browser import conversation_title as conversation_title_module
 from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation_title import ConversationTitleUi
 from chatgpt_use.adapters.browser.project_ui import ProjectUi
+from chatgpt_use.adapters.browser.scripts import MIN_BUDGET
+from chatgpt_use.adapters.browser.ui_steps import UiOperation
 
 #: The selector of a target, with the operation's id in it. The id is
 #: random, so the answers write a placeholder and the port fills in the
@@ -333,3 +336,116 @@ def test_a_target_without_a_proof_of_identity_is_not_pressed() -> None:
 
     assert renamed is False
     assert clicks == [], "a control without a proof of its identity was pressed"
+
+
+def test_a_change_with_less_than_the_floor_is_not_started() -> None:
+    """A change is not started with a budget the browser cannot take.
+
+    The browser adapter raises every budget below the floor to it, so a
+    change that is started with less than the floor runs past the deadline
+    it was given. A deadline that is nearly gone starts no change at all:
+    neither the step, nor the cleanup.
+    """
+    port = RecordingPort({"menu": [{"ok": True}]})
+
+    renamed = asyncio.run(
+        ConversationTitleUi(port).rename("#3373", "convo-1", time.monotonic() + MIN_BUDGET / 2)
+    )
+
+    assert renamed is False
+    assert port.steps == [], "the page was asked to change something it had no time for"
+
+
+def test_a_press_with_less_than_the_floor_is_not_made() -> None:
+    """A press that would be raised to the floor is not made at all."""
+    clicks: list[str] = []
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
+
+    async def run(script: str, timeout: float) -> Any:
+        return {}
+
+    op = UiOperation(
+        operation_id="op1",
+        deadline=time.monotonic() + MIN_BUDGET / 2,
+        run=run,
+        render=lambda step, op_id, cfg: "",
+        click=click,
+    )
+
+    pressed = asyncio.run(
+        op.press_target(
+            {"selector": '[data-cgu-target="aop1-1"]'},
+            proof('[data-cgu-target="aop1-1"]'),
+        )
+    )
+
+    assert pressed is False
+    assert clicks == [], "a control was pressed with a budget below the floor"
+
+
+def _enter_answers() -> dict[str, list[dict[str, Any]]]:
+    """The answers of a rename that is saved with an Enter."""
+    field = '[data-cgu-target="a{op}-name"]'
+    return {
+        "menu": [{"ok": True}],
+        "rename": [{"ok": True}],
+        "set": [{"ok": True, "value": "#3373"}],
+        "commit": [
+            {
+                "ok": True,
+                "enter": True,
+                "selector": field,
+                "evidence": proof(field),
+            }
+        ],
+        "read": [{"title": "#3373"}],
+    }
+
+
+def test_the_enter_is_pressed_with_the_budget_that_was_measured_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The budget of the Enter is measured once and handed over as it is.
+
+    A budget that is measured twice may be spent in between: the second
+    measurement is what the browser is asked for, and a budget below the
+    floor is raised to it -- so the Enter would land after the deadline.
+    """
+    presses: list[tuple[str, float, str]] = []
+    measured: list[float] = []
+
+    async def press(key: str, timeout: float, selector: str) -> None:
+        presses.append((key, timeout, selector))
+
+    def counting_left(deadline: float) -> float:
+        measured.append(deadline)
+        return 0.2 if len(measured) == 1 else 0.0
+
+    monkeypatch.setattr(conversation_title_module, "left", counting_left)
+    port = RecordingPort(_enter_answers())
+
+    renamed = asyncio.run(ConversationTitleUi(port, press).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is True
+    assert len(presses) == 1, presses
+    assert presses[0][1] == 0.2, "the Enter was pressed with a budget measured twice"
+
+
+def test_an_enter_with_less_than_the_floor_is_not_pressed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An Enter that would be raised to the floor is not pressed at all."""
+    presses: list[tuple[str, float, str]] = []
+
+    async def press(key: str, timeout: float, selector: str) -> None:
+        presses.append((key, timeout, selector))
+
+    monkeypatch.setattr(conversation_title_module, "left", lambda deadline: MIN_BUDGET / 2)
+    port = RecordingPort(_enter_answers())
+
+    renamed = asyncio.run(ConversationTitleUi(port, press).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is False
+    assert presses == [], "the Enter was pressed with a budget below the floor"

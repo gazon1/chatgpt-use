@@ -29,6 +29,7 @@ from typing import Any
 
 from .js_assets import json_value, render
 from .scripts import (
+    MIN_BUDGET,
     BrowserAction,
     ScriptRunner,
     as_mapping,
@@ -127,9 +128,14 @@ class ConversationTitleUi(UiSteps):
             return False
         if op.press is None or not selector:
             return False
-        if left(deadline) <= 0:
+        # The budget is measured ONCE and handed to the browser as it is:
+        # a budget that is measured twice may be spent in between, and a
+        # browser that is asked for less than it can take raises it to the
+        # floor -- so the Enter would be pressed after the deadline.
+        budget = left(deadline)
+        if budget < MIN_BUDGET:
             return False
-        await op.press("Enter", left(deadline), selector)
+        await op.press("Enter", budget, selector)
         return True
 
     async def _read_back(self, op: UiOperation, title: str, convo_id: str, deadline: float) -> bool:

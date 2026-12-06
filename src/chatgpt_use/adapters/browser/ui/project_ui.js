@@ -54,10 +54,22 @@ __CGU_DOM_HELPERS__
   // a project without the conversation being in it. Only the page's own
   // breadcrumb says which project the conversation is in.
   const BREADCRUMB = '[aria-label*="breadcrumb" i], [data-testid*="breadcrumb" i]';
-  // The shape a rendered LIST has. It is a hint, not the proof: what a
-  // container holds is the proof, and a container that holds nothing of
-  // this project is not a list.
+  // The shape a rendered LIST has.
+  //
+  // A list is not any block of the page that happens to hold links: a
+  // message with two links in it is not a list, and neither is an
+  // unrelated block of the page. The page has to SAY that a container is
+  // a list -- by marking it as one, or by naming it -- and the container
+  // has to hold the project's conversations. Everything else says
+  // nothing, and nothing is not a no.
   const LIST = 'ul, ol, [role="list"]';
+  // A container the page NAMES as a list of conversations. The name is
+  // the page's own word for it, and it is what tells an empty list from
+  // a list that has not rendered yet.
+  const NAMED_LIST = '[aria-label*="conversation" i]';
+  // A MESSAGE of the chat. A link in a message is a mention: the message
+  // talks about the conversation, it does not list it.
+  const MESSAGE = '[data-message-author-role]';
   // A failure the page answered with.
   //
   // The kind says WHICH of the four problems it is, so that a caller can
@@ -135,36 +147,59 @@ __CGU_DOM_HELPERS__
         name: __cguText(a),
       }));
   };
+  // Is this container a list? The page says so: it marks the container as
+  // a list, or it names it as a list of conversations.
+  const is_list = (area) => area.matches(LIST) || area.matches(NAMED_LIST);
   // The one list of a project's own conversations, when the page shows one.
   //
-  // The list is found by what it holds: a container that holds this
-  // project's conversation links. A link that stands alone -- a link in a
-  // message, a link somebody mentioned, a leftover of an earlier render --
-  // is not a list, and it says nothing about what the project holds: the
-  // absence of the conversation in it is not evidence either.
+  // The list is what the page says it is: a container the page marks as a
+  // list, or names as a list of conversations, that holds this project's
+  // conversation links. A link that stands alone -- a link in a message,
+  // a link somebody mentioned, a leftover of an earlier render -- is not a
+  // list, and it says nothing about what the project holds: the absence of
+  // the conversation in it is not evidence either.
   const project_convo_list = (gizmo) => {
     const links = __cguContentLinks().filter((a) => {
       const ids = __cguUrlIds(a.getAttribute('href') || '');
-      return ids.project === gizmo && !!ids.conversation;
+      if (ids.project !== gizmo || !ids.conversation) return false;
+      // A link in a message is a mention of the conversation, not an item
+      // of the project's list.
+      return !a.closest(MESSAGE);
     });
-    if (!links.length) return null;
+    if (!links.length) {
+      // The list may have rendered and be empty. Only a list the page
+      // NAMES says so: an empty container that says nothing about itself
+      // is a list that has not rendered yet, and it says nothing either.
+      return empty_convo_list() ? [] : null;
+    }
+    // The list of every link: the container the page marks as a list.
     const areas = [];
     for (const a of links) {
       let area = a.parentElement;
-      while (area) {
-        if (area.matches(LIST)) break;
-        if (links.filter((o) => area.contains(o)).length > 1) break;
-        area = area.parentElement;
-      }
-      // A link that stands alone is not in a list: it is a link somebody
-      // mentioned, and it is not a list of the project's conversations.
-      if (!area) continue;
-      if (areas.indexOf(area) < 0) areas.push(area);
+      while (area && !is_list(area)) area = area.parentElement;
+      if (area && areas.indexOf(area) < 0) areas.push(area);
     }
-    // No list at all, or more than one: the page does not show THE list
-    // of this project, so it says nothing about what the project holds.
-    if (areas.length !== 1) return null;
-    return links.filter((a) => areas[0].contains(a));
+    // A container that holds only SOME of the links is a part of the page,
+    // not the list of them. And more than one list says nothing either:
+    // the page does not show THE list of this project.
+    const whole = areas.filter((area) => links.every((a) => area.contains(a)));
+    if (whole.length !== 1) return null;
+    return links.filter((a) => whole[0].contains(a));
+  };
+  // The list of a project's conversations, rendered and empty.
+  //
+  // A list the page names as a list of conversations, that holds no link
+  // at all, has rendered and holds nothing. A list that holds something
+  // else is not the list of this project's conversations, and a container
+  // that says nothing about itself is not known to be a list at all.
+  const empty_convo_list = () => {
+    const named = __cguAll(NAMED_LIST).filter((n) => {
+      if (!__cguOnScreen(n)) return false;
+      if (__cguInPopup(n)) return false;
+      if (n.closest(PROJECT_AREA)) return false;
+      return !__cguAll('a[href]', n).length;
+    });
+    return named.length === 1;
   };
   // Has the page's own list of projects rendered?
   //
@@ -547,18 +582,20 @@ __CGU_DOM_HELPERS__
       // it does not -- but only when the page shows a list at all. The
       // list is the page's own content: the sidebar is on every page and
       // lists the conversations of every project, so a link in it says
-      // nothing about what THIS project shows. And a link that stands
-      // alone -- in a message, in an unrelated block, left over from an
-      // earlier render -- is not the list either: it says nothing about
-      // what the project holds, and the absence of the conversation in it
-      // is not evidence.
+      // nothing about what THIS project shows. And the list is what the
+      // page says it is: a block of the page that happens to hold links
+      // is not a list, and a link that stands alone -- in a message, in an
+      // unrelated block, left over from an earlier render -- is not one
+      // either: they say nothing about what the project holds, and the
+      // absence of the conversation in them is not evidence.
       const list = project_convo_list(cfg.gizmo);
       if (!list) return answer('unknown');
       if (list.some((a) => __cguUrlIds(a.getAttribute('href') || '').conversation === cfg.convo)) {
         return answer('member');
       }
-      // The project's own list has rendered, and it does not hold the
-      // conversation: it is somewhere else.
+      // The project's own list has rendered -- it holds the other
+      // conversations, or it holds nothing at all -- and it does not hold
+      // this conversation: it is somewhere else.
       return answer('not_member');
     }
     // The page is about neither of them: it cannot say anything.
