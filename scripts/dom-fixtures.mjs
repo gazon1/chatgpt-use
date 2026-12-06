@@ -291,6 +291,38 @@ test("the text of every turn the page names is what the page shows", () => {
   assert.deepEqual(userTurns(run).texts, ["first", "second", "third", "fourth"]);
 });
 
+test("a message of several paragraphs keeps the break between them", () => {
+  portOnly();
+  // The page renders a message of several paragraphs as several blocks,
+  // and the text of those blocks has to keep the break: textContent runs
+  // them together ("one" + "two" -> "onetwo"), and then a message that
+  // was sent with a paragraph break is not the message the page shows --
+  // the receipt of the prompt is missed, and a missed receipt is what
+  // authorizes sending the same prompt a second time.
+  const run = page(`
+    <article data-turn-id="t1"><div data-message-author-role="user"><p>one</p><p>two</p></div></article>`);
+  assert.deepEqual(userTurns(run).texts, ["one\n\ntwo"]);
+  const blocks = page(`
+    <article data-turn-id="t1"><div data-message-author-role="user"><div>one</div><div>two</div></div></article>`);
+  assert.deepEqual(userTurns(blocks).texts, ["one\n\ntwo"]);
+  const br = page(`
+    <article data-turn-id="t1"><div data-message-author-role="user">one<br><br>two</div></article>`);
+  assert.deepEqual(userTurns(br).texts, ["one\n\ntwo"]);
+});
+
+test("two words are two words, not one", () => {
+  portOnly();
+  // The break between blocks is kept, and a space inside a block is kept:
+  // "a b" is not "ab", and folding the difference away would let a turn
+  // that merely holds the same letters stand in for our prompt.
+  const run = page(`
+    <article data-turn-id="t1"><div data-message-author-role="user">ab</div></article>`);
+  assert.deepEqual(userTurns(run).texts, ["ab"]);
+  const words = page(`
+    <article data-turn-id="t1"><div data-message-author-role="user">a b</div></article>`);
+  assert.deepEqual(userTurns(words).texts, ["a b"]);
+});
+
 test("a turn the page does not name has no text to report", () => {
   portOnly();
   // A turn with no identity of its own: there is nothing to pair its text

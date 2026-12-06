@@ -189,6 +189,37 @@ def test_a_new_user_turn_is_the_evidence_only_when_it_holds_the_message() -> Non
     )
 
 
+def test_a_message_of_several_paragraphs_is_the_receipt() -> None:
+    """A prompt sent with paragraph breaks lands as the page shows it.
+
+    The page renders a message of several paragraphs as several blocks, and
+    the break between them is part of the message: "one\n\ntwo" is one
+    message, and it is the message that was sent. The receipt has to be the
+    WHOLE message, so the fold is the wrapping alone -- every run of
+    whitespace is one space -- and nothing else.
+    """
+    base = UserTurns(count=0)
+    # The page keeps the break between the paragraphs: it is our prompt.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\n\ntwo",)), "one\n\ntwo")
+        is True
+    )
+    # The page wraps the same message its own way: still our prompt.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\ntwo",)), "one\n\ntwo")
+        is True
+    )
+    # The page runs the paragraphs together and says "onetwo": that is not
+    # the message that was sent, and a turn that does not hold the message
+    # is not the receipt of this prompt.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("onetwo",)), "one\n\ntwo")
+        is False
+    )
+    # The break is not a space to be dropped either: "a b" is not "ab".
+    assert prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("ab",)), "a b") is False
+
+
 def test_an_old_turn_is_not_the_receipt_of_this_prompt() -> None:
     """A turn that was there before says nothing about this submission."""
     # The old turn holds the very words of the prompt, and no new turn

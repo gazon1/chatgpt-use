@@ -1,4 +1,40 @@
 (() => {__CGU_TURN_HELPERS__
+  // The blocks of a message. A message of several paragraphs is rendered as
+  // several blocks, and the text of those blocks has to keep the break
+  // between them: textContent runs them together ("one" + "two" ->
+  // "onetwo"), and then a message that was sent with a paragraph break is
+  // not the message the page shows -- the receipt of the prompt would be
+  // missed, and a missed receipt is what authorizes sending it a second
+  // time.
+  const BLOCK_TAGS = new Set([
+    'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT',
+    'FIELDSET', 'FOOTER', 'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+    'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION',
+    'TABLE', 'TBODY', 'TD', 'TFOOT', 'TH', 'THEAD', 'TR', 'UL',
+  ]);
+  // The text of an element, with the breaks its blocks stand for.
+  const blockText = (node) => {
+    const out = [];
+    const walk = (n) => {
+      n.childNodes.forEach((child) => {
+        if (child.nodeType === 3) {
+          out.push(child.nodeValue);
+          return;
+        }
+        if (child.nodeType !== 1) return;
+        if (child.tagName === 'BR') {
+          out.push('\n');
+          return;
+        }
+        const block = BLOCK_TAGS.has(child.tagName);
+        if (block) out.push('\n');
+        walk(child);
+        if (block) out.push('\n');
+      });
+    };
+    walk(node);
+    return out.join('');
+  };
   // The text of a USER turn: the message as the page shows it. A grouped
   // turn holds the question AND the answer, so the question is read from the
   // bubble that holds it -- the answer must not be mistaken for the message
@@ -14,7 +50,7 @@
     const clone = (part || el).cloneNode(true);
     clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"]')
       .forEach(n => n.remove());
-    return (clone.textContent || '').trim();
+    return blockText(clone).trim();
   };
   // The identity of a turn and the text of the same turn, taken together:
   // a new turn says that *something* landed, and only its own text says
