@@ -156,7 +156,7 @@ that has to be:
 | `store` | the receipt store, over a temporary home (`tmp_path`) |
 | `test_names` | the names of the test functions a file declares |
 | `wait_for_file` | a bounded wait for a marker file — a poll with a deadline, never a sleep and a hope |
-| `child` | a child process whose pipes are closed when the test ends |
+| `child` | a child process whose pipes are closed, and that is stopped and reaped, when the test ends |
 
 The cleanup the fixtures do is pytest's: `tmp_path` and `monkeypatch` remove
 the need for a `finally` that forgets a path, and `capsys` removes the need
@@ -199,7 +199,7 @@ states one invariant, and the invariant names the function it is about
 | `test_a_schema_accepts_the_same_value_after_the_json_round_trip` | the validator's answer does not depend on the encoding | `load_schema`, `Schema.accepts` |
 | `ReceiptLifecycle` | a request that reached ChatGPT is never sent again | `may_send`, `merge_submitted` |
 | `ReceiptLifecycle` | only `failed` + `no` frees the id | `may_send` |
-| `ReceiptLifecycle` | a receipt that is over is never rewritten | `RECEIPT_TRANSITIONS`, `can_transition` |
+| `ReceiptLifecycle` | a receipt that is over is never rewritten | `can_transition`, `can_close` |
 | `ReceiptLifecycle` | the state a receipt reports is one the contract names | `reported_state` |
 | `ReceiptLifecycle` | a reply is an outcome, never a state | `has_reply` |
 | `ReceiptLifecycle` | a cancelled request is never recovered | `recoverable`, `TERMINAL_OUTCOMES` |
@@ -222,8 +222,14 @@ order, and checks the rules after every one of them. The rules are explicit:
 | `the_request_is_cancelled` | `→ failed`, and the end is confirmed |
 | `the_late_answer_recovers_the_request` | the recovery: a failed request that was waiting for an answer is finished by it |
 
-Every rule is guarded by the domain's own rule (`can_transition`,
-`recoverable`), so the machine cannot walk a path the package does not allow.
+Every rule is guarded by the lifecycle **written out in the test
+file**, not by the domain's own rule: a property that asks the code under
+test whether a step is allowed proves nothing about it. The package's
+helpers are checked against that table instead — `can_transition` and
+`can_close` must allow exactly the steps the contract allows, and
+`recoverable` must agree with the recovery rule. That is where a
+regression like `completed → failed` shows up: the machine walks on
+using its own table, and the invariant fails on the code it checks.
 
 The **bounded CI profile**: `tests/python/conftest.py` registers a `ci`
 profile — a fixed number of examples and no deadline — and loads it when

@@ -13,6 +13,12 @@ The rules are the ones the contract fixes:
 * a receipt that is over is never rewritten;
 * the state a receipt reports is one the contract names.
 
+The lifecycle the machine walks is written out in THIS file, not imported
+from the package: a property that asks the code under test whether a step is
+allowed proves nothing about it. The package's own helpers are checked
+AGAINST that table instead — that is where a regression like
+`completed → failed` shows up (review round eleven, finding 2).
+
 `hypothesis.stateful.RuleBasedStateMachine` walks the lifecycle in every
 order the rules allow and checks them after every step.
 """
@@ -27,10 +33,9 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, 
 
 from chatgpt_use.domain.errors import Submitted
 from chatgpt_use.domain.models import (
-    RECEIPT_TRANSITIONS,
-    TERMINAL_OUTCOMES,
     Receipt,
     ReceiptState,
+    can_close,
     can_transition,
     has_reply,
     may_send,
@@ -50,8 +55,46 @@ CONTRACT_REPORTED_STATES = {
     str(entry["reported_state"]) for entry in CONTRACT["receipts"]["states"]
 }
 
+#: The receipt states the contract names (`contract.json` → `receipts.states`).
+CONTRACT_STATES = {str(entry["receipt_state"]) for entry in CONTRACT["receipts"]["states"]}
+
 #: The outcomes that record a reply.
 REPLY_OUTCOMES = ("completed", "schema_violation", "unparseable")
+
+#: The end that was confirmed: the request was stopped on purpose, so nothing
+#: rewrites it.
+CANCELLED = "cancelled"
+
+#: The frozen lifecycle, written out HERE: `accepted → submitted → completed
+#: | failed`, and the two end states are terminal. A failed request whose end
+#: was not confirmed may still be finished by a reply that arrives late —
+#: that is the recovery `resume` exists for — so `failed` has one way out
+#: and `completed` has none.
+LIFECYCLE: dict[str, frozenset[str]] = {
+    "accepted": frozenset({"submitted", "failed"}),
+    "submitted": frozenset({"completed", "failed"}),
+    "completed": frozenset(),
+    "failed": frozenset(),
+}
+
+
+def may_step(current: str, target: str) -> bool:
+    """May a receipt move from `current` to `target`? The plain lifecycle."""
+    return target in LIFECYCLE[current]
+
+
+def may_recover(state: str, submitted: Submitted, outcome: str | None) -> bool:
+    """May a reply that arrives later still finish this request?
+
+    Only a failed request that was waiting for an answer: one whose prompt
+    may have reached ChatGPT, and whose end was not confirmed.
+    """
+    return state == "failed" and submitted is not Submitted.no and outcome != CANCELLED
+
+
+def test_the_contract_names_exactly_the_states_the_oracle_knows() -> None:
+    """The table above is the contract's, not the package's."""
+    assert set(LIFECYCLE) == CONTRACT_STATES
 
 
 class ReceiptLifecycle(RuleBasedStateMachine):
@@ -59,45 +102,52 @@ class ReceiptLifecycle(RuleBasedStateMachine):
 
     def __init__(self) -> None:
         super().__init__()
-        self.state = ReceiptState.accepted
+        self.state = "accepted"
         self.submitted = Submitted.no
         self.outcome: str | None = None
         #: Whether the prompt is known to have reached ChatGPT.
         self.sent = False
+        #: Every step the walk took, with the receipt it was taken on.
+        self.steps: list[tuple[str, str, Submitted, str | None]] = []
 
     @property
     def receipt(self) -> Receipt:
         """The receipt as it stands right now."""
         return Receipt(
             request_id="pr-42",
-            state=self.state,
+            state=ReceiptState(self.state),
             submitted=self.submitted,
             outcome=self.outcome,
         )
 
+    def _move(self, target: str, outcome: str | None = None) -> None:
+        """Take a step, and remember the receipt it was taken on."""
+        self.steps.append((self.state, target, self.submitted, self.outcome))
+        self.state = target
+        if outcome is not None:
+            self.outcome = outcome
+
     # -- the events ---------------------------------------------------------
 
     @rule()
-    @precondition(lambda self: can_transition(self.state, ReceiptState.submitted))
+    @precondition(lambda self: may_step(self.state, "submitted"))
     def the_prompt_is_sent(self) -> None:
         """Enter was pressed: the prompt reached ChatGPT."""
-        self.state = ReceiptState.submitted
+        self._move("submitted")
         self.submitted = merge_submitted(self.submitted, Submitted.yes)
         self.sent = True
 
     @rule()
-    @precondition(lambda self: can_transition(self.state, ReceiptState.failed))
+    @precondition(lambda self: may_step(self.state, "failed"))
     def the_request_fails(self) -> None:
         """The turn ended without an answer."""
-        self.state = ReceiptState.failed
-        self.outcome = "failed"
+        self._move("failed", "failed")
 
     @rule()
-    @precondition(lambda self: can_transition(self.state, ReceiptState.completed))
+    @precondition(lambda self: may_step(self.state, "completed"))
     def the_request_completes(self) -> None:
         """The turn ended with an answer."""
-        self.state = ReceiptState.completed
-        self.outcome = "completed"
+        self._move("completed", "completed")
 
     @rule(observed=st.sampled_from(list(Submitted)))
     def the_channel_reports(self, observed: Submitted) -> None:
@@ -109,25 +159,67 @@ class ReceiptLifecycle(RuleBasedStateMachine):
     @rule()
     def an_answer_arrives(self) -> None:
         """The answer of a request that was still waiting for one."""
-        if self.state in (ReceiptState.completed, ReceiptState.failed):
+        if self.state in ("completed", "failed"):
             return  # a receipt that is over keeps the outcome it recorded
         self.outcome = "completed"
 
     @rule()
-    @precondition(lambda self: can_transition(self.state, ReceiptState.failed))
+    @precondition(lambda self: may_step(self.state, "failed"))
     def the_request_is_cancelled(self) -> None:
         """The request was stopped on purpose: the end is confirmed."""
-        self.state = ReceiptState.failed
-        self.outcome = "cancelled"
+        self._move("failed", CANCELLED)
 
     @rule()
-    @precondition(lambda self: recoverable(self.receipt))
+    @precondition(lambda self: may_recover(self.state, self.submitted, self.outcome))
     def the_late_answer_recovers_the_request(self) -> None:
         """A failed request that was waiting for an answer is finished by it."""
-        self.state = ReceiptState.completed
-        self.outcome = "completed"
+        self._move("completed", "completed")
 
     # -- the invariants -----------------------------------------------------
+
+    @invariant()
+    def every_step_is_one_the_contract_allows(self) -> None:
+        """The walk never left the lifecycle."""
+        for before, after, submitted, outcome in self.steps:
+            allowed = may_step(before, after) or (
+                before == "failed"
+                and after == "completed"
+                and may_recover(before, submitted, outcome)
+            )
+            assert allowed, f"{before} → {after}"
+
+    @invariant()
+    def the_code_under_test_agrees_with_the_contract(self) -> None:
+        """`can_transition` must be the table above, for every state.
+
+        The regression this catches: `completed → failed` becoming allowed
+        in the package while the machine — which asks its own table — walks
+        on as if nothing had changed.
+        """
+        for current in CONTRACT_STATES:
+            for target in CONTRACT_STATES:
+                assert can_transition(ReceiptState(current), ReceiptState(target)) == may_step(
+                    current, target
+                ), f"{current} → {target}"
+
+    @invariant()
+    def the_close_rule_agrees_with_the_contract(self) -> None:
+        """`can_close` must allow exactly the steps the machine took."""
+        for before, after, submitted, outcome in self.steps:
+            receipt = Receipt(
+                request_id="pr-42",
+                state=ReceiptState(before),
+                submitted=submitted,
+                outcome=outcome,
+            )
+            allowed = may_step(before, after) or (
+                before == "failed"
+                and after == "completed"
+                and may_recover(before, submitted, outcome)
+            )
+            assert can_close(receipt, ReceiptState(after)) == allowed, (
+                f"{before} → {after} ({submitted}/{outcome})"
+            )
 
     @invariant()
     def a_request_that_reached_chatgpt_is_never_sent_again(self) -> None:
@@ -139,14 +231,22 @@ class ReceiptLifecycle(RuleBasedStateMachine):
     def only_a_proven_unsent_failure_frees_the_id(self) -> None:
         """`contract.json` → `receipts.may_send_rule`, over every state."""
         assert may_send(self.receipt) == (
-            self.state is ReceiptState.failed and self.submitted is Submitted.no
+            self.state == "failed" and self.submitted is Submitted.no
         ), f"{self.state}/{self.submitted}"
 
     @invariant()
     def a_receipt_that_is_over_is_never_rewritten(self) -> None:
-        """The frozen lifecycle: the end states have no way out."""
-        if self.state in (ReceiptState.completed, ReceiptState.failed):
-            assert not RECEIPT_TRANSITIONS[self.state], self.state
+        """The frozen lifecycle: `completed` has no way out at all.
+
+        A failed request has exactly one: the reply that arrives late, and
+        only while its end was not confirmed.
+        """
+        for before, after, submitted, outcome in self.steps:
+            assert before != "completed", "a completed receipt was rewritten"
+            if before == "failed":
+                assert after == "completed" and may_recover(before, submitted, outcome), (
+                    f"a failed receipt was rewritten as {after}"
+                )
 
     @invariant()
     def the_reported_state_is_one_the_contract_names(self) -> None:
@@ -160,9 +260,8 @@ class ReceiptLifecycle(RuleBasedStateMachine):
 
     @invariant()
     def a_cancelled_request_is_never_recovered(self) -> None:
-        """A request that was stopped on purpose is over."""
-        if self.outcome in TERMINAL_OUTCOMES:
-            assert not recoverable(self.receipt), self.outcome
+        """A request that was stopped on purpose is over — and the code agrees."""
+        assert recoverable(self.receipt) == may_recover(self.state, self.submitted, self.outcome)
 
 
 #: The machine, as a test.

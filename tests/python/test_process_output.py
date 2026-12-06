@@ -7,12 +7,15 @@ the runner wait for ever.
 
 from __future__ import annotations
 
+import os
+import shlex
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from chatgpt_use.adapters.process.output import DRAIN_GRACE, End, run_bounded
+from chatgpt_use.adapters.process.output import DRAIN_GRACE, End, drain, run_bounded
 
 
 def test_a_clean_run_is_its_own_end() -> None:
@@ -109,6 +112,46 @@ def test_a_grandchild_holding_the_pipe_does_not_hang_the_runner(tmp_path: Path) 
     assert elapsed < DRAIN_GRACE + 10, f"the runner waited {elapsed:.1f}s"
     assert result.end in (End.pipe_held, End.exited)
     assert "started" in result.stdout
+
+
+def test_a_descendant_that_leaves_the_process_group_does_not_hang_the_runner() -> None:
+    """The close of a blocked reader must not wait for the read (review R11).
+
+    A descendant that leaves the process group keeps the pipe open after the
+    tree is killed, so the reader is still in `read()` when the runner takes
+    the read ends away. Closing the BUFFERED object there waits for the lock
+    that `read()` holds — for as long as the descendant lives, which breaks
+    the `DRAIN_GRACE` boundary the runner promises.
+    """
+    grandchild = (
+        f"{shlex.quote(sys.executable)} -c "
+        f"{shlex.quote('import os, time; os.setsid(); time.sleep(10)')}"
+    )
+    started = time.monotonic()
+    result = run_bounded(["sh", "-c", f"{grandchild} & printf started; exit 0"], timeout=5)
+    elapsed = time.monotonic() - started
+    assert elapsed < DRAIN_GRACE + 5, f"the runner waited {elapsed:.1f}s"
+    assert result.end is End.pipe_held
+
+
+def test_the_reader_closes_the_pipe_it_read() -> None:
+    """The reader owns the pipe: it closes it when it is done (review R11).
+
+    A pipe left to the garbage collector is closed at an unpredictable
+    moment and warns about it on the way out, which pytest turns into a
+    failure under the strict warning policy.
+    """
+    read_fd, write_fd = os.pipe()
+    # The reader owns the stream and closes it: a context manager would
+    # close it under the reader.
+    stream = os.fdopen(read_fd, "rb")
+    reader = drain(stream, 1024)
+    reader.start()
+    os.write(write_fd, b"hello")
+    os.close(write_fd)
+    reader.join(5)
+    assert not reader.is_alive(), "the reader did not finish"
+    assert stream.closed, "the pipe was left open"
 
 
 def test_a_missing_executable_is_its_own_error() -> None:

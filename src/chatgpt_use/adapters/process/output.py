@@ -357,14 +357,54 @@ class _Drain(threading.Thread):
         self._chunks: list[bytes] = []
         self.size = 0
         self.truncated = False
+        self._close_lock = threading.Lock()
 
     def close(self) -> None:
-        """Take the read end away, so a blocked `read()` returns."""
-        with contextlib.suppress(OSError, ValueError):
-            if self._stream is not None:
-                self._stream.close()
+        """Take the read end away, without waiting for the reader's lock.
+
+        The buffered object's own `close()` waits for the lock that `read()`
+        holds, so closing it while the reader is blocked in `read()` waits
+        for that read to end — for ever, when a descendant holds the pipe
+        (review R11). The DESCRIPTOR is what has to go: closing the file
+        object at the bottom of the buffer layers releases it without
+        touching any of those locks. The reader closes the rest itself, when
+        it wakes.
+        """
+        with self._close_lock:
+            stream = self._stream
+            if stream is None:
+                return
+            try:
+                if self.is_alive():
+                    self._descriptor().close()
+                else:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
+
+    def _descriptor(self) -> Any:
+        """The file object at the bottom of the buffer layers."""
+        stream = self._stream
+        raw = getattr(stream, "raw", None)
+        while raw is not None:
+            stream = raw
+            raw = getattr(stream, "raw", None)
+        return stream
 
     def run(self) -> None:
+        try:
+            self._read()
+        finally:
+            # The reader owns the stream: it closes it here, so a pipe nobody
+            # reads any more is closed at a moment we know, not at an
+            # unpredictable one (which warns about it on the way out).
+            with self._close_lock:
+                stream = self._stream
+                if stream is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()
+
+    def _read(self) -> None:
         if self._stream is None:
             return
         while True:

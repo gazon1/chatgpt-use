@@ -139,7 +139,9 @@ def child() -> Iterator[Callable[..., subprocess.Popen[Any]]]:
     left to the collector is closed at an unpredictable moment and warns
     about it on the way out — which the strict warning policy turns into a
     failure about a pipe nobody read. The pipes are closed here instead, once
-    the test is over, whatever the test did.
+    the test is over, whatever the test did. A child the test left running is
+    stopped and reaped here too: a test that failed never reaches its own
+    cleanup.
     """
     spawned: list[subprocess.Popen[Any]] = []
 
@@ -172,3 +174,22 @@ def child() -> Iterator[Callable[..., subprocess.Popen[Any]]]:
             if stream is not None:
                 with contextlib.suppress(OSError, ValueError):
                     stream.close()
+        _stop(process)
+
+
+def _stop(process: subprocess.Popen[Any]) -> None:
+    """Stop a child the test left running, and reap it.
+
+    A test that failed or timed out never reaches its own cleanup, and its
+    child would outlive the suite: still running, still holding its pipes.
+    """
+    if process.poll() is None:
+        with contextlib.suppress(OSError):
+            process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
