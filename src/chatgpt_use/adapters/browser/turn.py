@@ -335,7 +335,7 @@ class TurnRunner:
                     await self.conversation.reopen_fresh(deadline)
                 users_now = await self._user_turns(deadline)
                 rose = user_turn_rose(baseline_users, users_now)
-                landed = prompt_landed(users_now, message) if rose else None
+                landed = prompt_landed(baseline_users, users_now, message) if rose else None
                 if self.conversation.convo_id is not None and landed is True:
                     self.progress("the message had already been submitted; observing that turn")
                 elif rose and landed is None:
@@ -459,7 +459,7 @@ class TurnRunner:
             # the port cannot prove it, and a resend of a prompt that may have
             # landed is not a retry.
             return None
-        if prompt_landed(users_now, message) is not True:
+        if prompt_landed(baseline_users, users_now, message) is not True:
             # A turn appeared, and it is not the prompt that was sent (or the
             # page does not say what it holds). The prompt's fate is unknown,
             # and it is never sent again on a guess.
@@ -855,7 +855,7 @@ class TurnRunner:
                     exc,
                 ) from None
             if user_turn_rose(baseline, now):
-                landed = prompt_landed(now, message)
+                landed = prompt_landed(baseline, now, message)
                 if landed is True:
                     return True
                 if landed is None:

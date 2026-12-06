@@ -141,20 +141,75 @@ def test_a_new_user_turn_is_the_evidence_that_a_prompt_was_sent() -> None:
 
 def test_a_new_user_turn_is_the_evidence_only_when_it_holds_the_message() -> None:
     """A new turn says that *something* was submitted; its text says what."""
-    # The turn holds the message that was sent.
-    assert prompt_landed(UserTurns(count=1, texts=("review this",)), "review this") is True
+    base = UserTurns(count=0)
+    # The new turn holds the message that was sent.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("review this",)), "review this")
+        is True
+    )
     # Whitespace is not part of the message: the page renders it its own way.
-    assert prompt_landed(UserTurns(count=1, texts=("review\n  this",)), "review this") is True
+    assert (
+        prompt_landed(
+            base, UserTurns(count=1, ids=("u1",), texts=("review\n  this",)), "review this"
+        )
+        is True
+    )
+    # The message is the WHOLE message: a turn that merely contains the words
+    # is a different message, and it is not the receipt of this prompt.
+    assert (
+        prompt_landed(
+            base,
+            UserTurns(count=1, ids=("u1",), texts=("please review this later",)),
+            "review this",
+        )
+        is False
+    )
+    # Whitespace is folded into a space, not dropped: "a b" is not "ab".
+    assert prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("ab",)), "a b") is False
     # The turn holds somebody else's message: that is not our prompt.
-    assert prompt_landed(UserTurns(count=1, texts=("what is 2 + 2?",)), "review this") is False
+    assert (
+        prompt_landed(
+            base, UserTurns(count=1, ids=("u1",), texts=("what is 2 + 2?",)), "review this"
+        )
+        is False
+    )
     # The page does not say what its turns hold: there is no evidence either
     # way, and evidence that is missing is not evidence of absence.
-    assert prompt_landed(UserTurns(count=1), "review this") is None
+    assert prompt_landed(base, UserTurns(count=1), "review this") is None
     # A turn that says nothing at all says nothing about the prompt either.
-    assert prompt_landed(UserTurns(count=1, texts=("",)), "review this") is None
-    # The prompt is among the last turns, even if another turn came after it.
+    assert prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("",)), "review this") is None
+    # The prompt is among the turns, even if another turn came after it.
     assert (
-        prompt_landed(UserTurns(count=2, texts=("review this", "and this")), "review this") is True
+        prompt_landed(
+            base,
+            UserTurns(count=2, ids=("u1", "u2"), texts=("review this", "and this")),
+            "review this",
+        )
+        is True
+    )
+
+
+def test_an_old_turn_is_not_the_receipt_of_this_prompt() -> None:
+    """A turn that was there before says nothing about this submission."""
+    # The old turn holds the very words of the prompt, and no new turn
+    # appeared: the prompt did not land.
+    base = UserTurns(count=1, ids=("u1",), known=("u1",), texts=("review this",))
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("review this",)), "review this")
+        is False
+    )
+    # The old turn holds the words AND a new turn came after it: the new one
+    # is not ours, and the old one is not the receipt.
+    now = UserTurns(count=2, ids=("u1", "u2"), texts=("review this", "somebody else's turn"))
+    assert prompt_landed(base, now, "review this") is False
+    # A page that does not name every turn it shows cannot say which turn is
+    # the receipt: the turn that was there before may only now say its name.
+    unnamed = UserTurns(count=1, ids=(), texts=("review this",))
+    assert (
+        prompt_landed(
+            unnamed, UserTurns(count=2, ids=("u1",), texts=("review this",)), "review this"
+        )
+        is None
     )
 
 
@@ -184,6 +239,10 @@ class FakePage:
         #: The text of the user turns the page shows. The submit evidence is
         #: bound to it: a turn that holds another message is not our prompt.
         self.user_texts: list[str] = []
+        #: The identity of every user turn the page shows, in the same order
+        #: as the texts: the receipt is bound to the identity of a NEW turn,
+        #: not to the words of an old one.
+        self.user_ids: list[str] = []
         self.presses = 0
         self.inserts = 0
         self.stops = 0
@@ -377,7 +436,12 @@ class FakePage:
                 raise _detached_error()
             if self.visible_users is not None:
                 return self.visible_users(self._user_reads)
-        return UserTurns(count=self.user_count, texts=tuple(self.user_texts[-3:]))
+        return UserTurns(
+            count=self.user_count,
+            ids=tuple(self.user_ids),
+            known=tuple(self.user_ids),
+            texts=tuple(self.user_texts),
+        )
 
     async def fingerprint(self, timeout: float) -> Fingerprint:
         self.timeouts.append(timeout)
@@ -575,6 +639,7 @@ class FakePage:
         self._sent = True
         self.prompts_sent += 1
         self.user_count += 1
+        self.user_ids.append(f"u{self.user_count}")
         self.user_texts.append(self.text)
         if not self.reply_on_submit:
             return
@@ -837,7 +902,9 @@ def test_a_new_user_turn_that_holds_another_message_is_not_a_submit() -> None:
     second time to find out.
     """
     page = FakePage()
-    page.visible_users = lambda reads: UserTurns(count=1, texts=("somebody else's turn",))
+    page.visible_users = lambda reads: UserTurns(
+        count=1, ids=("u1",), texts=("somebody else's turn",)
+    )
     runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
 
     with pytest.raises(AppError) as caught:
@@ -855,6 +922,30 @@ def test_a_user_turn_the_page_does_not_read_is_not_a_receipt_either() -> None:
     """
     page = FakePage()
     page.visible_users = lambda reads: UserTurns(count=1)
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.submitted is Submitted.unknown
+    assert page.prompts_sent == 1
+
+
+def test_an_old_turn_that_holds_the_same_words_is_not_a_receipt() -> None:
+    """A turn that was there before says nothing about this submission.
+
+    The old turn holds the very words of the prompt, and the turn that
+    appeared after it holds something else: the receipt is not there, so
+    the prompt is not sent a second time to find out.
+    """
+    page = FakePage()
+    # The page already shows one turn, holding the words of the prompt.
+    page.user_count = 1
+    page.user_ids = ["u1"]
+    page.user_texts = ["hello"]
+    page.visible_users = lambda reads: UserTurns(
+        count=2, ids=("u1", "u2"), texts=("hello", "somebody else's turn")
+    )
     runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
 
     with pytest.raises(AppError) as caught:
@@ -1366,6 +1457,7 @@ def test_case_4_2_a_slow_react_clear_is_not_a_failed_submit() -> None:
     page = FakePage()
     page.visible_users = lambda reads: UserTurns(
         count=0 if reads < 3 else 1,
+        ids=() if reads < 3 else ("u1",),
         texts=() if reads < 3 else ("hello",),
     )
     runner = _runner(page)

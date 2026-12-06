@@ -196,17 +196,24 @@ __CGU_DOM_HELPERS__
   };
   // The list of a project's conversations, rendered and empty.
   //
-  // A list the page marks as a list -- or names as a collection of
-  // conversations -- that holds no link at all has rendered and holds
-  // nothing: the project holds no conversations. A container that says
-  // nothing about itself is not known to be a list at all, and a page with
-  // more than one such list does not say which one it is.
+  // A list the page NAMES as a collection of conversations, and that holds
+  // no link at all, has rendered and holds nothing: the project holds no
+  // conversations.
+  //
+  // A container that is merely a list -- an empty <ul> of the page, a
+  // section of it -- is not evidence of anything: it may be a list of
+  // something else, or a block of the page that has not filled yet, and
+  // the project may have shown no list at all. A page with more than one
+  // named list does not say which one it is.
   const empty_convo_list = () => {
     const candidates = [];
     const seen = __cguAll(LIST).concat(__cguAll('[aria-label], [data-testid]'));
     for (const n of seen) {
       if (candidates.indexOf(n) >= 0) continue;
-      if (!is_list(n)) continue;
+      // The page has to say what the container is: a list it marks as one
+      // says nothing about what it holds, and an empty list of the page is
+      // not the list of the project's conversations.
+      if (!is_convo_collection(n)) continue;
       if (!__cguOnScreen(n)) continue;
       if (__cguInPopup(n)) continue;
       if (n.closest(PROJECT_AREA)) continue;

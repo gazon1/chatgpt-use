@@ -157,8 +157,10 @@ class UserTurns:
     count: int = 0
     ids: tuple[str, ...] = ()
     known: tuple[str, ...] = ()
-    #: The text of the last few user turns, newest last. The identity of a
-    #: turn says that a turn appeared; its text says which message it is.
+    #: The text of every identified user turn, in the order of the
+    #: identities. The identity of a turn says that a turn appeared; its
+    #: text says which message it is. A turn with no identity has no text
+    #: here: there would be nothing to pair it with.
     texts: tuple[str, ...] = ()
 
 
@@ -176,37 +178,62 @@ def user_turn_rose(base: UserTurns, now: UserTurns) -> bool:
     return any(turn_id not in seen for turn_id in now.ids)
 
 
-def _squash(text: str) -> str:
-    """The text without any whitespace.
+def _normalize(text: str) -> str:
+    """The text as the page shows it, with its wrapping folded away.
 
-    The composer fingerprint compares the same shape (the characters that are
-    not whitespace, in order), so a message and the turn that shows it are
-    compared the way the composer was verified.
+    Every run of whitespace is one space: the page wraps a message as it
+    likes, and a message that differs from the turn only in its wrapping is
+    the same message. Nothing else is folded away -- the comparison is an
+    equality, so a turn that merely CONTAINS the message is not the message
+    (PR #75 review, round eight).
     """
-    return "".join(text.split())
+    return " ".join(text.split())
 
 
-def prompt_landed(now: UserTurns, message: str) -> bool | None:
+def prompt_landed(base: UserTurns, now: UserTurns, message: str) -> bool | None:
     """Did the prompt that was sent land on the page?
 
-    True when one of the user turns the page shows holds the message that was
-    sent. False when the turns the page shows do not hold it. None when the
-    page does not say what its turns contain -- there is no evidence either
-    way, and evidence that is missing is not evidence of absence.
+    True when a user turn that appeared after `base` holds exactly the
+    message that was sent. False when the turns that appeared hold something
+    else. None when the page cannot say -- there is no evidence either way,
+    and evidence that is missing is not evidence of absence.
 
     A new user turn on its own proves that *something* was submitted: it may
     be a turn of another session, a prompt of another tool, or a message the
     user typed in the browser. The submit evidence is therefore bound to the
-    text of the prompt (review, round four).
+    text of the prompt (review, round four) AND to the identity of the turn
+    that holds it: an OLD turn that happens to hold the same words is not the
+    receipt of this prompt (review, round eight).
+
+    Only the turns that were not there before are read: the identities of
+    `base` and the identities the page already holds are the ones that were
+    there before. A turn that cannot be named, a page that does not say
+    which text belongs to which turn, and a page that does not name every
+    turn it shows are all "cannot say": the prompt may be on the server, and
+    it is never sent again on a guess.
     """
-    want = _squash(message)
-    if not want or not now.texts:
+    want = _normalize(message)
+    if not want:
         return None
-    if not any(_squash(text) for text in now.texts):
-        # The page shows turns, and none of them says anything: that is not
-        # evidence that the prompt is elsewhere, it is no evidence at all.
+    if len(now.ids) != len(now.texts):
+        # The page does not say which text belongs to which turn.
         return None
-    return any(want in _squash(text) for text in now.texts)
+    if len(base.ids) != base.count or len(now.ids) != now.count:
+        # The page does not name every turn it shows. An identity that was
+        # missing before may only now say its name, and then a turn that was
+        # there before would look like a new one -- so the page cannot say
+        # which turn is the receipt.
+        return None
+    seen = set(base.ids) | set(base.known)
+    new = [text for turn_id, text in zip(now.ids, now.texts, strict=False) if turn_id not in seen]
+    if not new:
+        # No turn appeared at all: the prompt did not land.
+        return False
+    if any(not _normalize(text) for text in new):
+        # The page shows a turn whose message it does not say. It may be
+        # ours, and it is not evidence that it is not.
+        return None
+    return any(_normalize(text) == want for text in new)
 
 
 @dataclass(frozen=True, slots=True)

@@ -277,16 +277,32 @@ test("the answer of a turn without a bubble is not the message", () => {
   assert.deepEqual(userTurns(run).texts, ["what is 2 + 2?"]);
 });
 
-test("the text of the last turns is what the page shows", () => {
+test("the text of every turn the page names is what the page shows", () => {
   portOnly();
   const run = page(`
     <article data-turn-id="t1"><div data-message-author-role="user">first</div></article>
     <article data-turn-id="t2"><div data-message-author-role="user">second</div></article>
     <article data-turn-id="t3"><div data-message-author-role="user">third</div></article>
     <article data-turn-id="t4"><div data-message-author-role="user">fourth</div></article>`);
-  // Only the last few turns are reported: the window is what tells our
-  // prompt from a turn that arrived after it.
-  assert.deepEqual(userTurns(run).texts, ["second", "third", "fourth"]);
+  // EVERY turn is reported, in the order of the identities: a window of
+  // the last few would lose the prompt when other turns arrive after it,
+  // and the receipt would be missed -- and a missed receipt authorizes a
+  // second send of the same prompt.
+  assert.deepEqual(userTurns(run).texts, ["first", "second", "third", "fourth"]);
+});
+
+test("a turn the page does not name has no text to report", () => {
+  portOnly();
+  // A turn with no identity of its own: there is nothing to pair its text
+  // with, so it is left out -- the texts and the identities stay in step,
+  // and the page says it cannot name that turn.
+  const run = page(`
+    <article data-turn-id="t1"><div data-message-author-role="user">named</div></article>
+    <div data-message-author-role="user">unnamed</div>`);
+  const got = userTurns(run);
+  assert.equal(got.turns.count, 2, "both turns are on the page");
+  assert.deepEqual(got.turns.ids, ["t1"], "only the named one has an identity");
+  assert.deepEqual(got.texts, ["named"], "and only the named one has a text");
 });
 
 test("streaming vs done: each stop-button form is seen and clickable", () => {
@@ -1611,16 +1627,44 @@ test("filing: a name that is not a collection is not a list", () => {
   assert.equal(emptyDetailAnswer.state, "unknown", JSON.stringify(emptyDetailAnswer));
 });
 
-test("filing: an empty list the page marks is a list that holds nothing", () => {
+test("filing: an empty list the page marks is not the list of the project", () => {
   // The page marks the container as a list, there is exactly one of them,
-  // and it holds nothing: the list has rendered and the project holds no
-  // conversations.
+  // and it holds nothing -- but a list the page merely MARKS says nothing
+  // about what it holds: it may be a list of something else, or a block of
+  // the page that has not filled yet. The project may have shown no list
+  // at all, so the page says unknown.
   const empty = page(
     `<main><ul></ul></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const emptyAnswer = project(empty, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
-  assert.equal(emptyAnswer.state, "not_member", JSON.stringify(emptyAnswer));
+  assert.equal(emptyAnswer.state, "unknown", JSON.stringify(emptyAnswer));
+
+  // The same list, buried in a block of the page: it says just as little.
+  const buried = page(
+    `<main><section><ul></ul></section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const buriedAnswer = project(buried, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  assert.equal(buriedAnswer.state, "unknown", JSON.stringify(buriedAnswer));
+
+  // The page is the project, its own list has not rendered, and the only
+  // empty list on it belongs to somebody else: the sidebar lists the
+  // conversations of every project, and an unrelated block of the page
+  // holds a list of its own. Neither is the list of THIS project.
+  const withSidebar = page(
+    `<nav><div aria-label="Conversations">
+      <a href="/c/99999999-8888-7777-6666-555555555555">another chat</a>
+    </div></nav>
+    <main><section><ul></ul></section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const withSidebarAnswer = project(withSidebar, {
+    step: "member",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(withSidebarAnswer.state, "unknown", JSON.stringify(withSidebarAnswer));
 
   // Two empty lists do not say which one is the list of the project.
   const two = page(
