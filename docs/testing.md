@@ -95,8 +95,15 @@ mise run coverage    # pytest with the term, XML and HTML reports
 ```
 
 The report lands in `build/coverage/coverage.xml` and `build/coverage/html`.
-The gate itself runs the suite **plain** — `mise run check` is not slowed by
-measuring — so coverage is a task of its own, not an `--cov` in `addopts`.
+
+The contract is explicit: **85% is a mandatory floor of the project, not a
+diagnostic.** It is enforced in CI by the `coverage` job, which runs
+`mise run coverage` and fails the merge below the floor. The developer gate
+`mise run check` runs the suite **plain** — it is not slowed by measuring,
+and it is not slowed by failing on a coverage number — so coverage is a task
+of its own, not an `--cov` in `addopts`. The two are separate on purpose:
+the fast gate says "the code works", the coverage job says "the code is
+still covered".
 
 ## The layers
 

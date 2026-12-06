@@ -45,7 +45,9 @@ description = "Run the offline OS process and lock integration tests"
 run = "uv run --locked pytest tests/python/test_process_lifecycle.py tests/python/test_surface_lock.py"
 
 # The coverage report is its own task: the gate runs the suite plain, so
-# CI is not slowed by measuring it. The floor and the report live in
+# neither the developer gate nor the fast CI job is slowed by measuring it.
+# The floor (85%) is a MANDATORY gate and CI enforces it in the `coverage`
+# job, which runs this task. The floor and the report live in
 # `pyproject.toml` -> `[tool.coverage.*]`.
 [tasks.coverage]
 description = "Run the suite with the branch coverage report"

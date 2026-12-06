@@ -7,8 +7,11 @@ the runner wait for ever.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import resource
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -129,28 +132,83 @@ def _live_drains() -> set[threading.Thread]:
     }
 
 
-def test_a_descendant_that_leaves_the_process_group_does_not_hang_the_runner() -> None:
+def _pid_is_running(pid: int) -> bool:
+    """Is the process still running? A zombie is not running any more."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def _stop_pid(pid: int) -> None:
+    """Stop a process that is not ours, and wait until it is gone."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.kill(pid, signal.SIGKILL)
+    stop = time.monotonic() + 5
+    while time.monotonic() < stop and _pid_is_running(pid):
+        time.sleep(0.05)
+
+
+def _descendant_pid(marker: Path, timeout: float = 5.0) -> int | None:
+    """The pid the descendant wrote, once it wrote it."""
+    stop = time.monotonic() + timeout
+    while time.monotonic() < stop:
+        try:
+            text = marker.read_text().strip()
+        except FileNotFoundError:
+            text = ""
+        if text:
+            return int(text)
+        time.sleep(0.05)
+    return None
+
+
+def test_a_descendant_that_leaves_the_process_group_does_not_hang_the_runner(
+    tmp_path: Path,
+) -> None:
     """The close of a blocked reader must not wait for the read (review R11).
 
     A descendant that leaves the process group keeps the pipe open after the
-    tree is killed, so the reader is still in `read()` when the runner takes
-    the read ends away. Closing the BUFFERED object there waits for the lock
-    that `read()` holds — for as long as the descendant lives, which breaks
-    the `DRAIN_GRACE` boundary the runner promises.
+    tree is killed, so the reader is still reading when the runner takes the
+    read ends away. Closing the BUFFERED object there waits for the lock that
+    the read holds — for as long as the descendant lives, which breaks the
+    `DRAIN_GRACE` boundary the runner promises.
+
+    The descendant escapes the tree on purpose, so the TEST owns it: it writes
+    its pid to a marker file, and the test stops that pid and checks that it
+    is gone. A test that leaves a process behind keeps it alive for as long
+    as that process lives — ten seconds and one more process per run.
     """
-    grandchild = (
-        f"{shlex.quote(sys.executable)} -c "
-        f"{shlex.quote('import os, time; os.setsid(); time.sleep(10)')}"
+    marker = tmp_path / "descendant.pid"
+    script = tmp_path / "descendant.py"
+    script.write_text(
+        "import os, time\n"
+        "os.setsid()\n"
+        f"with open({str(marker)!r}, 'w') as marker:\n"
+        "    marker.write(str(os.getpid()))\n"
+        "time.sleep(10)\n"
     )
+    descendant = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
     before = _live_drains()
     started = time.monotonic()
-    result = run_bounded(["sh", "-c", f"{grandchild} & printf started; exit 0"], timeout=5)
-    elapsed = time.monotonic() - started
-    assert elapsed < DRAIN_GRACE + 5, f"the runner waited {elapsed:.1f}s"
-    assert result.end is End.pipe_held
-    # The reader is a thread of this process: it must END, not stay blocked
-    # in a read for as long as the descendant lives.
-    assert _live_drains() <= before, "a drain thread outlived the run"
+    pid: int | None = None
+    try:
+        result = run_bounded(["sh", "-c", f"{descendant} & printf started; exit 0"], timeout=5)
+        elapsed = time.monotonic() - started
+        assert elapsed < DRAIN_GRACE + 5, f"the runner waited {elapsed:.1f}s"
+        assert result.end is End.pipe_held
+        # The reader is a thread of this process: it must END, not stay blocked
+        # in a read for as long as the descendant lives.
+        assert _live_drains() <= before, "a drain thread outlived the run"
+        pid = _descendant_pid(marker)
+        assert pid is not None, "the descendant did not report its pid"
+    finally:
+        if pid is None:
+            pid = _descendant_pid(marker, timeout=1.0)
+        if pid is not None:
+            _stop_pid(pid)
+    assert not _pid_is_running(pid), "the descendant outlived the test"
 
 
 def test_killing_a_tree_that_already_exited_is_not_an_error() -> None:
@@ -184,6 +242,84 @@ def test_the_reader_closes_the_pipe_it_read() -> None:
     reader.join(5)
     assert not reader.is_alive(), "the reader did not finish"
     assert stream.closed, "the pipe was left open"
+
+
+def test_closing_the_readers_while_they_end_does_not_deadlock() -> None:
+    """Repeated close() while the readers end (review R14).
+
+    The reader owns its stream and closes it; `close()` only tells it to stop.
+    Both calls have to be safe when they land on a reader that is ending at
+    that very moment: no deadlock, and no read on a descriptor that is
+    already closed. Two readers are closed at once, because the runner has
+    two of them — stdout and stderr — and they end independently.
+    """
+    # The first reader ends on its own (the writer is gone: EOF), the second
+    # waits for a writer that never comes: `close()` has to be safe on both.
+    read_fd, write_fd = os.pipe()
+    ended = drain(os.fdopen(read_fd, "rb"), 1024)
+    ended.start()
+    os.write(write_fd, b"hello")
+    os.close(write_fd)
+
+    read_fd, held_write_fd = os.pipe()
+    waiting = drain(os.fdopen(read_fd, "rb"), 1024)
+    waiting.start()
+    os.write(held_write_fd, b"hello")
+
+    closers = [threading.Thread(target=reader.close) for reader in (ended, waiting)]
+    for closer in closers:
+        closer.start()
+    for closer in closers:
+        closer.join(5)
+        assert not closer.is_alive(), "close() deadlocked"
+    for reader in (ended, waiting):
+        reader.join(5)
+        assert not reader.is_alive(), "the reader did not finish"
+        # The stop flag ends the reader; it does not fake a truncation.
+        assert reader.truncated is False
+
+    os.close(held_write_fd)
+
+
+def test_a_descriptor_above_the_select_limit_is_read() -> None:
+    """`select` refuses a descriptor above 1024; `poll` does not (review R14).
+
+    The reader polls the descriptor, and `select` would have refused this
+    one — so the choice of `poll` is a property of the reader, not a detail.
+    """
+    # The limit is raised when it is soft: a runner with the default limit
+    # cannot open a descriptor this high at all.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft <= 1024:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 4096), hard))
+    fillers: list[int] = []
+    read_fd = write_fd = -1
+    try:
+        while True:
+            try:
+                fd = os.open(os.devnull, os.O_RDONLY)
+            except OSError:
+                # The process cannot open a descriptor this high: there is
+                # nothing to test here.
+                pytest.skip("the descriptor limit is too low for this test")
+            fillers.append(fd)
+            if fd > 1024:
+                break
+        read_fd, write_fd = os.pipe()
+        assert read_fd > 1024, "the pipe did not land above the limit"
+        reader = drain(os.fdopen(read_fd, "rb"), 1024)
+        reader.start()
+        os.write(write_fd, b"hello")
+        os.close(write_fd)
+        write_fd = -1
+        reader.join(5)
+        assert not reader.is_alive(), "the reader did not finish"
+        assert reader.text() == "hello"
+    finally:
+        for fd in fillers:
+            os.close(fd)
+        if write_fd >= 0:
+            os.close(write_fd)
 
 
 def test_a_missing_executable_is_its_own_error() -> None:
