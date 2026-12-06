@@ -264,6 +264,19 @@ test("the buttons of a user turn are not the message", () => {
   assert.deepEqual(userTurns(run).texts, ["the message"]);
 });
 
+test("the answer of a turn without a bubble is not the message", () => {
+  portOnly();
+  // A turn that carries the user role in a search unit, and the answer next
+  // to it: the answer must not be read as the message that was sent, or
+  // every turn whose answer repeats the question would be a receipt.
+  const run = page(`
+    <div data-turn-key="k1">
+      <div data-content-search-unit-key="m1:user">what is 2 + 2?</div>
+      <div data-conversation-role="assistant">what is 2 + 2? it is 4</div>
+    </div>`);
+  assert.deepEqual(userTurns(run).texts, ["what is 2 + 2?"]);
+});
+
 test("the text of the last turns is what the page shows", () => {
   portOnly();
   const run = page(`

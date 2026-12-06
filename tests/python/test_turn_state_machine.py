@@ -150,6 +150,8 @@ def test_a_new_user_turn_is_the_evidence_only_when_it_holds_the_message() -> Non
     # The page does not say what its turns hold: there is no evidence either
     # way, and evidence that is missing is not evidence of absence.
     assert prompt_landed(UserTurns(count=1), "review this") is None
+    # A turn that says nothing at all says nothing about the prompt either.
+    assert prompt_landed(UserTurns(count=1, texts=("",)), "review this") is None
     # The prompt is among the last turns, even if another turn came after it.
     assert (
         prompt_landed(UserTurns(count=2, texts=("review this", "and this")), "review this") is True

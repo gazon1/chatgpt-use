@@ -5,8 +5,13 @@
   // that was sent, and the turn's own buttons are not part of it either.
   const userText = (el) => {
     if (!el) return '';
-    const bubble = el.querySelector('[data-user-message-bubble]');
-    const clone = (bubble || el).cloneNode(true);
+    // The part of the turn that holds the question: the bubble, or the unit
+    // that carries the user role. A turn that holds the answer as well must
+    // not have the answer read as the message that was sent.
+    const part = el.querySelector('[data-user-message-bubble], ' +
+      '[data-message-author-role="user"], [data-content-search-unit-key$=":user"], ' +
+      '[data-chatgpt-search-unit-key$=":user"]');
+    const clone = (part || el).cloneNode(true);
     clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"]')
       .forEach(n => n.remove());
     return (clone.textContent || '').trim();

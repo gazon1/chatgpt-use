@@ -202,6 +202,10 @@ def prompt_landed(now: UserTurns, message: str) -> bool | None:
     want = _squash(message)
     if not want or not now.texts:
         return None
+    if not any(_squash(text) for text in now.texts):
+        # The page shows turns, and none of them says anything: that is not
+        # evidence that the prompt is elsewhere, it is no evidence at all.
+        return None
     return any(want in _squash(text) for text in now.texts)
 
 
