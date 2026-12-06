@@ -50,6 +50,13 @@ function page(html, url) {
     const source = probe(name);
     let answer = JSON.parse(dom.window.eval(source));
     for (let i = 0; i < 4 && answer && answer.act; i += 1) {
+      // The browser presses what the page proved: a target whose
+      // identity was not proved is not pressed at all.
+      const proof = answer.evidence;
+      if (proof && (proof.found !== true || proof.unique !== true)) {
+        answer = {ok: false, error: "the control was not proved, so the browser did not press it"};
+        break;
+      }
       const el = dom.window.document.querySelector(answer.act.selector);
       if (!el) {
         answer = {ok: false, error: "the control is gone before the browser pressed it"};
@@ -2093,6 +2100,65 @@ test("a save control in a plain div is not proved to be the rename's", () => {
   const commit = chatTitle(run, {step: "commit", title: "#3373"});
   assert.equal(commit.enter, true, "a plain div proves nothing about the button");
   assert.equal(clicks, 0, "the save control was not pressed");
+});
+
+// -- the kinds of an answer -------------------------------------------------
+//
+// A step that did not find its control says WHICH of the four problems it
+// was: a control that is not there, a control that is not the only one, a
+// control whose owner the page does not prove, and a control that cannot
+// be pressed. A caller that cannot tell them apart reads a control that
+// cannot be pressed as a control that is missing -- and waits for
+// something that will never come.
+
+test("a control that cannot be pressed is not a missing control", () => {
+  // The control is there, and it cannot be pressed. That is a different
+  // answer from "the page has no control", and the kind says which.
+  const run = page(`<nav><button aria-label="New project" disabled>+</button></nav>`);
+  const answer = project(run, {step: "open_new", name: "chatgpt-use"});
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.equal(answer.kind, "not_actionable", JSON.stringify(answer));
+});
+
+test("a control that is not there says so", () => {
+  const run = page(`<nav><a href="/g/aaa/project">chatgpt-use</a></nav>`);
+  const answer = project(run, {step: "open_new", name: "chatgpt-use"});
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.equal(answer.kind, "not_found", JSON.stringify(answer));
+});
+
+test("two projects with one name say that they are ambiguous", () => {
+  const run = page(`<nav><a href="/g/a/project">chatgpt-use</a><a href="/g/b/project">chatgpt-use</a></nav>`);
+  const answer = project(run, {step: "lookup", name: "chatgpt-use"});
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.equal(answer.kind, "ambiguous", JSON.stringify(answer));
+});
+
+test("a menu that cannot be tied to its row says whose it is not", () => {
+  const run = page(`<nav>
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More">…</button>
+    </nav>`);
+  const answer = chatTitle(run, {step: "menu"});
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.equal(answer.kind, "ownership_unproven", JSON.stringify(answer));
+});
+
+test("the evidence says what was found, whose it is and why", () => {
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More">…</button>
+    </div></nav>`);
+  // The first answer is the one that hands a control over. The harness
+  // plays the browser after that, so it is read here, before the press.
+  run.window.__cguTitle = {convo: CHAT_CONVO, step: "menu"};
+  const answer = JSON.parse(run.window.eval(probe("chat_title")));
+  assert.ok(answer.act, "the step hands the control over: " + JSON.stringify(answer));
+  assert.equal(answer.evidence.found, true, JSON.stringify(answer.evidence));
+  assert.equal(answer.evidence.unique, true, JSON.stringify(answer.evidence));
+  assert.ok(answer.evidence.owner, "the evidence names the owner");
+  assert.ok(answer.evidence.why, "the evidence says why it is trustworthy");
+  assert.equal(answer.evidence.selector, answer.act.selector);
 });
 
 let failed = 0;

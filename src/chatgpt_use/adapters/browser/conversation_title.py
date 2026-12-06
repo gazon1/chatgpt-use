@@ -26,6 +26,7 @@ from .js_assets import json_value, render
 from .scripts import (
     BrowserAction,
     ScriptRunner,
+    as_bool,
     as_mapping,
     as_text,
     left,
@@ -103,13 +104,19 @@ class ConversationTitleUi:
         data = await self._ui("commit", deadline, title=title, convo_id=convo_id)
         act = as_mapping(data.get("act"))
         if act is not None:
-            if not await self._press_target(act, deadline):
+            evidence = as_mapping(data.get("evidence")) or {}
+            if not await self._press_target(act, evidence, deadline):
                 return False
             data = await self._ui("commit", deadline, title=title, convo_id=convo_id)
         if not data.get("ok"):
             return False
         if not data.get("enter"):
             return True
+        # The Enter is a mutation too: the field it goes to has to be
+        # proven, not merely named.
+        evidence = as_mapping(data.get("evidence")) or {}
+        if not as_bool(evidence.get("found")) or not as_bool(evidence.get("unique")):
+            return False
         selector = as_text(data.get("selector"))
         if self._press is None or not selector:
             return False
@@ -157,7 +164,8 @@ class ConversationTitleUi:
             # The page found the control and handed it over. The browser
             # presses it, and the step is asked again: what it says now
             # is what the page shows after that press.
-            if not await self._press_target(act, deadline):
+            evidence = as_mapping(data.get("evidence")) or {}
+            if not await self._press_target(act, evidence, deadline):
                 return {"ok": False, "error": "the browser could not press the control"}
             return await self._ui(step, deadline, False, **cfg)
 
@@ -171,14 +179,23 @@ class ConversationTitleUi:
             return True
         return as_text(data.get("value")) == expect
 
-    async def _press_target(self, act: dict[str, Any], deadline: float) -> bool:
+    async def _press_target(
+        self, act: dict[str, Any], evidence: dict[str, Any], deadline: float
+    ) -> bool:
         """Let the browser press the control the page chose.
 
         The page proved the control's identity; the browser decides whether
         it can be pressed at all. A browser that refuses -- the control is
         gone, covered, or has no size -- says so, and the step fails: a
         press that may have happened is never pressed a second time.
+
+        The proof is checked here as well, not only in the page: a target
+        whose identity was not proven is not pressed at all. A mutation
+        without a proof of what it mutates is a mutation of the wrong
+        object, and the browser cannot undo it.
         """
+        if not as_bool(evidence.get("found")) or not as_bool(evidence.get("unique")):
+            return False
         selector = as_text(act.get("selector"))
         if not selector or self._click is None:
             return False

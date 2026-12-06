@@ -108,15 +108,19 @@
     const root = entry.closest('nav, aside, [role="navigation"]');
     let scope = entry.parentElement;
     for (let depth = 0; depth < 4 && scope; depth += 1) {
-      if (scope === root) return null;
+      if (scope === root) {
+        return {kind: 'ownership_unproven', why: 'the walk reached the sidebar, not a row of its own'};
+      }
       const convos = __cguAll('a[href]', scope).filter(
         (a) => __cguUrlIds(a.getAttribute('href') || '').conversation,
       );
       // A scope that holds several conversations is the list, not a row.
-      if (convos.length > 1) return null;
-      const buttons = __cguAll('button, [role="button"]', scope).filter(
+      if (convos.length > 1) {
+        return {kind: 'ownership_unproven', why: 'the scope holds several conversations, so it is a list'};
+      }
+      const named = __cguAll('button, [role="button"]', scope).filter(
         (n) =>
-          __cguPressable(n) &&
+          __cguOnScreen(n) &&
           (/^(more|more options|more actions|options|open chat menu|conversation menu|chat menu|open menu)$/i.test(
             __cguLabel(n),
           ) ||
@@ -124,11 +128,25 @@
       );
       // Two menu controls in one scope do not say which one is the
       // conversation's own menu.
-      if (buttons.length === 1) return {button: buttons[0], scope: scope};
-      if (buttons.length > 1) return null;
+      if (named.length > 1) {
+        return {kind: 'ambiguous', why: 'the row holds several menu controls'};
+      }
+      if (named.length === 1) {
+        // The control is the conversation's own, but it may not be one a
+        // user could press -- and that is a different problem from a row
+        // that could not be proven.
+        if (!__cguPressable(named[0])) {
+          return {kind: 'not_actionable', why: 'the menu control of the row cannot be pressed'};
+        }
+        return {
+          button: named[0],
+          scope: scope,
+          why: 'the only menu control in the conversation\'s own row',
+        };
+      }
       scope = scope.parentElement;
     }
-    return null;
+    return {kind: 'ownership_unproven', why: 'no row of the conversation could be proven'};
   };
   // The row of one conversation, marked by the step that opened its menu.
   //
@@ -241,6 +259,36 @@
     const fresh = __cguPopups().filter((p) => before.indexOf(__cguPopupName(p)) < 0);
     return fresh.filter((p) => __cguRelated(p, armed.trigger, armed.scope));
   };
+  // The evidence of an identification: what was found, and why it is
+  // the one that is meant.
+  //
+  // The evidence travels with the action: the browser presses the
+  // control the page chose, and the caller can see that the page did
+  // prove something before the mutation happened.
+  //
+  // The four ways an identification can end without a control to press
+  // are four different problems, and a caller that cannot tell them
+  // apart reads a control that cannot be pressed as a control that is
+  // not there -- and then waits for something that will never come:
+  //
+  //   not_found          the control is not on the page
+  //   ambiguous          more than one control could be the one meant
+  //   ownership_unproven the page does not say whose the control is
+  //   not_actionable     the control is proven, but cannot be used
+  const __cguEvidence = (owner, why) => ({
+    found: true,
+    unique: true,
+    owner: owner || '',
+    why: why || '',
+  });
+  // The evidence of an identification that did not succeed.
+  const __cguNoEvidence = (kind, why) => ({
+    found: false,
+    unique: false,
+    owner: '',
+    why: why || '',
+    kind: kind,
+  });
   // The control the BROWSER has to press.
   //
   // The page finds the control and proves whose it is; the browser
@@ -267,10 +315,17 @@
   // The step does not press it itself: the caller presses it through the
   // browser and then asks the step again, and the step reports what the
   // page shows after that.
-  const __cguAct = (owner, target) => {
+  const __cguAct = (owner, target, evidence) => {
     const state = __cguState();
     state.acted[owner] = true;
-    return JSON.stringify({ok: false, act: {selector: __cguTarget(target), kind: 'click'}});
+    const selector = __cguTarget(target);
+    const proof = Object.assign({}, evidence || {});
+    proof.selector = selector;
+    return JSON.stringify({
+      ok: false,
+      act: {selector: selector, action: 'click'},
+      evidence: proof,
+    });
   };
   // Has this step already handed a control to the browser?
   const __cguActed = (owner) => !!__cguState().acted[owner];

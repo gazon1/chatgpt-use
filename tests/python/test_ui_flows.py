@@ -20,6 +20,11 @@ from chatgpt_use.adapters.browser.conversation_title import ConversationTitleUi
 from chatgpt_use.adapters.browser.project_ui import ProjectUi
 from chatgpt_use.domain.errors import AppError, ErrorKind
 
+#: The proof a step sends with the control it chose. The flow checks it
+#: before the browser presses anything: a mutation without a proof of what
+#: it mutates is a mutation of the wrong object.
+PROOF = {"found": True, "unique": True, "owner": "the conversation", "why": "the only one"}
+
 
 def _deadline() -> float:
     """A deadline a few seconds away."""
@@ -211,7 +216,14 @@ def test_a_rename_without_a_save_control_is_saved_by_a_real_enter() -> None:
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
             "set": [{"ok": True, "value": "#3373"}],
-            "commit": [{"ok": True, "enter": True, "selector": '[data-cgu-target="a3"]'}],
+            "commit": [
+                {
+                    "ok": True,
+                    "enter": True,
+                    "selector": '[data-cgu-target="a3"]',
+                    "evidence": PROOF,
+                }
+            ],
             "read": [{"title": "#3373"}],
         }
     )
@@ -229,7 +241,14 @@ def test_a_rename_that_needs_a_key_and_cannot_press_one_is_not_a_rename() -> Non
             "menu": [{"ok": True}],
             "rename": [{"ok": True}],
             "set": [{"ok": True, "value": "#3373"}],
-            "commit": [{"ok": True, "enter": True}],
+            "commit": [
+                {
+                    "ok": True,
+                    "enter": True,
+                    "selector": '[data-cgu-target="a3"]',
+                    "evidence": PROOF,
+                }
+            ],
         }
     )
 
@@ -256,7 +275,11 @@ def test_a_rename_with_a_save_control_does_not_press_a_key() -> None:
             "rename": [{"ok": True}],
             "set": [{"ok": True, "value": "#3373"}],
             "commit": [
-                {"ok": False, "act": {"selector": '[data-cgu-target="a2"]', "kind": "click"}},
+                {
+                    "ok": False,
+                    "act": {"selector": '[data-cgu-target="a2"]', "action": "click"},
+                    "evidence": PROOF,
+                },
                 {"ok": True, "enter": False},
             ],
             "read": [{"title": "#3373"}],
@@ -339,7 +362,11 @@ def test_a_control_the_browser_pressed_continues_its_step() -> None:
     port = FakeScripts(
         {
             "menu": [
-                {"ok": False, "act": {"selector": '[data-cgu-target="a1"]', "kind": "click"}},
+                {
+                    "ok": False,
+                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
+                    "evidence": PROOF,
+                },
                 {"ok": True},
             ],
             "rename": [{"ok": True}],
@@ -368,7 +395,13 @@ def test_a_control_the_browser_refused_is_not_pressed_again() -> None:
 
     port = FakeScripts(
         {
-            "menu": [{"ok": False, "act": {"selector": '[data-cgu-target="a1"]', "kind": "click"}}],
+            "menu": [
+                {
+                    "ok": False,
+                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
+                    "evidence": PROOF,
+                }
+            ],
         }
     )
 
@@ -382,7 +415,13 @@ def test_a_step_that_has_no_browser_to_press_it_fails() -> None:
     """Without a browser to press it, the step changes nothing and is not retried."""
     port = FakeScripts(
         {
-            "menu": [{"ok": False, "act": {"selector": '[data-cgu-target="a1"]', "kind": "click"}}],
+            "menu": [
+                {
+                    "ok": False,
+                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
+                    "evidence": PROOF,
+                }
+            ],
         }
     )
 
@@ -406,12 +445,20 @@ def test_the_project_controls_are_pressed_by_the_browser() -> None:
                 {"ok": True, "id": "gizmo-2", "count": 1},
             ],
             "open_new": [
-                {"ok": False, "act": {"selector": '[data-cgu-target="a1"]', "kind": "click"}},
+                {
+                    "ok": False,
+                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
+                    "evidence": PROOF,
+                },
                 {"ok": True},
             ],
             "name_field": [{"ok": True, "value": "chatgpt-use"}],
             "confirm": [
-                {"ok": False, "act": {"selector": '[data-cgu-target="a2"]', "kind": "click"}},
+                {
+                    "ok": False,
+                    "act": {"selector": '[data-cgu-target="a2"]', "action": "click"},
+                    "evidence": PROOF,
+                },
                 {"ok": True},
             ],
         }
@@ -421,3 +468,64 @@ def test_the_project_controls_are_pressed_by_the_browser() -> None:
 
     assert resolved == ("gizmo-2", True)
     assert clicks == ['[data-cgu-target="a1"]', '[data-cgu-target="a2"]']
+
+
+def test_a_target_the_page_did_not_prove_is_not_pressed() -> None:
+    """A control without a proof of what it is is not pressed at all.
+
+    The page names the control and the browser presses it -- but only when
+    the page also said that this control is the one it means. A mutation
+    without a proof of identity is a mutation of the wrong object.
+    """
+    clicks: list[str] = []
+
+    async def click(selector: str, timeout: float) -> None:
+        clicks.append(selector)
+
+    port = FakeScripts(
+        {
+            "menu": [
+                {
+                    "ok": False,
+                    "act": {"selector": '[data-cgu-target="a1"]', "action": "click"},
+                    "evidence": {"found": False, "unique": False, "kind": "ownership_unproven"},
+                }
+            ],
+        }
+    )
+
+    renamed = asyncio.run(
+        ConversationTitleUi(port, None, click).rename("#3373", "convo-1", _deadline())
+    )
+
+    assert renamed is False
+    assert clicks == [], "a control that was not proved was pressed anyway"
+
+
+def test_an_enter_the_page_did_not_prove_is_not_pressed() -> None:
+    """The Enter is a mutation too: its field has to be proved as well."""
+    pressed: list[str] = []
+
+    async def press(key: str, timeout: float, selector: str) -> None:
+        pressed.append(key)
+
+    port = FakeScripts(
+        {
+            "menu": [{"ok": True}],
+            "rename": [{"ok": True}],
+            "set": [{"ok": True, "value": "#3373"}],
+            "commit": [
+                {
+                    "ok": True,
+                    "enter": True,
+                    "selector": '[data-cgu-target="a3"]',
+                    "evidence": {"found": False, "unique": False, "kind": "not_found"},
+                }
+            ],
+        }
+    )
+
+    renamed = asyncio.run(ConversationTitleUi(port, press).rename("#3373", "convo-1", _deadline()))
+
+    assert renamed is False
+    assert pressed == [], "a field that was not proved was typed into anyway"

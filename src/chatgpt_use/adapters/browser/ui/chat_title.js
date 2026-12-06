@@ -38,10 +38,29 @@ __CGU_DOM_HELPERS__
     window.__cguTitle || {},
   );
 
-  const fail = (error, count) =>
-    JSON.stringify({ok: false, error: error, count: count || 0});
+  // A failure the page answered with.
+  //
+  // The kind says WHICH of the four problems it is, so that a caller can
+  // tell a control that is not there from one that cannot be pressed:
+  // the first may still appear, the second never becomes pressable.
+  const fail = (kind, error, count, why) =>
+    JSON.stringify({
+      ok: false,
+      error: error,
+      kind: kind,
+      count: count || 0,
+      evidence: __cguNoEvidence(kind, why || error),
+    });
   // Nothing was touched: the page is not ready for this step yet.
-  const wait = (error) => JSON.stringify({ok: false, error: error, count: 0, wait: true});
+  const wait = (kind, error, why) =>
+    JSON.stringify({
+      ok: false,
+      error: error,
+      kind: kind,
+      count: 0,
+      wait: true,
+      evidence: __cguNoEvidence(kind, why || error),
+    });
 
   const usable = (n) =>
     __cguOnScreen(n) &&
@@ -109,12 +128,22 @@ __CGU_DOM_HELPERS__
     // The conversation's own row, and the control inside it: the menu of
     // another conversation is never the one that gets renamed.
     const entries = __cguSidebarConvoLinks(cfg.convo);
-    if (entries.length === 0) return wait('the page has no entry for the conversation');
+    if (entries.length === 0) {
+      return wait('not_found', 'the page has no entry for the conversation');
+    }
     if (entries.length > 1) {
-      return fail(entries.length + ' sidebar entries are the conversation', entries.length);
+      return fail(
+        'ambiguous',
+        entries.length + ' sidebar entries are the conversation',
+        entries.length,
+      );
     }
     const found = __cguMenuButton(entries[0]);
-    if (!found) return fail('the conversation has no menu of its own');
+    if (!found.button) {
+      // The page does not say whose the control is, or says there is one
+      // and cannot use it: the kind carries which of the two it is.
+      return fail(found.kind, 'the conversation has no menu of its own', 0, found.why);
+    }
     // The row is marked, so that a field opened in it later is still
     // known to be this conversation's field.
     __cguMarkRow(cfg.convo, found.scope);
@@ -122,7 +151,11 @@ __CGU_DOM_HELPERS__
     // belongs to somebody else. The button itself is the browser's to
     // press.
     __cguArm('t-menu', found.button, found.scope);
-    return __cguAct('t-menu:' + cfg.convo, found.button);
+    return __cguAct(
+      't-menu:' + cfg.convo,
+      found.button,
+      __cguEvidence('the conversation ' + cfg.convo, found.why),
+    );
   }
 
   if (cfg.step === 'rename') {
@@ -131,31 +164,50 @@ __CGU_DOM_HELPERS__
     // The rename entry, in the menu this conversation opened.
     const popups = __cguOwned('t-menu');
     if (popups.length > 1) {
-      return fail(popups.length + ' menus could be the chat menu', popups.length);
+      return fail(
+        'ambiguous',
+        popups.length + ' menus could be the chat menu',
+        popups.length,
+      );
     }
     const menu = popups[0];
-    if (!menu) return wait('the chat menu has not opened');
+    if (!menu) return wait('not_found', 'the chat menu has not opened');
     const hits = __cguPopupHits(
       menu,
       '[role="menuitem"], button, [role="option"]',
       (n) => __cguOnScreen(n) && /^rename/i.test(__cguText(n) || __cguLabel(n)),
     );
-    if (hits.length === 0) return wait('the chat menu has not opened');
+    if (hits.length === 0) return wait('not_found', 'the chat menu has not opened');
     if (hits.length > 1) {
-      return fail(hits.length + ' entries offer to rename the chat', hits.length);
+      return fail(
+        'ambiguous',
+        hits.length + ' entries offer to rename the chat',
+        hits.length,
+      );
+    }
+    if (!__cguPressable(hits[0])) {
+      return fail('not_actionable', 'the rename entry cannot be pressed');
     }
     // The dialog this press opens is ours.
     __cguArm('t-rename', hits[0], menu);
-    return __cguAct('t-rename:' + cfg.convo, hits[0]);
+    return __cguAct(
+      't-rename:' + cfg.convo,
+      hits[0],
+      __cguEvidence('the chat menu', 'the only entry that offers to rename the chat'),
+    );
   }
 
   if (cfg.step === 'set') {
     const found = title_field();
     if (found.ambiguous) {
-      return fail(found.ambiguous + ' title fields are on the page', found.ambiguous);
+      return fail(
+        'ambiguous',
+        found.ambiguous + ' title fields are on the page',
+        found.ambiguous,
+      );
     }
     const field = found.field;
-    if (!field) return wait('the rename has not opened a title field');
+    if (!field) return wait('not_found', 'the rename has not opened a title field');
     const proto =
       field.tagName === 'TEXTAREA'
         ? window.HTMLTextAreaElement.prototype
@@ -168,9 +220,16 @@ __CGU_DOM_HELPERS__
     // The value the page holds is the value that was asked for. A page
     // that rewrites or clears it in its own handler has not taken the
     // title, and the save control must not be pressed.
-    if (!field.isConnected) return fail('the title field is gone after the value was set');
+    if (!field.isConnected) {
+      return fail('not_found', 'the title field is gone after the value was set');
+    }
     if (field.value !== cfg.title) {
-      return fail('the title field holds ' + JSON.stringify(field.value) + ', not the title');
+      // The field is there and it is the rename's own, but the page did
+      // not take the title: it cannot be committed.
+      return fail(
+        'not_actionable',
+        'the title field holds ' + JSON.stringify(field.value) + ', not the title',
+      );
     }
     // The focus is where the Enter goes, when the dialog has no save
     // control of its own.
@@ -183,33 +242,56 @@ __CGU_DOM_HELPERS__
     if (__cguActed('t-commit:' + cfg.convo)) return JSON.stringify({ok: true, enter: false});
     const found = title_field();
     if (found.ambiguous) {
-      return fail(found.ambiguous + ' title fields are on the page', found.ambiguous);
+      return fail(
+        'ambiguous',
+        found.ambiguous + ' title fields are on the page',
+        found.ambiguous,
+      );
     }
     const field = found.field;
-    if (!field) return fail('the title field is gone');
+    if (!field) return fail('not_found', 'the title field is gone');
     // The save control of the DIALOG that holds the field -- and of
     // nothing else. The nearest div is not a proof that a button belongs
     // to this rename: a button in some other div of the page is another
     // dialog's save control. So the scope is the dialog or the form the
     // field is in, and without one there is no save control to press.
     const scope = field.closest('[role="dialog"], [role="alertdialog"], form');
+    // The save controls that ARE there -- a control that is there but
+    // cannot be pressed is a different answer from a control that is not
+    // there, and the caller has to be able to say which one it is.
     const buttons = scope
       ? __cguAll('button, [role="button"]', scope).filter(
           (n) =>
-            __cguPressable(n) &&
+            __cguOnScreen(n) &&
             /^(save|rename|done|ok|confirm|update)$/i.test(__cguText(n) || __cguLabel(n)),
         )
       : [];
     if (buttons.length > 1) {
-      return fail(buttons.length + ' save controls are on the rename dialog', buttons.length);
+      return fail(
+        'ambiguous',
+        buttons.length + ' save controls are on the rename dialog',
+        buttons.length,
+      );
     }
     if (buttons.length === 1) {
-      return __cguAct('t-commit:' + cfg.convo, buttons[0]);
+      if (!__cguPressable(buttons[0])) {
+        return fail('not_actionable', 'the save control cannot be pressed');
+      }
+      return __cguAct(
+        't-commit:' + cfg.convo,
+        buttons[0],
+        __cguEvidence('the rename dialog', 'the only save control of that dialog'),
+      );
     }
     // No save control of its own: the Enter key saves it, and the
     // browser presses it IN THE FIELD the rename opened -- not wherever
-    // the focus happens to be.
-    return JSON.stringify({ok: true, enter: true, selector: __cguTarget(field)});
+    // the focus happens to be. The field is the target, and the evidence
+    // says so: it is the rename's own field, and it is the one the Enter
+    // goes to.
+    const selector = __cguTarget(field);
+    const proof = __cguEvidence('the rename field', 'the only title field of the rename');
+    proof.selector = selector;
+    return JSON.stringify({ok: true, enter: true, selector: selector, evidence: proof});
   }
 
   if (cfg.step === 'read') {
@@ -217,22 +299,28 @@ __CGU_DOM_HELPERS__
     const entries = __cguSidebarConvoLinks(cfg.convo);
     if (entries.length === 1) return JSON.stringify({ok: true, title: __cguText(entries[0])});
     if (entries.length > 1) {
-      return fail(entries.length + ' sidebar entries are the conversation', entries.length);
+      return fail(
+        'ambiguous',
+        entries.length + ' sidebar entries are the conversation',
+        entries.length,
+      );
     }
     // The page's own heading -- but only when this page IS the
     // conversation. The URL says which conversation is on screen, and a
     // heading of another chat says nothing about this one.
     if (__cguUrlIds(location.href || '').conversation !== cfg.convo) {
-      return fail('the page shows no title for the conversation');
+      return fail('not_found', 'the page shows no title for the conversation');
     }
     const primary = __cguAll('h1, [data-testid*="title" i]').filter(__cguOnScreen);
     const headings = primary.length ? primary : __cguAll('header').filter(__cguOnScreen);
-    if (headings.length === 0) return fail('the page shows no title for the conversation');
+    if (headings.length === 0) {
+      return fail('not_found', 'the page shows no title for the conversation');
+    }
     if (headings.length > 1) {
-      return fail(headings.length + ' headings are on the page', headings.length);
+      return fail('ambiguous', headings.length + ' headings are on the page', headings.length);
     }
     return JSON.stringify({ok: true, title: __cguText(headings[0])});
   }
 
-  return fail('unknown title step: ' + cfg.step);
+  return fail('unknown_step', 'unknown title step: ' + cfg.step);
 })()

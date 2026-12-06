@@ -169,9 +169,14 @@ their own scripts.
 | `adapters/browser/conversation_title.py` | `ConversationTitleUi`: rename the chat, and read the title back. | Open a browser, or own a timer. |
 | `adapters/browser/scripts.py` | The script port, the readers of an answer, and the polling helper the flows wait with. | Know what a flow means. |
 
-Neither UI module opens a Chrome session of its own: both take the page's
-script port and the deadline of the operation they belong to, and every step
-of a flow gets what is left of it. The scripts they walk live in
+The two are not merged back into `page.py`: a project and a rename have
+different rules of identification and different postconditions, and one
+module for both would only hide where a proof comes from. Neither UI module
+opens a Chrome session of its own: both take the page's script port and the
+deadline of the operation they belong to, and every step of a flow gets
+what is left of it. There is one deadline system -- the helpers of
+`scripts.py` (`until_read`, `step_once`, `left`) -- and no second
+scheduler, clock or polling framework beside it. The scripts they walk live in
 `adapters/browser/ui/`; the probes of the turn and the conversation stay in
 `adapters/browser/js/`.
 
@@ -190,6 +195,48 @@ things happened:
 Only a read-only probe is polled. A mutating step that is asked twice would
 click twice, so the retry of a mutating step is allowed only when the page
 says that nothing happened.
+
+#### What a step proves before it acts
+
+A step that is about to change the page says what it found before it asks
+for the change. The proof travels with the action, in `evidence`:
+
+| Field | What it says |
+|---|---|
+| `found` | the control was on the page |
+| `unique` | exactly one control matched the search |
+| `owner` | the object the control belongs to: the conversation, the project, the dialog it opened |
+| `why` | why the identification is trustworthy, in the page's own terms: the row it sits in, the scope it is in, the link the DOM gives |
+| `selector` | the temporary selector the browser presses (`data-cgu-target`) |
+
+The flow reads the proof and refuses the mutation without it: a target the
+page did not prove is not pressed. So the page and the flow agree on what
+"found" means, and a step cannot press a control it was not able to name.
+
+The kinds say what went wrong, so that "the control is not there" and "the
+control is there and cannot be pressed" are not the same failure:
+
+| Kind | What it means |
+|---|---|
+| `not_found` | nothing matched: the control is not on the page (yet) |
+| `ambiguous` | more than one matched: none of them may be used |
+| `ownership_unproven` | a control was found, but the DOM does not say whose it is |
+| `not_actionable` | the control is there, but it does not take the press |
+
+A step that cannot name its kind says `unknown_step`: that is a bug in the
+step, not a fact about the page.
+
+The three layers keep their own part of the work: the JavaScript identifies
+a control and proves whose it is, the browser adapter performs the press,
+and the flow checks the postcondition afterwards. Deciding what a control
+is and pressing it never happen in the same place.
+
+There is no fallback to a more general ancestor. A control whose owner
+cannot be proven is reported as `ownership_unproven`, not looked for
+further up the tree. The one fallback that is left happens inside an owner
+that was already proven -- the single field of a proven dialog, the single
+control outside somebody else's popup -- and it says in its `why` that it
+was unique, so the assumption is visible rather than silent.
 
 The page does not press anything itself. `element.click()` dispatches an
 event without the browser's hit testing, so it can act on a control that is
