@@ -242,6 +242,7 @@ def test_the_refresh_flow_leaves_the_tab_open() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.os
 def test_a_busy_surface_is_refused_and_the_browser_is_never_touched(
     tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
 ) -> None:

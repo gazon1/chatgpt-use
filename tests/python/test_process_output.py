@@ -29,6 +29,9 @@ from chatgpt_use.adapters.process.output import (
     run_bounded,
 )
 
+#: Every test in this module drives real processes, pipes and descriptors.
+pytestmark = pytest.mark.os
+
 
 def test_a_clean_run_is_its_own_end() -> None:
     result = run_bounded(["sh", "-c", "printf hello"])

@@ -143,12 +143,6 @@ class ReceiptLifecycle(RuleBasedStateMachine):
         """The turn ended without an answer."""
         self._move("failed", "failed")
 
-    @rule()
-    @precondition(lambda self: may_step(self.state, "completed"))
-    def the_request_completes(self) -> None:
-        """The turn ended with an answer."""
-        self._move("completed", "completed")
-
     @rule(observed=st.sampled_from(list(Submitted)))
     def the_channel_reports(self, observed: Submitted) -> None:
         """What the channel saw about the submission."""
@@ -163,8 +157,11 @@ class ReceiptLifecycle(RuleBasedStateMachine):
 
         An answer can only arrive for a request that was sent: a receipt
         that is still `accepted` has nobody to answer.
+
+        The answer CLOSES the receipt: the reply is the end of the request,
+        and nothing rewrites it afterwards (review round eighteen, finding 1).
         """
-        self.outcome = "completed"
+        self._move("completed", "completed")
 
     @rule()
     @precondition(lambda self: may_step(self.state, "failed"))
@@ -250,6 +247,18 @@ class ReceiptLifecycle(RuleBasedStateMachine):
                 assert after == "completed" and may_recover(before, submitted, outcome), (
                     f"a failed receipt was rewritten as {after}"
                 )
+
+    @invariant()
+    def a_reply_closes_the_receipt(self) -> None:
+        """A receipt that recorded a reply is over: it is `completed`.
+
+        The answer and the close are one write in the package (`finish`), so
+        a receipt that still waits while it holds a reply is a model that
+        lets a later cancel or failure rewrite it (review round eighteen,
+        finding 1).
+        """
+        if self.outcome in REPLY_OUTCOMES:
+            assert self.state == "completed", f"a reply in {self.state}/{self.outcome}"
 
     @invariant()
     def the_reported_state_is_one_the_contract_names(self) -> None:

@@ -42,7 +42,7 @@ run = "uv run --locked pytest"
 
 [tasks.test-os]
 description = "Run the offline OS process and lock integration tests"
-run = "uv run --locked pytest tests/python/test_process_lifecycle.py tests/python/test_surface_lock.py tests/python/test_throttle.py"
+run = "uv run --locked pytest -m os"
 
 # The coverage report is its own task: the gate runs the suite plain, so
 # neither the developer gate nor the fast CI job is slowed by measuring it.

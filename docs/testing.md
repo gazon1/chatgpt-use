@@ -55,17 +55,18 @@ a marker nobody maintains:
 
 | Marker | The modules |
 |---|---|
-| `os` | `test_process_lifecycle.py`, `test_surface_lock.py`, and the two subprocess tests in `test_throttle.py` — real child processes, a real cross-process lock |
+| `os` | `test_process_lifecycle.py`, `test_surface_lock.py`, `test_process_output.py`, the two subprocess tests in `test_throttle.py`, and one test each in `test_channel.py` and `test_serve.py` — real child processes, a real cross-process lock |
 | `dom` | `test_dom_fixtures.py`, `test_dom_probes.py` — the page probes against the DOM fixtures |
 | `contract` | `test_cli_contract.py`, `test_contract_envelopes.py`, `test_protocol_contract.py`, `test_contract_coverage.py` — the frozen contract |
 
 ```bash
 uv run --locked pytest -m "not os"   # the suite without the OS integration
+```
 
 The `os` marker is a claim about a test, so a test that spawns a real child
-process carries it. `mise run test-os` runs the marked modules (plus the
-subprocess tests inside `test_throttle.py`) and is the offline OS contract.
-```
+process carries it. `mise run test-os` runs exactly the marked tests
+(`pytest -m os`), so the marker — not a file list — decides what the
+offline OS contract covers.
 
 The strict warning policy found a defect in the package: the drain readers of
 `src/chatgpt_use/adapters/process/output.py` were left open when the pipe was
@@ -227,9 +228,8 @@ order, and checks the rules after every one of them. The rules are explicit:
 |---|---|
 | `the_prompt_is_sent` | `accepted → submitted`, and the submission is merged to `yes` |
 | `the_request_fails` | `→ failed` |
-| `the_request_completes` | `→ completed` |
 | `the_channel_reports` | merges an observed submission into the receipt |
-| `an_answer_arrives` | records the answer of a submitted request that is still waiting for one |
+| `an_answer_arrives` | `→ completed`: the answer closes the receipt, and nothing rewrites it afterwards |
 | `the_request_is_cancelled` | `→ failed`, and the end is confirmed |
 | `the_late_answer_recovers_the_request` | the recovery: a failed request that was waiting for an answer is finished by it |
 
@@ -266,6 +266,8 @@ knows what it must not break.
 | a submitted request is never sent again | `may_send` is false for `submitted=yes` and for `submitted=unknown` | `test_property_lifecycle.py` — `ReceiptLifecycle` |
 | only `failed` + `submitted=no` frees the request id | the id is released only when nothing may have reached ChatGPT | `ReceiptLifecycle` |
 | a finished receipt is never rewritten | no transition leaves `completed` | `ReceiptLifecycle` |
+| an answer ends the request | the answer closes the receipt, so no cancel or failure rewrites it | `ReceiptLifecycle` |
+| a reply is only held by a closed receipt | a receipt that records a reply is `completed` | `ReceiptLifecycle` |
 | `failed` is recovered only under the allowed conditions | a late answer finishes a request that was waiting for one | `ReceiptLifecycle` |
 | a cancelled request is never recovered | `recoverable` is false after a confirmed cancellation | `ReceiptLifecycle` |
 | a reply is an outcome, never a state | `has_reply` and `reported_state` | `ReceiptLifecycle` |

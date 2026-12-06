@@ -820,6 +820,7 @@ def test_a_body_that_never_arrives_is_refused_before_the_turn_starts(
     asyncio.run(body())
 
 
+@pytest.mark.os
 def test_a_serve_process_stops_on_sigint_and_frees_its_port(
     tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
 ) -> None:
