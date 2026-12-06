@@ -290,11 +290,12 @@ def test_a_descriptor_above_the_select_limit_is_read() -> None:
     # The limit is raised when it is soft: a runner with the default limit
     # cannot open a descriptor this high at all.
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if soft <= 1024:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 4096), hard))
+    raised = soft <= 1024
     fillers: list[int] = []
     read_fd = write_fd = -1
     try:
+        if raised:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 4096), hard))
         while True:
             try:
                 fd = os.open(os.devnull, os.O_RDONLY)
@@ -320,6 +321,10 @@ def test_a_descriptor_above_the_select_limit_is_read() -> None:
             os.close(fd)
         if write_fd >= 0:
             os.close(write_fd)
+        if raised:
+            # The limit is process-wide: the tests that run after this one
+            # must run under the limit they would have run under.
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def test_a_missing_executable_is_its_own_error() -> None:
