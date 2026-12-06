@@ -54,15 +54,14 @@ __CGU_DOM_HELPERS__
   // a project without the conversation being in it. Only the page's own
   // breadcrumb says which project the conversation is in.
   const BREADCRUMB = '[aria-label*="breadcrumb" i], [data-testid*="breadcrumb" i]';
-  // The shape a rendered LIST has.
+  // The shape of the list of a project's conversations.
   //
   // A list is not any block of the page that happens to hold links: a
   // message with two links in it is not a list, and neither is an
-  // unrelated block of the page. The page has to SAY that a container is
-  // a list -- by marking it as one, or by naming it -- and the container
-  // has to hold the project's conversations. Everything else says
-  // nothing, and nothing is not a no.
-  const LIST = 'ul, ol, [role="list"]';
+  // unrelated block of the page. The page has to NAME the container as a
+  // collection of conversations, and the container has to belong to the
+  // project in front of us. Everything else says nothing, and nothing is
+  // not a no.
   // The name of a COLLECTION of conversations.
   //
   // The name has to describe a collection: a block called 'conversation
@@ -152,22 +151,89 @@ __CGU_DOM_HELPERS__
         name: __cguText(a),
       }));
   };
-  // Is this container a list of conversations? The page says so: it marks
-  // the container as a list, or it names it as a collection of them.
-  const is_list = (area) => area.matches(LIST) || is_convo_collection(area);
   // Does the page name this container a collection of conversations?
   const is_convo_collection = (n) => {
     const label = n.getAttribute('aria-label') || n.getAttribute('data-testid') || '';
     return CONVO_COLLECTION.test(label);
   };
+  // The attributes a container can be NAMED by.
+  //
+  // The name of a container is what the page calls it: its label, its test
+  // id, its id. The project it belongs to is told by those names -- and by
+  // nothing else.
+  const NAMING = [
+    'aria-label',
+    'data-testid',
+    'id',
+    'data-project-id',
+    'data-gizmo-id',
+    'data-project-name',
+  ];
+  // The name of the project we are asking about, as a word.
+  //
+  // The name of the project is what the page shows of it, and it is what a
+  // container that belongs to the project carries. It is matched as a
+  // whole word: a project called "Work" is not the project called
+  // "Homework", and a container that names the other one is not ours.
+  const project_name_re = () => {
+    const name = (cfg.name || '').trim();
+    if (name.length < 3) return null;
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp('(^|[^\\p{L}\\p{N}])' + escaped + '([^\\p{L}\\p{N}]|$)', 'iu');
+  };
+  // Does this container belong to the project we are asking about?
+  //
+  // The page has to SAY so: the container, or one of its ancestors, has
+  // to carry the name or the id of the project. A container that says
+  // nothing about a project is not the list of this project, however much
+  // it looks like one -- it is a list of something else, or of nothing at
+  // all (review, round nine).
+  //
+  // The global navigation is never the project's own list: it is on every
+  // page and lists the conversations of every project.
+  const belongs_to_project = (n) => {
+    const gizmo = (cfg.gizmo || '').trim();
+    const named = project_name_re();
+    for (let area = n; area && area !== document.body; area = area.parentElement) {
+      if (area.matches(PROJECT_AREA)) return false;
+      for (const attr of NAMING) {
+        const value = area.getAttribute(attr) || '';
+        if (!value) continue;
+        if (gizmo && value.indexOf(gizmo) >= 0) return true;
+        if (named && named.test(value)) return true;
+      }
+    }
+    return false;
+  };
+  // The container that holds the project's own conversations, when the page
+  // names one that belongs to this project.
+  //
+  // The page has to name the container as a collection of conversations AND
+  // tie it to this project. A container the page merely MARKS as a list is
+  // not enough: an unrelated list of the page -- one that holds a
+  // conversation of this project, say -- is a list of something else, and
+  // the conversation it does not hold proves nothing.
+  const project_collection = (n) => {
+    for (let area = n; area && area !== document.body; area = area.parentElement) {
+      if (area.matches(PROJECT_AREA)) return null;
+      if (is_convo_collection(area)) {
+        return belongs_to_project(area) ? area : null;
+      }
+    }
+    return null;
+  };
   // The one list of a project's own conversations, when the page shows one.
   //
-  // The list is what the page says it is: a container the page marks as a
-  // list, or names as a list of conversations, that holds this project's
-  // conversation links. A link that stands alone -- a link in a message,
-  // a link somebody mentioned, a leftover of an earlier render -- is not a
-  // list, and it says nothing about what the project holds: the absence of
-  // the conversation in it is not evidence either.
+  // The list is what the page says it is AND whose it is: a container the
+  // page names as a collection of conversations and that belongs to this
+  // project, holding this project's conversation links. A link that stands
+  // alone -- a link in a message, a link somebody mentioned, a leftover of
+  // an earlier render -- is not a list, and it says nothing about what the
+  // project holds: the absence of the conversation in it is not evidence
+  // either. An unrelated list of the page is not the project's list either:
+  // it holds a conversation of this project, and that is not enough -- the
+  // page never said that it is the list OF this project (review, round
+  // nine).
   const project_convo_list = (gizmo) => {
     const links = __cguContentLinks().filter((a) => {
       const ids = __cguUrlIds(a.getAttribute('href') || '');
@@ -176,15 +242,15 @@ __CGU_DOM_HELPERS__
       // of the project's list.
       return !a.closest(MESSAGE);
     });
-    // The list may have rendered and be empty: a list the page marks as
-    // one, or names as a collection of conversations, that holds no link
-    // at all.
+    // The list may have rendered and be empty: a list the page names as a
+    // collection of conversations, that belongs to this project, and that
+    // holds no link at all.
     if (!links.length) return empty_convo_list() ? [] : null;
-    // The list of every link: the container the page marks as a list.
+    // The list of every link: the container the page names as a collection
+    // of conversations and that belongs to this project.
     const areas = [];
     for (const a of links) {
-      let area = a.parentElement;
-      while (area && !is_list(area)) area = area.parentElement;
+      const area = project_collection(a);
       if (area && areas.indexOf(area) < 0) areas.push(area);
     }
     // A container that holds only SOME of the links is a part of the page,
@@ -196,18 +262,20 @@ __CGU_DOM_HELPERS__
   };
   // The list of a project's conversations, rendered and empty.
   //
-  // A list the page NAMES as a collection of conversations, and that holds
-  // no link at all, has rendered and holds nothing: the project holds no
-  // conversations.
+  // A list the page NAMES as a collection of conversations, that belongs to
+  // this project, and that holds no link at all, has rendered and holds
+  // nothing: the project holds no conversations.
   //
   // A container that is merely a list -- an empty <ul> of the page, a
   // section of it -- is not evidence of anything: it may be a list of
   // something else, or a block of the page that has not filled yet, and
-  // the project may have shown no list at all. A page with more than one
-  // named list does not say which one it is.
+  // the project may have shown no list at all. A named list that belongs
+  // to somebody else -- the global "Recent conversations" of the page --
+  // is not the list of this project either, and a page with more than one
+  // of the project's own lists does not say which one it is.
   const empty_convo_list = () => {
     const candidates = [];
-    const seen = __cguAll(LIST).concat(__cguAll('[aria-label], [data-testid]'));
+    const seen = __cguAll('[aria-label], [data-testid]');
     for (const n of seen) {
       if (candidates.indexOf(n) >= 0) continue;
       // The page has to say what the container is: a list it marks as one
@@ -216,7 +284,10 @@ __CGU_DOM_HELPERS__
       if (!is_convo_collection(n)) continue;
       if (!__cguOnScreen(n)) continue;
       if (__cguInPopup(n)) continue;
-      if (n.closest(PROJECT_AREA)) continue;
+      // And it has to be the list of THIS project: a named list of the page
+      // that belongs to somebody else says nothing about what this project
+      // holds.
+      if (!belongs_to_project(n)) continue;
       if (__cguAll('a[href]', n).length) continue;
       candidates.push(n);
     }

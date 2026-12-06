@@ -338,6 +338,18 @@ class TurnRunner:
                 landed = prompt_landed(baseline_users, users_now, message) if rose else None
                 if self.conversation.convo_id is not None and landed is True:
                     self.progress("the message had already been submitted; observing that turn")
+                elif rose is None:
+                    # The page does not name every turn it shows, so it
+                    # cannot say whether the message is on the page already.
+                    # The typing failed before the Enter, so nothing of ours
+                    # was sent -- but the page may hold a message of another
+                    # kind, and a second send on a guess is a second send.
+                    raise SubmitFailure(
+                        SubmitFailureKind.ambiguous,
+                        "the page does not name every turn it shows, so it cannot say "
+                        "whether the message is already there — the prompt is not sent "
+                        "again on a guess",
+                    ).into_error() from None
                 elif rose and landed is None:
                     # A turn appeared, but the page does not say what it
                     # holds: the prompt may be on the server and it may not
@@ -454,10 +466,11 @@ class TurnRunner:
                     submitted=Submitted.unknown,
                 ) from None
             return None
-        if not user_turn_rose(baseline_users, users_now):
-            # The prompt is not on the server after all: nothing was sent, but
-            # the port cannot prove it, and a resend of a prompt that may have
-            # landed is not a retry.
+        rose = user_turn_rose(baseline_users, users_now)
+        if rose is not True:
+            # Either the prompt is not on the server after all, or the page
+            # cannot say: nothing was sent, but the port cannot prove it, and
+            # a resend of a prompt that may have landed is not a retry.
             return None
         if prompt_landed(baseline_users, users_now, message) is not True:
             # A turn appeared, and it is not the prompt that was sent (or the
@@ -837,7 +850,17 @@ class TurnRunner:
         on the server. A page that shows a new turn but does not say what the
         turn holds is not an answer either: it may be our prompt, and it may
         not be, so the submit is reported as unknown and never repeated.
+
+        A snapshot that does not name every turn it shows is not an answer
+        either, in the direction that matters: the turn that appeared may
+        not have rendered yet, so "no new turn" is not evidence that the
+        Enter did nothing. The ladder stops there too — a rung that sends
+        again is not taken on a page that cannot say (review, round nine).
         """
+        # What the LAST snapshot said: the freshest evidence is the one that
+        # counts. "none" is the only answer that lets the ladder take its
+        # next rung -- a page that cannot say stops it.
+        last = "none"
         until = min(time.monotonic() + within, deadline.at)
         while True:
             try:
@@ -854,7 +877,8 @@ class TurnRunner:
                     "could not be confirmed — the prompt may already be on the server",
                     exc,
                 ) from None
-            if user_turn_rose(baseline, now):
+            rose = user_turn_rose(baseline, now)
+            if rose is True:
                 landed = prompt_landed(baseline, now, message)
                 if landed is True:
                     return True
@@ -865,11 +889,36 @@ class TurnRunner:
                         "it says, so the submit cannot be confirmed — the prompt may "
                         "already be on the server",
                     )
-                # The turn that appeared is not the prompt that was sent: the
-                # prompt has not landed, so the ladder may take its next rung.
+                # The turn that appeared is not the prompt that was sent.
+                # The prompt may be there all the same -- the page may show
+                # it in its own way -- so the ladder does not send again.
+                last = "foreign"
+            elif rose is None:
+                # The page does not name every turn it shows: it cannot say
+                # whether the turn that holds our prompt has rendered.
+                last = "incomplete"
+            else:
+                # A complete snapshot that names every turn it shows, and
+                # holds no turn that was not there before.
+                last = "none"
             if time.monotonic() >= until:
-                return False
+                break
             await asyncio.sleep(0.3)
+        if last == "incomplete":
+            raise SubmitFailure(
+                SubmitFailureKind.ambiguous,
+                "the page does not name every turn it shows, so it cannot say whether "
+                "the prompt landed — the prompt is not sent again on a guess",
+            )
+        if last == "foreign":
+            raise SubmitFailure(
+                SubmitFailureKind.ambiguous,
+                "a turn appeared that does not hold the message that was sent, so the "
+                "submit cannot be confirmed — the prompt is not sent again on a guess",
+            )
+        # The page says that no turn appeared: the Enter did nothing, and the
+        # ladder may take its next rung.
+        return False
 
     async def _ignore(self, action: Awaitable[object]) -> None:
         """Do something whose failure does not matter — except a cancellation.

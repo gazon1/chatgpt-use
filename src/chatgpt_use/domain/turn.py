@@ -20,6 +20,7 @@ The rules are transcribed from the Rust reference, not reinvented:
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -67,6 +68,9 @@ LOST_POLLS_BEFORE_REATTACH = 3
 #: Polls in a row the turn-one count must stay down before the page counts as
 #: replaced.
 UNPINNED_DIPS_BEFORE_LOST = 3
+
+#: The blank line that separates two paragraphs of a message.
+_PARAGRAPH_BREAK = re.compile(r"\n[ \t]*(?:\n[ \t]*)+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,30 +168,45 @@ class UserTurns:
     texts: tuple[str, ...] = ()
 
 
-def user_turn_rose(base: UserTurns, now: UserTurns) -> bool:
+def user_turn_rose(base: UserTurns, now: UserTurns) -> bool | None:
     """Did a new user turn appear since `base`?
 
-    Identity-based when every rendered turn of both sides has an identity;
-    by count otherwise. This is the submit evidence of corpus case 3.1 and 4.1:
-    the composer being empty is not evidence, a new user turn is.
+    Three answers, not two. `True` when a new turn is established, `False`
+    ONLY when a complete snapshot says that no new turn appeared, and `None`
+    when the page cannot say.
+
+    A snapshot that does not name every turn it shows may simply be missing
+    the turn that appeared -- the page virtualizes its history, and a turn
+    that has not rendered yet is not a turn that is not there. So an
+    incomplete snapshot never says "no new turn": it says "cannot say", and
+    a submit that cannot be confirmed is never sent again (review, round
+    nine).
     """
     identified = len(base.ids) == base.count and len(now.ids) == now.count
     if not identified:
-        return now.count > base.count
+        # The identities are incomplete. A count that ROSE is evidence that
+        # a turn appeared; a count that did not rise is not evidence that
+        # none appeared, so it cannot say anything.
+        return True if now.count > base.count else None
     seen = set(base.ids) | set(base.known)
     return any(turn_id not in seen for turn_id in now.ids)
 
 
-def _normalize(text: str) -> str:
-    """The text as the page shows it, with its wrapping folded away.
+def _paragraphs(text: str) -> tuple[str, ...]:
+    """The message as the page shows it, paragraph by paragraph.
 
-    Every run of whitespace is one space: the page wraps a message as it
-    likes, and a message that differs from the turn only in its wrapping is
-    the same message. Nothing else is folded away -- the comparison is an
-    equality, so a turn that merely CONTAINS the message is not the message
-    (PR #75 review, round eight).
+    The break between two paragraphs is part of the message: "one\n\ntwo"
+    and "one two" are two different messages, and a message that only looks
+    like ours is not ours. Inside a paragraph every run of whitespace is one
+    space -- the page wraps a line its own way, and that is not a difference
+    in the message.
+
+    Nothing else is folded away -- the comparison is an equality of the
+    whole message, so a turn that merely CONTAINS the message is not the
+    message (PR #75 review, rounds eight and nine).
     """
-    return " ".join(text.split())
+    flat = text.replace("\r\n", "\n").replace("\r", "\n")
+    return tuple(" ".join(part.split()) for part in _PARAGRAPH_BREAK.split(flat))
 
 
 def prompt_landed(base: UserTurns, now: UserTurns, message: str) -> bool | None:
@@ -212,8 +231,8 @@ def prompt_landed(base: UserTurns, now: UserTurns, message: str) -> bool | None:
     turn it shows are all "cannot say": the prompt may be on the server, and
     it is never sent again on a guess.
     """
-    want = _normalize(message)
-    if not want:
+    want = _paragraphs(message)
+    if not any(want):
         return None
     if len(now.ids) != len(now.texts):
         # The page does not say which text belongs to which turn.
@@ -229,11 +248,11 @@ def prompt_landed(base: UserTurns, now: UserTurns, message: str) -> bool | None:
     if not new:
         # No turn appeared at all: the prompt did not land.
         return False
-    if any(not _normalize(text) for text in new):
+    if any(not any(_paragraphs(text)) for text in new):
         # The page shows a turn whose message it does not say. It may be
         # ours, and it is not evidence that it is not.
         return None
-    return any(_normalize(text) == want for text in new)
+    return any(_paragraphs(text) == want for text in new)
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,6 +12,7 @@ CLI and again inside `refresh`, which is a loop inside a loop.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -19,6 +20,8 @@ from contextlib import AbstractContextManager as ContextManager
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+
+import anyio
 
 from ..domain.defaults import CONNECTORS_SETTINGS_URL
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
@@ -392,7 +395,7 @@ async def _review_command(
         )
     try:
         async with _named_lock(conversations, name, float(request.channel.timeout)) as convo:
-            record = convo.load()
+            record = await anyio.to_thread.run_sync(convo.load)
             conversation_id = record.conversation_id if record is not None else None
             saved = _Saved()
             outcome = await workflows.run_review(
@@ -403,7 +406,7 @@ async def _review_command(
                 workspace=agent.workspace,
                 say=say,
             )
-            return _saved_or_failed(outcome, convo, saved, name)
+            return await _saved_or_failed(outcome, convo, saved, name)
     except TimeoutError as exc:
         return _failure_of(
             AppError(
@@ -431,8 +434,6 @@ async def _named_lock(
     (review, round four: a second request in the same loop must not be
     blocked by a first one waiting for the name lock).
     """
-    import anyio
-
     lock = conversations.locked(name, timeout=timeout)
     convo = await anyio.to_thread.run_sync(lock.__enter__)
     try:
@@ -455,6 +456,39 @@ class _Saved:
     def __init__(self) -> None:
         self.conversation_id: str | None = None
         self.error: Exception | None = None
+        #: The write the latch started, in a worker thread. The outcome
+        #: waits for it: a save that failed is reported, not forgotten --
+        #: and the disk does not block the event loop while it is busy
+        #: (review, round nine).
+        self.pending: asyncio.Future[None] | None = None
+
+
+def _save_in_background(convo: object, conversation_id: str) -> asyncio.Future[None]:
+    """The write of the id, in a worker thread.
+
+    A file write with an fsync in it can take a while, and the event loop of
+    a server that serves other requests must keep running while it does
+    (review, round nine). The future is awaited before the outcome is built:
+    the write is not fire-and-forget -- a save that failed is reported.
+    """
+    loop = asyncio.get_running_loop()
+    return loop.run_in_executor(
+        None,
+        convo.ensure,  # ty: ignore[missing-attribute]
+        conversation_id,
+    )
+
+
+def _warn_on_failure(say: Callable[[str], None]) -> Callable[[asyncio.Future[None]], None]:
+    """Say what the background write said, when it said something."""
+
+    def report(future: asyncio.Future[None]) -> None:
+        try:
+            future.result()
+        except Exception as exc:
+            say(f"warning: the conversation name could not be saved: {exc}")
+
+    return report
 
 
 def _pinned(
@@ -478,18 +512,20 @@ def _pinned(
     def build(options: Any) -> Any:
         def on_latch(cid: str) -> None:
             saved.conversation_id = cid
-            try:
-                convo.ensure(cid)  # ty: ignore[missing-attribute]
-            except Exception as exc:
-                saved.error = exc
-                say(f"warning: the conversation name could not be saved: {exc}")
+            # The write is a file write with an fsync in it: it belongs to a
+            # worker thread, so a server that serves other requests keeps
+            # serving them while the disk is busy. The outcome waits for the
+            # write -- a save that failed is reported, not forgotten.
+            pending = _save_in_background(convo, cid)
+            saved.pending = pending
+            pending.add_done_callback(_warn_on_failure(say))
 
         return factory(options, conversation_id=conversation_id, on_latch=on_latch)
 
     return build
 
 
-def _saved_or_failed(
+async def _saved_or_failed(
     outcome: CommandOutcome,
     convo: object,
     saved: _Saved,
@@ -503,11 +539,21 @@ def _saved_or_failed(
     binding to the name was lost — so the prompt WAS sent, and the next
     run of this name creates another conversation.
     """
+    if saved.pending is not None:
+        # The write of the id is waited for: it may still be running, and
+        # what it says is part of the outcome.
+        try:
+            await saved.pending
+        except Exception as exc:
+            saved.error = exc
     if saved.error is None:
         return outcome
     if saved.conversation_id is not None:
         try:
-            convo.ensure(saved.conversation_id)  # ty: ignore[missing-attribute]
+            await anyio.to_thread.run_sync(
+                convo.ensure,  # ty: ignore[missing-attribute]
+                saved.conversation_id,
+            )
             return outcome
         except Exception as exc:
             saved.error = exc
@@ -654,7 +700,7 @@ async def _ask(
     name = request.conversation
     try:
         async with _named_lock(conversations, name, float(request.channel.timeout)) as convo:
-            record = convo.load()
+            record = await anyio.to_thread.run_sync(convo.load)
             conversation_id = record.conversation_id if record is not None else None
             return await _ask_once(
                 request, factory, store, say, files, schema, convo, conversation_id
@@ -754,15 +800,16 @@ async def _ask_once(
     conversation_id: str | None,
 ) -> CommandOutcome:
     save_error: list[Exception] = []
+    pending: list[asyncio.Future[None]] = []
 
     def on_latch(cid: str) -> None:
         if convo is None or request.conversation is None:
             return
-        try:
-            convo.ensure(cid)  # ty: ignore[missing-attribute]
-        except Exception as exc:  # pragma: no cover - exercised through ask flow
-            save_error.append(exc)
-            say(f"warning: the conversation name could not be saved: {exc}")
+        # The write is a file write with an fsync in it: it belongs to a
+        # worker thread, so a server that serves other requests keeps
+        # serving them while the disk is busy. The outcome waits for the
+        # write -- a save that failed is reported, not forgotten.
+        pending.append(_save_in_background(convo, cid))
 
     try:
         channel = factory(
@@ -786,9 +833,18 @@ async def _ask_once(
             say=say,
         ),
     )
+    for future in pending:
+        try:
+            await future
+        except Exception as exc:  # pragma: no cover - exercised through ask flow
+            save_error.append(exc)
+            say(f"warning: the conversation name could not be saved: {exc}")
     if request.conversation is not None and convo is not None and channel.conversation_id:
         try:
-            convo.ensure(channel.conversation_id)  # ty: ignore[missing-attribute]
+            await anyio.to_thread.run_sync(
+                convo.ensure,  # ty: ignore[missing-attribute]
+                channel.conversation_id,
+            )
         except Exception as exc:
             if not save_error:
                 say(f"warning: the conversation name could not be saved: {exc}")

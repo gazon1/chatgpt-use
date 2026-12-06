@@ -1408,13 +1408,18 @@ test("filing: the membership needs the project AND the conversation", () => {
   // list, is proof. The sidebar is not: it is on every page and lists
   // the conversations of every project.
   const listed = page(
-    `<main><ul>
+    `<main><div aria-label="chatgpt-use conversations"><ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
       <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
-    </ul></main>`,
+    </ul></div></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
-  const inList = project(listed, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  const inList = project(listed, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
   assert.equal(inList.state, "member", JSON.stringify(inList));
 
   // The conversation's own page, with the breadcrumb that shows the
@@ -1508,26 +1513,36 @@ test("filing: the project's own list is the only witness on the project's page",
   // The project's list rendered and it holds the conversation: it is in
   // the project.
   const holds = page(
-    `<main><ul>
+    `<main><div aria-label="chatgpt-use conversations"><ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
       <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
-    </ul></main>`,
+    </ul></div></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
-  const inIt = project(holds, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  const inIt = project(holds, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
   assert.equal(inIt.state, "member", JSON.stringify(inIt));
 
   // The project's list rendered and it does NOT hold the conversation:
   // the conversation is somewhere else. This is the one case where the
   // project page may say no -- because the list is the list.
   const without = page(
-    `<main><ul>
+    `<main><div aria-label="chatgpt-use conversations"><ul>
       <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
       <li><a href="/g/gizmo-1/c/bbbbbbbb-1111-2222-3333-444444444444">A third</a></li>
-    </ul></main>`,
+    </ul></div></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
-  const notInIt = project(without, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  const notInIt = project(without, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
   assert.equal(notInIt.state, "not_member", JSON.stringify(notInIt));
 
   // A link in a MESSAGE is not the project's list: a message may mention
@@ -1593,21 +1608,31 @@ test("filing: a list the page names is a list, whatever it holds", () => {
   // The page names the container as a list of conversations: that is the
   // page's own word for it, and one item is still an item of a list.
   const named = page(
-    `<main><div aria-label="Conversations">
+    `<main><div aria-label="chatgpt-use conversations">
       <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
     </div></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
-  const inIt = project(named, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  const inIt = project(named, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
   assert.equal(inIt.state, "member", JSON.stringify(inIt));
 
   // A list the page names and that holds nothing at all has rendered and
   // holds nothing: the project holds no conversations.
   const empty = page(
-    `<main><div aria-label="Conversations"></div></main>`,
+    `<main><div aria-label="chatgpt-use conversations"></div></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
-  const emptyAnswer = project(empty, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
+  const emptyAnswer = project(empty, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
   assert.equal(emptyAnswer.state, "not_member", JSON.stringify(emptyAnswer));
 
   // An empty container that says nothing about itself is not known to be a
@@ -1630,6 +1655,88 @@ test("filing: a list the page names is a list, whatever it holds", () => {
   );
   const loneAnswer = project(lone, {step: "member", convo: CHAT_CONVO, gizmo: "gizmo-1"});
   assert.equal(loneAnswer.state, "unknown", JSON.stringify(loneAnswer));
+});
+
+test("filing: a list that belongs to somebody else is not the project's list", () => {
+  // The page holds a list of conversations of THIS project -- and it is not
+  // the list OF this project: the page never said whose list it is. It may
+  // be a leftover of another render, or a list of something else, and the
+  // absence of the conversation in it proves nothing (review, round nine).
+  const other = page(
+    `<main><ul>
+      <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
+    </ul></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const otherAnswer = project(other, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(otherAnswer.state, "unknown", JSON.stringify(otherAnswer));
+
+  // The very same list, but it holds THIS conversation: it is still not the
+  // project's own list, and it cannot make the conversation a member.
+  const mine = page(
+    `<main><ul>
+      <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+    </ul></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const mineAnswer = project(mine, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(mineAnswer.state, "unknown", JSON.stringify(mineAnswer));
+
+  // A named collection that belongs to somebody else -- the global "recent
+  // conversations" of the page -- is not the list of this project either,
+  // and an empty one of those says nothing about what the project holds.
+  const recent = page(
+    `<main><div aria-label="Recent conversations"></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const recentAnswer = project(recent, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(recentAnswer.state, "unknown", JSON.stringify(recentAnswer));
+
+  // The project's OWN list: the page names the collection and names the
+  // project it belongs to. That is the list, and it is the only witness.
+  const own = page(
+    `<main><div aria-label="chatgpt-use conversations">
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const ownAnswer = project(own, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(ownAnswer.state, "member", JSON.stringify(ownAnswer));
+
+  // The same list, owned by the project by its ID rather than by its name:
+  // the page says whose list it is either way.
+  const byId = page(
+    `<main><div data-project-id="gizmo-1" aria-label="Conversations">
+      <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const byIdAnswer = project(byId, {
+    step: "member",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(byIdAnswer.state, "not_member", JSON.stringify(byIdAnswer));
 });
 
 test("filing: a name that is not a collection is not a list", () => {

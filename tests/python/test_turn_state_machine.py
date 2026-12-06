@@ -133,10 +133,23 @@ def test_a_new_user_turn_is_the_evidence_that_a_prompt_was_sent() -> None:
     # a submit; a new one is, even when the count does not move.
     base = UserTurns(count=1, ids=("u2",), known=("u1", "u2"))
     assert not user_turn_rose(base, UserTurns(count=2, ids=("u1", "u2"), known=("u1", "u2")))
-    # Without identities on both sides the count decides.
-    assert user_turn_rose(UserTurns(count=2), UserTurns(count=3))
-    assert not user_turn_rose(UserTurns(count=2), UserTurns(count=2))
-    assert user_turn_rose(UserTurns(count=1, ids=("u1",)), UserTurns(count=2, ids=("u1",)))
+    # Without identities on both sides the count can say that MORE turns are
+    # there -- and that is all it can say.
+    assert user_turn_rose(UserTurns(count=2), UserTurns(count=3)) is True
+    # A count that did not rise is NOT evidence that no turn appeared: the
+    # turn that appeared may not have rendered yet, and a snapshot that does
+    # not name every turn it shows cannot say. It says "cannot say", and a
+    # submit that cannot be confirmed is never sent again (review, round
+    # nine).
+    assert user_turn_rose(UserTurns(count=2), UserTurns(count=2)) is None
+    assert user_turn_rose(UserTurns(count=2), UserTurns(count=1)) is None
+    # One side names every turn it shows and the other does not: the page
+    # cannot say which turn is new either.
+    assert user_turn_rose(UserTurns(count=1, ids=("u1",)), UserTurns(count=2, ids=("u1",))) is True
+    assert (
+        user_turn_rose(UserTurns(count=2, ids=("u1", "u2")), UserTurns(count=2, ids=("u1",)))
+        is None
+    )
 
 
 def test_a_new_user_turn_is_the_evidence_only_when_it_holds_the_message() -> None:
@@ -196,17 +209,12 @@ def test_a_message_of_several_paragraphs_is_the_receipt() -> None:
     the break between them is part of the message: "one\n\ntwo" is one
     message, and it is the message that was sent. The receipt has to be the
     WHOLE message, so the fold is the wrapping alone -- every run of
-    whitespace is one space -- and nothing else.
+    whitespace inside a paragraph is one space -- and nothing else.
     """
     base = UserTurns(count=0)
     # The page keeps the break between the paragraphs: it is our prompt.
     assert (
         prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\n\ntwo",)), "one\n\ntwo")
-        is True
-    )
-    # The page wraps the same message its own way: still our prompt.
-    assert (
-        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\ntwo",)), "one\n\ntwo")
         is True
     )
     # The page runs the paragraphs together and says "onetwo": that is not
@@ -218,6 +226,42 @@ def test_a_message_of_several_paragraphs_is_the_receipt() -> None:
     )
     # The break is not a space to be dropped either: "a b" is not "ab".
     assert prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("ab",)), "a b") is False
+
+
+def test_a_paragraph_break_is_not_a_space() -> None:
+    """The break between two paragraphs is part of the message.
+
+    The page shows the message as the page shows it: a message of two
+    paragraphs is two paragraphs, and a message of one line is one line.
+    Folding every whitespace run into a space would make "one\n\ntwo" and
+    "one two" the same message -- and then a turn that holds a DIFFERENT
+    message would stand in for our prompt (PR #75 review, round nine).
+    """
+    base = UserTurns(count=0)
+    # Two paragraphs and one line are two different messages.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one two",)), "one\n\ntwo")
+        is False
+    )
+    # A paragraph break is not a line break either.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\ntwo",)), "one\n\ntwo")
+        is False
+    )
+    # A line break INSIDE a paragraph is the wrapping of one paragraph, and
+    # the page may wrap it its own way: that is the same message.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\ntwo",)), "one\ntwo")
+        is True
+    )
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one two",)), "one\ntwo") is True
+    )
+    # The page keeps the paragraphs, and the message keeps them: our prompt.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\n\ntwo",)), "one\n\ntwo")
+        is True
+    )
 
 
 def test_an_old_turn_is_not_the_receipt_of_this_prompt() -> None:
@@ -730,6 +774,59 @@ def test_an_ambiguous_submit_is_typed_and_never_retried() -> None:
 
     assert caught.value.kind is ErrorKind.submit_unknown
     assert caught.value.submitted is Submitted.unknown
+    assert page.presses == 1
+
+
+def test_an_incomplete_snapshot_does_not_send_the_prompt_again() -> None:
+    """A page that cannot say whether a turn appeared stops the ladder.
+
+    The page shows five user turns and names none of them. The Enter was
+    pressed and the prompt may be on the server -- but the turn that holds
+    it has not rendered yet, so the count is still five. A snapshot like
+    that cannot say that no turn appeared, and a ladder that cannot say
+    does not send the prompt a second time (PR #75 review, round nine).
+    """
+    page = FakePage()
+    page.user_count = 5
+    # Every read after the submit shows the same five unnamed turns: the
+    # turn that holds our prompt has not rendered yet.
+    page.visible_users = lambda reads: UserTurns(count=5, ids=(), known=(), texts=())
+    runner = _runner(page, submit_windows=(0.2, 0.2, 0.2))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.submit_unknown
+    assert caught.value.submitted is Submitted.unknown
+    # The Enter was pressed once, and nothing else: no send button, no
+    # second Enter. The prompt may be on the server.
+    assert page.presses == 1
+    assert SEND_BUTTON_SELECTOR not in page.clicks
+
+
+def test_the_receipt_cannot_tell_our_prompt_from_a_message_typed_by_hand() -> None:
+    """What the receipt proves, and what it cannot prove.
+
+    A new turn that holds exactly the message that was sent is the receipt
+    of a submit -- and it looks exactly the same when a person types the
+    same words in the browser. Nothing in the visible page can tell the
+    two apart, and the tool does not pretend it can: it sends the prompt
+    ONCE, and a receipt it cannot establish is never produced by sending
+    it again (PR #75 review, round nine).
+    """
+    page = FakePage()
+    # The turn that appeared holds our words -- whether our Enter put it
+    # there or a hand did.
+    page.visible_users = lambda reads: UserTurns(
+        count=1, ids=("u1",), known=("u1",), texts=("hello",)
+    )
+    runner = _runner(page)
+
+    reply = asyncio.run(runner.run("hello", budget=30.0))
+
+    assert reply == "the reply"
+    # One prompt, one send: the ambiguity never becomes a second prompt.
+    assert page.prompts_sent == 1
     assert page.presses == 1
 
 

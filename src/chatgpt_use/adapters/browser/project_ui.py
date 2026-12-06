@@ -180,7 +180,9 @@ class ProjectUi(UiSteps):
             return Membership.UNKNOWN
         window = min(deadline, time.monotonic() + MEMBER_WINDOW)
         async with self.operation(window) as op:
-            state = await self._membership_of(op, window, convo_id=convo_id, gizmo_id=gizmo)
+            state = await self._membership_of(
+                op, window, convo_id=convo_id, gizmo_id=gizmo, name=name
+            )
         return state
 
     async def file_into_project(
@@ -199,7 +201,9 @@ class ProjectUi(UiSteps):
         move it on: an unknown membership moves nothing.
         """
         async with self.operation(deadline) as op:
-            state = await self._membership_of(op, deadline, convo_id=convo_id, gizmo_id=gizmo_id)
+            state = await self._membership_of(
+                op, deadline, convo_id=convo_id, gizmo_id=gizmo_id, name=name
+            )
             if state is Membership.MEMBER:
                 return True
             if state is Membership.UNKNOWN:
@@ -213,7 +217,9 @@ class ProjectUi(UiSteps):
                 return False
             if not await op.run_step("pick", name=name, convo_id=convo_id, gizmo_id=gizmo_id):
                 return False
-            return await self._is_member(op, deadline, convo_id=convo_id, gizmo_id=gizmo_id)
+            return await self._is_member(
+                op, deadline, convo_id=convo_id, gizmo_id=gizmo_id, name=name
+            )
 
     async def _await_list(
         self, op: UiOperation, name: str, deadline: float
