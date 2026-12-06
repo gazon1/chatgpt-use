@@ -965,7 +965,13 @@ async def _ask_once(
         await write.wait()
         if write.error is not None:  # pragma: no cover - exercised through ask flow
             save_error.append(write.error)
-            say(f"warning: the conversation name could not be saved: {write.error}")
+            # The warning is a DIAGNOSTIC, not a part of the outcome: a
+            # stderr that fails must not take the answer of the turn with
+            # it, and it must not swallow the failure the write said. The
+            # failure is kept above, and the outcome below reports it
+            # (review, round thirteen).
+            with suppress(Exception):
+                say(f"warning: the conversation name could not be saved: {write.error}")
     if request.conversation is not None and convo is not None and channel.conversation_id:
         try:
             await anyio.to_thread.run_sync(
@@ -974,7 +980,11 @@ async def _ask_once(
             )
         except Exception as exc:
             if not save_error:
-                say(f"warning: the conversation name could not be saved: {exc}")
+                # The warning is a diagnostic, and a diagnostic that fails
+                # must not replace the outcome that says what really
+                # happened (review, round thirteen).
+                with suppress(Exception):
+                    say(f"warning: the conversation name could not be saved: {exc}")
             if outcome.status is RequestStatus.completed:
                 return CommandOutcome(
                     status=RequestStatus.failed,

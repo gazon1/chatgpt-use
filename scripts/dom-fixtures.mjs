@@ -1925,6 +1925,42 @@ test("filing: a collection named by its id is the project's list", () => {
   });
   assert.equal(rowAnswer.state, "unknown", JSON.stringify(rowAnswer));
 
+  // A ROW that the page marks with role="listitem" is a row as well: its
+  // id may hold the words of a collection and the name of the project,
+  // and it is still a row of the list, not the list (review, round
+  // thirteen).
+  const rowItem = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <div role="listitem" id="gizmo-1-conversation-list">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </div>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const rowItemAnswer = project(rowItem, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(rowItemAnswer.state, "unknown", JSON.stringify(rowItemAnswer));
+
+  // The same, empty: a row that holds nothing is still a row, and says
+  // nothing about what the project holds.
+  const rowItemEmpty = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <div role="listitem" id="gizmo-1-conversation-list"></div>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const rowItemEmptyAnswer = project(rowItemEmpty, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(rowItemEmptyAnswer.state, "unknown", JSON.stringify(rowItemEmptyAnswer));
+
   // And the id of a collection of somebody ELSE says nothing about this
   // project: the ownership is still required.
   const foreign = page(

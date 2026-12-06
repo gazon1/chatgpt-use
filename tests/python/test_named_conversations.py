@@ -547,6 +547,77 @@ def test_save_failure_after_submission_does_not_resend(paths: Paths) -> None:
     assert store.load("review").conversation_id == "c-first"  # ty: ignore[missing-union-attribute]
 
 
+def test_a_broken_stderr_does_not_hide_the_save_failure(paths: Paths) -> None:
+    """A diagnostic that fails does not take the answer of the turn with it.
+
+    The write of the name failed, and the warning about it could not be
+    written: the stderr is broken. The warning is a diagnostic, so the
+    failure of the write is still reported -- with the submission that
+    really happened (review, round thirteen).
+    """
+    store = ConversationStore(paths)
+    sent: list[str] = []
+
+    def factory(options, *, conversation_id=None, on_latch=None):
+        prompt = FakePrompt("ok", conversation="c-first")
+
+        async def counting(message: str, *, budget: float, images=()):
+            sent.append(message)
+            prompt.submitted = True
+            return "ok"
+
+        prompt.run = counting
+        channel = Channel(surface=FakeSurface(), opener=FakeOpener(prompt), timeout=30.0)
+        channel.last_turn = prompt
+        if on_latch is not None:
+            on_latch("c-first")
+        return channel
+
+    real_locked = store.locked
+
+    @contextmanager
+    def locked_broken(name, *, timeout=None):
+        with real_locked(name, timeout=timeout) as convo:
+
+            class Broken:
+                def load(self):
+                    return convo.load()
+
+                def ensure(self, cid: str):
+                    raise ConversationStoreError("disk full")
+
+                @property
+                def name(self):
+                    return convo.name
+
+                @property
+                def path(self):
+                    return convo.path
+
+            yield Broken()
+
+    store.locked = locked_broken
+
+    def broken_say(line: str) -> None:
+        raise OSError("the stderr is closed")
+
+    outcome = asyncio.run(
+        execute_request(
+            AskRequest(prompt="hello", conversation="review"),
+            channel=factory,
+            ports=Ports(upgrade=_NoUpgrade(), say=broken_say),  # ty: ignore[invalid-argument-type]
+            conversations=store,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert outcome.error is not None
+    assert outcome.error.submitted is Submitted.yes
+    assert "conversation name could not be saved" in outcome.error.message
+    # The prompt was sent once, and it was not sent again because the
+    # name could not be saved.
+    assert len(sent) == 1
+
+
 def test_waiting_for_the_name_lock_does_not_block_the_event_loop(paths: Paths) -> None:
     """A request that waits for the name lock must not stop the loop.
 

@@ -157,10 +157,13 @@ __CGU_DOM_HELPERS__
   // three names NAMING lists -- and a collection that is named by its id
   // is named as well (review, round twelve).
   //
-  // A ROW is not a collection: a link (or a button, or a list item)
-  // whose id happens to hold the words of a collection is a row of the
-  // list, not the list.
-  const ROW = 'a, button, [role="button"], [role="menuitem"], [role="option"], li';
+  // A ROW is not a collection: a link, a button, a list item -- an
+  // HTML one or one the page marks with role="listitem" -- whose id
+  // happens to hold the words of a collection is a row of the list, not
+  // the list (review, round thirteen).
+  const ROW =
+    'a, button, [role="button"], [role="menuitem"], [role="option"], ' +
+    '[role="listitem"], li';
   const is_convo_collection = (n) => {
     if (n.matches(ROW)) return false;
     for (const attr of NAMING) {
