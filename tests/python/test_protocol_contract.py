@@ -20,6 +20,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+#: The layer this module belongs to, so the suite can be run without it.
+pytestmark = pytest.mark.contract
+
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "docs" / "contract" / "contract.json"
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 MCP = CONTRACT["mcp"]

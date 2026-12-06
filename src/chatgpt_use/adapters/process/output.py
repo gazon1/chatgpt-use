@@ -185,6 +185,13 @@ def _await(
         _settle(out, err)
         if end is End.exited:
             end = End.pipe_held
+    # The child is gone and nobody reads the pipes again, so the read ends are
+    # closed HERE: left to the garbage collector, they are closed at an
+    # unpredictable moment and warn about it on the way out (which pytest
+    # turns into a failure under the strict warning policy).
+    for reader in (out, err):
+        if reader is not None:
+            reader.close()
     # A fast child can finish before the wait loop ever observes the cap, so the
     # drains' own verdict decides this — not the loop's. Without it, a run that
     # printed 5 KB into a 100-byte cap reported `exited` and `truncated: False`

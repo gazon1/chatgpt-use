@@ -14,6 +14,7 @@ mise run setup     # mise install + uv sync --locked
 mise run check     # the whole gate: ruff, ty, pytest, import-linter, typos, …
 mise run test      # pytest only
 mise run test-os   # the OS-level process and lock tests only
+mise run coverage  # pytest with the branch coverage report
 mise run mutation  # the mutation tests (opt-in, slow)
 mise run test-dom  # the page probes against the DOM fixtures (node + npm)
 ```
@@ -23,13 +24,87 @@ CI runs the suite on Linux with the minimum supported Python (3.12): the
 suite itself is platform-aware, and a matrix of every OS and every Python
 version cost more time than it found.
 
+## The pytest policy
+
+Every option of `[tool.pytest.ini_options]` is deliberate, and none of them
+is a default that nobody thought about (issue #55):
+
+| Option | Why |
+|---|---|
+| `--strict-config` | A wrong ini option is a bug in the gate, not a warning: pytest refuses to start. |
+| `--strict-markers` | A marker nobody registered is a typo in a test, and it is caught at the test, not in a report nobody reads. |
+| `-ra` | The summary shows what was skipped and why, so a skipped test is never mistaken for a passed one. |
+| `xfail_strict = true` | An xfail that passes is a hole in the gate: it fails the suite instead of disappearing. |
+| `filterwarnings = ["error"]` | A warning is a defect the suite found. There is no list of tolerated warnings: every warning the suite raises today is **fixed**, not ignored. |
+| `timeout = 60` | A test that hangs is a failed test, not a cancelled job. |
+| `timeout_method = "signal"` | SIGALRM, so the timeout is the test's own and not a thread that has to be killed. |
+
+The timeout is **evidence-based**: the slowest test in the tree measures 8.1s
+(`test_turn_state_machine.py::test_a_cancel_between_the_second_and_third_rung_stops_the_ladder`),
+so 60s is seven times the worst case — enough headroom for a loaded machine,
+low enough that a hang is a failure within a minute. It is overridable
+without touching the file:
+
+```bash
+uv run --locked pytest --timeout=300        # a slower machine
+PYTEST_TIMEOUT=300 uv run --locked pytest   # the same, from the environment
+```
+
+The markers are the three the tree actually uses — a marker nobody applies is
+a marker nobody maintains:
+
+| Marker | The modules |
+|---|---|
+| `os` | `test_process_lifecycle.py`, `test_surface_lock.py` — real child processes, a real cross-process lock |
+| `dom` | `test_dom_fixtures.py`, `test_dom_probes.py` — the page probes against the DOM fixtures |
+| `contract` | `test_cli_contract.py`, `test_contract_envelopes.py`, `test_protocol_contract.py`, `test_contract_coverage.py` — the frozen contract |
+
+```bash
+uv run --locked pytest -m "not os"   # the suite without the OS integration
+```
+
+The strict warning policy found a defect in the package: the drain readers of
+`src/chatgpt_use/adapters/process/output.py` were left open when the pipe was
+held, and the process warned about it on the way out. It is fixed at the
+source — the readers are closed there, not silenced in the tests.
+
+## The coverage baseline
+
+The coverage of the package is measured, not asserted (issue #55). The
+baseline was **measured before any threshold was set**: branch coverage on,
+`src/chatgpt_use` as the source, the untouched tree, 1699 tests —
+
+```
+TOTAL   8966 statements   882 missing   2508 branches   363 partial   88%
+```
+
+90% of the lines and 80% of the branches, over 79 files. So the floor in
+`[tool.coverage.report]` is **85** — below the measured number, so a change
+cannot lower the coverage without failing the run, and clearly below it,
+because the floor is a floor and not a target: the next baseline is the
+target.
+
+The source is the package **in this tree**. The import contract test copies
+the package into a temporary directory and breaks its edges there; that copy
+is a fixture, and a first measurement that counted it reported half the real
+coverage (44%): the copy's statements were counted twice and none of them
+were covered. The source is the tree, so the copy is not in the report.
+
+```bash
+mise run coverage    # pytest with the term, XML and HTML reports
+```
+
+The report lands in `build/coverage/coverage.xml` and `build/coverage/html`.
+The gate itself runs the suite **plain** — `mise run check` is not slowed by
+measuring — so coverage is a task of its own, not an `--cov` in `addopts`.
+
 ## The layers
 
 | Layer | What it proves | Where |
 |---|---|---|
 | Golden contract | The CLI tree, the flags, the defaults, the accepted values, the exit codes, the envelope shape, the receipt on disk. | `tests/python/test_cli_contract.py`, `test_cli_requests.py`, `test_contract_envelopes.py` |
 | Unit | The parsers, the schema validation, the request defaults, the error taxonomy, the path rules, the receipt lifecycle rules. | `test_domain.py`, `test_request_defaults.py`, `test_paths.py` |
-| Property | The invariants that must hold for every value: a request id is a file name, a kind is a status and an exit code, a receipt keeps its own fields, a protocol payload survives the JSON round trip and a malformed one is refused, and no submitted request is ever sent again. | `test_property_domain.py` |
+| Property | The invariants that must hold for every value: a request id is a file name, a kind is a status and an exit code, a receipt keeps its own fields, a protocol payload survives the JSON round trip and a malformed one is refused, no submitted request is ever sent again, and an answer is extracted out of prose, a fence or a whole reply. | `test_property_domain.py`, `test_property_lifecycle.py`, `test_property_extraction.py` |
 | Adapter | The `chrome-use` subprocess against a fake executable, the temporary profiles and receipt directories. | `test_process_lifecycle.py`, `test_dom_probes.py` |
 | DOM fixtures | The page probes really run against the DOM fixtures of each known renderer (78 assertions, node + jsdom, in CI as its own job). | `scripts/check-dom.sh` (`mise run test-dom`) |
 | Process integration | Real child processes, a real cross-process lock, the timeout, the cancellation and the reaping. | `test_process_lifecycle.py`, `test_surface_lock.py` |
@@ -44,6 +119,121 @@ every value rather than for the three a test author thought of.
 
 The async tests do not need a plugin: they call `asyncio.run` themselves, so
 the suite stays backend-agnostic.
+
+## The test helpers
+
+Every helper in the tree was looked at, and each one got one of three
+answers (issue #56). The rule behind the answers:
+
+* a **shared factory** — one that more than one module needs — lives in
+  `tests/python/conftest.py`;
+* a helper that belongs to **one adapter, one protocol or one page** stays
+  in the module that tests it: a conftest that grows a fixture per feature
+  is a service locator nobody can navigate;
+* there is **no framework** around the fixtures: no autouse maze, no
+  dependency injection, no base class. A fixture is a function, a parameter
+  is a parameter.
+
+| Helper | Where it was | Answer |
+|---|---|---|
+| `_test_names` | five modules (`test_contract_coverage`, `test_corpus_coverage`, `test_cutover_gates`, `test_failure_corpus`, `test_no_rust_crate`) | **removed** — the same AST walk in five files became the `test_names` fixture |
+| `_wait_for_file` | `test_process_lifecycle`, `test_surface_lock` | **removed** — the same bounded poll became the `wait_for_file` fixture |
+| `store` (a local fixture) | `test_receipts_lifecycle`, `test_review_round_eleven`, `test_review_round_twelve` | **removed** — the three copies became the `store` fixture |
+| `subprocess.Popen(...)` | `test_process_lifecycle`, `test_surface_lock`, `test_throttle`, `test_receipts_lifecycle`, `test_serve`, `test_channel` | **removed** — the pipes are closed by the `child` fixture, so a child nobody reads cannot warn on the way out |
+| `git(...)` (a local closure) | `test_git_facade`, `test_fifth_review`, `test_review_round_six`, `test_tools` | **removed** — four copies of the same closure became the `git` fixture, which also scrubs `GIT_*` |
+| `_Transport` | `test_mcp_protocol` | **kept** — it is the MCP SDK's own transport, and only that module speaks the protocol |
+| the fake page, the fake channel, the fake holder | `test_page`, `test_channel`, `test_surface_lock` | **kept** — each stands in for one adapter and belongs to it |
+| `_outcome`, `_root`, `_cli_commands` | `test_contract_envelopes`, `test_cli_contract` | **kept** — each is a view of one section of the contract |
+| the `_test_functions` / `_reachable` walk of the test tree | `test_protocol_gate` | **kept** — it reads the test tree for the protocol gate, and no other module does |
+
+The fixtures that are shared, all of them function-scoped except the one
+that has to be:
+
+| Fixture | What it is |
+|---|---|
+| `_the_caller_repository_is_not_ours` | session-scoped and autouse: it removes every `GIT_*` variable from the environment, so a `git init` in a test cannot re-initialize the caller's repository |
+| `git` | `git` without the caller's `GIT_*` |
+| `store` | the receipt store, over a temporary home (`tmp_path`) |
+| `test_names` | the names of the test functions a file declares |
+| `wait_for_file` | a bounded wait for a marker file — a poll with a deadline, never a sleep and a hope |
+| `child` | a child process whose pipes are closed when the test ends |
+
+The cleanup the fixtures do is pytest's: `tmp_path` and `monkeypatch` remove
+the need for a `finally` that forgets a path, and `capsys` removes the need
+for one that closes a stream by hand.
+
+The independent cases became parameters. In `test_domain.py` four loops that
+checked one case after another are now `@pytest.mark.parametrize`, with the
+case in the test id:
+
+* `test_every_contract_kind_has_its_status` — one parameter per contract
+  error kind;
+* `test_the_channel_defaults_are_shared_with_the_cli` — one parameter per
+  default, and the CLI half of it became
+  `test_the_cli_defaults_are_the_channel_defaults`, one parameter per
+  command and flag;
+* `test_the_reported_states_are_the_contract_states` — one parameter per row
+  of the contract's table;
+* `test_a_reply_is_an_outcome_not_a_state` — one parameter per outcome.
+
+The Hypothesis loops were left alone: they generate their own cases, and a
+parameter would only fix the number of them. Typer's `CliRunner` was already
+in use where a CLI is driven (`test_cli_contract.py`, `test_cli_requests.py`,
+`test_mcp_auth_mode.py`, `test_work_retry_gates.py`,
+`test_receipts_lifecycle.py`), so no hand-written harness was there to
+replace.
+
+## The properties
+
+A property states a rule that must hold for **every** value, and Hypothesis
+generates the values and shrinks the counterexample. Each property here
+states one invariant, and the invariant names the function it is about
+(issue #57):
+
+| Property | The invariant | The function |
+|---|---|---|
+| `test_a_reply_that_is_one_json_value_yields_that_value` | the whole reply is the answer | `extract_value` |
+| `test_a_fenced_answer_is_extracted` | a fenced block is the answer | `extract_value` |
+| `test_an_answer_in_prose_is_extracted` | a structure in prose is the answer | `extract_value` |
+| `test_a_reply_without_json_is_refused` | no value is invented out of prose | `extract_value` |
+| `test_a_schema_accepts_the_same_value_after_the_json_round_trip` | the validator's answer does not depend on the encoding | `load_schema`, `Schema.accepts` |
+| `ReceiptLifecycle` | a request that reached ChatGPT is never sent again | `may_send`, `merge_submitted` |
+| `ReceiptLifecycle` | only `failed` + `no` frees the id | `may_send` |
+| `ReceiptLifecycle` | a receipt that is over is never rewritten | `RECEIPT_TRANSITIONS`, `can_transition` |
+| `ReceiptLifecycle` | the state a receipt reports is one the contract names | `reported_state` |
+| `ReceiptLifecycle` | a reply is an outcome, never a state | `has_reply` |
+| `ReceiptLifecycle` | a cancelled request is never recovered | `recoverable`, `TERMINAL_OUTCOMES` |
+
+### The state machine
+
+`hypothesis.stateful.RuleBasedStateMachine` was **adopted**, for the receipt
+lifecycle. The properties that were there before it walk a *list of steps*;
+the machine walks the **events** of a request — the prompt is sent, the
+request fails, an answer arrives late, the request is cancelled — in any
+order, and checks the rules after every one of them. The rules are explicit:
+
+| Rule | What it does |
+|---|---|
+| `the_prompt_is_sent` | `accepted → submitted`, and the submission is merged to `yes` |
+| `the_request_fails` | `→ failed` |
+| `the_request_completes` | `→ completed` |
+| `the_channel_reports` | merges an observed submission into the receipt |
+| `an_answer_arrives` | records the answer of a request that was waiting for one |
+| `the_request_is_cancelled` | `→ failed`, and the end is confirmed |
+| `the_late_answer_recovers_the_request` | the recovery: a failed request that was waiting for an answer is finished by it |
+
+Every rule is guarded by the domain's own rule (`can_transition`,
+`recoverable`), so the machine cannot walk a path the package does not allow.
+
+The **bounded CI profile**: `tests/python/conftest.py` registers a `ci`
+profile — a fixed number of examples and no deadline — and loads it when
+`CI` is set. A CI run therefore does not depend on how fast the machine is,
+and a local run keeps Hypothesis' own profile, where the deadline is the
+signal that a property got slow.
+
+When a property finds a bug, the bug becomes a **deterministic** test: the
+counterexample is written down as a normal test, so the failure is readable
+and stays readable after the property is changed.
 
 ## The failure corpus
 

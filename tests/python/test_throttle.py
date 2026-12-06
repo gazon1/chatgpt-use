@@ -9,7 +9,11 @@ Nothing here opens a browser or spends quota.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -190,7 +194,9 @@ Throttle(state / "throttle.json", state / "ledger.jsonl").note_hit(1000)
 """
 
 
-def test_a_hit_waits_for_the_cooldowns_lock(tmp_path: Path) -> None:
+def test_a_hit_waits_for_the_cooldowns_lock(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """#48/9: the read-modify-write is one critical section, and this proves it.
 
     A timing-based race test does not reproduce the bug reliably — the window
@@ -198,15 +204,12 @@ def test_a_hit_waits_for_the_cooldowns_lock(tmp_path: Path) -> None:
     another holder has the cooldown's lock, `note_hit` cannot complete. Without
     the lock the write lands immediately and the assertion fails.
     """
-    import subprocess
-    import sys
-
     throttle = Throttle(tmp_path / "throttle.json", tmp_path / "ledger.jsonl")
     script = tmp_path / "hitter.py"
     script.write_text(HITTER)
 
     with file_lock(throttle.path):
-        child = subprocess.Popen(
+        hitter = child(
             [sys.executable, str(script), str(tmp_path)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -214,33 +217,33 @@ def test_a_hit_waits_for_the_cooldowns_lock(tmp_path: Path) -> None:
         try:
             # While WE hold the lock, the child cannot record its hit.
             with pytest.raises(subprocess.TimeoutExpired):
-                child.wait(timeout=2)
+                hitter.wait(timeout=2)
         finally:
             pass
 
-    child.wait(timeout=30)
-    assert child.returncode == 0
+    hitter.wait(timeout=30)
+    assert hitter.returncode == 0
     assert throttle.load() is not None, "the hit lands once the lock is free"
 
 
-def test_concurrent_hits_are_all_counted(tmp_path: Path) -> None:
+def test_concurrent_hits_are_all_counted(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """#48/9: N simultaneous hits leave N recorded, not fewer."""
     import json
-    import subprocess
-    import sys
 
     script = tmp_path / "hitter.py"
     script.write_text(HITTER)
     children = [
-        subprocess.Popen(
+        child(
             [sys.executable, str(script), str(tmp_path)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
         for _ in range(6)
     ]
-    for child in children:
-        child.wait(timeout=60)
+    for process in children:
+        process.wait(timeout=60)
 
     state = json.loads((tmp_path / "throttle.json").read_text(encoding="utf-8"))
     assert state["hits"] == 6, f"every hit must be counted, got {state}"

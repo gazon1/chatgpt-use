@@ -25,7 +25,6 @@ from chatgpt_use.application import lifecycle
 from chatgpt_use.domain.errors import RequestStatus, Submitted
 from chatgpt_use.domain.models import Receipt, ReceiptState, ReceiptWriteError
 from chatgpt_use.infrastructure import atomic
-from chatgpt_use.infrastructure.paths import Paths
 from chatgpt_use.infrastructure.receipts import ReceiptStore
 
 
@@ -47,11 +46,6 @@ class FakeChannel:
         from chatgpt_use.domain.models import CommandOutcome
 
         return CommandOutcome(status=RequestStatus.already_finished, extra={"outcome": "completed"})
-
-
-@pytest.fixture()
-def store(tmp_path: Path) -> ReceiptStore:
-    return ReceiptStore(Paths(home=tmp_path))
 
 
 def _resumable(store: ReceiptStore) -> None:

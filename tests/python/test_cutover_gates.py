@@ -19,8 +19,8 @@ gate that loses its deciding test fails in `test_no_rust_crate.py`.
 
 from __future__ import annotations
 
-import ast
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,17 +49,6 @@ def _cutover_rows() -> dict[str, list[str]]:
     return rows
 
 
-def _test_names(path: Path) -> set[str]:
-    """The names of the test functions a file defines."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return {
-        node.name
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-        and node.name.startswith("test_")
-    }
-
-
 def test_every_cutover_criterion_is_named() -> None:
     """Both gates are named, criterion by criterion.
 
@@ -74,7 +63,9 @@ def test_every_cutover_criterion_is_named() -> None:
         )
 
 
-def test_every_cutover_criterion_names_the_test_that_decides_it() -> None:
+def test_every_cutover_criterion_names_the_test_that_decides_it(
+    test_names: Callable[[Path], set[str]],
+) -> None:
     """Every criterion points at a test that is in this tree.
 
     The node ID has to name a test function that exists: a table that points
@@ -88,6 +79,6 @@ def test_every_cutover_criterion_names_the_test_that_decides_it() -> None:
             for file_name, test_name in node_ids:
                 path = TESTS / file_name
                 assert path.is_file(), f"#{issue}: no such test file: {file_name}"
-                assert test_name in _test_names(path), (
+                assert test_name in test_names(path), (
                     f"#{issue}: no such test: {file_name}::{test_name}"
                 )
