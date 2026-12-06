@@ -55,12 +55,16 @@ a marker nobody maintains:
 
 | Marker | The modules |
 |---|---|
-| `os` | `test_process_lifecycle.py`, `test_surface_lock.py` — real child processes, a real cross-process lock |
+| `os` | `test_process_lifecycle.py`, `test_surface_lock.py`, and the two subprocess tests in `test_throttle.py` — real child processes, a real cross-process lock |
 | `dom` | `test_dom_fixtures.py`, `test_dom_probes.py` — the page probes against the DOM fixtures |
 | `contract` | `test_cli_contract.py`, `test_contract_envelopes.py`, `test_protocol_contract.py`, `test_contract_coverage.py` — the frozen contract |
 
 ```bash
 uv run --locked pytest -m "not os"   # the suite without the OS integration
+
+The `os` marker is a claim about a test, so a test that spawns a real child
+process carries it. `mise run test-os` runs the marked modules (plus the
+subprocess tests inside `test_throttle.py`) and is the offline OS contract.
 ```
 
 The strict warning policy found a defect in the package: the drain readers of

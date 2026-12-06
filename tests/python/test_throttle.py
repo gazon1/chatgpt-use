@@ -194,6 +194,7 @@ Throttle(state / "throttle.json", state / "ledger.jsonl").note_hit(1000)
 """
 
 
+@pytest.mark.os
 def test_a_hit_waits_for_the_cooldowns_lock(
     tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
 ) -> None:
@@ -226,6 +227,7 @@ def test_a_hit_waits_for_the_cooldowns_lock(
     assert throttle.load() is not None, "the hit lands once the lock is free"
 
 
+@pytest.mark.os
 def test_concurrent_hits_are_all_counted(
     tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
 ) -> None:
