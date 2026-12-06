@@ -24,7 +24,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,9 @@ import pytest
 from chatgpt_use.domain.errors import AppError, ErrorKind
 from chatgpt_use.infrastructure import surface_lock
 from chatgpt_use.infrastructure.surface_lock import SurfaceLock, holder_label
+
+#: The layer this module belongs to, so the suite can be run without it.
+pytestmark = pytest.mark.os
 
 #: A fake holder: it takes the surface lock, says so, and holds it until it
 #: is told to let go.
@@ -266,16 +269,6 @@ def _take(lock: SurfaceLock) -> None:
     lock.release()
 
 
-def _wait_for_file(path: Path, seconds: float = 20) -> None:
-    """Wait for a marker file. The wait is bounded."""
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if path.exists():
-            return
-        time.sleep(0.02)
-    raise AssertionError(f"{path} never appeared")
-
-
 def _wait_for_count(directory: Path, count: int, seconds: float = 20) -> None:
     """Wait until the directory holds `count` files. The wait is bounded."""
     deadline = time.monotonic() + seconds
@@ -296,13 +289,17 @@ def _wait_for_lines(path: Path, count: int, seconds: float = 20) -> None:
     raise AssertionError(f"{path} never held {count} lines")
 
 
-def _start_holder(tmp_path: Path, lock_path: Path) -> tuple[subprocess.Popen[bytes], Path, Path]:
+def _start_holder(
+    spawn: Callable[..., subprocess.Popen[Any]],
+    tmp_path: Path,
+    lock_path: Path,
+) -> tuple[subprocess.Popen[bytes], Path, Path]:
     """Start a fake holder and wait until it holds the lock."""
     script = tmp_path / "holder.py"
     script.write_text(HOLDER)
     held = tmp_path / "held"
     release = tmp_path / "release"
-    process = subprocess.Popen(
+    process = spawn(
         [sys.executable, str(script), str(lock_path), str(held), str(release)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -325,7 +322,9 @@ def _start_holder(tmp_path: Path, lock_path: Path) -> tuple[subprocess.Popen[byt
 
 
 def _start_sessions(
-    tmp_path: Path, lock_path: Path
+    spawn: Callable[..., subprocess.Popen[Any]],
+    tmp_path: Path,
+    lock_path: Path,
 ) -> tuple[list[subprocess.Popen[bytes]], Path, Path, Path, Path]:
     """Start the two fake sessions and wait until both are ready.
 
@@ -340,7 +339,7 @@ def _start_sessions(
     release = tmp_path / "release"
     contended = tmp_path / "contended"
     processes = [
-        subprocess.Popen(
+        spawn(
             [
                 sys.executable,
                 str(script),
@@ -375,10 +374,12 @@ def _start_sessions(
         raise
 
 
-def test_the_lock_is_free_again_after_the_holder_exits_normally(tmp_path: Path) -> None:
+def test_the_lock_is_free_again_after_the_holder_exits_normally(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A holder that lets go leaves the lock free for the next one."""
     lock_path = tmp_path / "surface.lock"
-    process, _held, release = _start_holder(tmp_path, lock_path)
+    process, _held, release = _start_holder(child, tmp_path, lock_path)
     try:
         with pytest.raises(AppError) as caught:
             _run(SurfaceLock(lock_path, wait_limit=0.5).acquire())
@@ -393,10 +394,12 @@ def test_the_lock_is_free_again_after_the_holder_exits_normally(tmp_path: Path) 
         process.wait(timeout=20)
 
 
-def test_the_os_releases_the_lock_when_the_holder_is_killed(tmp_path: Path) -> None:
+def test_the_os_releases_the_lock_when_the_holder_is_killed(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A holder that dies leaves no stale lock: the OS does the releasing."""
     lock_path = tmp_path / "surface.lock"
-    process, _held, _release = _start_holder(tmp_path, lock_path)
+    process, _held, _release = _start_holder(child, tmp_path, lock_path)
     try:
         process.kill()
         process.wait(timeout=20)
@@ -407,10 +410,12 @@ def test_the_os_releases_the_lock_when_the_holder_is_killed(tmp_path: Path) -> N
         process.wait(timeout=20)
 
 
-def test_a_contended_lock_gives_up_with_busy(tmp_path: Path) -> None:
+def test_a_contended_lock_gives_up_with_busy(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A queued run waits for a bounded time and then says the surface is busy."""
     lock_path = tmp_path / "surface.lock"
-    process, _held, _release = _start_holder(tmp_path, lock_path)
+    process, _held, _release = _start_holder(child, tmp_path, lock_path)
     try:
         started = time.monotonic()
         with pytest.raises(AppError) as caught:
@@ -426,7 +431,9 @@ def test_a_contended_lock_gives_up_with_busy(tmp_path: Path) -> None:
         process.wait(timeout=20)
 
 
-def test_the_busy_policy_fails_at_once_and_never_waits(tmp_path: Path) -> None:
+def test_the_busy_policy_fails_at_once_and_never_waits(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """`--busy fail` does not queue: it says the surface is busy and stops.
 
     The wait limit is long on purpose: a caller that waited even a moment
@@ -434,7 +441,7 @@ def test_the_busy_policy_fails_at_once_and_never_waits(tmp_path: Path) -> None:
     not wait.
     """
     lock_path = tmp_path / "surface.lock"
-    process, _held, _release = _start_holder(tmp_path, lock_path)
+    process, _held, _release = _start_holder(child, tmp_path, lock_path)
     try:
         started = time.monotonic()
         with pytest.raises(AppError) as caught:
@@ -468,10 +475,12 @@ def test_the_lock_is_released_when_the_run_it_guards_raises(tmp_path: Path) -> N
     _take(SurfaceLock(lock_path, wait_limit=5))
 
 
-def test_a_queued_caller_that_is_cancelled_stops_waiting(tmp_path: Path) -> None:
+def test_a_queued_caller_that_is_cancelled_stops_waiting(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A cancel request reaches a run that is still queued."""
     lock_path = tmp_path / "surface.lock"
-    process, _held, _release = _start_holder(tmp_path, lock_path)
+    process, _held, _release = _start_holder(child, tmp_path, lock_path)
     marker = tmp_path / "cancel"
     try:
 
@@ -504,10 +513,12 @@ def test_a_queued_caller_that_is_cancelled_stops_waiting(tmp_path: Path) -> None
         process.wait(timeout=20)
 
 
-def test_a_queued_caller_that_is_cancelled_as_a_task_stops_waiting(tmp_path: Path) -> None:
+def test_a_queued_caller_that_is_cancelled_as_a_task_stops_waiting(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """Cancelling the waiting task stops the wait and leaves the lock alone."""
     lock_path = tmp_path / "surface.lock"
-    process, _held, _release = _start_holder(tmp_path, lock_path)
+    process, _held, _release = _start_holder(child, tmp_path, lock_path)
     try:
 
         async def scenario() -> None:
@@ -577,10 +588,12 @@ def test_a_lock_that_cannot_be_taken_fails_closed(
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc")
-def test_a_cancelled_waiter_does_not_leak_its_descriptor(tmp_path: Path) -> None:
+def test_a_cancelled_waiter_does_not_leak_its_descriptor(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A waiter that is cancelled gives its descriptor back."""
     lock_path = tmp_path / "surface.lock"
-    process, _held, _release = _start_holder(tmp_path, lock_path)
+    process, _held, _release = _start_holder(child, tmp_path, lock_path)
 
     async def scenario() -> None:
         polled = asyncio.Event()
@@ -611,7 +624,9 @@ def test_a_cancelled_waiter_does_not_leak_its_descriptor(tmp_path: Path) -> None
         process.wait(timeout=20)
 
 
-def test_two_sessions_serialize_globally(tmp_path: Path) -> None:
+def test_two_sessions_serialize_globally(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """Two sessions driving the surface take turns, never both at once.
 
     The two sessions are released together and the first one holds the
@@ -621,7 +636,7 @@ def test_two_sessions_serialize_globally(tmp_path: Path) -> None:
     implementation pass.
     """
     lock_path = tmp_path / "surface.lock"
-    processes, log, go, release, contended = _start_sessions(tmp_path, lock_path)
+    processes, log, go, release, contended = _start_sessions(child, tmp_path, lock_path)
     try:
         go.write_text("go")
         # One of them is on the surface; the other one is waiting for it.
@@ -734,7 +749,11 @@ def test_the_lock_is_a_flock_and_not_a_posix_record_lock(tmp_path: Path) -> None
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows byte-range locks")
-def test_the_lock_excludes_the_windows_range_lock(tmp_path: Path) -> None:
+def test_the_lock_excludes_the_windows_range_lock(
+    tmp_path: Path,
+    child: Callable[..., subprocess.Popen[Any]],
+    wait_for_file: Callable[..., None],
+) -> None:
     """`msvcrt.locking` and `LockFileEx` are the same byte-range lock.
 
     The Rust binary locks with `LockFileEx` over the whole file; our lock
@@ -746,13 +765,13 @@ def test_the_lock_excludes_the_windows_range_lock(tmp_path: Path) -> None:
     holder.write_text(WINDOWS_RANGE_HOLDER)
     held = tmp_path / "held"
     release = tmp_path / "release"
-    process = subprocess.Popen(
+    process = child(
         [sys.executable, str(holder), str(lock_path), str(held), str(release)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
     try:
-        _wait_for_file(held)
+        wait_for_file(held)
         # The Rust-style lock holds the file: we must not get in.
         with pytest.raises(AppError) as caught:
             _run(SurfaceLock(lock_path, wait_limit=0.5).acquire())

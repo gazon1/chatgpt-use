@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -989,19 +990,14 @@ def test_a_write_to_a_symlink_that_escapes_the_workspace_is_refused(tmp_path: Pa
 
 
 @pytest.fixture
-def git_repo(tmp_path: Path) -> Path:
+def git_repo(tmp_path: Path, git: Callable[..., str]) -> Path:
     """A one-commit repository with a modified file."""
-    import subprocess
-
-    def git(*args: str) -> None:
-        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
-
-    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
-    git("config", "user.email", "t@example.com")
-    git("config", "user.name", "T")
+    git("init", "-q", "-b", "main", str(tmp_path))
+    git("-C", str(tmp_path), "config", "user.email", "t@example.com")
+    git("-C", str(tmp_path), "config", "user.name", "T")
     (tmp_path / "a.txt").write_text("one\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-qm", "first")
+    git("-C", str(tmp_path), "add", ".")
+    git("-C", str(tmp_path), "commit", "-qm", "first")
     (tmp_path / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
     return tmp_path
 

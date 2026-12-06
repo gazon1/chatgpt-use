@@ -12,9 +12,10 @@ import asyncio
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -244,7 +245,10 @@ def test_the_refresh_flow_leaves_the_tab_open() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_a_busy_surface_is_refused_and_the_browser_is_never_touched(tmp_path: Path) -> None:
+@pytest.mark.os
+def test_a_busy_surface_is_refused_and_the_browser_is_never_touched(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """The surface is concurrency-1: a second run waits, or is told to go
     away. It never drives the browser at the same time."""
     lock_path = tmp_path / "surface.lock"
@@ -252,7 +256,7 @@ def test_a_busy_surface_is_refused_and_the_browser_is_never_touched(tmp_path: Pa
     script.write_text(HOLDER)
     held = tmp_path / "held"
     release = tmp_path / "release"
-    holder = subprocess.Popen(
+    holder = child(
         [sys.executable, str(script), str(lock_path), str(held), str(release)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,

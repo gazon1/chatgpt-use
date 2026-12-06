@@ -18,10 +18,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import time
 from collections.abc import AsyncIterator, Callable, Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -130,11 +133,6 @@ class FakeChannel:
         if self.stop_error is not None:
             raise self.stop_error
         return CommandOutcome(status=RequestStatus.already_finished, extra={"outcome": "completed"})
-
-
-@pytest.fixture()
-def store(tmp_path: Path) -> ReceiptStore:
-    return ReceiptStore(Paths(home=tmp_path))
 
 
 def alive_nobody(_pid: int) -> bool:
@@ -1022,28 +1020,27 @@ Path(sys.argv[3]).write_text(json.dumps({"pid": __import__("os").getpid(), "clai
 """
 
 
-def test_two_processes_cannot_both_claim_one_id(tmp_path: Path) -> None:
+def test_two_processes_cannot_both_claim_one_id(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """A duplicate id cannot submit twice, even when two runs race on it.
 
     This is a real race: two child processes, started together, claiming the
     same free id. Exactly one may win.
     """
-    import subprocess
-    import sys
-
     script = tmp_path / "claimer.py"
     script.write_text(CLAIMER)
     results = [tmp_path / f"result-{index}" for index in range(2)]
     children = [
-        subprocess.Popen(
+        child(
             [sys.executable, str(script), str(tmp_path), "pr-race", str(result)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
         for result in results
     ]
-    for child in children:
-        child.wait(timeout=60)
+    for claimer in children:
+        claimer.wait(timeout=60)
 
     claimed = [json.loads(result.read_text())["claimed"] for result in results if result.exists()]
     assert len(claimed) == 2, "both claimers must report"
@@ -1295,16 +1292,15 @@ while not Path(sys.argv[4]).exists():
 """
 
 
-def test_two_resumes_cannot_both_take_one_request(tmp_path: Path) -> None:
+def test_two_resumes_cannot_both_take_one_request(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """#48/1: exactly one process owns the wait, the other is told `busy`.
 
     A plain `save()` let both read the same dead-owner receipt, both decide
     they may attach, and both open a session on one conversation — with the
     last writer's pid lying about who is really working.
     """
-    import subprocess
-    import sys
-
     store = ReceiptStore(Paths(home=tmp_path))
     store._save(
         Receipt(
@@ -1320,7 +1316,7 @@ def test_two_resumes_cannot_both_take_one_request(tmp_path: Path) -> None:
     results = [tmp_path / f"r-{index}" for index in range(2)]
     stop = tmp_path / "stop"
     children = [
-        subprocess.Popen(
+        child(
             [sys.executable, str(script), str(tmp_path), "pr-1", str(result), str(stop)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -1331,8 +1327,8 @@ def test_two_resumes_cannot_both_take_one_request(tmp_path: Path) -> None:
     while not all(result.exists() for result in results) and time.monotonic() < deadline:
         time.sleep(0.01)
     stop.write_text("", encoding="utf-8")  # both have reported: the winner may go
-    for child in children:
-        child.wait(timeout=60)
+    for resumer in children:
+        resumer.wait(timeout=60)
 
     won = [json.loads(result.read_text())["won"] for result in results if result.exists()]
     assert len(won) == 2, "both resumers must report"

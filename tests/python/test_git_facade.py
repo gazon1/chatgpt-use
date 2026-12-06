@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -32,21 +33,17 @@ from chatgpt_use.application.ports import ReviewWorkspace
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
+def repo(tmp_path: Path, git: Callable[..., str]) -> Path:
     """A repository with one commit, on a `feature` branch with a change."""
     root = tmp_path / "repo"
     root.mkdir()
-
-    def git(*args: str) -> None:
-        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
-
-    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
-    git("config", "user.email", "t@example.com")
-    git("config", "user.name", "T")
+    git("init", "-q", "-b", "main", str(root))
+    git("-C", str(root), "config", "user.email", "t@example.com")
+    git("-C", str(root), "config", "user.name", "T")
     (root / "a.txt").write_text("one\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-qm", "first")
-    git("checkout", "-q", "-b", "feature")
+    git("-C", str(root), "add", ".")
+    git("-C", str(root), "commit", "-qm", "first")
+    git("-C", str(root), "checkout", "-q", "-b", "feature")
     (root / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
     return root
 

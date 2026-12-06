@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import ast
 import json
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from chatgpt_use.application.requests import (
     AskRequest,
@@ -56,11 +60,16 @@ def test_exit_codes_are_the_contract_exit_codes() -> None:
     assert {status.value: code for status, code in EXIT_CODES.items()} == by_status
 
 
-def test_every_contract_kind_has_its_status() -> None:
-    for spec in CONTRACT["errors"]["kinds"]:
-        error = AppError(ErrorKind(spec["kind"]), "boom")
-        assert error.status == RequestStatus(spec["status"]), spec["kind"]
-        assert error.exit_code == by_status(spec["status"])
+#: The contract's error kinds: one parameter each, so a failing kind is
+#: named in the report instead of hidden in a loop.
+CONTRACT_KINDS: list[Mapping[str, Any]] = CONTRACT["errors"]["kinds"]
+
+
+@pytest.mark.parametrize("spec", CONTRACT_KINDS, ids=lambda spec: str(spec["kind"]))
+def test_every_contract_kind_has_its_status(spec: Mapping[str, Any]) -> None:
+    error = AppError(ErrorKind(spec["kind"]), "boom")
+    assert error.status == RequestStatus(spec["status"]), spec["kind"]
+    assert error.exit_code == by_status(spec["status"])
 
 
 def by_status(status: str) -> int:
@@ -154,56 +163,84 @@ def test_a_receipt_keeps_its_own_fields() -> None:
     assert payload["owner"] == "mcp"
 
 
-def test_the_channel_defaults_are_shared_with_the_cli() -> None:
+#: The defaults the parser and the request dataclass must share.
+CHANNEL_DEFAULTS: dict[str, Any] = {
+    "profile": DEFAULT_PROFILE,
+    "project": DEFAULT_PROJECT,
+    "timeout": DEFAULT_TIMEOUT,
+    "busy": DEFAULT_BUSY,
+}
+
+
+@pytest.mark.parametrize("name,value", CHANNEL_DEFAULTS.items(), ids=list(CHANNEL_DEFAULTS))
+def test_the_channel_defaults_are_shared_with_the_cli(name: str, value: Any) -> None:
     """The parser and the request dataclass must not drift apart."""
-    defaults = {
-        "profile": DEFAULT_PROFILE,
-        "project": DEFAULT_PROJECT,
-        "timeout": DEFAULT_TIMEOUT,
-        "busy": DEFAULT_BUSY,
-    }
-    channel = ChannelOptions()
-    for name, value in defaults.items():
-        assert getattr(channel, name) == value, name
-    for command in CONTRACT["cli"]["commands"]:
-        ids = {arg["id"] for arg in command["args"]}
-        if "session" not in ids:
-            continue  # not a channel command
-        for arg in command["args"]:
-            if arg["id"] in defaults:
-                assert arg["default"] == str(defaults[arg["id"]]), f"{command['name']} {arg['id']}"
+    assert getattr(ChannelOptions(), name) == value, name
 
 
-def test_the_reported_states_are_the_contract_states() -> None:
+#: The channel defaults the contract's CLI arguments carry: one parameter per
+#: argument, so the command and the flag that drifted are named.
+CLI_DEFAULT_ARGS: list[tuple[str, str, str]] = [
+    (str(command["name"]), str(arg["id"]), str(arg["default"]))
+    for command in CONTRACT["cli"]["commands"]
+    if "session" in {arg["id"] for arg in command["args"]}
+    for arg in command["args"]
+    if arg["id"] in CHANNEL_DEFAULTS
+]
+
+
+@pytest.mark.parametrize(
+    "command,arg_id,default",
+    CLI_DEFAULT_ARGS,
+    ids=[f"{command}-{arg_id}" for command, arg_id, _ in CLI_DEFAULT_ARGS],
+)
+def test_the_cli_defaults_are_the_channel_defaults(command: str, arg_id: str, default: str) -> None:
+    assert default == str(CHANNEL_DEFAULTS[arg_id]), f"{command} {arg_id}"
+
+
+#: The contract's table of reported states: one parameter per row.
+CONTRACT_STATES: list[Mapping[str, Any]] = CONTRACT["receipts"]["states"]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    CONTRACT_STATES,
+    ids=lambda entry: f"{entry['receipt_state']}-{'alive' if entry['owner_alive'] else 'dead'}",
+)
+def test_the_reported_states_are_the_contract_states(entry: Mapping[str, Any]) -> None:
     """`contract.json` → `receipts.states`: the table, row by row.
 
     A row with a note is the one about a receipt that recorded a reply: the
     request completed, whatever the state of the receipt says now.
     """
-    for entry in CONTRACT["receipts"]["states"]:
-        receipt = Receipt(
-            request_id="pr-42",
-            state=ReceiptState(entry["receipt_state"]),
-            outcome="completed" if entry.get("note") else None,
-        )
-        assert reported_state(receipt, bool(entry["owner_alive"])) == entry["reported_state"], entry
+    receipt = Receipt(
+        request_id="pr-42",
+        state=ReceiptState(entry["receipt_state"]),
+        outcome="completed" if entry.get("note") else None,
+    )
+    assert reported_state(receipt, bool(entry["owner_alive"])) == entry["reported_state"], entry
 
 
-def test_a_reply_is_an_outcome_not_a_state() -> None:
-    """The Rust reference (`src/receipt.rs`) names three outcomes that record
-    a reply: the turn produced an answer, whatever the state says now.
+#: The Rust reference (`src/receipt.rs`) names three outcomes that record
+#: a reply: the turn produced an answer, whatever the state says now.
+#:
+#: Every other status is not a reply — `schema_error` included: the answer
+#: was there, it just did not fit the schema.
+REPLY_OUTCOMES = ("completed", "schema_violation", "unparseable")
+NO_REPLY_OUTCOMES = ("failed", "incomplete", "unavailable", "schema_error", None)
 
-    Every other status is not a reply — `schema_error` included: the answer
-    was there, it just did not fit the schema.
-    """
-    for outcome in ("completed", "schema_violation", "unparseable"):
-        receipt = Receipt(request_id="pr-42", state=ReceiptState.accepted, outcome=outcome)
-        assert has_reply(receipt), outcome
-        assert reported_state(receipt, False) == "completed", outcome
-    for outcome in ("failed", "incomplete", "unavailable", "schema_error", None):
-        receipt = Receipt(request_id="pr-42", state=ReceiptState.accepted, outcome=outcome)
-        assert not has_reply(receipt), outcome
-        assert reported_state(receipt, False) == "submission_unknown", outcome
+
+@pytest.mark.parametrize(
+    "outcome,is_reply",
+    [(outcome, True) for outcome in REPLY_OUTCOMES]
+    + [(outcome, False) for outcome in NO_REPLY_OUTCOMES],
+    ids=lambda value: str(value),
+)
+def test_a_reply_is_an_outcome_not_a_state(outcome: str | None, is_reply: bool) -> None:
+    receipt = Receipt(request_id="pr-42", state=ReceiptState.accepted, outcome=outcome)
+    assert has_reply(receipt) is is_reply, outcome
+    expected = "completed" if is_reply else "submission_unknown"
+    assert reported_state(receipt, False) == expected, outcome
 
 
 def test_a_dead_owner_is_never_read_as_not_sent() -> None:

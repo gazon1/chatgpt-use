@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -818,7 +820,10 @@ def test_a_body_that_never_arrives_is_refused_before_the_turn_starts(
     asyncio.run(body())
 
 
-def test_a_serve_process_stops_on_sigint_and_frees_its_port(tmp_path: Path) -> None:
+@pytest.mark.os
+def test_a_serve_process_stops_on_sigint_and_frees_its_port(
+    tmp_path: Path, child: Callable[..., subprocess.Popen[Any]]
+) -> None:
     """The real lifecycle, not a mock: the CLI runs uvicorn inside its own event
     loop, and a SIGINT has to end it cleanly — port released, no child left.
 
@@ -828,8 +833,6 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port(tmp_path: Path) -> N
     """
     import signal
     import socket
-    import subprocess
-    import sys
 
     # `serve` refuses to start without a `chrome-use` to drive, so the test
     # provides one: a shim that is never invoked. This is about the SERVER's
@@ -851,7 +854,7 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port(tmp_path: Path) -> N
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
 
-    process = subprocess.Popen(
+    process = child(
         [
             sys.executable,
             "-m",
@@ -903,7 +906,7 @@ def test_a_serve_process_stops_on_sigint_and_frees_its_port(tmp_path: Path) -> N
     assert process.returncode in (0, 130, -signal.SIGINT), f"exit {process.returncode}"
 
     # The port is free again: a real second server can serve on it.
-    again = subprocess.Popen(
+    again = child(
         [
             sys.executable,
             "-m",

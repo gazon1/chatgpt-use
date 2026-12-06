@@ -221,13 +221,21 @@ class _Transport:
         return False
 
     def close(self) -> None:
-        """Close the input and wait for the server to end."""
+        """Close the input, wait for the server to end and close the pipes.
+
+        The pipes are closed HERE: left to the collector they warn about
+        themselves on the way out, and the strict warning policy turns that
+        into a failure of whichever test happened to trigger the collection.
+        """
         if self.process.stdin is not None and not self.process.stdin.closed:
             self.process.stdin.close()
         try:
             self.process.wait(timeout=20)
         except subprocess.TimeoutExpired:
             self.process.kill()
+        for stream in (self.process.stdout, self.process.stderr):
+            if stream is not None:
+                stream.close()
 
 
 # -- the SDK client ---------------------------------------------------------

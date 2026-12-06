@@ -14,16 +14,21 @@ what it says it covers, and the rest is named, with its owner.
 
 from __future__ import annotations
 
-import ast
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
+
+import pytest
 
 import chatgpt_use
 from chatgpt_use.domain.enums import DelegationMode
 from chatgpt_use.domain.errors import Submitted
 from chatgpt_use.domain.models import ReceiptState, valid_request_id
 from chatgpt_use.domain.packets import DelegationPacket, DelegationVerdict
+
+#: The layer this module belongs to, so the suite can be run without it.
+pytestmark = pytest.mark.contract
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests" / "python"
@@ -348,17 +353,6 @@ def _covers(key: str, leaf: str) -> bool:
     return leaf == key or leaf.startswith(f"{key}.")
 
 
-def _test_names(path: Path) -> set[str]:
-    """The names of the test functions a file defines."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return {
-        node.name
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-        and node.name.startswith("test_")
-    }
-
-
 def test_every_part_of_the_contract_is_decided_or_owned() -> None:
     for leaf in _leaves(CONTRACT):
         if leaf.rsplit(".", 1)[-1] in PROSE:
@@ -382,7 +376,9 @@ def test_the_map_names_nothing_the_contract_does_not_have() -> None:
         assert key in nodes, key
 
 
-def test_every_decided_part_points_to_a_test_that_exists() -> None:
+def test_every_decided_part_points_to_a_test_that_exists(
+    test_names: Callable[[Path], set[str]],
+) -> None:
     """A decided part is only decided if the test it names is really there."""
     for key, node_ids in COVERED.items():
         assert node_ids, f"{key} names no test"
@@ -391,7 +387,7 @@ def test_every_decided_part_points_to_a_test_that_exists() -> None:
             assert test_name, f"{key}: {node_id} names no test"
             path = TESTS / file_name
             assert path.is_file(), f"{key}: {file_name} does not exist"
-            assert test_name in _test_names(path), f"{key}: {node_id} does not exist"
+            assert test_name in test_names(path), f"{key}: {node_id} does not exist"
 
 
 def test_every_pending_part_names_the_issue_that_owns_it() -> None:

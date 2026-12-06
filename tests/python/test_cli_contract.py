@@ -20,6 +20,9 @@ from typer.testing import CliRunner
 from chatgpt_use import __version__
 from chatgpt_use.cli import app
 
+#: The layer this module belongs to, so the suite can be run without it.
+pytestmark = pytest.mark.contract
+
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "docs" / "contract" / "contract.json"
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 CONTRACT_COMMANDS = {command["name"]: command for command in CONTRACT["cli"]["commands"]}

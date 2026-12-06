@@ -20,9 +20,9 @@ All three are checked here, so none of them can rot:
 
 from __future__ import annotations
 
-import ast
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from test_contract_coverage import COVERED
@@ -79,17 +79,6 @@ def _gate_rows() -> dict[str, str]:
     return rows
 
 
-def _test_names(path: Path) -> set[str]:
-    """The names of the test functions a file defines."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return {
-        node.name
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-        and node.name.startswith("test_")
-    }
-
-
 def _covered_by_the_contract(section: str) -> set[str]:
     """The node IDs the contract coverage map holds to this section."""
     return {
@@ -139,7 +128,9 @@ def test_the_contract_is_maintained_in_this_tree() -> None:
     assert contract["contract_version"] == chatgpt_use.CONTRACT_VERSION
 
 
-def test_every_parity_gate_names_the_test_that_decides_it() -> None:
+def test_every_parity_gate_names_the_test_that_decides_it(
+    test_names: Callable[[Path], set[str]],
+) -> None:
     """The condition the cutover had, checked instead of asserted.
 
     A gate is a check, not a feeling: the plan names it, the plan names the
@@ -158,7 +149,7 @@ def test_every_parity_gate_names_the_test_that_decides_it() -> None:
         for file_name, test_name in node_ids:
             path = TESTS / file_name
             assert path.is_file(), f"{gate} names a test file that is not there: {file_name}"
-            assert test_name in _test_names(path), (
+            assert test_name in test_names(path), (
                 f"{gate} names a test that is not there: {file_name}::{test_name}"
             )
         section = GATE_SECTIONS[gate]

@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import enum
 import os
+import select
 import signal
 import subprocess
 import threading
@@ -50,6 +51,15 @@ DEFAULT_CAP = 1_000_000
 
 #: How often a wait loop checks its deadline and its cancel flag.
 _POLL = 0.05
+
+#: How long a drain thread waits for the pipe to become readable, in
+#: milliseconds.
+#:
+#: The reader polls instead of blocking in a read: a pipe a descendant keeps
+#: open would hold a blocking read for as long as that descendant lives, and
+#: the thread that holds it would never end (review R11). A poll bounds the
+#: wait, so a reader can always be told to stop.
+_READ_POLL_MS = 200
 
 #: How long the drain threads get to reach EOF once the child has exited.
 #:
@@ -185,6 +195,13 @@ def _await(
         _settle(out, err)
         if end is End.exited:
             end = End.pipe_held
+    # The child is gone and nobody reads the pipes again, so the read ends are
+    # closed HERE: left to the garbage collector, they are closed at an
+    # unpredictable moment and warn about it on the way out (which pytest
+    # turns into a failure under the strict warning policy).
+    for reader in (out, err):
+        if reader is not None:
+            reader.close()
     # A fast child can finish before the wait loop ever observes the cap, so the
     # drains' own verdict decides this — not the loop's. Without it, a run that
     # printed 5 KB into a 100-byte cap reported `exited` and `truncated: False`
@@ -341,35 +358,90 @@ def drain(stream: Any, cap: int) -> _Drain:
 
 
 class _Drain(threading.Thread):
-    """Read one pipe to a capped buffer, so the child never blocks on a full pipe."""
+    """Read one pipe to a capped buffer, so the child never blocks on a full pipe.
+
+    The reader POLLS the descriptor instead of blocking in a read. A pipe a
+    descendant keeps open would hold a blocking read for as long as that
+    descendant lives, and the thread that holds it would never end — so the
+    caller would wait for ever, and the process would keep a thread and a
+    descriptor it can never reclaim (review R11). A poll bounds the wait: the
+    reader can always be told to stop, and it ends.
+    """
 
     def __init__(self, stream: Any, cap: int) -> None:
-        super().__init__(daemon=True)
+        super().__init__(daemon=True, name="chatgpt-use-drain")
         self._stream = stream
         self._cap = cap
         self._chunks: list[bytes] = []
         self.size = 0
         self.truncated = False
+        self._stopping = threading.Event()
+        self._close_lock = threading.Lock()
 
     def close(self) -> None:
-        """Take the read end away, so a blocked `read()` returns."""
-        with contextlib.suppress(OSError, ValueError):
-            if self._stream is not None:
-                self._stream.close()
+        """Tell the reader to stop, and take the pipe away once it is gone.
+
+        The buffered object's own `close()` waits for the lock that `read()`
+        holds, so closing it while the reader is inside `read()` waits for
+        that read to end — for ever, when a descendant holds the pipe. And
+        closing the DESCRIPTOR does not interrupt a read that is already
+        running: the syscall keeps its own reference to the open file
+        description, so the reader stays blocked either way. The flag is
+        what works: the reader notices it within one poll, closes the pipe
+        itself and ends.
+        """
+        self._stopping.set()
+        with self._close_lock:
+            if self.is_alive():
+                # The reader owns the stream until it ends; it closes it.
+                return
+            stream = self._stream
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
 
     def run(self) -> None:
-        if self._stream is None:
+        try:
+            self._read()
+        finally:
+            # The reader owns the stream: it closes it here, so a pipe nobody
+            # reads any more is closed at a moment we know, not at an
+            # unpredictable one (which warns about it on the way out).
+            with self._close_lock:
+                stream = self._stream
+                if stream is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()
+
+    def _read(self) -> None:
+        stream = self._stream
+        if stream is None:
             return
-        while True:
+        # The descriptor, not the buffered object: the buffer would make
+        # `read()` wait for a full block, and its lock is what a close from
+        # another thread would have to wait for.
+        fd = stream.fileno()
+        # `poll`, not `select`: select refuses a descriptor above 1024, and
+        # this process may well hold that many.
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        while not self._stopping.is_set():
             try:
-                chunk = self._stream.read(65_536)
-            except (OSError, ValueError):
+                events = poller.poll(_READ_POLL_MS)
+            except OSError:
                 # The descriptor was closed under us: that is the bound doing
                 # its job, not an error to report.
                 self.truncated = True
                 return
+            if not events:
+                continue
+            try:
+                chunk = os.read(fd, 65_536)
+            except OSError:
+                self.truncated = True
+                return
             if not chunk:
-                break
+                return
             room = self._cap - self.size
             if room <= 0:
                 self.truncated = True

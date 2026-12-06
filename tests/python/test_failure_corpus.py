@@ -19,9 +19,9 @@ suite verifies it. A case whose owner lands without a test fails here.
 
 from __future__ import annotations
 
-import ast
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
@@ -127,17 +127,6 @@ def _markdown_cases() -> list[tuple[str, list[str]]]:
     return cases
 
 
-def _test_names(path: Path) -> set[str]:
-    """The names of the test functions a file defines."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return {
-        node.name
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-        and node.name.startswith("test_")
-    }
-
-
 def _known_issues() -> set[int]:
     """The issues the migration plan knows."""
     text = PLAN_PATH.read_text(encoding="utf-8")
@@ -190,7 +179,7 @@ def test_a_case_is_never_automated_without_a_test() -> None:
         assert not case["reason"], f"case {case['id']} is decided and needs no reason"
 
 
-def test_every_named_python_test_exists() -> None:
+def test_every_named_python_test_exists(test_names: Callable[[Path], set[str]]) -> None:
     """A Python test that is not there decides nothing."""
     for case in CASES:
         node_id = case["python_test"]
@@ -200,7 +189,7 @@ def test_every_named_python_test_exists() -> None:
         assert test_name, f"case {case['id']} names {node_id}, which is not a node id"
         path = ROOT / file_name
         assert path.is_file(), f"case {case['id']} names {file_name}, which does not exist"
-        assert test_name in _test_names(path), (
+        assert test_name in test_names(path), (
             f"case {case['id']} names {node_id}, which is not a test"
         )
 

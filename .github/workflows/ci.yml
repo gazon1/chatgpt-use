@@ -34,6 +34,31 @@ jobs:
       - name: run every quality gate
         run: mise run check
 
+  # The coverage floor is a MANDATORY gate, in a job of its own: the plain
+  # gate above runs the suite without the coverage instrumentation, so it
+  # stays fast, and this job is what makes a drop below the floor block the
+  # merge. The floor lives in `pyproject.toml` -> `[tool.coverage.report]`.
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          # The whole history: the cutover test checks that the pinned Rust
+          # reference is still reachable, and a shallow clone cannot see it.
+          fetch-depth: 0
+      - name: install the pinned toolchain
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        env:
+          MISE_NO_HOOKS: "1" # git hooks belong to a developer's clone, not CI
+        with:
+          version: "2026.11.16"
+          install: true # runs `mise install`, i.e. the versions in mise.toml
+      - name: sync the locked environment
+        run: uv sync --locked
+      - name: measure the coverage and enforce the floor
+        run: mise run coverage
+
   # The DOM fixture harness: the page probes are checked in, so the harness
   # runs them against the fixtures offline — node and jsdom, never
   # chatgpt.com and never Chrome. The 78 fixture assertions protect the
@@ -171,7 +196,7 @@ jobs:
   # of a build.
 
   prepare-release:
-    needs: [python-check, python-test, dom-fixtures]
+    needs: [python-check, python-test, dom-fixtures, coverage]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

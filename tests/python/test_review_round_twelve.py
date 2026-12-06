@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-from pathlib import Path
 from typing import Any
 
 import psutil
@@ -23,7 +22,6 @@ from chatgpt_use.application import lifecycle
 from chatgpt_use.domain.errors import RequestStatus, Submitted
 from chatgpt_use.domain.models import OwnerState, Receipt, ReceiptState
 from chatgpt_use.infrastructure import process as process_module
-from chatgpt_use.infrastructure.paths import Paths
 from chatgpt_use.infrastructure.receipts import ReceiptStore
 
 #: When the fake process started.
@@ -45,11 +43,6 @@ class FakeChannel:
         from chatgpt_use.domain.models import CommandOutcome
 
         return CommandOutcome(status=RequestStatus.already_finished, extra={"outcome": "completed"})
-
-
-@pytest.fixture()
-def store(tmp_path: Path) -> ReceiptStore:
-    return ReceiptStore(Paths(home=tmp_path))
 
 
 class FakeOwner:

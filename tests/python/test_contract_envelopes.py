@@ -22,6 +22,9 @@ from chatgpt_use.domain.enums import Executor
 from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from chatgpt_use.domain.models import CommandOutcome, ErrorInfo, Receipt, ReceiptState
 
+#: The layer this module belongs to, so the suite can be run without it.
+pytestmark = pytest.mark.contract
+
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "docs" / "contract" / "contract.json"
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 ENVELOPES = CONTRACT["envelopes"]

@@ -20,6 +20,9 @@ from pathlib import Path
 
 import pytest
 
+#: The layer this module belongs to, so the suite can be run without it.
+pytestmark = pytest.mark.dom
+
 REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "scripts" / "dom-fixtures.mjs"
 DUMP = REPO / "scripts" / "dump_probe_js.py"
