@@ -705,6 +705,14 @@ class TurnRunner:
 
         A deadline that ran out *before* Enter is a timeout, not an ambiguous
         submit: nothing was sent, and the caller may send it again.
+
+        The submission state has three steps, and only the first may say
+        "not sent":
+
+        * before the press — `submitted: no`: nothing was dispatched;
+        * while the press runs — `submitted: unknown`: its `chrome-use`
+          child may have delivered Enter to Chrome before it was killed;
+        * after the press — `submitted: unknown`, until a receipt says yes.
         """
         # The budget is asked for before the try on purpose: a deadline that
         # ran out before Enter is a timeout (nothing was sent), not an
@@ -716,6 +724,25 @@ class TurnRunner:
         self._rejection_before = await self._rejection_reading()
         try:
             await self.page.press("Enter", budget)
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                # The press ran: its child may have delivered Enter to Chrome
+                # before it was killed, so the prompt may be on the server.
+                # A cancel here is `unknown`, never "not sent" — only a
+                # cancel *before* the press may say that (issue #43). The
+                # user's stop is still what the caller hears (corpus case
+                # 8.4 keeps cancellation out of every retry path).
+                raise AppError(exc.kind, exc.message, submitted=Submitted.unknown) from None
+            raise SubmitFailure(SubmitFailureKind.ambiguous, exc.message, exc) from None
+        except Exception as exc:
+            raise SubmitFailure(
+                SubmitFailureKind.ambiguous,
+                f"{type(exc).__name__}: {exc}",
+            ) from None
+        # Past the Enter the prompt may be on the server, so a cancel keeps
+        # `unknown`: the user asked to stop, but the prompt may already have
+        # landed, and nothing may say it did not (issue #43).
+        try:
             await self._ladder(baseline_users, deadline)
         except SubmitFailure:
             raise
@@ -727,11 +754,7 @@ class TurnRunner:
             raise
         except AppError as exc:
             if exc.kind is ErrorKind.cancelled:
-                # A cancel is not an ambiguous submit: the user asked to stop,
-                # and reporting `unknown` would invite the caller to retry the
-                # very prompt they stopped. The turn ends here (corpus case
-                # 8.4 keeps cancellation out of every retry path).
-                raise
+                raise AppError(exc.kind, exc.message, submitted=Submitted.unknown) from None
             raise SubmitFailure(SubmitFailureKind.ambiguous, exc.message, exc) from None
         except Exception as exc:
             raise SubmitFailure(
@@ -776,7 +799,7 @@ class TurnRunner:
             raise rejected
         raise SubmitFailure(
             SubmitFailureKind.ambiguous,
-            "the message was never submitted: no new user turn appeared after pressing "
+            "the submit could not be confirmed: no new user turn appeared after pressing "
             "Enter, clicking the send button, and dispatching fallback Enter. The "
             "composer may be disabled (rate limit, expired session) or the page "
             "layout changed.",

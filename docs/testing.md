@@ -120,6 +120,7 @@ still covered".
 | Adapter | The `chrome-use` subprocess against a fake executable, the temporary profiles and receipt directories. | `test_process_lifecycle.py`, `test_dom_probes.py` |
 | DOM fixtures | The page probes really run against the DOM fixtures of each known renderer (78 assertions, node + jsdom, in CI as its own job). | `scripts/check-dom.sh` (`mise run test-dom`) |
 | Process integration | Real child processes, a real cross-process lock, the timeout, the cancellation and the reaping. | `test_process_lifecycle.py`, `test_surface_lock.py` |
+| Public boundary | The browser-lifecycle guarantees seen from the public ask path — the application, the channel and the CLI: a lock that cannot be taken never reaches the browser, a real contention is `busy`, the submission evidence survives the boundary (a cancel *during* the Enter is `unknown`, never `no`), the lock is released on every path, the cleanup touches only the child this invocation started, and the CLI prints the envelope and the diagnostic that agree. | `test_browser_boundary.py` |
 | Protocol | The wire itself: the MCP server is driven by the official SDK client over stdio, the Anthropic-compatible endpoint by a real HTTP client. The shapes, the codes, the tool results, the message and the SSE event order are the contract's. | `test_mcp_protocol.py`, `test_http_protocol.py`, `test_protocol_contract.py`, `test_protocol_gate.py` |
 | Failure corpus | Every case of the corpus says who decides it, and the name is real. | `test_failure_corpus.py` |
 | Architecture | The layer map and the import direction. | `test_architecture.py`, `lint-imports` |
@@ -550,6 +551,16 @@ equivalent mutant, not a hole in the tests.
 - The protocol layers have no browser channel behind them: the MCP tool
   runner answers `unavailable`, and the endpoint's turn answers a fixed
   reply. What the channel does is #15's business and is not proven here.
+- A parent that is killed outright — a SIGKILL, or a Windows `TerminateProcess`
+  — runs no in-process cleanup, so the child is left behind on every
+  platform ([`browser-ownership.md`](browser-ownership.md) §1.2). The suite
+  proves the stops the parent can observe (SIGTERM, Ctrl-C); the ones it
+  cannot observe are not proved and are not claimed.
+- The public boundary is the application, the channel and the CLI, driven
+  against a fake `chrome-use` binary: the process layer is real, ChatGPT is
+  not. The CLI's own rendering of the outcome — the envelope on stdout and
+  the one diagnostic line on stderr — is proven there and by the contract
+  tests; nothing about the live page is.
 - The browser-facing behavior is proven against fixtures and the pure
   decision functions only. If something can only be confirmed live, it stays
   marked unverified — nobody runs it against the user's account.
