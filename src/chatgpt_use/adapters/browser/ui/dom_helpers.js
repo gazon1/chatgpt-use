@@ -124,6 +124,24 @@
     if (!rect) return false;
     return !!(rect.width > 0 || rect.height > 0);
   };
+  // The box of an element, with all four edges.
+  //
+  // A box that names only two of them is completed: an element at the
+  // top-left with a size of ten is a box of ten by ten.
+  const __cguBox = (rect) => {
+    const top = rect.top || 0;
+    const left = rect.left || 0;
+    const width = rect.width || 0;
+    const height = rect.height || 0;
+    return {
+      top: top,
+      left: left,
+      width: width,
+      height: height,
+      bottom: rect.bottom === undefined ? top + height : rect.bottom,
+      right: rect.right === undefined ? left + width : rect.right,
+    };
+  };
   // Has the page scrolled this element out of the box of an ancestor?
   //
   // An ancestor with a scrollport -- overflow hidden, scroll or auto --
@@ -158,24 +176,6 @@
   // page does not show. The page says nothing about where an element is
   // -- the layout does -- so the question is asked of the layout, and the
   // question is not asked at all where there is no layout to ask.
-  // The box of an element, with all four edges.
-  //
-  // A box that names only two of them is completed: an element at the
-  // top-left with a size of ten is a box of ten by ten.
-  const __cguBox = (rect) => {
-    const top = rect.top || 0;
-    const left = rect.left || 0;
-    const width = rect.width || 0;
-    const height = rect.height || 0;
-    return {
-      top: top,
-      left: left,
-      width: width,
-      height: height,
-      bottom: rect.bottom === undefined ? top + height : rect.bottom,
-      right: rect.right === undefined ? left + width : rect.right,
-    };
-  };
   const __cguInViewport = (n) => {
     if (!n || typeof n.getBoundingClientRect !== 'function') return true;
     if (!__cguHasLayout()) return true;
