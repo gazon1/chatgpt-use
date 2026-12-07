@@ -58,14 +58,13 @@ remote MCP server with #18, and the browser channel with #15. What each holds
 is the table above — there is no layer here that is a placeholder for a later
 issue.
 
-**One change is decided but not made.**
-[ADR 0002](adr/0002-fastmcp-spike.md) decides that both MCP servers move to
-PrefectHQ FastMCP: the protocol glue in `adapters/mcp` — the framing shim,
-the catalog builder, the error plumbing, the token gate — goes, and the policy
-layer (the body limits, the call cap, the refusal, the registry), the business
-layer (the catalog, the executor) and the process layer (uvicorn, the signals,
-the shutdown) stay. The migration is its own change; until it lands, this
-document describes the SDK-based servers.
+**The two MCP servers run on FastMCP.**
+[ADR 0002](adr/0002-fastmcp-spike.md) decided that both MCP servers move to
+PrefectHQ FastMCP, and the migration landed with it: the protocol glue in
+`adapters/mcp` — the framing shim, the catalog builder, the error plumbing,
+the token gate — is gone, and the policy layer (the body limits, the call cap,
+the refusal, the registry), the business layer (the catalog, the executor) and
+the process layer (uvicorn, the signals, the shutdown) stay.
 
 ### The enforced contracts
 

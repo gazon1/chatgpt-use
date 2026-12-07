@@ -595,16 +595,18 @@ def test_the_mcp_route_wants_an_access_token(tmp_path: Path) -> None:
             code = await _authorize(client, registration["client_id"])
             token = await _token(client, registration, code)
         async with _Host(app) as url, httpx.AsyncClient(base_url=url) as client:
-            anonymous = await client.post("/", json=body)
+            anonymous = await client.post(remote.MCP_PATH, json=body)
             with_token = await client.post(
-                "/", json=body, headers={"authorization": f"Bearer {token['access_token']}"}
+                remote.MCP_PATH,
+                json=body,
+                headers={"authorization": f"Bearer {token['access_token']}"},
             )
         return anonymous, with_token
 
     anonymous, with_token = anyio.run(call)
 
     assert anonymous.status_code == 401
-    assert anonymous.json() == AUTH["unauthorized_body"]
+    assert anonymous.json() == AUTH["unauthorized_body"]["oauth"]
     assert with_token.status_code != 401
 
 
@@ -616,7 +618,7 @@ def test_the_shared_secret_is_not_a_bearer_in_oauth_mode(tmp_path: Path) -> None
     async def call() -> httpx.Response:
         async with _client(app) as client:
             return await client.post(
-                "/", json=body, headers={"authorization": f"Bearer {PASSWORD}"}
+                remote.MCP_PATH, json=body, headers={"authorization": f"Bearer {PASSWORD}"}
             )
 
     response = anyio.run(call)
@@ -631,7 +633,7 @@ def test_the_token_query_is_not_a_bearer_in_oauth_mode(tmp_path: Path) -> None:
 
     async def call() -> httpx.Response:
         async with _client(app) as client:
-            return await client.post(f"/?token={PASSWORD}", json=body)
+            return await client.post(f"{remote.MCP_PATH}?token={PASSWORD}", json=body)
 
     response = anyio.run(call)
 
@@ -825,7 +827,9 @@ def test_a_token_for_this_resource_is_accepted(tmp_path: Path) -> None:
             assert stored.resource == resource
         async with _Host(app) as url, httpx.AsyncClient(base_url=url) as client:
             return await client.post(
-                "/", json=body, headers={"authorization": f"Bearer {token['access_token']}"}
+                remote.MCP_PATH,
+                json=body,
+                headers={"authorization": f"Bearer {token['access_token']}"},
             )
 
     response = anyio.run(call)
@@ -879,13 +883,15 @@ def test_a_token_for_another_resource_is_refused(tmp_path: Path) -> None:
             token = await _token(client, registration, code)
         async with _Host(app) as url, httpx.AsyncClient(base_url=url) as client:
             return await client.post(
-                "/", json=body, headers={"authorization": f"Bearer {token['access_token']}"}
+                remote.MCP_PATH,
+                json=body,
+                headers={"authorization": f"Bearer {token['access_token']}"},
             )
 
     response = anyio.run(call)
 
     assert response.status_code == 401
-    assert response.json() == AUTH["unauthorized_body"]
+    assert response.json() == AUTH["unauthorized_body"]["oauth"]
 
 
 def test_the_refresh_keeps_the_resource(tmp_path: Path) -> None:
@@ -1012,13 +1018,15 @@ def test_an_expired_access_token_is_refused(tmp_path: Path) -> None:
             token = await _token(client, registration, code)
         async with _Host(app) as url, httpx.AsyncClient(base_url=url) as client:
             return await client.post(
-                "/", json=body, headers={"authorization": f"Bearer {token['access_token']}"}
+                remote.MCP_PATH,
+                json=body,
+                headers={"authorization": f"Bearer {token['access_token']}"},
             )
 
     response = anyio.run(call)
 
     assert response.status_code == 401
-    assert response.json() == AUTH["unauthorized_body"]
+    assert response.json() == AUTH["unauthorized_body"]["oauth"]
 
 
 def test_an_expired_refresh_token_is_refused(tmp_path: Path) -> None:

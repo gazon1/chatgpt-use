@@ -28,6 +28,11 @@ dependencies = [
     # installs the floor and runs those tests, so it is checked rather than
     # claimed.
     "mcp>=2.3.0,<3",
+    # Both MCP servers run on FastMCP (ADR 0002, issue #91): the protocol, the
+    # transports, the tool registration, the validation and the static bearer
+    # are the framework's. The pin is EXACT, because a range would make the
+    # server's behaviour a function of the day it was installed.
+    "fastmcp==4.2.7",
     # `ask --output-schema` validates the reply against the caller's JSON
     # Schema, and a tool call's arguments are checked against the
     # `input_schema` the caller advertised (ADR 0001: already the shape

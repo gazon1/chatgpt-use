@@ -1970,24 +1970,21 @@
         "no_token_configured": "the server accepts every request",
         "oauth": "oauth mode only: `Authorization: Bearer <access_token>`, one hour long, issued by the SDK's OAuth flow. The shared secret is the authorization form's password, not the bearer token, and `?token=` is not accepted in this mode",
         "token_header": "Authorization: Bearer <token>",
-        "token_query": "?token=<token>",
+        "token_query": "?token=<token> (turned into the bearer header by the server)",
         "token_source": "--token, else the token `chatgpt-use init` wrote",
         "unauthorized_body": {
-          "error": {
-            "code": -32000,
-            "message": "unauthorized: invalid or missing token"
+          "oauth": {
+            "error": {
+              "code": -32000,
+              "message": "unauthorized: invalid or missing token"
+            },
+            "id": null,
+            "jsonrpc": "2.0"
           },
-          "id": null,
-          "jsonrpc": "2.0"
+          "token": "the framework's: an empty body with a `WWW-Authenticate: Bearer` header when no token was presented, and `{\"error\": \"invalid_token\", \"error_description\": ...}` when one was presented and refused"
         }
       },
       "endpoints": [
-        {
-          "method": "POST",
-          "note": "JSON-RPC",
-          "path": "/",
-          "status": 200
-        },
         {
           "method": "POST",
           "note": "JSON-RPC",
@@ -2052,7 +2049,7 @@
       },
       "limits": {
         "argument_size": "the tool schemas bound every string argument (maxLength), so a call that passes the schema cannot carry more than the tool accepts; write_file's content is bounded three times over — tools.limits.write_file_content_chars characters in the schema, tools.limits.write_file_content_bytes UTF-8 bytes in the executor, and max_body_bytes for the whole request body — and the three agree, so a schema-valid call is never refused by the executor or by the transport",
-        "body_concurrency": "at most max_concurrent_bodies request bodies are held at once: the slot is taken before the body is read and given back when the response is sent, so a slot exists exactly while its body is alive and a request that waits for a slot holds no body; a POST that cannot get a slot waits for one, and the queue of waiting requests is bounded too — past twice the limit the request is refused with 429 and a JSON-RPC -32000 body",
+        "body_concurrency": "at most max_concurrent_bodies request bodies are held at once: the slot is taken before the body is read and given back when the response is sent, so a slot exists exactly while its body is alive and a request that waits for a slot holds no body; a POST that cannot get a slot waits for one, and the queue of waiting requests is bounded too — past twice the limit the request is refused with 429 and a JSON-RPC -32000 body; the token is checked before the body is read, so a request whose token was refused never takes a slot; and only the bodies of the MCP route are counted — a POST to any other path goes to the router unread and takes no slot, so an unknown url cannot be used to hold the bodies of the real one",
         "body_too_large": "a request body over max_body_bytes is refused with 400 and a JSON-RPC -32600 body, while it streams: it is never buffered to find out",
         "concurrency": "at most max_concurrent_tool_calls calls run at once; a call over the cap waits for a free slot instead of failing",
         "max_body_bytes": 1000000,
@@ -2065,8 +2062,16 @@
           "jsonrpc": "2.0",
           "result": {
             "capabilities": {
+              "logging": {},
+              "prompts": {
+                "listChanged": true
+              },
+              "resources": {
+                "subscribe": false,
+                "listChanged": true
+              },
               "tools": {
-                "listChanged": false
+                "listChanged": true
               }
             },
             "protocolVersion": "<the version the client asked for, when the server speaks it; otherwise the server's own latest>",
@@ -2078,10 +2083,24 @@
         },
         "notifications/initialized": "no response (it is a notification)",
         "tools/call": {
+          "invalid_arguments": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "content": [
+                {
+                  "text": "<the framework's validation message>",
+                  "type": "text"
+                }
+              ],
+              "isError": true
+            }
+          },
           "missing_name": {
             "error": {
               "code": -32602,
-              "message": "tools/call: missing required param 'name'"
+              "data": "",
+              "message": "Invalid request parameters"
             },
             "id": 1,
             "jsonrpc": "2.0"
@@ -2170,8 +2189,10 @@
       "notes": [
         "a notification (a request without an `id`) is answered with HTTP 202 and no body",
         "a parse error is answered with HTTP 400 and a JSON-RPC error body",
+        "bad arguments are TOOL errors (a result with `isError`), answered by the framework's validation; they carry no `structuredContent`, because the answer is the framework's and not the executor's",
         "the handshake negotiates the protocol version: the client's version when the server speaks it, and the server's own latest otherwise",
-        "tool calls run with auto-approve on: there is no human in this loop"
+        "tool calls run with auto-approve on: there is no human in this loop",
+        "the MCP route is ONE url: `/mcp`"
       ],
       "status_codes": {
         "bad_request": 400,
@@ -2192,18 +2213,25 @@
       "error_codes": {
         "-32600": "invalid request",
         "-32601": "method not found",
-        "-32602": "invalid params (bad arguments, unknown tool, bad progress token)",
-        "-32700": "parse error — the line is not JSON"
+        "-32602": "invalid params (the request does not match the method: a bad progress token)"
       },
       "methods": {
         "initialize": {
           "capabilities": {
+            "logging": {},
+            "prompts": {
+              "listChanged": true
+            },
+            "resources": {
+              "subscribe": false,
+              "listChanged": true
+            },
             "tools": {
-              "listChanged": false
+              "listChanged": true
             }
           },
           "instructions": "Ask the user's ChatGPT web subscription (Plus/Pro) through their logged-in browser. One ask at a time; a second returns status busy. Every result is an envelope with a status; only status completed carries an answer. Long turns: pass a request_id, and if the call is lost use status / resume with it instead of asking again.",
-          "protocolVersion": "2025-06-18",
+          "protocolVersion": "<the version the client asked for, when the server speaks it; otherwise the server's own latest>",
           "serverInfo": {
             "name": "chatgpt-use",
             "version": "0.8.0"
@@ -2216,12 +2244,17 @@
         },
         "tools/call": {
           "error": {
-            "error": {
-              "code": -32602,
-              "message": "invalid arguments for ask: unknown argument \"promptx\""
-            },
             "id": 1,
-            "jsonrpc": "2.0"
+            "jsonrpc": "2.0",
+            "result": {
+              "content": [
+                {
+                  "text": "<the validation error>",
+                  "type": "text"
+                }
+              ],
+              "isError": true
+            }
           },
           "result": {
             "content": [
@@ -2242,49 +2275,114 @@
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
-                "context": {
-                  "description": "Context text sent before the prompt.",
-                  "type": "string"
-                },
-                "files": {
-                  "description": "Paths whose contents are sent as context.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "images": {
-                  "description": "Image paths (png, jpg, gif, webp) uploaded as attachments ChatGPT can see.",
-                  "items": {
-                    "type": "string"
-                  },
-                  "maxItems": 10,
-                  "type": "array"
-                },
-                "model": {
-                  "description": "instant | medium | high | extra high | pro, or a model name.",
-                  "type": "string"
-                },
-                "output_schema": {
-                  "description": "A self-contained JSON Schema; the reply must be one JSON value that validates against it.",
-                  "type": "object"
-                },
-                "project": {
-                  "description": "ChatGPT Project to file the chat under; empty for none.",
-                  "type": "string"
-                },
                 "prompt": {
                   "minLength": 1,
                   "type": "string"
                 },
+                "context": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Context text sent before the prompt."
+                },
+                "files": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Paths whose contents are sent as context."
+                },
+                "images": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "maxItems": 10,
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Image paths (png, jpg, gif, webp) uploaded as attachments ChatGPT can see."
+                },
+                "model": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "instant | medium | high | extra high | pro, or a model name."
+                },
+                "output_schema": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "A self-contained JSON Schema; the reply must be one JSON value that validates against it."
+                },
+                "project": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "ChatGPT Project to file the chat under; empty for none."
+                },
                 "request_id": {
-                  "description": "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128).",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128)."
                 },
                 "timeout_secs": {
-                  "maximum": 3600,
-                  "minimum": 1,
-                  "type": "integer"
+                  "anyOf": [
+                    {
+                      "maximum": 3600,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
                 }
               },
               "required": [
@@ -2316,13 +2414,22 @@
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
-                "output_schema": {
-                  "description": "A self-contained JSON Schema; the reply must be one JSON value that validates against it.",
-                  "type": "object"
-                },
                 "request_id": {
                   "description": "Caller-chosen id: letters, digits, '.', '_' or '-' (up to 128).",
                   "type": "string"
+                },
+                "output_schema": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "A self-contained JSON Schema; the reply must be one JSON value that validates against it."
                 }
               },
               "required": [
@@ -2354,7 +2461,11 @@
       "notes": [
         "one browser turn at a time: a second ask returns status busy",
         "a panic in the work becomes a `failed` envelope with kind `internal`",
-        "every tool result carries the envelope as text AND as structuredContent"
+        "every tool result carries the envelope as text AND as structuredContent",
+        "bad arguments and an unknown tool are TOOL errors (a result with `isError`), not JSON-RPC errors: the framework validates the arguments and reports them as the answer of the call",
+        "a line that is not JSON is dropped, and a message that is not a JSON-RPC 2.0 request is not answered: the transport is the framework's",
+        "the runner receives every argument of the tool, and an argument the caller left out arrives as null: the framework fills the model's defaults",
+        "the published tool carries the framework's `_meta` block beside the name, the description and the schema"
       ],
       "progress": {
         "interval_secs": 15,
@@ -2370,9 +2481,10 @@
         "request": "params._meta.progressToken (a string or a number)"
       },
       "protocol_versions": [
-        "2025-06-18",
+        "2024-11-05",
         "2025-03-26",
-        "2024-11-05"
+        "2025-06-18",
+        "2025-11-25"
       ],
       "transport": "newline-delimited JSON-RPC 2.0 on stdio; stdout carries JSON lines only"
     }

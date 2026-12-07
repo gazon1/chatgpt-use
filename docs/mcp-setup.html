@@ -69,7 +69,7 @@
     <p><code>--cwd</code> 限定工具能触及的根目录,<code>--token</code> 是访问口令(强烈建议,见安全警告)。</p>
 <pre>chatgpt-use mcp --port 8788 --token "$(openssl rand -hex 16)" --cwd /path/to/your/project</pre>
     <p>启动日志(真实输出):</p>
-<pre>[mcp] listening on http://127.0.0.1:8788
+<pre>[mcp] listening on http://127.0.0.1:8788/mcp
 [mcp] cwd: /path/to/your/project
 [mcp] auth: Bearer token required
 [mcp] tunnel hint: expose with  cloudflared tunnel --url http://127.0.0.1:8788
@@ -94,7 +94,7 @@ tailscale funnel 8788</pre>
       <strong>Add custom connector / Create app</strong>:</p>
     <table>
       <tr><th>字段</th><th>填什么</th></tr>
-      <tr><td>MCP Server URL</td><td>第 2 步的公网地址,末尾可带 <code>/</code> 或 <code>/mcp</code>(两者都接受)</td></tr>
+      <tr><td>MCP Server URL</td><td>第 2 步的公网地址 + <code>/mcp</code>(只有一个地址)</td></tr>
       <tr><td>Authentication / Header</td><td><code>Authorization: Bearer &lt;你的 token&gt;</code>(即第 1 步 <code>--token</code> 的值)</td></tr>
     </table>
     <p>保存后 ChatGPT 会握手(<code>initialize</code> + <code>tools/list</code>),把 5 个工具拉到工具列表。</p>
@@ -129,11 +129,11 @@ curl -s -X POST http://127.0.0.1:8788/ -H 'Authorization: Bearer YOUR_TOKEN' \
 <h2>协议细节</h2>
 <table>
   <tr><th>项</th><th>值</th></tr>
-  <tr><td>传输</td><td>HTTP <code>POST /</code> 或 <code>POST /mcp</code>,JSON-RPC 2.0(无需 SSE)</td></tr>
-  <tr><td>protocolVersion</td><td><code>2024-11-05</code></td></tr>
+  <tr><td>传输</td><td>HTTP <code>POST /mcp</code>,JSON-RPC 2.0(无需 SSE)</td></tr>
+  <tr><td>protocolVersion</td><td>协商:客户端要的那个(服务端会说的话),否则服务端自己的最新</td></tr>
   <tr><td>方法</td><td><code>initialize</code> · <code>notifications/initialized</code>(通知,无响应体)· <code>tools/list</code> · <code>tools/call</code></td></tr>
   <tr><td><code>tools/call</code> 返回</td><td><code>{content:[{type:"text",text:…}], isError:bool}</code>(工具失败时 <code>isError:true</code>)</td></tr>
-  <tr><td>鉴权</td><td><code>Authorization: Bearer &lt;token&gt;</code> 头 或 <code>?token=&lt;token&gt;</code> 查询;不符 → HTTP 401 + JSON-RPC <code>-32000</code></td></tr>
+  <tr><td>鉴权</td><td><code>Authorization: Bearer &lt;token&gt;</code> 头 或 <code>?token=&lt;token&gt;</code> 查询;不符 → HTTP 401(框架的回答:无 token 时是空 body + <code>WWW-Authenticate: Bearer</code>)</td></tr>
   <tr><td>未知方法</td><td>JSON-RPC <code>-32601</code></td></tr>
 </table>
 
@@ -162,7 +162,7 @@ curl -s -X POST http://127.0.0.1:8788/ -H 'Authorization: Bearer YOUR_TOKEN' \
 
 <footer>
   配套:<a href="architecture.html">architecture.html</a>(双通道架构与研究纪要)。
-  实现见 <code>src/cmd/mcp.rs</code>。本说明中的返回样例为本地实测输出。
+  实现见 <code>src/chatgpt_use/adapters/mcp/remote.py</code>。本说明中的返回样例为本地实测输出。
 </footer>
 </main>
 </body>
