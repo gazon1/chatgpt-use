@@ -404,6 +404,24 @@ def test_a_persistent_shell_is_killed_at_its_timeout(tmp_path: Path) -> None:
     assert "timed out after 1s" in content
 
 
+def test_a_zero_budget_is_unlimited_and_not_an_error(tmp_path: Path) -> None:
+    """`--bash-timeout 0` means "unlimited", and it stays that way.
+
+    The shared library refuses a zero deadline, so the shell translates its
+    own legacy budget at its own boundary. The run the caller gets is the
+    run it got before: no deadline, no error.
+    """
+    ex = ToolExecutor.persistent(
+        cwd=tmp_path,
+        permission_mode=PermissionMode.trusted,
+        state_dir=tmp_path / "state",
+        bash_timeout=0,
+    )
+    content = ex.execute("bash", {"command": "sleep 0.2; echo done"}).content
+    assert "done" in content
+    assert "timed out" not in content
+
+
 # -- approval ----------------------------------------------------------------
 
 

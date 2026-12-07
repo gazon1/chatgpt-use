@@ -307,9 +307,10 @@ forbidden_modules = [
 # The git facade is the one place git runs: GitPython plus its bounded command
 # wrapper. It is an outside thing with no project logic, so it imports nothing
 # but the domain and the bounded-capture leaf — the tools adapter depends on
-# IT, not the other way round. `adapters.process.output` imports nothing of the
-# project, so it is a leaf, not a layer (that is why only `output` is exempt
-# here and the rest of `adapters.process` is not).
+# IT, not the other way round. The leaves of `adapters.process` import nothing
+# of the project, so they are leaves, not a layer (that is why only `output`,
+# `command` and `supervision` are exempt here and the rest of
+# `adapters.process` is not).
 [[tool.importlinter.contracts]]
 name = "the git adapter depends on the domain only"
 type = "forbidden"

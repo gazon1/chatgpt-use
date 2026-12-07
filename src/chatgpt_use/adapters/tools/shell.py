@@ -211,7 +211,7 @@ def _collect(
     the read ends, exactly as it does for git and ripgrep.
     """
     waited = wait_bounded(
-        proc, timeout=timeout, cancelled=cancelled, cap=BASH_OUTPUT_CAP, poll=_POLL
+        proc, timeout=_deadline(timeout), cancelled=cancelled, cap=BASH_OUTPUT_CAP, poll=_POLL
     )
     return ShellResult(
         stdout=waited.stdout,
@@ -232,3 +232,19 @@ def _collect(
         pipe_held=waited.end is End.pipe_held,
         timeout=timeout or 0,
     )
+
+
+def _deadline(timeout: int) -> float | None:
+    """This consumer's budget, in the library's words.
+
+    A zero budget is a REAL value here: `--bash-timeout 0` means "unlimited"
+    (the CLI says so, and the MCP banner prints "no timeout" for it), and
+    today it reaches the wait loop as a zero, which reads as "no deadline".
+    The shared library refuses a non-positive deadline, so the translation
+    happens HERE, at the consumer's boundary: a legacy unlimited budget is
+    `None` there, and "no deadline" is not an error.
+
+    The old behaviour is kept exactly: a zero or a negative budget was, and
+    stays, no deadline.
+    """
+    return float(timeout) if timeout > 0 else None
