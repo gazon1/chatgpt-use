@@ -35,7 +35,7 @@ nothing else.
 | `adapters/browser` | The `chrome-use` subprocess adapter, the DOM probes, the conversation transport, the turn state machine. | `domain`, `infrastructure` |
 | `adapters/tools` | The tool catalog and schemas, the filesystem/shell/search implementations, the permission and approval policy, and the dispatcher the agent loop and the MCP server call. | `domain`, `application` (the ports it implements), `adapters/git` (the one place git runs), `adapters/process.output` (the shared bounded capture) |
 | `adapters/git` | The one place `git` runs: discovery and every command through the shared bounded runner, with hooks, filter drivers and redirectors neutralised. | `domain` |
-| `adapters/process` | The one bounded-capture mechanism every subprocess owner shares (`output.py`, a leaf), and the `handoff` runner over it. | `application` (the port), `domain` |
+| `adapters/process` | The one bounded-capture mechanism every subprocess owner shares (`output.py`, a leaf), the `handoff` runner over it, and the shared library's neutral contracts (`command.py`, `supervision.py` — leaves, ADR 0006). | `application` (the port), `domain` |
 | `adapters/mcp`, `adapters/http` | The MCP servers and the Anthropic-compatible endpoint. | `application`, `domain` |
 | `infrastructure` | The receipt persistence, the surface lock, the paths, the update check, the process-wide SIGTERM owner (`infrastructure/lifecycle.py`, #36). | `domain` |
 | `cli` | The Typer commands and the composition root. | everything — but only to wire |
@@ -106,6 +106,18 @@ behind it.
 
 `tests/python/test_architecture.py` keeps this document and the package in
 step: a layer that appears in the tree without a row here fails the suite.
+
+### The shared library's contracts
+
+`adapters/process/command.py` and `adapters/process/supervision.py` hold the
+two neutral values the shared process library is built on (ADR 0006, issues
+#82 and #83): the IDENTITY of a command (argv, cwd, environment, passed
+descriptors) and the POLICY of a supervised run (deadline, streams, byte
+caps, termination strategy). Both import nothing of this project — they are
+leaves — so #86 can lift them into the standalone package unchanged.
+
+They are not wired into any call site yet: #85 builds chatgpt-use's shell
+facade over them, and #84 gives the library its one typed result.
 
 ### The ports
 
@@ -194,6 +206,7 @@ the note on the two process implementations above.
 - [ADR 0003 — the type checker is `ty`](adr/0003-type-checker-ty.md)
 - [ADR 0004 — the retry loops stay hand-written](adr/0004-retry-loops-stay-hand-written.md)
 - [ADR 0005 — the process layer stays hand-written (`sh` is not adopted)](adr/0005-sh-process-launching.md)
+- [ADR 0006 — the shared process library: command identity and supervision policy](adr/0006-shared-process-library.md)
 - [The migration plan](migration-plan.md) — what is built when
 - [The test suite](testing.md) — what proves each layer
 - [The contract](contract/) — what the behavior is
