@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ from chatgpt_use.adapters.browser.project_ui import Creation, Membership, Projec
 from chatgpt_use.domain.errors import AppError, Submitted
 from chatgpt_use.domain.turn import Deadline
 from chatgpt_use.infrastructure.paths import Paths
-from chatgpt_use.infrastructure.projects import ProjectState
+from chatgpt_use.infrastructure.projects import PendingProject, ProjectState
 
 #: Where the page's own scripts live: the probes in `js/` and the two
 #: UI flows' scripts in `ui/`.
@@ -151,6 +152,7 @@ def test_a_missing_project_is_created_and_read_back() -> None:
         _create_answers(
             lookup=[
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
             ]
         )
@@ -163,6 +165,7 @@ def test_a_missing_project_is_created_and_read_back() -> None:
     assert outcome.id == "gizmo-2"
     assert outcome.creation is Creation.CREATED
     assert chrome.steps == [
+        "lookup",
         "lookup",
         "open_new",
         "name_field",
@@ -222,6 +225,7 @@ def test_the_lookup_waits_for_the_list_to_render() -> None:
             lookup=[
                 {"ok": False, "error": "no project", "count": 0},
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
             ]
         )
@@ -234,6 +238,7 @@ def test_the_lookup_waits_for_the_list_to_render() -> None:
     assert outcome.id == "gizmo-2"
     assert outcome.creation is Creation.CREATED
     assert chrome.steps == [
+        "lookup",
         "lookup",
         "lookup",
         "open_new",
@@ -251,6 +256,7 @@ def test_a_step_that_touched_nothing_is_asked_again() -> None:
         _create_answers(
             lookup=[
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
             ],
             open_new=[
@@ -267,6 +273,7 @@ def test_a_step_that_touched_nothing_is_asked_again() -> None:
     assert outcome.id == "gizmo-2"
     assert outcome.creation is Creation.CREATED
     assert chrome.steps == [
+        "lookup",
         "lookup",
         "open_new",
         "open_new",
@@ -294,6 +301,7 @@ def test_a_step_that_may_have_clicked_is_not_asked_again() -> None:
     assert outcome.id == ""
     assert chrome.steps == [
         "lookup",
+        "lookup",
         "open_new",
         "cleanup",
     ], "the failed step must not be tried again"
@@ -304,6 +312,7 @@ def test_a_created_project_is_waited_for_and_never_created_twice() -> None:
     chrome = FakeChrome(
         _create_answers(
             lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
@@ -318,6 +327,7 @@ def test_a_created_project_is_waited_for_and_never_created_twice() -> None:
     assert outcome.id == "gizmo-2"
     assert chrome.steps.count("open_new") == 1, "a project is created once"
     assert chrome.steps == [
+        "lookup",
         "lookup",
         "open_new",
         "name_field",
@@ -420,6 +430,7 @@ def test_a_created_project_gives_the_right_to_create_it_back() -> None:
         _create_answers(
             lookup=[
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
             ]
         )
@@ -492,6 +503,244 @@ def test_a_run_that_cannot_take_the_right_does_not_open_the_dialog(paths: Paths)
 
     assert outcome.creation is Creation.UNKNOWN
     assert "open_new" not in chrome.steps, "the dialog was opened on a state that cannot be read"
+
+
+def test_a_run_whose_list_catches_up_finds_the_project_the_other_run_created(paths: Paths) -> None:
+    """A creation the page confirmed is a project that exists.
+
+    The list of this tab does not show the project yet, but the notes do:
+    a run created it and the page showed it. The list is asked again --
+    and when it shows the project, that is the project, and the note is
+    forgotten: the next run finds it in the list.
+    """
+    projects = ProjectState(paths)
+    projects.settle("chatgpt-use", "gizmo-2")
+    chrome = FakeChrome(
+        {
+            "lookup": [
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ]
+        }
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.id == "gizmo-2"
+    assert outcome.creation is Creation.NOT_CREATED
+    assert chrome.clicks == [], "a project that is already there was created again"
+    assert projects.created("chatgpt-use") is None, "the note of the creation was not forgotten"
+
+
+def test_a_run_that_cannot_take_the_right_asks_the_list_again() -> None:
+    """The right was taken in between: the list is read again.
+
+    The first read of the list said that the project is not there, and
+    somebody else took the right to create it in between. The list is
+    read again -- the world moves -- and if it shows the project now,
+    that is the project.
+    """
+
+    class TakenState(ProjectState):
+        """A state whose right is held by somebody else."""
+
+        def pending(self, name: str) -> PendingProject | None:
+            return None
+
+        def claim(self, name: str, at: float | None = None) -> bool:
+            return False
+
+    chrome = FakeChrome(
+        {
+            "lookup": [
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ]
+        }
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, TakenState()).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.id == "gizmo-2"
+    assert outcome.creation is Creation.NOT_CREATED
+    assert chrome.clicks == [], "the create control was pressed without the right to press it"
+
+
+class _Overlapping:
+    """A run that goes on in a thread, so two runs can overlap.
+
+    The runs of this test have to meet: one of them reads the notes
+    while the other one is creating the project. A thread is what lets
+    them be in the same place at the same time.
+    """
+
+    def __init__(self, what: Any) -> None:
+        self._what = what
+        self._answered: dict[str, Any] = {}
+        self._thread = threading.Thread(target=self._target)
+        self._thread.start()
+
+    def _target(self) -> None:
+        self._answered["value"] = self._what()
+
+    def join(self) -> Any:
+        """Wait for the run, and hand back what it answered."""
+        self._thread.join(timeout=30)
+        assert not self._thread.is_alive(), "the run did not finish"
+        return self._answered.get("value")
+
+
+def _late_run(paths: Paths, read: threading.Event, created: threading.Event) -> ProjectState:
+    """The state of a run that was late.
+
+    It read the notes BEFORE the other run created the project, and it
+    takes the right afterwards: that is the interleaving that makes a
+    duplicate possible, and it is made on purpose here.
+    """
+
+    class LateState(ProjectState):
+        def pending(self, name: str) -> PendingProject | None:
+            read.set()
+            return super().pending(name)
+
+        def claim(self, name: str, at: float | None = None) -> bool:
+            assert created.wait(timeout=30), "the other run did not create the project"
+            return super().claim(name, at)
+
+    return LateState(paths)
+
+
+def test_a_run_that_read_the_list_before_the_project_was_created_does_not_create_it(
+    paths: Paths,
+) -> None:
+    """The list of one run may be behind the world; the notes are not.
+
+    The second run read the list BEFORE the first run created the
+    project, so its own list still says that the project is not there.
+    It reads the notes again, finds that the project was created, and
+    does not press the create control: a second project with the same
+    name is not a smaller mistake than an unknown one.
+    """
+    read = threading.Event()
+    created = threading.Event()
+
+    class EarlyChrome(FakeChrome):
+        """The page of the run that creates the project.
+
+        Its first read of the list waits for the other run's read of the
+        notes: the other run's list is then certainly the one it was
+        before the creation.
+        """
+
+        async def eval(self, js: str, *, timeout: float) -> Any:
+            if 'step: "lookup"' in js:
+                assert read.wait(timeout=30), "the other run did not read the notes"
+            return await super().eval(js, timeout=timeout)
+
+    early = EarlyChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ]
+        )
+    )
+    late = FakeChrome({"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]})
+
+    def create_it() -> ProjectOutcome:
+        outcome = asyncio.run(
+            ChromeUsePage(early, ProjectState(paths)).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+        created.set()
+        return outcome
+
+    def look_it_up() -> ProjectOutcome:
+        return asyncio.run(
+            ChromeUsePage(late, _late_run(paths, read, created)).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    late_run = _Overlapping(look_it_up)
+    made = create_it()
+    again = late_run.join()
+
+    assert made.creation is Creation.CREATED, made.detail
+    assert early.clicks, "the create control was never pressed"
+    assert again.creation is Creation.UNKNOWN, again.detail
+    assert "created" in again.detail, again.detail
+    assert late.clicks == [], "a second project with the same name was created"
+    assert "open_new" not in late.steps, "the create control was pressed again"
+
+
+def test_three_runs_of_one_name_create_one_project(paths: Paths) -> None:
+    """Three runs that want one name: the create control is pressed once.
+
+    The two late runs both read the list before the project was created,
+    and both read the notes before it was: neither of them may press the
+    create control.
+    """
+    read = threading.Event()
+    created = threading.Event()
+
+    class EarlyChrome(FakeChrome):
+        async def eval(self, js: str, *, timeout: float) -> Any:
+            if 'step: "lookup"' in js:
+                assert read.wait(timeout=30), "the other run did not read the notes"
+            return await super().eval(js, timeout=timeout)
+
+    early = EarlyChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ]
+        )
+    )
+    behind = [
+        FakeChrome({"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]})
+        for _ in range(2)
+    ]
+
+    def create_it() -> ProjectOutcome:
+        outcome = asyncio.run(
+            ChromeUsePage(early, ProjectState(paths)).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+        created.set()
+        return outcome
+
+    def look_it_up(late: FakeChrome) -> ProjectOutcome:
+        return asyncio.run(
+            ChromeUsePage(late, _late_run(paths, read, created)).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    late_runs = [_Overlapping(lambda late=late: look_it_up(late)) for late in behind]
+    made = create_it()
+    again = [run.join() for run in late_runs]
+
+    assert made.creation is Creation.CREATED, made.detail
+    assert len(early.clicks) == 1, "the create control was pressed more than once"
+    for outcome in again:
+        assert outcome.creation is Creation.UNKNOWN, outcome.detail
+    for late in behind:
+        assert late.clicks == [], "a second project with the same name was created"
+        assert "open_new" not in late.steps, "the create control was pressed again"
 
 
 def test_a_membership_the_page_cannot_say_is_an_unknown() -> None:

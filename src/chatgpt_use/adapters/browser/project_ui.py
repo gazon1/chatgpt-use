@@ -37,8 +37,9 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
+from ...domain.errors import AppError
 from ...domain.models import ProjectStateError
-from ...infrastructure.projects import PendingProject, ProjectState
+from ...infrastructure.projects import CreatedProject, PendingProject, ProjectState
 from .js_assets import json_value, render
 from .scripts import BrowserAction, ScriptRunner, as_int, as_text, until_read
 from .ui_steps import UiOperation, UiSteps
@@ -161,6 +162,19 @@ def _membership(data: dict[str, Any]) -> Membership:
     return Membership.UNKNOWN
 
 
+def _read_lookup(data: dict[str, Any]) -> tuple[str | None, bool, bool]:
+    """What a lookup answered: the id, whether the name is ambiguous, and
+    whether the list of projects has rendered.
+
+    A list that has not rendered says nothing about the name: the absence
+    of the name in it is not evidence, and the run does not create on that
+    ground.
+    """
+    if data.get("ok"):
+        return as_text(data.get("id")), False, True
+    return None, as_int(data.get("count")) > 1, bool(data.get("ready"))
+
+
 def _when(at: float) -> str:
     """The moment of a run, in words a person can read."""
     return datetime.fromtimestamp(at, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -209,106 +223,207 @@ class ProjectUi(UiSteps):
         that nothing was pressed -- and it is NOT given back because it is
         old: an unknown outcome does not become safe to repeat because
         time passed.
+
+        The list is read AGAIN after the claim, because the world may
+        have moved while the right was being taken: another run may have
+        created the project in between, and the list this run read first
+        may still show what it showed before that. A creation that the
+        page confirmed is remembered in the notes with the id of the
+        project, so a run whose own list is behind does not make a second
+        project of that name either.
         """
-        async with self.operation(deadline) as op:
-            found, ambiguous, rendered = await self._await_list(op, name, deadline)
-            if ambiguous:
-                # Two projects with that name: neither is the one asked for, and
-                # creating a third would only hide the problem.
-                return ProjectOutcome(
-                    creation=Creation.NOT_CREATED,
-                    detail=f"two projects are named {name!r}",
-                )
-            if found is not None:
-                # The project is there. A creation of it that was never
-                # confirmed is settled now: the page shows the project.
-                self._release(name)
-                return ProjectOutcome(id=found, creation=Creation.NOT_CREATED)
-            if not rendered:
-                # The list never rendered: the absence of the name is not
-                # evidence, so nothing is created -- and nothing is claimed.
-                return ProjectOutcome(
-                    creation=Creation.UNKNOWN,
-                    detail="the list of projects did not render",
-                )
+        try:
+            async with self.operation(deadline) as op:
+                return await self._scenario(op, name, deadline)
+        except AppError as exc:
+            # The page holds more state than it can be asked to give back,
+            # so the run cannot work on it: nothing is created, and the
+            # run says what it cannot tell.
+            return ProjectOutcome(creation=Creation.UNKNOWN, detail=exc.message)
+
+    async def _scenario(self, op: UiOperation, name: str, deadline: float) -> ProjectOutcome:
+        """The one scenario of a name: look it up, take the right, look
+        again, and only then create it.
+
+        The order matters, and it is the whole point of the flow:
+
+        1. the list is read -- the project may be there already;
+        2. the right to create it is TAKEN, before the create control is
+           handed to the browser, so that two runs cannot both press it;
+        3. the list is read AGAIN, because the world may have moved
+           while the right was being taken: another run may have created
+           the project in the meantime, and the list this run looked at
+           first may still show what it showed before that;
+        4. only then the create control is pressed.
+
+        The second read is a fresh read of the page, not the answer of
+        the first one. What the two runs cannot settle between them is
+        settled by the state file: the right to create a name is taken
+        once, and a creation that the page confirmed is remembered, so a
+        run that cannot see the project does not make a second one of
+        that name.
+        """
+        found, ambiguous, rendered = await self._await_list(op, name, deadline)
+        if ambiguous:
+            # Two projects with that name: neither is the one asked for, and
+            # creating a third would only hide the problem.
+            return ProjectOutcome(
+                creation=Creation.NOT_CREATED,
+                detail=f"two projects are named {name!r}",
+            )
+        if found is not None:
+            # The project is there. A creation of it that was never
+            # confirmed is settled now: the page shows the project.
+            self._settled(name)
+            return ProjectOutcome(id=found, creation=Creation.NOT_CREATED)
+        if not rendered:
+            # The list never rendered: the absence of the name is not
+            # evidence, so nothing is created -- and nothing is claimed.
+            return ProjectOutcome(
+                creation=Creation.UNKNOWN,
+                detail="the list of projects did not render",
+            )
+        try:
+            pending = self._pending(name)
+            created = self._created(name)
+        except ProjectStateError:
+            # The state of the pending creations could not be read, so
+            # the run cannot say that no creation of this name is in
+            # flight. Nothing is created on that ground.
+            return ProjectOutcome(
+                creation=Creation.UNKNOWN,
+                detail="the pending creations could not be read",
+            )
+        if created is not None:
+            # An earlier run pressed the create control and the page SHOWED
+            # the project: the project exists, and this is its id. The list
+            # this run read may still show what it showed before that
+            # creation -- so the list is asked again, and if it still does
+            # not show the project, the run says so. Either way no second
+            # project of that name is made.
+            fresh = await self._fresh_lookup(op, name)
+            if fresh[0] is not None:
+                self._settled(name)
+                return ProjectOutcome(id=fresh[0], creation=Creation.NOT_CREATED)
+            return ProjectOutcome(
+                creation=Creation.UNKNOWN,
+                detail=(
+                    f"a run of {_when(created.at)} created {name!r} and the page showed it "
+                    f"as {created.project_id!r}; the list of projects does not show it now, "
+                    "and no second project with that name is created"
+                ),
+            )
+        if pending is not None:
+            # RECONCILIATION. A previous run took the right to create
+            # this project and never learned what came of it. The
+            # page's list has rendered and does not show the project,
+            # so the outcome of that creation is still not established
+            # -- and a second project with the same name is not
+            # created on the strength of it. The claim is NOT given
+            # back because it is old: an unknown outcome does not
+            # become safe to repeat because time passed.
+            return ProjectOutcome(
+                creation=Creation.UNKNOWN,
+                detail=(
+                    f"a run of {_when(pending.at)} took the right to create {name!r} "
+                    "and never learned whether the project was made, and the list "
+                    "does not show it now; no second project with that name is created"
+                    f"{self._where}"
+                ),
+            )
+        try:
+            claimed = self._claim(name)
+        except ProjectStateError:
+            # The right to create the project could not be taken, so
+            # the run cannot say that nobody else is creating it. No
+            # create control is pressed on that ground.
+            return ProjectOutcome(
+                creation=Creation.UNKNOWN,
+                detail="the right to create the project could not be taken",
+            )
+        if not claimed:
+            # Another run holds the right -- or has taken it and used it
+            # since the list was read. The list is asked again: it may
+            # have caught up with the project that was made in the
+            # meantime. Either way this run does not press the create
+            # control: the right to create a name is taken once, and the
+            # list of this tab may still show what it showed before the
+            # other run created the project.
+            fresh = await self._fresh_lookup(op, name)
+            if fresh[0] is not None:
+                self._settled(name)
+                return ProjectOutcome(id=fresh[0], creation=Creation.NOT_CREATED)
             try:
-                pending = self._pending(name)
+                made = self._created(name)
             except ProjectStateError:
-                # The state of the pending creations could not be read, so
-                # the run cannot say that no creation of this name is in
-                # flight. Nothing is created on that ground.
-                return ProjectOutcome(
-                    creation=Creation.UNKNOWN,
-                    detail="the pending creations could not be read",
-                )
-            if pending is not None:
-                # RECONCILIATION. A previous run took the right to create
-                # this project and never learned what came of it. The
-                # page's list has rendered and does not show the project,
-                # so the outcome of that creation is still not established
-                # -- and a second project with the same name is not
-                # created on the strength of it. The claim is NOT given
-                # back because it is old: an unknown outcome does not
-                # become safe to repeat because time passed.
-                note = self._projects.path
-                how = (
-                    f"; the note is in {note}"
-                    if note is not None
-                    else "; the note is kept in this process only"
-                )
+                made = None
+            if made is not None:
                 return ProjectOutcome(
                     creation=Creation.UNKNOWN,
                     detail=(
-                        f"a run of {_when(pending.at)} took the right to create {name!r} "
-                        "and never learned whether the project was made, and the list "
-                        "does not show it now; no second project with that name is created"
-                        f"{how}"
+                        f"a run of {_when(made.at)} created {name!r} and the page showed it "
+                        f"as {made.project_id!r}; the list of projects does not show it now, "
+                        "and no second project with that name is created"
                     ),
                 )
-            try:
-                claimed = self._claim(name)
-            except ProjectStateError:
-                # The right to create the project could not be taken, so
-                # the run cannot say that nobody else is creating it. No
-                # create control is pressed on that ground.
-                return ProjectOutcome(
-                    creation=Creation.UNKNOWN,
-                    detail="the right to create the project could not be taken",
-                )
-            if not claimed:
-                # Another run holds the right: it is creating the project,
-                # or it cannot tell what came of it. Either way this run
-                # does not press the create control.
-                return ProjectOutcome(
-                    creation=Creation.UNKNOWN,
-                    detail=(
-                        f"another run holds the right to create {name!r}; "
-                        "no second project with that name is created"
-                    ),
-                )
-            pressed, confirmed = await self._create(op, name, deadline)
-            if not pressed:
-                # Nothing was pressed that could have made a project.
-                return ProjectOutcome(
-                    creation=Creation.NOT_CREATED,
-                    detail="the create control was not pressed",
-                )
-            found, ambiguous = await self._await_name(op, name, deadline)
-            if ambiguous or found is None:
-                # The project was created but the page does not show it: the
-                # run cannot say which project it made. The claim stays, so
-                # that the next run reconciles it instead of creating a
-                # second project with the same name.
-                how = "; the page confirmed the press" if confirmed else ""
-                return ProjectOutcome(
-                    creation=Creation.UNKNOWN,
-                    detail=(
-                        f"the project {name!r} was created and the list of projects "
-                        f"does not show it yet{how}"
-                    ),
-                )
+            return ProjectOutcome(
+                creation=Creation.UNKNOWN,
+                detail=(
+                    f"another run holds the right to create {name!r}; "
+                    "no second project with that name is created"
+                ),
+            )
+        # The right is ours. The list is asked again before anything is
+        # created: the run read it before it took the right, and the world
+        # may have moved in between.
+        fresh = await self._fresh_lookup(op, name)
+        if fresh[0] is not None:
+            # The project is there after all -- somebody else made it, or
+            # the list has caught up. The right goes back: nothing is
+            # created, and the next run finds the project.
+            self._settled(name)
+            return ProjectOutcome(id=fresh[0], creation=Creation.NOT_CREATED)
+        if fresh[1]:
             self._release(name)
-            return ProjectOutcome(id=found, creation=Creation.CREATED)
+            return ProjectOutcome(
+                creation=Creation.NOT_CREATED,
+                detail=f"two projects are named {name!r}",
+            )
+        if not fresh[2]:
+            # The list does not show what it holds: the run cannot say
+            # that the project is not there, and it does not create on
+            # that ground. The claim stays: nobody may press the create
+            # control while the run cannot see the list.
+            return ProjectOutcome(
+                creation=Creation.UNKNOWN,
+                detail="the list of projects did not render",
+            )
+        pressed, confirmed = await self._create(op, name, deadline)
+        if not pressed:
+            # Nothing was pressed that could have made a project.
+            return ProjectOutcome(
+                creation=Creation.NOT_CREATED,
+                detail="the create control was not pressed",
+            )
+        found, ambiguous = await self._await_name(op, name, deadline)
+        if ambiguous or found is None:
+            # The project was created but the page does not show it: the
+            # run cannot say which project it made. The claim stays, so
+            # that the next run reconciles it instead of creating a
+            # second project with the same name.
+            how = "; the page confirmed the press" if confirmed else ""
+            return ProjectOutcome(
+                creation=Creation.UNKNOWN,
+                detail=(
+                    f"the project {name!r} was created and the list of projects "
+                    f"does not show it yet{how}"
+                ),
+            )
+        # The page showed the project: it exists, and this is its id.
+        # The claim goes and the creation comes, so that a run that
+        # cannot see the project does not make a second one of that name.
+        self._settle(name, found)
+        return ProjectOutcome(id=found, creation=Creation.CREATED)
 
     async def find_project(self, name: str, deadline: float) -> str | None:
         """The id of the project called `name`, if the page's own list holds it.
@@ -318,11 +433,16 @@ class ProjectUi(UiSteps):
         project of that name -- which includes "the list has not rendered",
         because neither state gives a project to work with.
         """
-        async with self.operation(deadline) as op:
-            found, ambiguous, _ = await self._await_list(op, name, deadline)
-            if ambiguous:
-                return None
-            return found
+        try:
+            async with self.operation(deadline) as op:
+                found, ambiguous, _ = await self._await_list(op, name, deadline)
+                if ambiguous:
+                    return None
+                return found
+        except AppError:
+            # A lookup that cannot run says nothing about the name, and a
+            # caller that cannot tell must not act on the absence.
+            return None
 
     async def verify_membership(self, convo_id: str, name: str, deadline: float) -> Membership:
         """Where the page says the conversation lives, in the project `name`.
@@ -349,11 +469,14 @@ class ProjectUi(UiSteps):
         if not gizmo:
             return Membership.UNKNOWN
         window = min(deadline, time.monotonic() + MEMBER_WINDOW)
-        async with self.operation(window) as op:
-            state = await self._membership_of(
-                op, window, convo_id=convo_id, gizmo_id=gizmo, name=name
-            )
-        return state
+        try:
+            async with self.operation(window) as op:
+                return await self._membership_of(
+                    op, window, convo_id=convo_id, gizmo_id=gizmo, name=name
+                )
+        except AppError:
+            # The page cannot be asked: the membership is not established.
+            return Membership.UNKNOWN
 
     async def _await_list(
         self, op: UiOperation, name: str, deadline: float
@@ -376,9 +499,18 @@ class ProjectUi(UiSteps):
             return bool(data.get("ok")) or as_int(data.get("count")) > 1 or bool(data.get("ready"))
 
         data = await until_read(deadline, attempt, done)
-        if data.get("ok"):
-            return as_text(data.get("id")), False, True
-        return None, as_int(data.get("count")) > 1, bool(data.get("ready"))
+        return _read_lookup(data)
+
+    async def _fresh_lookup(self, op: UiOperation, name: str) -> tuple[str | None, bool, bool]:
+        """The list of projects, read once, NOW.
+
+        A read of the page is cheap and it changes nothing, so it is asked
+        even when the deadline is nearly gone. It is asked when the world
+        may have moved since the last read -- after the right to create
+        the project was taken -- and its answer is what the run goes by.
+        """
+        data = await op.probe("lookup", True, name=name)
+        return _read_lookup(data)
 
     async def _await_name(
         self, op: UiOperation, name: str, deadline: float
@@ -435,7 +567,7 @@ class ProjectUi(UiSteps):
         return pressed, confirmed
 
     def _pending(self, name: str) -> PendingProject | None:
-        """The creation of `name` that was never confirmed, if there is one.
+        """The claim on the name, if a run holds one.
 
         A state that cannot be read is not a state that says nothing
         happened: it is a state this tool cannot trust, and the run has to
@@ -443,10 +575,62 @@ class ProjectUi(UiSteps):
         """
         return self._projects.pending(name)
 
+    def _created(self, name: str) -> CreatedProject | None:
+        """The creation of the name that the page confirmed, if there is one."""
+        return self._projects.created(name)
+
+    def _settle(self, name: str, project_id: str) -> None:
+        """Record the creation of the name and give the claim back.
+
+        The page showed the project, so it exists: the id is written down
+        and the claim goes, in one write. A run that finds neither would
+        take the right and create a second project of a name the page
+        already showed.
+        """
+        try:
+            self._projects.settle(name, project_id)
+        except ProjectStateError:
+            # The creation could not be written down. The claim stays as
+            # it is -- and the run says so, because a creation that is not
+            # written down is a creation the next run cannot see.
+            return
+
+    def _forget(self, name: str) -> None:
+        """Forget the creation of the name: the page shows the project.
+
+        A creation that the page showed is not a thing to remember once
+        the page shows it again -- the project is there, and the next run
+        finds it in the list.
+        """
+        try:
+            self._projects.forget(name)
+        except ProjectStateError:
+            # The note stays: a run that cannot read it does not create a
+            # second project of the name.
+            return
+
+    def _settled(self, name: str) -> None:
+        """The creation of the name is settled: the page shows the project.
+
+        The claim goes and the note of the creation goes with it: the
+        project is there, and the next run finds it in the list. A claim
+        that is left behind would block a name that needs no blocking.
+        """
+        self._release(name)
+        self._forget(name)
+
+    @property
+    def _where(self) -> str:
+        """Where the notes of the pending creations live."""
+        note = self._projects.path
+        if note is None:
+            return "; the note is kept in this process only"
+        return f"; the note is in {note}"
+
     def _release(self, name: str) -> None:
         """Give the claim of `name` back: it was settled, or nothing was pressed."""
         try:
-            self._projects.clear(name)
+            self._projects.release(name)
         except ProjectStateError:
             # The claim stays: the next run reconciles it instead of
             # creating a second project with the same name.

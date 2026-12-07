@@ -21,6 +21,7 @@ from chatgpt_use.adapters.browser.conversation_title import ConversationTitleUi
 from chatgpt_use.adapters.browser.project_ui import ProjectUi
 from chatgpt_use.adapters.browser.scripts import MIN_BUDGET
 from chatgpt_use.adapters.browser.ui_steps import CLEANUP_BUDGET, STALE_LIMIT, UiOperation
+from chatgpt_use.domain.errors import AppError
 
 #: The selector of a target, with the operation's id in it. The id is
 #: random, so the answers write a placeholder and the port fills in the
@@ -289,11 +290,13 @@ def test_a_cleanup_that_reaches_the_page_clears_the_names_it_carried() -> None:
     assert 'stale: ""' in cleanups[-1], cleanups[-1]
 
 
-def test_a_cleanup_that_fails_often_does_not_grow_without_end() -> None:
-    """The names of the expired operations are a safety net, not a store.
+def test_the_names_of_the_expired_operations_are_never_dropped() -> None:
+    """A name that is dropped is a state the page holds for ever.
 
-    A browser that never answers would otherwise leave a name for every
-    operation of the run, and the list would grow with the run.
+    The page still holds the state of every operation whose cleanup did
+    not reach it, and only a name can make the page give it back. So
+    the names are not trimmed: the list grows to the limit -- and the
+    run stops there, rather than forgetting what is left.
     """
     scripts: list[str] = []
 
@@ -308,12 +311,52 @@ def test_a_cleanup_that_fails_often_does_not_grow_without_end() -> None:
     port = BrokenPort({"menu": [{"ok": True}]})
     ui = ConversationTitleUi(port)
 
-    for _ in range(STALE_LIMIT + 5):
+    for _ in range(STALE_LIMIT):
         asyncio.run(ui.rename("#3373", "convo-1", _deadline()))
 
+    with pytest.raises(AppError) as raised:
+        asyncio.run(ui.rename("#3373", "convo-1", _deadline()))
+
+    assert "reload the page" in raised.value.message, raised.value.message
     cleanups = [script for script in scripts if 'step: "cleanup"' in script]
     names = cleanups[-1].split('stale: "')[1].split('"')[0].split(",")
     assert len(names) == STALE_LIMIT, names
+    assert len(set(names)) == STALE_LIMIT, "a name was dropped"
+
+
+def test_the_state_of_the_expired_operations_is_taken_back_when_the_page_answers() -> None:
+    """The page that answers again takes back the state of all of them.
+
+    The run that finds the limit asks the page for the state of every
+    operation that is over -- and only those -- and the page takes it
+    back. The run goes on, and the next cleanup carries no names.
+    """
+    scripts: list[str] = []
+
+    class FlakyPort(RecordingPort):
+        broken = True
+
+        async def __call__(self, script: str, timeout: float) -> Any:
+            scripts.append(script)
+            if 'step: "cleanup"' in script and self.broken:
+                self.steps.append("cleanup")
+                raise OSError("the browser is gone")
+            return await super().__call__(script, timeout)
+
+    port = FlakyPort(_rename_answers())
+    ui = ConversationTitleUi(port)
+
+    for _ in range(STALE_LIMIT):
+        asyncio.run(ui.rename("#3373", "convo-1", _deadline()))
+
+    port.broken = False
+    assert asyncio.run(ui.rename("#3373", "convo-1", _deadline())) is True
+
+    cleanups = [script for script in scripts if 'step: "cleanup"' in script]
+    swept = cleanups[-2]
+    names = swept.split('stale: "')[1].split('"')[0].split(",")
+    assert len(set(names)) == STALE_LIMIT, names
+    assert 'stale: ""' in cleanups[-1], cleanups[-1]
 
 
 def test_a_control_the_page_cannot_see_is_not_pressed() -> None:

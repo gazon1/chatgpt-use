@@ -519,6 +519,7 @@ def test_the_project_controls_are_pressed_by_the_browser() -> None:
         {
             "lookup": [
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
             ],
             "open_new": [

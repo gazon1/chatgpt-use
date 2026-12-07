@@ -28,6 +28,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from ...domain.errors import AppError, ErrorKind
 from .scripts import (
     MIN_BUDGET,
     BrowserAction,
@@ -65,10 +66,11 @@ CLEANUP_BUDGET = 2.0
 
 #: How many operations whose cleanup the page did not take are remembered.
 #:
-#: The list is a safety net, not a store: it holds the ids of the
-#: operations this process knows are over and whose state the page still
-#: holds. A browser that never answers would otherwise grow it without
-#: end, and the ids are of no use once the page cannot be asked at all.
+#: The list is never trimmed: an id that is dropped is a state the page
+#: holds for as long as the tab lives, and nobody would ever name it
+#: again. The limit is where the run stops asking the page to do
+#: anything: the page holds the state of that many operations, and a run
+#: that cannot get it back says so and asks for a page that is fresh.
 STALE_LIMIT = 64
 
 logger = logging.getLogger(__name__)
@@ -307,7 +309,21 @@ class UiSteps:
 
         The operation gives back what it left behind when it ends, so the
         next operation in the same tab starts from nothing.
+
+        The state of the operations that are over and that the page did
+        not take back is never forgotten: the page still holds it, and
+        only a name can make the page give it back. So when there is more
+        of that state than the limit allows, the page is asked for it
+        once -- and a page that still does not answer stops the run,
+        because a run that piles more state onto a page that cannot be
+        cleaned is not a run that finishes.
         """
+        if len(self._stale) >= STALE_LIMIT and not await self._sweep(deadline):
+            raise AppError(
+                ErrorKind.error,
+                f"the page holds the state of {len(self._stale)} operations whose cleanup "
+                "did not reach it; reload the page and run again",
+            )
         op = UiOperation(
             operation_id=uuid.uuid4().hex[:12],
             deadline=deadline,
@@ -325,5 +341,28 @@ class UiSteps:
                 # ones that were left over.
                 self._stale.clear()
             else:
+                # The name is kept: the page still holds the state, and a
+                # name that is dropped is a state nobody gives back.
                 self._stale.append(op.operation_id)
-                del self._stale[:-STALE_LIMIT]
+
+    async def _sweep(self, deadline: float) -> bool:
+        """Ask the page to take back the state of the operations that are over.
+
+        Only the ones that are known to be over are named, so nothing that
+        may still be running is touched. The answer is whether the page
+        took them back: it did not, the names stay, and the run stops
+        rather than piling more state onto a page that cannot be cleaned.
+        """
+        op = UiOperation(
+            operation_id=uuid.uuid4().hex[:12],
+            deadline=deadline,
+            run=self._run,
+            render=self._render,
+            click=self._click,
+            press=self._press,
+            stale=tuple(self._stale),
+        )
+        if not await op.cleanup():
+            return False
+        self._stale.clear()
+        return True

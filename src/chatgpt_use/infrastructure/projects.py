@@ -1,9 +1,17 @@
-"""The creations of projects that were never confirmed: `projects.json`.
+"""The creations of projects this tool could not confirm: `projects.json`.
 
-The entry of a name is a CLAIM: the right to create the project of that
-name was taken by a run, and the outcome of that creation was never
+The file holds two mappings, and both are about the NAME of a project.
+
+`pending` holds the CLAIMS: the right to create a project of that name
+was taken by a run, and the outcome of that creation was never
 established. A run that takes the claim presses the Create control; a run
 that finds the claim does not press it, and says that it cannot tell.
+
+`created` holds the CREATIONS that were confirmed: the run pressed the
+Create control and the page SHOWED the project afterwards, and this is its
+id. The entry stays until a run looks the project up and finds it -- the
+list of projects may show what it showed before the creation, and a run
+that cannot see the project must not make a second one of that name.
 
 The claim is taken BEFORE the create control is handed to the browser, so
 two runs cannot both press it: the check and the write happen together
@@ -12,21 +20,23 @@ page shows the project, or when it is established that nothing was pressed.
 It is NOT given back because it is old: an unknown outcome does not become
 safe to repeat because time passed.
 
-The entry is small: the exact name of the project and the time of the
-operation. It is written atomically and guarded by the file lock the other
-durable state uses, so two runs cannot write it at the same time and lose
-one of the entries.
+An entry that is not what it claims to be -- not an object, a name that is
+not the name of its key, a time that is not a time -- is a state this tool
+cannot trust, and it is reported as such: the run says that it cannot tell,
+and creates nothing.
 
 This is not a workflow. There is no state machine and no scheduler here:
-the entry says one thing -- a creation of this name may have happened --
-and the run that reads it decides what to do about it.
+an entry says one thing -- a creation of this name may have happened, or
+did happen -- and the run that reads it decides what to do about it.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +45,7 @@ from . import atomic
 from .filelock import LockTimeoutError, file_lock
 from .paths import Paths
 
-__all__ = ["PendingProject", "ProjectState"]
+__all__ = ["CreatedProject", "PendingProject", "ProjectState"]
 
 #: How long a run waits for the note's lock. The note is small and it is
 #: held for a moment, so a lock that cannot be taken is a state that
@@ -45,13 +55,33 @@ LOCK_TIMEOUT = 5.0
 
 @dataclass(frozen=True, slots=True)
 class PendingProject:
-    """A creation of a project whose outcome was never established."""
+    """A claim on the right to create a project of that name."""
 
     name: str
     at: float
 
     def to_json(self) -> dict[str, Any]:
         return {"name": self.name, "at": self.at}
+
+
+@dataclass(frozen=True, slots=True)
+class CreatedProject:
+    """A creation that the page confirmed, with the id of the project."""
+
+    name: str
+    at: float
+    project_id: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {"name": self.name, "at": self.at, "id": self.project_id}
+
+
+@dataclass(frozen=True, slots=True)
+class _Notes:
+    """What the file holds: the claims and the confirmed creations."""
+
+    pending: dict[str, Any]
+    created: dict[str, Any]
 
 
 class ProjectState:
@@ -66,6 +96,7 @@ class ProjectState:
     def __init__(self, paths: Paths | None = None) -> None:
         self._paths = paths
         self._memory: dict[str, PendingProject] = {}
+        self._created: dict[str, CreatedProject] = {}
 
     @property
     def path(self) -> Path | None:
@@ -73,7 +104,7 @@ class ProjectState:
         return self._paths.projects_file if self._paths else None
 
     def pending(self, name: str) -> PendingProject | None:
-        """The creation of `name` that was never confirmed, if there is one.
+        """The claim on the name `name`, if there is one.
 
         A state that cannot be read is not a state that says nothing
         happened: an entry that is not what it claims to be is a state
@@ -82,10 +113,28 @@ class ProjectState:
         path = self.path
         if path is None:
             return self._memory.get(name)
-        entry = self._read(path).get(name)
+        notes = self._read(path)
+        entry = notes.pending.get(name)
         if entry is None:
             return None
-        return self._entry(name, entry)
+        return self._claim_entry(name, entry)
+
+    def created(self, name: str) -> CreatedProject | None:
+        """The creation of `name` that the page confirmed, if there is one.
+
+        The project exists -- the page showed it -- and this is its id.
+        The entry stays until a run looks the project up and finds it: the
+        list may show what it showed before the creation, and a run that
+        cannot see the project must not make a second one of that name.
+        """
+        path = self.path
+        if path is None:
+            return self._created.get(name)
+        notes = self._read(path)
+        entry = notes.created.get(name)
+        if entry is None:
+            return None
+        return self._created_entry(name, entry)
 
     def claim(self, name: str, at: float | None = None) -> bool:
         """Take the right to create the project called `name`.
@@ -95,6 +144,9 @@ class ProjectState:
         is told that somebody else holds it. The answer is whether this
         run took it.
 
+        A name that was CREATED holds the right too -- nobody may make a
+        second project of a name the page already showed.
+
         A state that cannot be read or written is not a state that says
         nothing happened: it is a state this tool cannot trust, and it is
         reported as such.
@@ -102,23 +154,52 @@ class ProjectState:
         when = time.time() if at is None else at
         path = self.path
         if path is None:
-            if name in self._memory:
+            if name in self._memory or name in self._created:
                 return False
             self._memory[name] = PendingProject(name=name, at=when)
             return True
         try:
             with file_lock(path, timeout=LOCK_TIMEOUT):
                 notes = self._read(path)
-                if name in notes:
+                if name in notes.pending or name in notes.created:
                     return False
-                notes[name] = PendingProject(name=name, at=when).to_json()
+                notes.pending[name] = PendingProject(name=name, at=when).to_json()
                 self._write(path, notes)
         except LockTimeoutError as exc:
             raise ProjectStateError(f"could not claim the pending projects: {exc}") from exc
         return True
 
-    def clear(self, name: str) -> None:
-        """Give the claim of `name` back: it was seen, or nothing happened."""
+    def settle(self, name: str, project_id: str, at: float | None = None) -> None:
+        """Record the creation of `name`, and give the claim back.
+
+        The page showed the project, so the project exists -- and the id
+        is known. The claim goes and the creation comes, in ONE write: a
+        run that finds neither would take the right and create a second
+        project of a name the page already showed.
+        """
+        when = time.time() if at is None else at
+        path = self.path
+        if path is None:
+            self._memory.pop(name, None)
+            self._created[name] = CreatedProject(name=name, at=when, project_id=project_id)
+            return
+        try:
+            with file_lock(path, timeout=LOCK_TIMEOUT):
+                notes = self._read(path)
+                notes.pending.pop(name, None)
+                notes.created[name] = CreatedProject(
+                    name=name, at=when, project_id=project_id
+                ).to_json()
+                self._write(path, notes)
+        except LockTimeoutError as exc:
+            raise ProjectStateError(f"could not save the pending projects: {exc}") from exc
+
+    def release(self, name: str) -> None:
+        """Give the claim on the name back: nothing was pressed.
+
+        Only the run that took the claim gives it back: a claim of another
+        run is that run's right, and nobody else may take it away from it.
+        """
         path = self.path
         if path is None:
             self._memory.pop(name, None)
@@ -126,14 +207,34 @@ class ProjectState:
         try:
             with file_lock(path, timeout=LOCK_TIMEOUT):
                 notes = self._read(path)
-                if name not in notes:
+                if name not in notes.pending:
                     return
-                del notes[name]
+                del notes.pending[name]
                 self._write(path, notes)
         except LockTimeoutError as exc:
             raise ProjectStateError(f"could not save the pending projects: {exc}") from exc
 
-    def _read(self, path: Path) -> dict[str, Any]:
+    def forget(self, name: str) -> None:
+        """Forget the creation of the name: the page showed the project.
+
+        The creation is confirmed by the page itself, and a confirmed
+        creation that the page shows again is not a thing to remember.
+        """
+        path = self.path
+        if path is None:
+            self._created.pop(name, None)
+            return
+        try:
+            with file_lock(path, timeout=LOCK_TIMEOUT):
+                notes = self._read(path)
+                if name not in notes.created:
+                    return
+                del notes.created[name]
+                self._write(path, notes)
+        except LockTimeoutError as exc:
+            raise ProjectStateError(f"could not save the pending projects: {exc}") from exc
+
+    def _read(self, path: Path) -> _Notes:
         """The notes of the file, or none of them.
 
         Every entry is checked: an entry that does not say what it claims
@@ -143,7 +244,7 @@ class ProjectState:
         try:
             body = path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return {}
+            return _Notes(pending={}, created={})
         except OSError as exc:
             raise ProjectStateError(f"could not read the pending projects: {exc}") from exc
         try:
@@ -152,15 +253,41 @@ class ProjectState:
             raise ProjectStateError(f"the pending projects are corrupted: {exc}") from exc
         if not isinstance(payload, dict):
             raise ProjectStateError("the pending projects are corrupted: expected an object")
-        notes = payload.get("pending")
-        if not isinstance(notes, dict):
+        pending = payload.get("pending")
+        if not isinstance(pending, dict):
             raise ProjectStateError("the pending projects are corrupted: expected a mapping")
-        for key, entry in notes.items():
-            self._entry(key, entry)
-        return notes
+        created = payload.get("created", {})
+        if not isinstance(created, dict):
+            raise ProjectStateError("the pending projects are corrupted: expected a mapping")
+        for key, entry in pending.items():
+            self._claim_entry(key, entry)
+        for key, entry in created.items():
+            self._created_entry(key, entry)
+        return _Notes(pending=pending, created=created)
 
-    def _entry(self, name: str, entry: Any) -> PendingProject:
-        """One entry of the file, when it says what it claims to say."""
+    def _claim_entry(self, name: str, entry: Any) -> PendingProject:
+        """One claim of the file, when it says what it claims to say."""
+        self._fields(name, entry)
+        return PendingProject(name=name, at=float(entry["at"]))
+
+    def _created_entry(self, name: str, entry: Any) -> CreatedProject:
+        """One creation of the file, when it says what it claims to say."""
+        fields = self._fields(name, entry)
+        project_id = fields.get("id")
+        if not isinstance(project_id, str) or not project_id:
+            raise ProjectStateError(
+                f"the pending projects are corrupted: the creation of {name!r} has no id"
+            )
+        return CreatedProject(name=name, at=float(fields["at"]), project_id=project_id)
+
+    def _fields(self, name: str, entry: Any) -> dict[str, Any]:
+        """The fields of one entry, when they say what they claim to say.
+
+        The time of a run is a moment the tool can put in words: a value
+        that is not a number, that is not finite, or that no calendar
+        could hold, is not a time -- and an entry that does not say what it
+        claims to say is a state this tool cannot trust.
+        """
         if not isinstance(entry, dict):
             raise ProjectStateError(
                 f"the pending projects are corrupted: the entry of {name!r} is not an object"
@@ -175,12 +302,29 @@ class ProjectState:
             raise ProjectStateError(
                 f"the pending projects are corrupted: the entry of {name!r} has no time"
             )
-        return PendingProject(name=name, at=float(at))
+        if not math.isfinite(float(at)):
+            raise ProjectStateError(
+                f"the pending projects are corrupted: the entry of {name!r} has no finite time"
+            )
+        try:
+            datetime.fromtimestamp(float(at), tz=UTC)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ProjectStateError(
+                f"the pending projects are corrupted: the entry of {name!r} has no usable time"
+            ) from exc
+        return entry
 
-    def _write(self, path: Path, notes: dict[str, Any]) -> None:
+    def _write(self, path: Path, notes: _Notes) -> None:
         """Write the notes, so a reader sees the old file or the new one."""
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            atomic.write_atomic(path, json.dumps({"pending": notes}, indent=2, ensure_ascii=False))
+            atomic.write_atomic(
+                path,
+                json.dumps(
+                    {"pending": notes.pending, "created": notes.created},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+            )
         except OSError as exc:
             raise ProjectStateError(f"could not save the pending projects: {exc}") from exc

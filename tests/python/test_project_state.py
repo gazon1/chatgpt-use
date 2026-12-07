@@ -59,11 +59,11 @@ def test_a_claim_of_another_name_is_not_this_claim(paths: Paths) -> None:
     assert state.claim("other-project") is True, "the claim of another name was refused"
 
 
-def test_a_settled_creation_is_forgotten(paths: Paths) -> None:
+def test_a_claim_is_given_back(paths: Paths) -> None:
     state = ProjectState(paths)
     state.claim("chatgpt-use")
 
-    state.clear("chatgpt-use")
+    state.release("chatgpt-use")
 
     assert state.pending("chatgpt-use") is None
     assert ProjectState(paths).pending("chatgpt-use") is None
@@ -75,10 +75,59 @@ def test_a_claim_of_one_name_does_not_take_another_one(paths: Paths) -> None:
     state.claim("chatgpt-use")
     state.claim("other-project")
 
-    state.clear("chatgpt-use")
+    state.release("chatgpt-use")
 
     assert state.pending("chatgpt-use") is None
     assert state.pending("other-project") is not None
+
+
+def test_a_creation_the_page_showed_is_remembered_with_its_id(paths: Paths) -> None:
+    """A confirmed creation is a project that exists -- and it says so.
+
+    The claim goes and the creation comes in ONE write: a run that finds
+    neither would take the right and make a second project of a name the
+    page already showed.
+    """
+    state = ProjectState(paths)
+    state.claim("chatgpt-use")
+
+    state.settle("chatgpt-use", "gizmo-2")
+
+    assert state.pending("chatgpt-use") is None, "the claim was not given back"
+    made = state.created("chatgpt-use")
+    assert made is not None, "the creation was not remembered"
+    assert made.project_id == "gizmo-2", made.project_id
+    assert made.at > 0, "the creation does not say when it happened"
+    assert ProjectState(paths).created("chatgpt-use") is not None, "the note did not reach the file"
+
+
+def test_a_name_that_was_created_may_not_be_created_again(paths: Paths) -> None:
+    """The project exists: nobody may make a second one of that name."""
+    state = ProjectState(paths)
+    state.settle("chatgpt-use", "gizmo-2")
+
+    assert state.claim("chatgpt-use") is False, "a second project of that name may be created"
+
+
+def test_a_release_touches_the_claim_and_not_the_creation(paths: Paths) -> None:
+    state = ProjectState(paths)
+    state.settle("chatgpt-use", "gizmo-2")
+
+    state.release("chatgpt-use")
+
+    assert state.created("chatgpt-use") is not None, "the creation was forgotten by a release"
+
+
+def test_a_forget_touches_the_creation_and_not_the_claim(paths: Paths) -> None:
+    state = ProjectState(paths)
+    state.claim("chatgpt-use")
+    state.settle("chatgpt-use", "gizmo-2")
+    state.claim("other-project")
+
+    state.forget("chatgpt-use")
+
+    assert state.created("chatgpt-use") is None, "the creation was not forgotten"
+    assert state.pending("other-project") is not None, "a claim of another name was taken away"
 
 
 def test_a_claim_that_cannot_be_read_is_not_a_claim_that_says_nothing(paths: Paths) -> None:
@@ -138,11 +187,39 @@ def test_a_broken_entry_stops_the_creation_as_well(paths: Paths) -> None:
         ProjectState(paths).claim("chatgpt-use")
 
 
+@pytest.mark.parametrize(
+    "at",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        1e300,
+        -1e300,
+    ],
+)
+def test_a_time_that_no_calendar_could_hold_is_not_a_time(paths: Paths, at: float) -> None:
+    """A time that is not a time is a state this tool cannot trust.
+
+    The JSON of a broken file can hold a NaN or an Infinity, and a number
+    that large is an infinity once it is a float. Such a value is not a
+    moment the tool can put in words, and reading it must not fall over
+    with an exception of its own -- and it must not be read as the
+    absence of a creation either.
+    """
+    _write(paths, {"pending": {"chatgpt-use": {"name": "chatgpt-use", "at": at}}})
+
+    with pytest.raises(ProjectStateError):
+        ProjectState(paths).pending("chatgpt-use")
+
+    with pytest.raises(ProjectStateError):
+        ProjectState(paths).claim("chatgpt-use")
+
+
 def test_a_claim_without_a_state_directory_lives_in_the_process_only() -> None:
     state = ProjectState()
 
     assert state.claim("chatgpt-use") is True
     assert state.pending("chatgpt-use") is not None
     assert state.claim("chatgpt-use") is False, "the right was taken twice"
-    state.clear("chatgpt-use")
+    state.release("chatgpt-use")
     assert state.pending("chatgpt-use") is None
