@@ -118,7 +118,7 @@ plan/review/debug/research;③ 严格输出 schema 含 <code>verdict: proceed|re
   "goal": "implement X",
   "plan": [ {"step":1,"action":"inspect","target":"src/foo.ts","success_criteria":"…"} ],
   "risks": ["migration may break auth"],
-  "tests": ["cargo test"],
+  "tests": ["pytest"],
   "acceptance": ["feature works","no regression"],
   "do_not_do": ["broad refactor","change public API"],
   "verdict": "proceed | revise | blocked"

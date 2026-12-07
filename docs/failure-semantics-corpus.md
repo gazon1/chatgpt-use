@@ -116,17 +116,16 @@ every case of sections 1–5.
 
 `docs/contract/failure-corpus.json` is this file, machine-readable: every case
 with its `required`/`forbidden` outcome, plus whether it is decided by a test
-and which test. It WAS generated from this file by `src/contract/corpus.rs`;
-that generator went with the Rust tree, so the JSON is now maintained by hand
-beside this file, and `tests/python/test_failure_corpus.py` is what keeps the
+and which test. It WAS generated from this file by a generator
+that went with the old tree, so the JSON is now maintained by hand beside this
+file, and `tests/python/test_failure_corpus.py` is what keeps the
 two from disagreeing — a case whose decider does not exist, or a case claiming
 to be automated without a test, fails that test.
 
 The cases that can be decided without a browser are tests today: every case of
 sections 1–5 (1.1 through 5.3) is decided by a test in the Python tree, and
-`tests/python/test_corpus_coverage.py` fails if a named test is missing. The
-Rust reference decides a subset of them as well; both trees are listed in
-`failure-corpus.json`. Section 6 is out of scope, and those cases say why they
+`tests/python/test_corpus_coverage.py` fails if a named test is missing.
+Section 6 is out of scope, and those cases say why they
 cannot be decided offline. A case marked `"automated": false` is NOT verified —
 it is listed so the corpus stays honest about what nobody has checked.
 
@@ -134,8 +133,6 @@ it is listed so the corpus stays honest about what nobody has checked.
 
 Every case names who decides it, and the name is checked, not trusted:
 
-- `test` — the Rust test that decides the case today (the reference
-  implementation).
 - `python_test` — the test in the Python tree that decides the case, the way
   pytest addresses it (`tests/python/test_x.py::test_name`).
 - `owner` — the issue that owns the case until a test decides it: `#32` and

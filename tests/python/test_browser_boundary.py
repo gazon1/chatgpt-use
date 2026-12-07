@@ -542,7 +542,12 @@ def test_a_cancellation_after_enter_says_the_submission_is_unknown(
     server, and nothing may downgrade that to "not sent".
     """
     fake_chrome.hang("turns")
-    page = FakePage(fake_chrome.adapter(cancelled=lambda: page.pressed))
+    # The cancel waits for the evidence this test asserts: the "turns" call
+    # is in the log, so the child is stopped with it written down. Keying the
+    # cancel on the page state instead races the child that writes the log —
+    # the parent stops the child before it starts, and the test fails on a
+    # machine that is busy.
+    page = FakePage(fake_chrome.adapter(cancelled=lambda: "turns" in fake_chrome.calls()))
     channel, _opener = _wiring(page, tmp_path / "surface.lock")
 
     outcome = _ask(channel, json_output=True)

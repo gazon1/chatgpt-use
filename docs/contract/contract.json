@@ -1534,7 +1534,7 @@
           "action": "Print the envelope as JSON",
           "step": 1,
           "success_criteria": "the output parses as JSON",
-          "target": "src/cmd/status.rs"
+          "target": "src/chatgpt_use/cli.py"
         }
       ],
       "risks": [
@@ -1544,7 +1544,7 @@
         "`status` prints one JSON line."
       ],
       "tests": [
-        "cargo test --test contract"
+        "uv run --locked pytest tests/python/test_cli_contract.py"
       ],
       "verdict": "proceed"
     },

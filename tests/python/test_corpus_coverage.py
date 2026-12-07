@@ -2,7 +2,7 @@
 
 `docs/failure-semantics-corpus.md` states what must happen and what must
 never happen. `docs/contract/failure-corpus.json` is that file as data, and
-`src/contract/corpus.rs` generates it — so the two cannot disagree.
+the two are held together here — so they cannot disagree.
 
 This module is the Python side of the same bookkeeping: a case may only claim
 to be automated when a test really decides it, and every case the port
@@ -42,11 +42,9 @@ def test_every_case_that_is_decided_offline_names_a_test_that_exists(
     for case in CASES:
         if not case.get("automated"):
             continue
-        assert case.get("test") or case.get("python_test"), (
+        assert case.get("python_test"), (
             f"case {case['id']} claims to be automated, but names no test"
         )
-        if not case.get("python_test"):
-            continue
         path, name = _python_test(case)
         assert path.exists(), f"case {case['id']} names {path}, which does not exist"
         assert name in test_names(path), (

@@ -401,7 +401,6 @@ reference this document describes.
 ```bash
 mise run test-os     # the OS process and lock tests only
 mise run check       # the whole gate set, the tests included
-cargo test --locked  # the Rust suite, including the cross-implementation check
 ```
 
 All of them are offline: the children are fake executables written by the test,
@@ -412,19 +411,11 @@ They synchronise through markers, not through sleeps: a waiting session says
 when it has been blocked, and the cleanup says when it has started, so a test
 cannot pass because the machine happened to be idle.
 
-The cross-implementation check is in the **Rust** suite, because it needs both
-implementations: `the_rust_lock_and_the_python_lock_exclude_each_other` runs
-the real Python implementation as a child process and proves, both ways round,
-that it and the Rust lock exclude each other on the same file. It is skipped
-when `uv` is not installed, and it says so when it is.
-
-The two primitive tests — `flock` against `lockf` on POSIX, `msvcrt.locking`
-against `LockFileEx` on Windows — are *not* end-to-end Rust/Python tests: they
-compare the two locking primitives, not the two implementations. The Windows
-one opens the lock file the way the Rust binary opens it — shared, with
-`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` — and lets the
-byte-range lock do the excluding. A share mode of zero would deny the other
-side the *open* itself, and a busy surface would look like a broken lock.
+The cross-implementation check went with the Rust tree, because it needed both
+implementations: it proved, both ways round, that the Python lock and the Rust
+lock excluded each other on the same file. The reference is still pinned in the
+history at the baseline commit, so that comparison is one `git worktree` away
+if it is ever wanted again.
 
 ## Links
 

@@ -2,19 +2,20 @@
 
 `docs/failure-semantics-corpus.md` states what must happen and what must
 never happen. `docs/contract/failure-corpus.json` is that file as data, and
-`src/contract/corpus.rs` generates it — so the two cannot disagree.
+the two are held together here — so they cannot disagree.
 
 This module is the other half of that: it checks that every case says who
 decides it, and that the name is real.
 
-* A case that a test decides names that test — the Rust reference (`test`) or
-  the Python tree (`python_test`, the way pytest addresses it).
+* A case that a test decides names that test (`python_test`, the way pytest
+  addresses it).
 * A case that nobody decides yet names the issue that owns it (`owner`), and
   that issue is one the migration plan knows.
 * A case may never claim to be automated without a test that exists.
 
-The mapping is checked from both sides: the Rust generator writes it, this
-suite verifies it. A case whose owner lands without a test fails here.
+The mapping is checked from both sides: the markdown says what the case is,
+this suite verifies that a test decides it. A case whose owner lands without a
+test fails here.
 """
 
 from __future__ import annotations
@@ -161,7 +162,7 @@ def test_the_markdown_and_the_json_are_the_same_corpus() -> None:
 def test_every_case_is_decided_or_owned() -> None:
     """A case nobody decides and nobody owns is a promise nobody keeps."""
     for case in CASES:
-        decided = bool(case["test"]) or bool(case["python_test"])
+        decided = bool(case["python_test"])
         owned = bool(case["owner"])
         out_of_scope = case["scope"] == "out_of_scope"
         assert decided or owned or out_of_scope, f"case {case['id']} is owned by nobody"
@@ -173,9 +174,9 @@ def test_a_case_is_never_automated_without_a_test() -> None:
     """`automated` is a claim about a test, not an intention."""
     for case in CASES:
         if not case["automated"]:
-            assert not case["test"] and not case["python_test"], case["id"]
+            assert not case["python_test"], case["id"]
             continue
-        assert case["test"] or case["python_test"], case["id"]
+        assert case["python_test"], case["id"]
         assert not case["reason"], f"case {case['id']} is decided and needs no reason"
 
 
