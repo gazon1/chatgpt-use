@@ -260,6 +260,13 @@ change your checkout. The report lists
 verified issues with file:line, a failure scenario and a fix. Each tool round is one ChatGPT
 message; `--max-steps` (default 20) caps the cost. `--keep` leaves the worktree for a look.
 
+Two reviews of one PR can share one ChatGPT conversation: `--conversation NAME` remembers the
+conversation id under `~/.chatgpt-use/conversations/`, and `--chat-title` gives it a visible title
+(`#3373`) through the page's own UI. To see the exact first message before anything is sent, add
+`--dry-run`: it prints that message alone on stdout (diagnostics on stderr), so
+`chatgpt-use review --dry-run > prompt.txt` gives you the payload to read — no browser, no chat,
+no tool runs.
+
 ### Mode 3 · 替身 / Drop-in model — `chatgpt-use serve`
 
 ![drop-in](assets/mode3-dropin.png)
@@ -432,7 +439,7 @@ than an error message:
 |---|---|
 | the page never reports the turn finished | ask the server; take the reply from the conversation record |
 | the page wedges mid-generation and the composer locks | reload the pinned conversation to free it |
-| the project page won't render | start in a plain chat, then file the conversation into the project through the API |
+| the project page won't render | the run stops before anything is sent — a project that cannot be opened is a failure, not a quiet plain chat |
 | the account is throttled | back off inside the deadline (20s / 45s / 90s) and keep asking the server — a turn that finished during the throttle is returned, not lost — then hold new runs back for a cooldown (see Request economy) |
 | the tab is closed or navigated away | reattach by conversation id; before the first turn has an id, start a fresh chat |
 
@@ -459,6 +466,14 @@ So connecting reuses the open tab instead of reloading it, reattaching clicks th
 bearer token is fetched once per five minutes rather than per call, and a project's id is remembered
 in `~/.chatgpt-use/projects.json` rather than re-listing every project each run. Per-invocation cost
 went from roughly 90 requests to single digits.
+
+That file also remembers the projects **this tool created**, so a second project with the same name
+is never made by accident: a page that does not show a project the tool once created leaves the
+name alone -- it says it cannot confirm the project, and it does not create another one. If you
+deleted such a project in ChatGPT yourself, the note is the only thing still holding the name:
+remove its entry from the `created` section of `~/.chatgpt-use/projects.json` and the name is free
+again. The tool never removes that entry on its own -- a list of projects that shows what it showed
+before the creation is not a proof that the project is gone.
 
 Once the throttle does trip, the cheapest request is the one not made:
 
@@ -572,12 +587,19 @@ This is a clever hack on a surface that was never meant to be an API. We're upfr
     default. That silent fallback is the dangerous failure: it makes `work` lose every connector tool
     and then look like a model that just won't use its tools. Run without `--model` to accept
     whatever the account is set to.
-- **A broken ChatGPT page shouldn't cost you the feature.** ChatGPT's *project* page has been observed
-  failing account-wide for hours — every project rendering only a "Try again" button — while the
-  backend API answered normally. `--project` no longer gives up when that happens: it starts the
-  conversation in a plain chat and files it into the project through the API once the conversation
-  exists (`PATCH /backend-api/conversation/<id>`). You lose only *being born* inside the project, not
-  the filing. Entering the project directly is still the preferred route and is tried first.
+- **A broken ChatGPT page stops the run, and says so.** ChatGPT's *project* page has been observed
+  failing account-wide for hours — every project rendering only a "Try again" button — while the rest
+  of the app worked. `--project` does not fall back to a plain chat any more: a project that cannot be
+  opened, found or created through the UI ends the run **before the prompt is sent**, with the run
+  reported as not submitted. There is no plain-chat fallback to promise you anymore — the run either
+  happens in the project you asked for, or it does not happen at all.
+- **A named conversation keeps its project.** `--conversation` continues a context; it is not a way to
+  open a URL that happens to be known. When the conversation is reopened, the project you asked for is
+  checked against the page — through the page's own breadcrumb, not through any link that happens
+  to be on it — before anything is sent: if the conversation has been moved elsewhere, or is
+  no longer in any project, the run stops with nothing submitted. The conversation is **not** moved
+  automatically to put it back — that would be a different contract. With an empty `--project`, no
+  project is required and nothing is checked.
 - **Connector goes stale on `mcp` restart.** ChatGPT caches `tools/list`, so after you restart the
   server it may not see the tools until a manual Refresh. `chatgpt-use refresh` automates that click
   (live-verified against the settings UI); the closed loop is otherwise hands-off.

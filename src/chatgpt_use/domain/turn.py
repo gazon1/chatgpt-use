@@ -20,6 +20,7 @@ The rules are transcribed from the Rust reference, not reinvented:
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -53,6 +54,7 @@ __all__ = [
     "is_transient",
     "judge_record",
     "observe",
+    "prompt_landed",
     "reattach_after",
     "strip_private_markers",
     "unpinned_page_lost",
@@ -66,6 +68,9 @@ LOST_POLLS_BEFORE_REATTACH = 3
 #: Polls in a row the turn-one count must stay down before the page counts as
 #: replaced.
 UNPINNED_DIPS_BEFORE_LOST = 3
+
+#: The blank line that separates two paragraphs of a message.
+_PARAGRAPH_BREAK = re.compile(r"\n[ \t]*(?:\n[ \t]*)+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,20 +161,108 @@ class UserTurns:
     count: int = 0
     ids: tuple[str, ...] = ()
     known: tuple[str, ...] = ()
+    #: The text of every identified user turn, in the order of the
+    #: identities. The identity of a turn says that a turn appeared; its
+    #: text says which message it is. A turn with no identity has no text
+    #: here: there would be nothing to pair it with.
+    texts: tuple[str, ...] = ()
 
 
-def user_turn_rose(base: UserTurns, now: UserTurns) -> bool:
+def user_turn_rose(base: UserTurns, now: UserTurns) -> bool | None:
     """Did a new user turn appear since `base`?
 
-    Identity-based when every rendered turn of both sides has an identity;
-    by count otherwise. This is the submit evidence of corpus case 3.1 and 4.1:
-    the composer being empty is not evidence, a new user turn is.
+    Three answers, not two. `True` when a new turn is established, `False`
+    ONLY when a complete snapshot says that no new turn appeared, and `None`
+    when the page cannot say.
+
+    A snapshot that does not name every turn it shows may simply be missing
+    the turn that appeared -- the page virtualizes its history, and a turn
+    that has not rendered yet is not a turn that is not there. So an
+    incomplete snapshot never says "no new turn": it says "cannot say", and
+    a submit that cannot be confirmed is never sent again (review, round
+    nine).
+
+    An EMPTY snapshot is silence as well, and for the same reason: a page
+    that rerenders its transcript shows nothing for a moment, and "nothing
+    is shown" is not "nothing was sent". Completeness proved by two empty
+    sets is completeness proved by nothing at all (review, round ten).
     """
+    if now.count == 0:
+        # An empty transcript cannot say that no turn appeared: the page
+        # may be rerendering, and the turn that holds our prompt may be
+        # exactly the one that is not on the screen yet.
+        return None
     identified = len(base.ids) == base.count and len(now.ids) == now.count
     if not identified:
-        return now.count > base.count
+        # The identities are incomplete. A count that ROSE is evidence that
+        # a turn appeared; a count that did not rise is not evidence that
+        # none appeared, so it cannot say anything.
+        return True if now.count > base.count else None
     seen = set(base.ids) | set(base.known)
     return any(turn_id not in seen for turn_id in now.ids)
+
+
+def _paragraphs(text: str) -> tuple[str, ...]:
+    """The message as the page shows it, paragraph by paragraph.
+
+    The break between two paragraphs is part of the message: "one\n\ntwo"
+    and "one two" are two different messages, and a message that only looks
+    like ours is not ours. Inside a paragraph every run of whitespace is one
+    space -- the page wraps a line its own way, and that is not a difference
+    in the message.
+
+    Nothing else is folded away -- the comparison is an equality of the
+    whole message, so a turn that merely CONTAINS the message is not the
+    message (PR #75 review, rounds eight and nine).
+    """
+    flat = text.replace("\r\n", "\n").replace("\r", "\n")
+    return tuple(" ".join(part.split()) for part in _PARAGRAPH_BREAK.split(flat))
+
+
+def prompt_landed(base: UserTurns, now: UserTurns, message: str) -> bool | None:
+    """Did the prompt that was sent land on the page?
+
+    True when a user turn that appeared after `base` holds exactly the
+    message that was sent. False when the turns that appeared hold something
+    else. None when the page cannot say -- there is no evidence either way,
+    and evidence that is missing is not evidence of absence.
+
+    A new user turn on its own proves that *something* was submitted: it may
+    be a turn of another session, a prompt of another tool, or a message the
+    user typed in the browser. The submit evidence is therefore bound to the
+    text of the prompt (review, round four) AND to the identity of the turn
+    that holds it: an OLD turn that happens to hold the same words is not the
+    receipt of this prompt (review, round eight).
+
+    Only the turns that were not there before are read: the identities of
+    `base` and the identities the page already holds are the ones that were
+    there before. A turn that cannot be named, a page that does not say
+    which text belongs to which turn, and a page that does not name every
+    turn it shows are all "cannot say": the prompt may be on the server, and
+    it is never sent again on a guess.
+    """
+    want = _paragraphs(message)
+    if not any(want):
+        return None
+    if len(now.ids) != len(now.texts):
+        # The page does not say which text belongs to which turn.
+        return None
+    if len(base.ids) != base.count or len(now.ids) != now.count:
+        # The page does not name every turn it shows. An identity that was
+        # missing before may only now say its name, and then a turn that was
+        # there before would look like a new one -- so the page cannot say
+        # which turn is the receipt.
+        return None
+    seen = set(base.ids) | set(base.known)
+    new = [text for turn_id, text in zip(now.ids, now.texts, strict=False) if turn_id not in seen]
+    if not new:
+        # No turn appeared at all: the prompt did not land.
+        return False
+    if any(not any(_paragraphs(text)) for text in new):
+        # The page shows a turn whose message it does not say. It may be
+        # ours, and it is not evidence that it is not.
+        return None
+    return any(_paragraphs(text) == want for text in new)
 
 
 @dataclass(frozen=True, slots=True)

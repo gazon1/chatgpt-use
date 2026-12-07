@@ -2,7 +2,7 @@
 
 The probes are the Rust reference's JavaScript, byte for byte — a reformatted
 probe is a different probe. So they are not strings in a Python module: they
-are files under `js/`, and this module renders them.
+are files under `js/` and `ui/`, and this module renders them.
 
 Rendering is a substitution, nothing more:
 
@@ -30,17 +30,27 @@ _INCLUDES = {
     "__CGU_RETRY_PANEL__": "retry_panel.js",
     "__CGU_TURN_HELPERS__": "turn_helpers.js",
     "__CGU_COMPOSER_HELPER__": "composer_helper.js",
+    "__CGU_DOM_HELPERS__": "dom_helpers.js",
     "__CGU_TOKEN_PRELUDE__": "token_prelude.js",
 }
 
 #: The placeholder of a value a probe is parameterised with.
 _PLACEHOLDER = re.compile(r"__CGU_[A-Z0-9_]+__")
 
+#: The directories the probe files live in, in the order they are searched.
+#: `ui/` holds the scripts of the UI flows (issue #70, #71); `js/` holds the
+#: probes of the turn and the conversation.
+_DIRECTORIES = ("ui", "js")
+
 
 @cache
 def _read(name: str) -> str:
     """The text of one JS file of the package."""
-    return (files(__package__) / "js" / name).read_text(encoding="utf-8")
+    for directory in _DIRECTORIES:
+        path = files(__package__) / directory / name
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    raise FileNotFoundError(f"{name}: no such probe file")
 
 
 def render(name: str, **values: str) -> str:

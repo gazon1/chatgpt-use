@@ -202,6 +202,9 @@ class FakePage:
     def __init__(self, chrome: ChromeUse) -> None:
         self.chrome = chrome
         self.text = ""
+        #: What the last press took out of the composer: the message that was
+        #: sent, as the page now shows it in the turn it holds.
+        self.sent = ""
         self.pressed = False
 
     async def composer(self, timeout: float) -> ComposerState:
@@ -239,6 +242,11 @@ class FakePage:
     async def press(self, key: str, timeout: float) -> None:
         await self.chrome.run(["press", key], timeout=timeout)
         self.pressed = True
+        # A page that takes the message out of the composer when it is sent:
+        # the composer is empty afterwards, and that emptiness is what says
+        # that the press did something.
+        self.sent = self.text
+        self.text = ""
 
     async def rejection(self, timeout: float) -> RejectionReading:
         return RejectionReading()
@@ -254,7 +262,15 @@ class FakePage:
             # The baseline: nothing has been sent yet.
             return UserTurns(count=0)
         raw = await self.chrome.run(["turns"], timeout=timeout)
-        return UserTurns(count=int(json.loads(raw).get("count", 0)))
+        count = int(json.loads(raw).get("count", 0))
+        if count == 0:
+            # Nothing to say: an empty snapshot says nothing about the turn
+            # that may be there, so it says nothing.
+            return UserTurns(count=0)
+        # The turn that appeared is NAMED and it HOLDS the message that was
+        # sent: the submit is a correlation, and a count alone cannot say
+        # that the turn is ours.
+        return UserTurns(count=count, ids=("turn-1",), known=("turn-1",), texts=(self.sent,))
 
 
 class FakeSession:
@@ -275,6 +291,11 @@ class FakeSession:
 
     async def refresh(self, connector: str, url: str, *, timeout: float) -> RefreshOutcome:
         raise NotImplementedError
+
+    async def set_title(self, title: str, *, timeout: float) -> bool:
+        # The title flow is not on this path either: a rename cannot be seen
+        # here, and a fake that said it could would be believing its own word.
+        return False
 
 
 class FakeOpener:

@@ -21,6 +21,7 @@ import pytest
 
 from chatgpt_use.adapters.browser.conversation import Conversation
 from chatgpt_use.adapters.browser.page import SEND_BUTTON_SELECTOR
+from chatgpt_use.adapters.browser.project_ui import Creation, Membership, ProjectOutcome
 from chatgpt_use.adapters.browser.turn import (
     EXPIRED_DIALOG_WINDOW,
     EXPIRED_RECOVERY_GRACE,
@@ -50,6 +51,7 @@ from chatgpt_use.domain.turn import (
     composer_fingerprint,
     convo_drift,
     judge_record,
+    prompt_landed,
     reattach_after,
     user_turn_rose,
 )
@@ -131,10 +133,159 @@ def test_a_new_user_turn_is_the_evidence_that_a_prompt_was_sent() -> None:
     # a submit; a new one is, even when the count does not move.
     base = UserTurns(count=1, ids=("u2",), known=("u1", "u2"))
     assert not user_turn_rose(base, UserTurns(count=2, ids=("u1", "u2"), known=("u1", "u2")))
-    # Without identities on both sides the count decides.
-    assert user_turn_rose(UserTurns(count=2), UserTurns(count=3))
-    assert not user_turn_rose(UserTurns(count=2), UserTurns(count=2))
-    assert user_turn_rose(UserTurns(count=1, ids=("u1",)), UserTurns(count=2, ids=("u1",)))
+    # Without identities on both sides the count can say that MORE turns are
+    # there -- and that is all it can say.
+    assert user_turn_rose(UserTurns(count=2), UserTurns(count=3)) is True
+    # A count that did not rise is NOT evidence that no turn appeared: the
+    # turn that appeared may not have rendered yet, and a snapshot that does
+    # not name every turn it shows cannot say. It says "cannot say", and a
+    # submit that cannot be confirmed is never sent again (review, round
+    # nine).
+    assert user_turn_rose(UserTurns(count=2), UserTurns(count=2)) is None
+    assert user_turn_rose(UserTurns(count=2), UserTurns(count=1)) is None
+    # One side names every turn it shows and the other does not: the page
+    # cannot say which turn is new either.
+    assert user_turn_rose(UserTurns(count=1, ids=("u1",)), UserTurns(count=2, ids=("u1",))) is True
+    assert (
+        user_turn_rose(UserTurns(count=2, ids=("u1", "u2")), UserTurns(count=2, ids=("u1",)))
+        is None
+    )
+
+
+def test_a_new_user_turn_is_the_evidence_only_when_it_holds_the_message() -> None:
+    """A new turn says that *something* was submitted; its text says what."""
+    base = UserTurns(count=0)
+    # The new turn holds the message that was sent.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("review this",)), "review this")
+        is True
+    )
+    # Whitespace is not part of the message: the page renders it its own way.
+    assert (
+        prompt_landed(
+            base, UserTurns(count=1, ids=("u1",), texts=("review\n  this",)), "review this"
+        )
+        is True
+    )
+    # The message is the WHOLE message: a turn that merely contains the words
+    # is a different message, and it is not the receipt of this prompt.
+    assert (
+        prompt_landed(
+            base,
+            UserTurns(count=1, ids=("u1",), texts=("please review this later",)),
+            "review this",
+        )
+        is False
+    )
+    # Whitespace is folded into a space, not dropped: "a b" is not "ab".
+    assert prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("ab",)), "a b") is False
+    # The turn holds somebody else's message: that is not our prompt.
+    assert (
+        prompt_landed(
+            base, UserTurns(count=1, ids=("u1",), texts=("what is 2 + 2?",)), "review this"
+        )
+        is False
+    )
+    # The page does not say what its turns hold: there is no evidence either
+    # way, and evidence that is missing is not evidence of absence.
+    assert prompt_landed(base, UserTurns(count=1), "review this") is None
+    # A turn that says nothing at all says nothing about the prompt either.
+    assert prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("",)), "review this") is None
+    # The prompt is among the turns, even if another turn came after it.
+    assert (
+        prompt_landed(
+            base,
+            UserTurns(count=2, ids=("u1", "u2"), texts=("review this", "and this")),
+            "review this",
+        )
+        is True
+    )
+
+
+def test_a_message_of_several_paragraphs_is_the_receipt() -> None:
+    """A prompt sent with paragraph breaks lands as the page shows it.
+
+    The page renders a message of several paragraphs as several blocks, and
+    the break between them is part of the message: "one\n\ntwo" is one
+    message, and it is the message that was sent. The receipt has to be the
+    WHOLE message, so the fold is the wrapping alone -- every run of
+    whitespace inside a paragraph is one space -- and nothing else.
+    """
+    base = UserTurns(count=0)
+    # The page keeps the break between the paragraphs: it is our prompt.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\n\ntwo",)), "one\n\ntwo")
+        is True
+    )
+    # The page runs the paragraphs together and says "onetwo": that is not
+    # the message that was sent, and a turn that does not hold the message
+    # is not the receipt of this prompt.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("onetwo",)), "one\n\ntwo")
+        is False
+    )
+    # The break is not a space to be dropped either: "a b" is not "ab".
+    assert prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("ab",)), "a b") is False
+
+
+def test_a_paragraph_break_is_not_a_space() -> None:
+    """The break between two paragraphs is part of the message.
+
+    The page shows the message as the page shows it: a message of two
+    paragraphs is two paragraphs, and a message of one line is one line.
+    Folding every whitespace run into a space would make "one\n\ntwo" and
+    "one two" the same message -- and then a turn that holds a DIFFERENT
+    message would stand in for our prompt (PR #75 review, round nine).
+    """
+    base = UserTurns(count=0)
+    # Two paragraphs and one line are two different messages.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one two",)), "one\n\ntwo")
+        is False
+    )
+    # A paragraph break is not a line break either.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\ntwo",)), "one\n\ntwo")
+        is False
+    )
+    # A line break INSIDE a paragraph is the wrapping of one paragraph, and
+    # the page may wrap it its own way: that is the same message.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\ntwo",)), "one\ntwo")
+        is True
+    )
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one two",)), "one\ntwo") is True
+    )
+    # The page keeps the paragraphs, and the message keeps them: our prompt.
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("one\n\ntwo",)), "one\n\ntwo")
+        is True
+    )
+
+
+def test_an_old_turn_is_not_the_receipt_of_this_prompt() -> None:
+    """A turn that was there before says nothing about this submission."""
+    # The old turn holds the very words of the prompt, and no new turn
+    # appeared: the prompt did not land.
+    base = UserTurns(count=1, ids=("u1",), known=("u1",), texts=("review this",))
+    assert (
+        prompt_landed(base, UserTurns(count=1, ids=("u1",), texts=("review this",)), "review this")
+        is False
+    )
+    # The old turn holds the words AND a new turn came after it: the new one
+    # is not ours, and the old one is not the receipt.
+    now = UserTurns(count=2, ids=("u1", "u2"), texts=("review this", "somebody else's turn"))
+    assert prompt_landed(base, now, "review this") is False
+    # A page that does not name every turn it shows cannot say which turn is
+    # the receipt: the turn that was there before may only now say its name.
+    unnamed = UserTurns(count=1, ids=(), texts=("review this",))
+    assert (
+        prompt_landed(
+            unnamed, UserTurns(count=2, ids=("u1",), texts=("review this",)), "review this"
+        )
+        is None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +311,13 @@ class FakePage:
         self.composer_present = True
         self.text = ""
         self.user_count = 0
+        #: The text of the user turns the page shows. The submit evidence is
+        #: bound to it: a turn that holds another message is not our prompt.
+        self.user_texts: list[str] = []
+        #: The identity of every user turn the page shows, in the same order
+        #: as the texts: the receipt is bound to the identity of a NEW turn,
+        #: not to the words of an old one.
+        self.user_ids: list[str] = []
         self.presses = 0
         self.inserts = 0
         self.stops = 0
@@ -235,6 +393,14 @@ class FakePage:
         #: Set to make the Enter press succeed without a new user turn: the
         #: page swallowed the key (corpus case 3.2).
         self.swallow_enter = False
+        #: Set to make the page keep the message in the composer after it
+        #: was sent: the composer that still holds the message is the
+        #: evidence that the press did NOT send it (review, round ten).
+        self.keep_composer = False
+        #: Set to make somebody type and send this message in the browser
+        #: while our press does nothing: the turn that appears is not ours,
+        #: and it looks exactly like ours (review, round ten).
+        self.hand_submits: str | None = None
         #: The selectors the turn clicked.
         self.clicks: list[str] = []
         #: How many synthetic Enters were dispatched.
@@ -353,7 +519,12 @@ class FakePage:
                 raise _detached_error()
             if self.visible_users is not None:
                 return self.visible_users(self._user_reads)
-        return UserTurns(count=self.user_count)
+        return UserTurns(
+            count=self.user_count,
+            ids=tuple(self.user_ids),
+            known=tuple(self.user_ids),
+            texts=tuple(self.user_texts),
+        )
 
     async def fingerprint(self, timeout: float) -> Fingerprint:
         self.timeouts.append(timeout)
@@ -457,7 +628,7 @@ class FakePage:
     async def project_ready(self, gizmo_id: str, timeout: float) -> bool:
         return True
 
-    async def press(self, key: str, timeout: float) -> None:
+    async def press(self, key: str, timeout: float, selector: str | None = None) -> None:
         self.presses += 1
         self.timeouts.append(timeout)
         if self.press_delay:
@@ -472,6 +643,8 @@ class FakePage:
         if self.swallow_enter:
             # The page swallowed the key: the press worked, but no user turn
             # appeared (corpus case 3.2).
+            if self.hand_submits is not None:
+                self._hand_submit(self.hand_submits)
             return
         if not self.text:
             # An Enter with an empty composer submits nothing: in the
@@ -506,11 +679,14 @@ class FakePage:
     async def open_project_in_place(self, gizmo_id: str, timeout: float) -> bool:
         return True
 
-    async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
+    async def ensure_project(self, name: str, timeout: float) -> ProjectOutcome:
+        return ProjectOutcome(creation=Creation.NOT_CREATED)
+
+    async def find_project(self, name: str, timeout: float) -> str | None:
         return None
 
-    async def file_into_project(self, convo_id: str, gizmo_id: str, timeout: float) -> bool:
-        return True
+    async def verify_membership(self, convo_id: str, name: str, timeout: float) -> Membership:
+        return Membership.MEMBER
 
     async def server_final(self, convo_id: str, timeout: float) -> ServerTurn | None:
         if self.server_final_error is not None:
@@ -543,10 +719,28 @@ class FakePage:
         self._sent = True
         self.prompts_sent += 1
         self.user_count += 1
+        self.user_ids.append(f"u{self.user_count}")
+        self.user_texts.append(self.text)
+        # The page takes the message out of the composer when it sends it:
+        # the composer that still holds the message is the evidence that
+        # the press did NOT send it (review, round ten).
+        if not self.keep_composer:
+            self.text = ""
         if not self.reply_on_submit:
             return
         self.assistant_count += 1
         self.atext = self.reply
+
+    def _hand_submit(self, text: str) -> None:
+        """Somebody typed and sent a message in the browser.
+
+        Not our prompt: the composer still holds what we typed, our prompt
+        counter does not move, and the turn that appears holds the very
+        words we sent (review, round ten).
+        """
+        self.user_count += 1
+        self.user_ids.append(f"h{self.user_count}")
+        self.user_texts.append(text)
 
 
 def _detached_error() -> AppError:
@@ -586,7 +780,11 @@ def test_a_turn_submits_the_message_and_returns_the_reply() -> None:
 
     assert reply == "the reply"
     assert runner.submitted is True
-    assert page.text == "hello"
+    # The message that was sent, and the composer that the page emptied:
+    # a composer that still holds the message is the evidence that the
+    # press did NOT send it (review, round ten).
+    assert page.user_texts == ["hello"]
+    assert page.text == ""
     assert page.presses == 1
 
 
@@ -602,6 +800,116 @@ def test_an_ambiguous_submit_is_typed_and_never_retried() -> None:
     assert caught.value.kind is ErrorKind.submit_unknown
     assert caught.value.submitted is Submitted.unknown
     assert page.presses == 1
+
+
+def test_an_incomplete_snapshot_does_not_send_the_prompt_again() -> None:
+    """A page that cannot say whether a turn appeared stops the ladder.
+
+    The page shows five user turns and names none of them. The Enter was
+    pressed and the prompt may be on the server -- but the turn that holds
+    it has not rendered yet, so the count is still five. A snapshot like
+    that cannot say that no turn appeared, and a ladder that cannot say
+    does not send the prompt a second time (PR #75 review, round nine).
+    """
+    page = FakePage()
+    page.user_count = 5
+    # Every read after the submit shows the same five unnamed turns: the
+    # turn that holds our prompt has not rendered yet.
+    page.visible_users = lambda reads: UserTurns(count=5, ids=(), known=(), texts=())
+    runner = _runner(page, submit_windows=(0.2, 0.2, 0.2))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.submit_unknown
+    assert caught.value.submitted is Submitted.unknown
+    # The Enter was pressed once, and nothing else: no send button, no
+    # second Enter. The prompt may be on the server.
+    assert page.presses == 1
+    assert SEND_BUTTON_SELECTOR not in page.clicks
+
+
+def test_the_receipt_cannot_tell_our_prompt_from_a_message_typed_by_hand() -> None:
+    """What the receipt proves, and what it cannot prove.
+
+    A new turn that holds exactly the message that was sent is the receipt
+    of a submit -- and it looks exactly the same when a person types the
+    same words in the browser. The turn cannot tell the two apart; the
+    composer can: a press that sent the message took it out of the composer.
+
+    So the turn that appeared holds our words while the composer still holds
+    them too: our press did nothing, the turn is somebody else's, and the
+    submit is reported as UNKNOWN -- not as ours. The prompt is sent once,
+    and the ambiguity never becomes a second prompt (PR #75 review, rounds
+    nine and ten).
+    """
+    page = FakePage()
+    # Our press did nothing: the page swallowed the key, and the composer
+    # still holds the message that was typed.
+    page.swallow_enter = True
+    # And a turn with the very same words appeared -- typed by a hand, in the
+    # same tab, in the same seconds.
+    page.hand_submits = "hello"
+    runner = _runner(page)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.submit_unknown
+    assert caught.value.submitted is Submitted.unknown
+    # One press, and no prompt of ours: the turn that appeared is not ours.
+    assert page.prompts_sent == 0
+    assert page.presses == 1
+
+
+def test_an_empty_transcript_does_not_send_the_prompt_again() -> None:
+    """A page that shows no user turn at all cannot say that nothing was sent.
+
+    The conversation is fresh: the transcript shows nothing, the Enter was
+    pressed, and the turn that holds the prompt has not rendered yet. Two
+    empty sets are not evidence of anything -- completeness proved by
+    nothing is not completeness, and a transcript that rerenders shows
+    nothing for a moment (PR #75 review, round ten).
+    """
+    page = FakePage()
+    page.visible_users = lambda reads: UserTurns(count=0, ids=(), known=(), texts=())
+    runner = _runner(page, submit_windows=(0.2, 0.2, 0.2))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.submit_unknown
+    assert caught.value.submitted is Submitted.unknown
+    # The Enter was pressed once, and nothing else: no send button, no
+    # second Enter. The prompt may be on the server.
+    assert page.presses == 1
+    assert SEND_BUTTON_SELECTOR not in page.clicks
+    assert page.prompts_sent == 1
+
+
+def test_a_transcript_that_lost_its_turns_does_not_send_the_prompt_again() -> None:
+    """A transcript that lost its turns is not a transcript that is empty.
+
+    Three turns were on the page before the Enter; after it the page shows
+    none. That is not evidence that nothing was sent -- it is evidence that
+    the page is rerendering -- so the prompt is not sent again (PR #75
+    review, round ten).
+    """
+    page = FakePage()
+    page.user_count = 3
+    page.user_ids = ["u1", "u2", "u3"]
+    page.user_texts = ["one", "two", "three"]
+    page.visible_users = lambda reads: UserTurns(count=0, ids=(), known=(), texts=())
+    runner = _runner(page, submit_windows=(0.2, 0.2, 0.2))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.kind is ErrorKind.submit_unknown
+    assert caught.value.submitted is Submitted.unknown
+    assert page.presses == 1
+    assert SEND_BUTTON_SELECTOR not in page.clicks
+    assert page.prompts_sent == 1
 
 
 def test_a_failure_before_the_submit_is_retried_once() -> None:
@@ -777,8 +1085,15 @@ def test_case_3_2_a_swallowed_enter_falls_back_to_the_send_button() -> None:
 
 def test_case_3_3_the_send_button_is_inert_once_the_prompt_is_on_the_server() -> None:
     """The prompt landed, but the page never rendered the user turn: every
-    rung of the ladder is taken, and none of them posts the prompt a second
-    time (corpus case 3.3)."""
+    rung that would send again is left alone, and the prompt is posted once
+    (corpus case 3.3).
+
+    The reference took every rung and relied on the page: once the prompt is
+    on the server, the send button has become the stop button. The port does
+    not need that trust: the composer says that the page has taken the
+    message, and a rung that sends again is not taken at all (review, round
+    ten; `docs/contract/BASELINE.md` names the deviation).
+    """
     page = FakePage()
     page.visible_users = lambda reads: UserTurns(count=0)
     runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
@@ -789,10 +1104,73 @@ def test_case_3_3_the_send_button_is_inert_once_the_prompt_is_on_the_server() ->
     assert caught.value.submitted is Submitted.unknown
     assert page.prompts_sent == 1
     assert page.user_count == 1
-    # The ladder DID click the send button and dispatch a fallback Enter —
-    # and neither of them posted the prompt again.
-    assert SEND_BUTTON_SELECTOR in page.clicks
-    assert page.dispatches == 1
+    # The ladder did NOT click the send button and did NOT dispatch a
+    # fallback Enter: the page had taken the message, and the prompt is not
+    # sent again on a guess.
+    assert SEND_BUTTON_SELECTOR not in page.clicks
+    assert page.dispatches == 0
+
+
+def test_a_new_user_turn_that_holds_another_message_is_not_a_submit() -> None:
+    """A turn that is not our prompt is not a receipt for our prompt.
+
+    Somebody else's turn may appear while the prompt is sent -- another
+    session, another tool, a message typed in the browser. The submit is
+    then not confirmed: the outcome says so, and the prompt is not sent a
+    second time to find out.
+    """
+    page = FakePage()
+    page.visible_users = lambda reads: UserTurns(
+        count=1, ids=("u1",), texts=("somebody else's turn",)
+    )
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.submitted is Submitted.unknown
+    assert page.prompts_sent == 1
+
+
+def test_a_user_turn_the_page_does_not_read_is_not_a_receipt_either() -> None:
+    """A turn whose text the page does not show confirms nothing.
+
+    The turn may be our prompt and it may not be: the submit is unknown, and
+    it is never repeated on the strength of a turn nobody read.
+    """
+    page = FakePage()
+    page.visible_users = lambda reads: UserTurns(count=1)
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.submitted is Submitted.unknown
+    assert page.prompts_sent == 1
+
+
+def test_an_old_turn_that_holds_the_same_words_is_not_a_receipt() -> None:
+    """A turn that was there before says nothing about this submission.
+
+    The old turn holds the very words of the prompt, and the turn that
+    appeared after it holds something else: the receipt is not there, so
+    the prompt is not sent a second time to find out.
+    """
+    page = FakePage()
+    # The page already shows one turn, holding the words of the prompt.
+    page.user_count = 1
+    page.user_ids = ["u1"]
+    page.user_texts = ["hello"]
+    page.visible_users = lambda reads: UserTurns(
+        count=2, ids=("u1", "u2"), texts=("hello", "somebody else's turn")
+    )
+    runner = _runner(page, submit_windows=(0.05, 0.05, 0.05))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(runner.run("hello", budget=30.0))
+
+    assert caught.value.submitted is Submitted.unknown
+    assert page.prompts_sent == 1
 
 
 # ---------------------------------------------------------------------------
@@ -992,7 +1370,10 @@ def test_a_budget_that_runs_out_after_enter_is_an_ambiguous_submit() -> None:
     runner = _runner(page)
 
     with pytest.raises(AppError) as caught:
-        asyncio.run(runner.run("hello", budget=0.05))
+        # The budget has to be above the floor of the browser adapter: a
+        # press that starts below it is not started at all, and then nothing
+        # was sent (review, round eleven).
+        asyncio.run(runner.run("hello", budget=0.2))
 
     assert caught.value.kind is ErrorKind.timeout
     assert caught.value.submitted is Submitted.unknown
@@ -1295,7 +1676,11 @@ def test_case_4_2_a_slow_react_clear_is_not_a_failed_submit() -> None:
     """4.2 — the page renders the new user turn slowly: the submit is not a
     failure, and the prompt is not sent a second time."""
     page = FakePage()
-    page.visible_users = lambda reads: UserTurns(count=0 if reads < 3 else 1)
+    page.visible_users = lambda reads: UserTurns(
+        count=0 if reads < 3 else 1,
+        ids=() if reads < 3 else ("u1",),
+        texts=() if reads < 3 else ("hello",),
+    )
     runner = _runner(page)
 
     reply = asyncio.run(runner.run("hello", budget=30.0))
@@ -2107,7 +2492,7 @@ def test_the_connector_flow_mentions_the_app_before_the_message() -> None:
 
     assert reply == "the reply"
     assert page.typed == ["@chatgpt-use"], "the mention is typed, not the message"
-    assert page.text == "hello"
+    assert page.user_texts == ["hello"]
     assert page.prompts_sent == 1, "the mention's Enter did not send a prompt"
 
 

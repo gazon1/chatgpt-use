@@ -36,6 +36,7 @@ from .application.requests import (
     StatusRequest,
     UpgradeRequest,
     WorkRequest,
+    validate_chat_title,
 )
 from .application.use_cases import PendingPortError
 from .composition import Runtime, build_runtime
@@ -118,7 +119,7 @@ def _root(
     """Drive your ChatGPT web subscription as a coding-agent backend (no API key)."""
 
 
-def _dispatch(runtime: Runtime, request: CommandRequest) -> None:
+def _dispatch(runtime: Runtime, request: CommandRequest, *, exact_stdout: bool = False) -> None:
     """Hand the request to the application layer and report what came back.
 
     The dispatch is where this process owns SIGTERM (#36): a signal cancels
@@ -131,21 +132,25 @@ def _dispatch(runtime: Runtime, request: CommandRequest) -> None:
     except PendingPortError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-    _report(outcome)
+    _report(outcome, exact_stdout=exact_stdout)
     raise typer.Exit(code=outcome.exit_code)
 
 
-def _report(outcome: CommandOutcome) -> None:
+def _report(outcome: CommandOutcome, *, exact_stdout: bool = False) -> None:
     """Print what a command produced: its text, or its one JSON envelope.
 
     A diagnostic that belongs on stderr is written there and never mixed into
     the envelope: `status` reports a missing receipt with `error: …` and exit
     1, while `--json` and `--output-schema` stay contract-clean on stdout.
+
+    `exact_stdout` prints the text with no trailing newline: the dry run of a
+    review hands the caller a payload to redirect into a file, and an extra
+    newline would be a byte the reviewer never sent.
     """
     if outcome.stderr is not None:
         typer.echo(outcome.stderr, err=True)
     if outcome.text is not None:
-        typer.echo(outcome.text)
+        typer.echo(outcome.text, nl=not exact_stdout)
     elif outcome.stderr is None:
         # `contract.json` → `envelopes.notes`: a failure of `status` is reported
         # on stderr with exit 1, and nothing goes to stdout. Every other
@@ -220,6 +225,22 @@ def _conversation_name(value: str | None) -> str | None:
         from .domain.models import validate_conversation_name as validate
 
         validate(value)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    return value
+
+
+def _chat_title(value: str | None) -> str | None:
+    """Validate `--chat-title` the same way `--conversation` is validated.
+
+    An empty title is not a title: it would be read as "no title was asked
+    for", and the run would quietly do something else than what was asked.
+    """
+    if value is None:
+        return None
+    try:
+        validate_chat_title(value)
     except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
@@ -414,6 +435,35 @@ def review(
     profile: str = typer.Option(DEFAULT_PROFILE, "--profile", help=PROFILE_HELP, metavar="PROFILE"),
     session: str | None = typer.Option(None, "--session", help=SESSION_HELP, metavar="SESSION"),
     project: str = typer.Option(DEFAULT_PROJECT, "--project", help=PROJECT_HELP, metavar="PROJECT"),
+    conversation: str | None = typer.Option(
+        None,
+        "--conversation",
+        help=(
+            "Name of a persistent ChatGPT conversation. The first run creates one and "
+            "stores its id under ~/.chatgpt-use/conversations/; later runs with the "
+            "same name reopen that conversation. Omit it for a one-shot review"
+        ),
+        metavar="NAME",
+    ),
+    chat_title: str | None = typer.Option(
+        None,
+        "--chat-title",
+        help=(
+            "Visible title of the ChatGPT conversation, set through the page's own UI "
+            "(for example '#3373'). Distinct from --conversation, which is the local "
+            "name of the conversation"
+        ),
+        metavar="TITLE",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help=(
+            "Print the exact first message the review would send, and nothing else: "
+            "no browser, no chat, no tool runs"
+        ),
+        metavar="DRY_RUN",
+    ),
     timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
     busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
@@ -428,8 +478,12 @@ def review(
             focus=focus,
             max_steps=max_steps,
             keep=keep,
+            conversation=_conversation_name(conversation),
+            chat_title=_chat_title(chat_title),
+            dry_run=dry_run,
             channel=_channel(profile, session, project, timeout, model, busy),
         ),
+        exact_stdout=dry_run,
     )
 
 

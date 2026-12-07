@@ -30,12 +30,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ...domain.errors import AppError, ErrorKind
+from ...domain.errors import AppError, ErrorKind, Submitted
 from ...domain.models import validate_conversation_id
 from ...domain.turn import Deadline, convo_drift
+from ...infrastructure.projects import ProjectState
 from .chrome_use import ChromeUse, is_explicit_profile, profile_candidates
 from .page import ChromeUsePage, Page
 from .profiles import detect_logged_in_profiles
+from .project_ui import Creation, Membership
 
 __all__ = [
     "RATE_LIMIT_MSG",
@@ -45,6 +47,7 @@ __all__ = [
     "WEB_PROJECT_URL",
     "Connected",
     "Conversation",
+    "check_reuse_project",
     "connect",
 ]
 
@@ -81,10 +84,6 @@ class Conversation:
         self.convo_id: str | None = None
         #: The ChatGPT Project the conversation belongs to.
         self.project = project
-        #: The project to file the conversation into, when the project page
-        #: would not render and the conversation had to be born in a plain
-        #: chat instead.
-        self.pending_project: str | None = None
         self._on_latch = on_latch
 
     def latch(self, convo_id: str) -> None:
@@ -248,6 +247,7 @@ async def connect(
     cancelled: Callable[[], bool] | None = None,
     conversation_id: str | None = None,
     on_latch: Callable[[str], None] | None = None,
+    projects: ProjectState | None = None,
 ) -> Connected:
     """Open ChatGPT in the session's tab and make sure it is usable.
 
@@ -261,10 +261,14 @@ async def connect(
 
     `conversation_id` pins the session to an existing ChatGPT conversation:
     the tab is moved to it before the first turn, instead of starting fresh.
+
+    `projects` is what the project flow remembers about a creation it could
+    not confirm. It is passed in rather than built here, so that the note
+    lives in the state directory the whole tool shares.
     """
     say = progress or (lambda _message: None)
     chrome = ChromeUse(binary, session, cancelled=cancelled)
-    page = ChromeUsePage(chrome)
+    page = ChromeUsePage(chrome, projects)
     conversation = Conversation(page, project=project, on_latch=on_latch)
     deadline = Deadline.in_seconds(timeout)
     convo_id = validate_conversation_id(conversation_id) if conversation_id else None
@@ -291,6 +295,7 @@ async def connect(
                 )
             ) and await conversation.wait_composer(deadline, 20):
                 say(f"reusing the open ChatGPT tab (conversation {convo_id})")
+                await check_reuse_project(page, convo_id, project, deadline, say)
                 conversation.latch(convo_id)
                 return Connected(chrome=chrome, page=page, conversation=conversation)
         elif await _in_place(
@@ -319,6 +324,7 @@ async def connect(
         if opened.ready:
             say(f"using {label}")
             if convo_id:
+                await check_reuse_project(page, convo_id, project, deadline, say)
                 conversation.latch(convo_id)
             else:
                 await enter_project(conversation, page, project, deadline, say)
@@ -339,6 +345,58 @@ async def connect(
         ErrorKind.session_unavailable,
         f"could not open ChatGPT through chrome-use (tried {len(candidates)} "
         f"candidate(s)). Last failure — {last_failure}\n\n  Check:  chrome-use status",
+    )
+
+
+async def check_reuse_project(
+    page: Page,
+    convo_id: str,
+    project: str,
+    deadline: Deadline,
+    say: Callable[[str], None] | None = None,
+) -> None:
+    """A reused conversation must really be in the project that was asked for.
+
+    A named conversation that has been moved to another project -- or that is
+    no longer in the project at all -- would answer a different question
+    than the one that was asked, so the run stops before the prompt and
+    nothing is sent.
+
+    The conversation is NOT moved back into the project: that is a change
+    the caller did not ask for, and it would file a conversation under a
+    project it may no longer belong to.
+    """
+    say = say or (lambda _message: None)
+    name = project.strip()
+    if not name:
+        # No project was asked for, so there is nothing to check.
+        return
+    state = await page.verify_membership(
+        convo_id, name, deadline.bounded(20.0, "checking the project")
+    )
+    if state is Membership.MEMBER:
+        say(f"the conversation is in project {name!r}")
+        return
+    if state is Membership.NOT_MEMBER:
+        raise AppError(
+            ErrorKind.error,
+            f"the conversation {convo_id} is not in the ChatGPT project {name!r}, so it "
+            "would answer a different question than the one that was asked; nothing was "
+            "sent. File the conversation into that project first, or run without "
+            "--project.",
+            submitted=Submitted.no,
+        )
+    # The page could not say where the conversation lives. That is not the
+    # same as the page saying it is elsewhere, and it is not said as if it
+    # were: an unknown membership stops the run before the prompt, but the
+    # message says what is actually known.
+    raise AppError(
+        ErrorKind.error,
+        f"the page could not tell whether the conversation {convo_id} is in the "
+        f"ChatGPT project {name!r}, so nothing was sent: a page that says nothing "
+        "is not a page that says no. Check the conversation in the browser, or run "
+        "without --project.",
+        submitted=Submitted.no,
     )
 
 
@@ -441,27 +499,53 @@ async def enter_project(
 
     A conversation born in the project needs no repair afterwards — but the
     project page has to render, which is not something we control. When it
-    does not, the conversation is filed into the project afterwards instead.
+    does not, the run stops: a conversation born in a plain chat would
+    answer a different question than the one that was asked.
+
+    A project that cannot be found or created is a failure: the caller
+    asked for a project, and a plain chat would answer a different
+    question.
     """
     say = say or (lambda _message: None)
     name = project.strip()
     if not name:
         return
-    resolved = await page.ensure_project(name, deadline.bounded(30.0, "resolving the project"))
-    if resolved is None:
-        say(f"warning: project {name!r} unavailable; using a plain chat")
-        return
-    gizmo, created = resolved
-    say(f"using project {name!r}" + (" (created)" if created else ""))
-    if await _open_project_page(page, gizmo, deadline):
-        return
-    say(
-        f"warning: the project page didn't load; starting in a plain chat and "
-        f"filing the conversation into {name!r} afterwards"
-    )
-    await page.open(WEB_NEW_CHAT_URL, deadline.bounded(30.0, "opening a fresh chat"))
-    await conversation.wait_composer(deadline, 15)
-    conversation.pending_project = gizmo
+    outcome = await page.ensure_project(name, deadline.bounded(30.0, "resolving the project"))
+    if outcome.creation is Creation.UNKNOWN:
+        # The creation may have happened and nobody saw it. That is not a
+        # project that does not exist, and it is not a reason to make a
+        # second one: the run stops and says what it cannot tell.
+        raise AppError(
+            ErrorKind.error,
+            f"the ChatGPT project {name!r} could not be confirmed: {outcome.detail}; "
+            "no second project with that name is created, so the conversation "
+            "cannot be filed into it",
+            submitted=Submitted.no,
+        )
+    if not outcome.id:
+        raise AppError(
+            ErrorKind.error,
+            f"the ChatGPT project {name!r} could not be found or created through the "
+            "ChatGPT UI, so the conversation cannot be filed into it",
+            submitted=Submitted.no,
+        )
+    gizmo = outcome.id
+    say(f"using project {name!r}" + (" (created)" if outcome.creation is Creation.CREATED else ""))
+    if outcome.detail:
+        # The project is there and the run uses it, but something about it
+        # could not be written down or read -- the note of a creation, for
+        # one. The run says so: the user has to know that the next run
+        # will not see what this one saw.
+        say(f"warning: {outcome.detail}")
+    if not await _open_project_page(page, gizmo, deadline):
+        # The conversation is not born in the project, so nothing is sent:
+        # a chat outside the project would answer a different question.
+        raise AppError(
+            ErrorKind.error,
+            f"the project page for {name!r} did not load, so the conversation would not "
+            "be born inside the project it was asked for; nothing was sent",
+            submitted=Submitted.no,
+        )
 
 
 async def _open_project_page(page: Page, gizmo: str, deadline: Deadline) -> bool:

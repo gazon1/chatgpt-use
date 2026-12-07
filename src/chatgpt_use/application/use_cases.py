@@ -12,11 +12,16 @@ CLI and again inside `refresh`, which is a loop inside a loop.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AbstractContextManager as ContextManager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+
+import anyio
 
 from ..domain.defaults import CONNECTORS_SETTINGS_URL
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
@@ -105,7 +110,9 @@ class LockedConversation(Protocol):
 
 
 class ConversationRepository(Protocol):
-    def locked(self, name: str, *, timeout: float | None = None) -> object: ...
+    def locked(
+        self, name: str, *, timeout: float | None = None
+    ) -> ContextManager[LockedConversation]: ...
 
 
 class ReceiptStore(Protocol):
@@ -276,7 +283,7 @@ async def execute(
             say=_say(ports),
         )
     if isinstance(request, (RunRequest, ReviewRequest, WorkRequest)):
-        return await _agent_command(request, channel, ports)
+        return await _agent_command(request, channel, ports, conversations)
     if isinstance(request, HandoffRequest):
         if ports is None or ports.handoff is None:
             raise PendingPortError("the process runner is not wired")
@@ -314,7 +321,10 @@ def _receipt_store(ports: Ports | None) -> ReceiptStore | None:
 
 
 async def _agent_command(
-    request: Any, channel: ChannelFactory, ports: Ports | None
+    request: Any,
+    channel: ChannelFactory,
+    ports: Ports | None,
+    conversations: ConversationRepository | None = None,
 ) -> CommandOutcome:
     """`run`, `review` and `work`: the workflows that drive local tools."""
     if ports is None or ports.agent is None:
@@ -330,15 +340,382 @@ async def _agent_command(
             say=say,
         )
     if isinstance(request, ReviewRequest):
+        return await _review_command(request, channel, agent, say, conversations)
+    return await workflows.run_work(request, channel_factory=channel, say=say)
+
+
+async def _review_command(
+    request: ReviewRequest,
+    factory: ChannelFactory,
+    agent: AgentWorkflowPorts,
+    say: Callable[[str], None],
+    conversations: ConversationRepository | None,
+) -> CommandOutcome:
+    """`review`, with or without a named conversation.
+
+    A named conversation is the contract `ask` already has: the name maps
+    to a ChatGPT conversation id under ~/.chatgpt-use/conversations/, and the
+    mapping is resolved and persisted under a lock of that name. Two reviews
+    of the same key therefore share ONE conversation instead of racing to
+    create a second one, and the id is written down as soon as ChatGPT has
+    one.
+    """
+    if request.dry_run:
+        # A preview opens nothing: no chat, no conversation, nothing persisted
+        # (issue #72). The named conversation is only used by a real run.
         return await workflows.run_review(
             request,
-            channel_factory=channel,
+            channel_factory=factory,
             tool_executor=agent.tool_executor,
             specs_for_profile=agent.tool_specs,
             workspace=agent.workspace,
             say=say,
         )
-    return await workflows.run_work(request, channel_factory=channel, say=say)
+    if request.conversation is None:
+        return await workflows.run_review(
+            request,
+            channel_factory=factory,
+            tool_executor=agent.tool_executor,
+            specs_for_profile=agent.tool_specs,
+            workspace=agent.workspace,
+            say=say,
+        )
+    name = request.conversation
+    try:
+        validate_conversation_name(name)
+    except ValueError as exc:
+        return _failure_of(exc)
+    if conversations is None:
+        return _failure_of(
+            AppError(
+                ErrorKind.error,
+                "named conversations are not wired in this runtime",
+                submitted=Submitted.no,
+            )
+        )
+    try:
+        saved = _Saved()
+        async with _named_lock(
+            conversations, name, float(request.channel.timeout), saved.writes
+        ) as convo:
+            record = await anyio.to_thread.run_sync(convo.load)
+            conversation_id = record.conversation_id if record is not None else None
+            outcome = await workflows.run_review(
+                request,
+                channel_factory=_pinned(factory, convo, conversation_id, saved),
+                tool_executor=agent.tool_executor,
+                specs_for_profile=agent.tool_specs,
+                workspace=agent.workspace,
+                say=say,
+            )
+            return await _saved_or_failed(outcome, convo, saved, name, say)
+    except TimeoutError as exc:
+        return _failure_of(
+            AppError(
+                ErrorKind.busy,
+                str(exc) or f"conversation {name!r} is busy",
+                submitted=Submitted.no,
+            )
+        )
+    except (AppError, OSError, ConversationStoreError, ValueError) as exc:
+        return _failure_of(exc)
+
+
+@asynccontextmanager
+async def _named_lock(
+    conversations: ConversationRepository,
+    name: str,
+    timeout: float,
+    writes: _Writes | None = None,
+) -> AsyncGenerator[LockedConversation]:
+    """Hold the name lock without blocking the event loop.
+
+    The lock is the repository's own file lock: an OS-level flock that keeps
+    other *processes* out. Waiting for it is a blocking wait, and this code
+    runs on the event loop of a server that may be serving other requests —
+    so the wait happens in a worker thread and the loop keeps running
+    (review, round four: a second request in the same loop must not be
+    blocked by a first one waiting for the name lock).
+    """
+    lock = conversations.locked(name, timeout=timeout)
+    convo = await anyio.to_thread.run_sync(lock.__enter__)
+    try:
+        yield convo
+    finally:
+        try:
+            # The lock covers the whole lifecycle of the name, and the write
+            # of the id is part of it: a lock that is released while the
+            # write is still running lets the next request read a mapping
+            # that is not on the disk yet -- and create a second
+            # conversation (review, round ten).
+            if writes is not None:
+                await writes.wait()
+        finally:
+            # The lock releases itself; it never swallows an exception, so
+            # the exit is resumed plainly and the error in flight keeps its
+            # own traceback.
+            await anyio.to_thread.run_sync(lock.__exit__, None, None, None)
+
+
+class _Writes:
+    """The writes of the conversation id that are still in flight.
+
+    The write happens in a worker thread -- the disk does not stop the event
+    loop -- and the outcome waits for it: a save that failed is reported,
+    not forgotten.
+
+    A request that was cancelled waits for its write as well: the mapping
+    has to reach the disk (or fail) before the name is released, or the next
+    request of that name reads a mapping that is not there yet (review,
+    round ten).
+    """
+
+    def __init__(self) -> None:
+        self.writes: list[_Write] = []
+
+    def add(self, write: _Write) -> None:
+        """Remember a write that was started."""
+        self.writes.append(write)
+
+    async def wait(self) -> None:
+        """Wait for every write, even when the caller was cancelled.
+
+        The cancellation is kept and raised again at the end: the write is
+        finished either way, and the caller still learns that it was
+        cancelled.
+        """
+        cancelled: asyncio.CancelledError | None = None
+        for write in self.writes:
+            while not write.done():
+                try:
+                    await write.wait()
+                except asyncio.CancelledError as exc:
+                    # The caller was cancelled, but the write must finish:
+                    # the name is released only when the mapping is on the
+                    # disk. The cancellation is raised again at the end.
+                    cancelled = exc
+                except Exception:
+                    # The write failed: the caller reports that, and the
+                    # other writes still have to be waited for.
+                    break
+        if cancelled is not None:
+            raise cancelled
+
+
+class _Saved:
+    """What the latch did with the conversation id it found.
+
+    The id is written down as soon as ChatGPT has one, and a write that
+    fails is kept here rather than swallowed: a name that is not on disk
+    means the next run of that name creates a second conversation.
+    """
+
+    def __init__(self) -> None:
+        self.conversation_id: str | None = None
+        self.error: Exception | None = None
+        #: The writes the latch started, in worker threads. The outcome
+        #: waits for them: a save that failed is reported, not forgotten --
+        #: and the disk does not block the event loop while it is busy
+        #: (review, round nine).
+        self.writes = _Writes()
+
+
+class _Write:
+    """One write of a conversation id, running in a worker thread.
+
+    The write is waited for twice, and the two waits need different things:
+    the outcome has to know what the write said, and the name lock must not
+    be released before the worker thread is really done.
+
+    The completion is therefore tracked in the THREAD, not in the asyncio
+    wrapper the executor hands back. A cancelled caller cancels that
+    wrapper, and a wrapper that says "done" is not a disk that has the
+    mapping: the name would be released while the worker is still writing,
+    and the next request of that name would read a mapping that is not
+    there yet (review, round eleven).
+    """
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> None:
+        self._loop = loop
+        self._on_error = on_error
+        self._done = asyncio.Event()
+        #: What the write said, once it is over.
+        self.error: Exception | None = None
+
+    def done(self) -> bool:
+        """Is the worker thread really through with the write?"""
+        return self._done.is_set()
+
+    def finish(self, error: Exception | None) -> None:
+        """The write is over: say what it said."""
+        self.error = error
+        try:
+            if error is not None and self._on_error is not None:
+                # The diagnostic callback is a WARNING, not a part of the
+                # write: a warning that fails must not keep the write from
+                # being over. A write that never finishes would hold the
+                # name lock for good (review, round twelve). The warning
+                # itself failed: the error the write said is still the
+                # error of the write, and the outcome says so. A broken
+                # stderr is not a second failure to report.
+                with suppress(Exception):
+                    self._on_error(error)
+        finally:
+            self._done.set()
+
+    async def wait(self) -> None:
+        """Wait for the write to be over.
+
+        A cancellation of the caller is not a cancellation of the write: the
+        write is waited for, and the cancellation is the caller's own.
+        """
+        await self._done.wait()
+
+    def __await__(self) -> Any:
+        return self.wait().__await__()
+
+
+def _save_in_background(
+    convo: object,
+    conversation_id: str,
+    on_error: Callable[[Exception], None] | None = None,
+) -> _Write:
+    """The write of the id, in a worker thread.
+
+    A file write with an fsync in it can take a while, and the event loop of
+    a server that serves other requests must keep running while it does
+    (review, round nine). The write is awaited before the outcome is built:
+    the write is not fire-and-forget -- a save that failed is reported.
+    """
+    loop = asyncio.get_running_loop()
+    write = _Write(loop, on_error)
+
+    def work() -> None:
+        try:
+            convo.ensure(conversation_id)  # ty: ignore[missing-attribute]
+        except BaseException as exc:
+            # A write that failed is reported; a write that died is a
+            # failure too, and it is reported as one.
+            failure = exc if isinstance(exc, Exception) else RuntimeError(repr(exc))
+            loop.call_soon_threadsafe(write.finish, failure)
+            return
+        loop.call_soon_threadsafe(write.finish, None)
+
+    loop.run_in_executor(None, work)
+    return write
+
+
+def _pinned(
+    factory: ChannelFactory,
+    convo: object,
+    conversation_id: str | None,
+    saved: _Saved,
+) -> Callable[[Any], Any]:
+    """The channel factory, pinned to the named conversation.
+
+    The id is persisted as soon as ChatGPT has one: the latch fires the
+    first time the conversation is identified, which is when a NEW
+    conversation gets its id — so a run that dies later still leaves the
+    mapping behind, and a later run reuses that conversation.
+
+    A save that fails is kept in `saved`: the caller reports it in the
+    outcome, because a warning on stderr is not a report (issue #71).
+    """
+
+    def build(options: Any) -> Any:
+        def on_latch(cid: str) -> None:
+            saved.conversation_id = cid
+            # The write is a file write with an fsync in it: it belongs to a
+            # worker thread, so a server that serves other requests keeps
+            # serving them while the disk is busy. The outcome waits for the
+            # write -- a save that failed is reported, not forgotten. The
+            # report waits for the retry: a write that failed once and then
+            # worked is not a failure of the name (review, round fifteen).
+            write = _save_in_background(convo, cid)
+            saved.writes.add(write)
+
+        return factory(options, conversation_id=conversation_id, on_latch=on_latch)
+
+    return build
+
+
+async def _saved_or_failed(
+    outcome: CommandOutcome,
+    convo: object,
+    saved: _Saved,
+    name: str,
+    say: Callable[[str], None],
+) -> CommandOutcome:
+    """The outcome of a review whose name could not be saved.
+
+    The write is tried once more: a disk that was busy for a moment is
+    not a disk that is broken. What is left is a failure of this run, and
+    it says what is true: the conversation was created, and only the local
+    binding to the name could not be confirmed as durably saved — so the
+    prompt WAS sent, and the next run of this name may create another
+    conversation.
+    """
+    # The write of the id is waited for: it may still be running, and what
+    # it says is part of the outcome.
+    for write in saved.writes.writes:
+        await write.wait()
+        if write.error is not None and saved.error is None:
+            saved.error = write.error
+    if saved.error is None:
+        return outcome
+    if saved.conversation_id is not None:
+        # The write is tried once more: a disk that was busy for a moment is
+        # not a disk that is broken. When the retry works, the name IS on the
+        # disk: the write that failed once is not a failure of the name, and
+        # nothing is warned about (review, rounds fourteen and fifteen).
+        retry = await _write_again(convo, saved.conversation_id)
+        if retry is None:
+            return outcome
+    # The name could not be saved. The warning is said ONCE, and it is said
+    # now that the retry has told us how the write ended (review, round
+    # fifteen).
+    with suppress(Exception):
+        say(f"warning: the conversation name could not be saved: {saved.error}")
+    message = (
+        f"the conversation name {name!r} could not be saved: {saved.error}. The "
+        "mapping could not be confirmed as durably saved."
+    )
+    if outcome.error is not None:
+        message = f"{outcome.error.message}; {message}"
+    submitted = Submitted.yes
+    if outcome.status is not RequestStatus.completed:
+        # The review failed for its own reason: its own answer about the
+        # prompt is the honest one.
+        submitted = outcome.error.submitted if outcome.error is not None else Submitted.unknown
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        text=outcome.text or "",
+        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=submitted),
+        conversation_id=outcome.conversation_id,
+        request_id=outcome.request_id,
+    )
+
+
+async def _write_again(convo: object, conversation_id: str) -> Exception | None:
+    """The write of the id, tried once more.
+
+    A disk that was busy for a moment is not a disk that is broken. The
+    retry is a second chance for the name, and what it says decides
+    whether the name is on the disk (review, round fifteen). The error it
+    said, or `None` when the write worked.
+    """
+    try:
+        await anyio.to_thread.run_sync(
+            convo.ensure,  # ty: ignore[missing-attribute]
+            conversation_id,
+        )
+    except Exception as exc:
+        return exc
+    return None
 
 
 def _say(ports: Ports | None) -> Callable[[str], None]:
@@ -443,7 +820,7 @@ async def _ask(
     store = _receipt_store(ports)
     say = _say(ports)
     if request.conversation is None:
-        return await _ask_once(request, factory, store, say, files, schema, None, None)
+        return await _ask_once(request, factory, store, say, files, schema, None, None, _Writes())
     if conversations is None:
         return _asked(
             _failure(
@@ -463,12 +840,14 @@ async def _ask(
     # name race.
     name = request.conversation
     try:
-        lock = conversations.locked(name, timeout=float(request.channel.timeout))
-        with lock as convo:  # ty: ignore[invalid-context-manager]
-            record = convo.load()
+        writes = _Writes()
+        async with _named_lock(
+            conversations, name, float(request.channel.timeout), writes
+        ) as convo:
+            record = await anyio.to_thread.run_sync(convo.load)
             conversation_id = record.conversation_id if record is not None else None
             return await _ask_once(
-                request, factory, store, say, files, schema, convo, conversation_id
+                request, factory, store, say, files, schema, convo, conversation_id, writes
             )
     except TimeoutError as exc:
         return _asked(
@@ -489,16 +868,27 @@ def _asked(outcome: CommandOutcome, request: AskRequest) -> CommandOutcome:
     """The shape the CLI prints: an envelope for `--json`, text otherwise."""
     if request.json_output or request.output_schema is not None:
         return outcome
-    if outcome.status is RequestStatus.completed and outcome.result is not None:
-        text = outcome.result.get("text")
-        if isinstance(text, str):
-            return CommandOutcome(status=outcome.status, text=text)
+    reply: str | None = None
+    if outcome.result is not None:
+        value = outcome.result.get("text")
+        if isinstance(value, str):
+            reply = value
+    if outcome.status is RequestStatus.completed and reply is not None:
+        return CommandOutcome(status=outcome.status, text=reply)
     message = (
         outcome.error.message
         if outcome.error is not None
         else f"ask ended with status {outcome.status}"
     )
-    return CommandOutcome(status=outcome.status, error=outcome.error, stderr=f"error: {message}")
+    # A run that failed but has a reply says both: the answer that came
+    # back, and the failure that is really there. The answer is not thrown
+    # away because something else went wrong (review, round fourteen).
+    return CommandOutcome(
+        status=outcome.status,
+        error=outcome.error,
+        stderr=f"error: {message}",
+        text=reply,
+    )
 
 
 def _failure_of(exc: BaseException) -> CommandOutcome:
@@ -563,17 +953,18 @@ async def _ask_once(
     schema: Schema | None,
     convo: object | None,
     conversation_id: str | None,
+    writes: _Writes,
 ) -> CommandOutcome:
     save_error: list[Exception] = []
 
     def on_latch(cid: str) -> None:
         if convo is None or request.conversation is None:
             return
-        try:
-            convo.ensure(cid)  # ty: ignore[missing-attribute]
-        except Exception as exc:  # pragma: no cover - exercised through ask flow
-            save_error.append(exc)
-            say(f"warning: the conversation name could not be saved: {exc}")
+        # The write is a file write with an fsync in it: it belongs to a
+        # worker thread, so a server that serves other requests keeps
+        # serving them while the disk is busy. The outcome waits for the
+        # write -- a save that failed is reported, not forgotten.
+        writes.add(_save_in_background(convo, cid))
 
     try:
         channel = factory(
@@ -597,24 +988,104 @@ async def _ask_once(
             say=say,
         ),
     )
-    if request.conversation is not None and convo is not None and channel.conversation_id:
-        try:
-            convo.ensure(channel.conversation_id)  # ty: ignore[missing-attribute]
-        except Exception as exc:
-            if not save_error:
-                say(f"warning: the conversation name could not be saved: {exc}")
-            if outcome.status is RequestStatus.completed:
-                return CommandOutcome(
-                    status=RequestStatus.failed,
-                    error=ErrorInfo(
-                        kind=ErrorKind.error,
-                        message=(
-                            "the reply was received but the conversation name could not be "
-                            f"saved: {exc}"
-                        ),
-                        submitted=Submitted.yes,
-                    ),
-                    conversation_id=outcome.conversation_id or channel.conversation_id,
-                    request_id=outcome.request_id or request.request_id,
-                )
+    for write in writes.writes:
+        await write.wait()
+        if write.error is not None:  # pragma: no cover - exercised through ask flow
+            save_error.append(write.error)
+    named = request.conversation is not None and convo is not None
+    # The name reaches the disk through the write that latched the id.
+    # That write is tried ONCE more when it failed -- a disk that was busy
+    # for a moment is not a disk that is broken -- and NOT at all when it
+    # worked: a second fsync that nobody asked for is a chance to fail for
+    # nothing, and a failure there would report a save that did happen as
+    # one that did not (review, round fourteen).
+    needs_write = bool(save_error) or not writes.writes
+    if named and channel.conversation_id and needs_write:
+        first = save_error[0] if save_error else None
+        error = await _write_again(convo, channel.conversation_id)
+        if error is None:
+            # The retry worked: the name IS on the disk, and a write that
+            # failed once is not a failure of the name. Nothing is warned
+            # about (review, round fifteen).
+            return _asked(outcome, request)
+        # The retry failed too. The FIRST failure is the honest one:
+        # it is the write that lost the name, and the retry only says
+        # that the disk is still unhappy. The outcome reports the
+        # first (review, round fourteen).
+        if first is None:
+            first = error
+        # The warning is a diagnostic, and a diagnostic that fails
+        # must not replace the outcome that says what really
+        # happened (review, round thirteen).
+        with suppress(Exception):
+            say(f"warning: the conversation name could not be saved: {first}")
+        # The failure of the name reaches the outcome whatever the
+        # turn did: a reply that could not be parsed, a schema that
+        # did not validate, an incomplete answer -- the prompt was
+        # sent, and the name is not on the disk, and the caller has
+        # to hear both (review, round fourteen).
+        return _asked(
+            _name_not_saved(outcome, request, channel.conversation_id, first),
+            request,
+        )
+    if save_error:
+        # There was nothing to retry -- no id to write, or no name to write
+        # it under -- so the failure of the write is the last word about the
+        # name, and it is said ONCE (review, round fifteen).
+        #
+        # The warning is a DIAGNOSTIC, not a part of the outcome: a stderr
+        # that fails must not take the answer of the turn with it, and it
+        # must not swallow the failure the write said (review, round
+        # thirteen).
+        with suppress(Exception):
+            say(f"warning: the conversation name could not be saved: {save_error[0]}")
     return _asked(outcome, request)
+
+
+def _name_not_saved(
+    outcome: CommandOutcome,
+    request: AskRequest,
+    conversation_id: str | None,
+    error: Exception,
+) -> CommandOutcome:
+    """The outcome of an ask whose name could not be saved.
+
+    The turn happened and the reply is what it is; what was lost is the
+    local binding to the name. The outcome says both: the answer that came
+    back, and the failure that is really there -- a caller that reads only
+    the status would otherwise think that a reply came back and that the
+    name was kept (review, round fourteen).
+
+    `submitted` is what really happened to the prompt: a reply came back,
+    so it was sent; a turn that did not get that far keeps its own answer
+    about it.
+    """
+    message = f"the conversation name could not be saved: {error}"
+    if outcome.error is not None:
+        message = f"{outcome.error.message}; {message}"
+    submitted = _submitted_by(outcome)
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        result=outcome.result,
+        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=submitted),
+        conversation_id=outcome.conversation_id or conversation_id,
+        request_id=outcome.request_id or request.request_id,
+        extra=outcome.extra,
+    )
+
+
+def _submitted_by(outcome: CommandOutcome) -> Submitted:
+    """Did the prompt reach ChatGPT, according to the turn's own outcome?
+
+    A reply that came back is a reply: an unparseable or a schema-invalid
+    answer is still an answer, so the prompt was sent. A turn that failed
+    before that keeps its own answer about it, and a turn that says nothing
+    says `unknown` -- never `yes`, and never `no`.
+    """
+    if outcome.status is RequestStatus.completed:
+        return Submitted.yes
+    if outcome.status in (RequestStatus.unparseable, RequestStatus.schema_violation):
+        return Submitted.yes
+    if outcome.error is not None and outcome.error.submitted is not None:
+        return outcome.error.submitted
+    return Submitted.unknown

@@ -51,6 +51,7 @@ from .domain.turn import SendOptions
 from .infrastructure.conversations import ConversationStore
 from .infrastructure.lifecycle import coordinator
 from .infrastructure.paths import Paths
+from .infrastructure.projects import ProjectState
 from .infrastructure.receipts import ReceiptStore
 from .infrastructure.surface_lock import SurfaceLock
 from .infrastructure.throttle import Throttle
@@ -107,6 +108,10 @@ def build_channel(
         connector=options.connector,
         conversation_id=conversation_id,
         on_latch=on_latch,
+        # What the project flow remembers about a creation it could not
+        # confirm. The note has to outlive the run that left it, or the
+        # next run would create a second project with the same name.
+        projects=ProjectState(paths),
     )
     return Channel(
         surface=lock,

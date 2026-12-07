@@ -5,9 +5,10 @@ test. It is a small, explicit state machine over three things:
 
 - **the submit.** A prompt is typed, the composer is checked against what
   was typed, and the prompt is submitted with a *ladder* of fallbacks. The
-  evidence of a submit is a new user turn in the page, never an empty
-  composer: an empty composer races React's clear and misreads in both
-  directions.
+  evidence of a submit is a new user turn in the page that holds the prompt
+  that was sent, never an empty composer: an empty composer races React's
+  clear and misreads in both directions, and a new turn alone says that
+  *something* was submitted, not that it was ours.
 - **the observation.** The page is polled until the reply has settled: no
   stop button, no active tool, a NEW assistant turn, and text that stopped
   changing.
@@ -45,6 +46,7 @@ from ...domain.turn import (
     composer_fingerprint,
     is_transient,
     judge_record,
+    prompt_landed,
     reattach_after,
     strip_private_markers,
     unpinned_page_lost,
@@ -65,6 +67,7 @@ from .recovery import (
 from .recovery import (
     SETTLE_POLL as RECOVERY_SETTLE_POLL,
 )
+from .scripts import MIN_BUDGET
 
 __all__ = [
     "EXPIRED_DIALOG_WINDOW",
@@ -145,6 +148,11 @@ _MENTION_POLL = 0.25
 #: How long the page gets to turn the chosen row into a composer pill.
 _MENTION_SETTLE = 0.3
 
+#: How long the composer is given to empty itself before the question "does
+#: the composer still hold the message?" is believed: the page may clear it
+#: a moment after the turn renders (review, round ten).
+_COMPOSER_SETTLE = 0.4
+
 #: How long a cancel waits for the record to confirm the reply stopped.
 _STOP_GIVE_UP = 20.0
 
@@ -171,6 +179,22 @@ class _Idle(StrEnum):
     idle = "idle"
     busy = "busy"
     unreadable = "unreadable"
+
+
+class _Composer(StrEnum):
+    """What the composer says about the message that was sent.
+
+    Three answers, not two. A composer that still holds the message says
+    that our press did nothing; a composer that does not hold it says that
+    the page took the message out — it may be on the server now. And a
+    composer that could not be read says NOTHING: an unreadable composer
+    is not a cleared one, and it is not a full one either (review, round
+    eleven).
+    """
+
+    holds = "holds"
+    cleared = "cleared"
+    unknown = "unknown"
 
 
 class _FatalPreparationError(AppError):
@@ -243,6 +267,27 @@ class TurnRunner:
         #: thing — comparing a truncated text against full keys would invent a
         #: refusal that never happened.
         self._rejection_before: RejectionReading | None = None
+        #: The hooks that run when the conversation id first appears.
+        self._latch_hooks: list[Callable[[str, float], Awaitable[None]]] = []
+
+    def on_latch(self, hook: Callable[[str, float], Awaitable[None]]) -> None:
+        """A hook that runs when the conversation id first appears.
+
+        The id appears when ChatGPT has persisted the first turn: that is
+        the first moment a new conversation can be named (issue #71). The
+        hook runs inside the turn, so it must be quick, and a failure in it
+        is the caller's to report.
+
+        The hook is told how much of the turn is left: it runs inside the
+        turn's budget, and a hook that opens a budget of its own would
+        overrun the turn it is part of.
+        """
+        self._latch_hooks.append(hook)
+
+    async def _fire_latch(self, convo_id: str, deadline: Deadline) -> None:
+        """Run the latch hooks, one after the other, with what is left."""
+        for hook in self._latch_hooks:
+            await hook(convo_id, deadline.left())
 
     @property
     def conversation_id(self) -> str | None:
@@ -270,7 +315,6 @@ class TurnRunner:
         """
         deadline = Deadline.in_seconds(budget)
         await self.conversation.verify(deadline)
-        await self._file_pending_project(deadline)
         await self._upload_images(images, deadline)
 
         # The baselines are read before anything is typed: they say what the
@@ -287,7 +331,9 @@ class TurnRunner:
                 # conversation is on the server, so the turn reattaches to it
                 # and keeps observing — the prompt is never sent again (corpus
                 # case 3.4).
-                recovered = await self._recover_a_lost_tab(failure, baseline_users, deadline)
+                recovered = await self._recover_a_lost_tab(
+                    failure, message, baseline_users, deadline
+                )
                 if recovered is None:
                     raise failure.into_error() from None
                 baseline_users = recovered
@@ -310,10 +356,22 @@ class TurnRunner:
                 else:
                     await self.conversation.reopen_fresh(deadline)
                 users_now = await self._user_turns(deadline)
-                if self.conversation.convo_id is not None and user_turn_rose(
-                    baseline_users, users_now
-                ):
+                landed = prompt_landed(baseline_users, users_now, message)
+                if self.conversation.convo_id is not None and landed is True:
                     self.progress("the message had already been submitted; observing that turn")
+                elif landed is None:
+                    # The page cannot say whether the message is already
+                    # there: a turn it does not name, or a page that does not
+                    # name every turn it shows. The typing failed before the
+                    # Enter, so nothing of ours was sent -- but the page may
+                    # hold a message of another kind, and a second send on a
+                    # guess is a second send.
+                    raise SubmitFailure(
+                        SubmitFailureKind.ambiguous,
+                        "the page cannot say whether the message is already there — it "
+                        "shows a turn it does not name, or it does not name every turn "
+                        "it shows — so the prompt is not sent again on a guess",
+                    ).into_error() from None
                 else:
                     try:
                         await self._fill_and_submit(message, users_now, deadline)
@@ -372,10 +430,14 @@ class TurnRunner:
                     "message was never typed in",
                 ) from exc
             raise SubmitFailure(SubmitFailureKind.before_submit, exc.message, exc) from None
-        await self._submit(baseline_users, deadline)
+        await self._submit(message, baseline_users, deadline)
 
     async def _recover_a_lost_tab(
-        self, failure: SubmitFailure, baseline_users: UserTurns, deadline: Deadline
+        self,
+        failure: SubmitFailure,
+        message: str,
+        baseline_users: UserTurns,
+        deadline: Deadline,
     ) -> UserTurns | None:
         """The tab went away between Enter and the receipt: reattach and observe.
 
@@ -416,10 +478,16 @@ class TurnRunner:
                     submitted=Submitted.unknown,
                 ) from None
             return None
-        if not user_turn_rose(baseline_users, users_now):
-            # The prompt is not on the server after all: nothing was sent, but
-            # the port cannot prove it, and a resend of a prompt that may have
-            # landed is not a retry.
+        rose = user_turn_rose(baseline_users, users_now)
+        if rose is not True:
+            # Either the prompt is not on the server after all, or the page
+            # cannot say: nothing was sent, but the port cannot prove it, and
+            # a resend of a prompt that may have landed is not a retry.
+            return None
+        if prompt_landed(baseline_users, users_now, message) is not True:
+            # A turn appeared, and it is not the prompt that was sent (or the
+            # page does not say what it holds). The prompt's fate is unknown,
+            # and it is never sent again on a guess.
             return None
         return users_now
 
@@ -692,7 +760,73 @@ class TurnRunner:
                 "refusing to submit a scrambled prompt",
             )
 
-    async def _submit(self, baseline_users: UserTurns, deadline: Deadline) -> None:
+    async def _composer_observation(self, message: str, deadline: Deadline) -> _Composer:
+        """What does the composer say about the message that was sent?
+
+        The receipt of a submit is a correlation: the turn that appeared
+        holds the message, but the page cannot say that OUR press put it
+        there. The composer can say something the turn cannot: a press that
+        sent the message took it out of the composer, and a composer that
+        still holds the very message says that the press did nothing — so
+        the turn that appeared is somebody else's (review, round ten).
+
+        The page may empty the composer a moment after the turn renders, so
+        the question is asked twice before it is believed.
+
+        The answer has three values, and the third one is not the first:
+        a composer that could not be read — or a deadline that ran out
+        before it could be read — says NOTHING about the prompt. It is not
+        a cleared composer, and it is not evidence that our press did
+        anything: a failed read must never be dressed up as a receipt
+        (review, round eleven).
+
+        And a composer that holds something ELSE is not a cleared one
+        either: the text changed, and the observation cannot say that our
+        press took our message out of it. Only an EMPTY composer says that
+        the page took the message, and only our own message, unchanged,
+        says that the press did nothing (review, round twelve).
+        """
+        want_n, want_h = composer_fingerprint(message)
+        for attempt in range(2):
+            try:
+                got = await self.page.fingerprint(deadline.remaining("reading the composer"))
+            except AppError as exc:
+                if exc.kind is ErrorKind.cancelled:
+                    # The user asked to stop: that is not an observation
+                    # about the composer, and it must not become one.
+                    raise
+                # The page did not answer, or the deadline ran out: the
+                # composer says nothing.
+                return _Composer.unknown
+            if got is None:
+                return _Composer.unknown
+            ours = got.n == want_n and got.h == want_h
+            if ours:
+                # The composer still holds OUR message: the press did
+                # nothing, and the wait below asks the page once more.
+                pass
+            elif got.n == 0:
+                # The composer is EMPTY: the page took the message out of
+                # it. This is the one reading that says the submit landed.
+                return _Composer.cleared
+            else:
+                # The composer holds something else: our message was
+                # CHANGED, not taken. The observation cannot say that our
+                # press put the turn there, so it says nothing (review,
+                # round twelve).
+                return _Composer.unknown
+            if attempt == 0:
+                # The page may empty the composer a moment after the turn
+                # renders, so the question is asked twice -- but the wait
+                # is bounded by the deadline, and a deadline that is gone
+                # leaves the answer unknown (review, round eleven).
+                left = deadline.left()
+                if left <= 0:
+                    return _Composer.unknown
+                await asyncio.sleep(min(_COMPOSER_SETTLE, left))
+        return _Composer.holds
+
+    async def _submit(self, message: str, baseline_users: UserTurns, deadline: Deadline) -> None:
         """Submit the prompt, with the fallback ladder.
 
         The send button is never skipped: it is *naturally inert* once the
@@ -714,14 +848,30 @@ class TurnRunner:
           child may have delivered Enter to Chrome before it was killed;
         * after the press — `submitted: unknown`, until a receipt says yes.
         """
-        # The budget is asked for before the try on purpose: a deadline that
-        # ran out before Enter is a timeout (nothing was sent), not an
-        # ambiguous submit.
-        budget = deadline.remaining("submitting the message")
+        # A deadline that ran out before Enter is a timeout, not an
+        # ambiguous submit: nothing was sent, and the caller may send it
+        # again. The budget is asked for before the try on purpose, so that
+        # an expired deadline is a timeout and not an ambiguous submit
+        # below.
+        deadline.remaining("submitting the message")
         # What the page already said, read before Enter: a refusal can only
         # appear after it, so a phrase that was there beforehand is a previous
         # turn's and must not reduce this one (corpus case 8.2).
-        self._rejection_before = await self._rejection_reading()
+        self._rejection_before = await self._rejection_reading(deadline)
+        # The budget of the press is measured again, right before the press:
+        # the rejection read took time, and a press that is handed a stale
+        # budget may land after the deadline of the turn -- and it may send
+        # a paid prompt after the caller's budget is gone. The browser
+        # adapter raises every budget below its floor to that floor, so a
+        # press is not started below the floor at all (review, round
+        # eleven).
+        budget = deadline.remaining("pressing Enter")
+        if budget < MIN_BUDGET:
+            raise AppError(
+                ErrorKind.timeout,
+                "the turn's budget is nearly spent, so the message is not sent",
+                submitted=Submitted.no,
+            )
         try:
             await self.page.press("Enter", budget)
         except AppError as exc:
@@ -743,7 +893,7 @@ class TurnRunner:
         # `unknown`: the user asked to stop, but the prompt may already have
         # landed, and nothing may say it did not (issue #43).
         try:
-            await self._ladder(baseline_users, deadline)
+            await self._ladder(message, baseline_users, deadline)
         except SubmitFailure:
             raise
         except PromptRejectedTooLong:
@@ -762,7 +912,7 @@ class TurnRunner:
                 f"{type(exc).__name__}: {exc}",
             ) from None
 
-    async def _ladder(self, baseline_users: UserTurns, deadline: Deadline) -> None:
+    async def _ladder(self, message: str, baseline_users: UserTurns, deadline: Deadline) -> None:
         """The fallbacks, once Enter has been pressed.
 
         Each rung is taken only on *positive* evidence that the prompt has
@@ -776,44 +926,76 @@ class TurnRunner:
         taking and the refusal is raised as it is (issue #33).
         """
         first, second, third = self.submit_windows
-        if await self._await_user_turn(baseline_users, first, deadline):
+        if await self._await_user_turn(message, baseline_users, first, deadline):
             return
         # No user turn, but the page may be saying WHY: an explicit refusal is
         # evidence about this attempt, and it is the one thing that makes the
         # remaining rungs pointless — ChatGPT will refuse them too. Asking
         # again from a fresh composer could not help; less context could
         # (issue #33).
-        rejected = await self._rejection()
+        rejected = await self._rejection(deadline)
         if rejected is not None:
             raise rejected
-        await self._ignore(
-            self.page.click(SEND_BUTTON_SELECTOR, deadline.remaining("clicking send"))
-        )
-        if await self._await_user_turn(baseline_users, second, deadline):
+        # The composer says whether our press did anything. A composer that
+        # still holds the message says that the press did NOT send it: the
+        # next rung sends the very same text, and nothing is on the server
+        # yet. A composer that does not hold it says that the page took the
+        # message -- the prompt may be on its way, and a rung that sends
+        # again would post it twice. Waiting is allowed; sending is not
+        # (review, round ten).
+        #
+        # A composer that could not be read says nothing, and nothing is
+        # not a yes: the rung is not taken on it. The page may have sent the
+        # prompt already, and a second send is a second paid prompt
+        # (review, round eleven).
+        if await self._composer_observation(message, deadline) is _Composer.holds:
+            await self._ignore(
+                self.page.click(SEND_BUTTON_SELECTOR, deadline.remaining("clicking send"))
+            )
+        if await self._await_user_turn(message, baseline_users, second, deadline):
             return
-        await self._ignore(self.page.dispatch_enter(deadline.remaining("pressing enter")))
-        if await self._await_user_turn(baseline_users, third, deadline):
+        if await self._composer_observation(message, deadline) is _Composer.holds:
+            await self._ignore(self.page.dispatch_enter(deadline.remaining("pressing enter")))
+        if await self._await_user_turn(message, baseline_users, third, deadline):
             return
-        rejected = await self._rejection()
+        rejected = await self._rejection(deadline)
         if rejected is not None:
             raise rejected
         raise SubmitFailure(
             SubmitFailureKind.ambiguous,
-            "the submit could not be confirmed: no new user turn appeared after pressing "
-            "Enter, clicking the send button, and dispatching fallback Enter. The "
-            "composer may be disabled (rate limit, expired session) or the page "
-            "layout changed.",
+            "the submit could not be confirmed: no user turn holding it appeared "
+            "after pressing Enter, clicking the send button, and dispatching "
+            "fallback Enter. The composer may be disabled (rate limit, expired "
+            "session) or the page layout changed.",
         )
 
     async def _await_user_turn(
-        self, baseline: UserTurns, within: float, deadline: Deadline
+        self, message: str, baseline: UserTurns, within: float, deadline: Deadline
     ) -> bool:
-        """Did a new user turn appear within `within` seconds?
+        """Did the prompt land within `within` seconds?
 
-        True when it did. False when the page answered and no new user turn
-        appeared. A page that could not be read is not an answer: the ladder
-        stops there, because the prompt may already be on the server.
+        True when the prompt that was sent is on the page. False when the page
+        answered and no turn holds it — the prompt has not landed, and the
+        ladder may take its next rung. A page that could not be read is not
+        an answer: the ladder stops there, because the prompt may already be
+        on the server. A page that shows a new turn but does not say what the
+        turn holds is not an answer either: it may be our prompt, and it may
+        not be, so the submit is reported as unknown and never repeated.
+
+        A snapshot that does not name every turn it shows is not an answer
+        either, in the direction that matters: the turn that appeared may
+        not have rendered yet, so "no new turn" is not evidence that the
+        Enter did nothing. Nor is an EMPTY snapshot an answer: a page that
+        rerenders its transcript shows nothing for a moment, and "nothing
+        is shown" is not "nothing was sent". The ladder asks the composer
+        in both cases: a composer that still holds the message says that our
+        press did nothing, and only then may the next rung send it (review,
+        rounds nine and ten).
         """
+        # What the LAST snapshot said: the freshest evidence is the one that
+        # counts. "none" is the only answer that lets the ladder take its
+        # next rung -- a page that cannot say stops it.
+        last = "none"
         until = min(time.monotonic() + within, deadline.at)
         while True:
             try:
@@ -830,11 +1012,74 @@ class TurnRunner:
                     "could not be confirmed — the prompt may already be on the server",
                     exc,
                 ) from None
-            if user_turn_rose(baseline, now):
-                return True
+            rose = user_turn_rose(baseline, now)
+            if rose is True:
+                landed = prompt_landed(baseline, now, message)
+                if landed is True:
+                    # The receipt is a CORRELATION: the turn that appeared
+                    # holds the message that was sent, but the page cannot
+                    # say that OUR press put it there -- a message typed by
+                    # hand in the same tab looks exactly the same. The
+                    # composer can say something the turn cannot: a press
+                    # that sent the message took it out of the composer. A
+                    # composer that still holds our text says that our
+                    # press did nothing, and the turn that appeared is
+                    # somebody else's (review, round ten).
+                    #
+                    # A composer that could not be read says nothing at
+                    # all, and it is not a cleared one: the turn cannot be
+                    # attributed to our press, and the submit is unknown
+                    # (review, round eleven).
+                    seen = await self._composer_observation(message, deadline)
+                    if seen is _Composer.holds:
+                        raise SubmitFailure(
+                            SubmitFailureKind.ambiguous,
+                            "a turn with the message that was sent appeared, but the "
+                            "composer still holds that message -- our press did not "
+                            "submit it, so the turn is not ours and the submit cannot "
+                            "be confirmed",
+                        )
+                    if seen is _Composer.unknown:
+                        raise SubmitFailure(
+                            SubmitFailureKind.ambiguous,
+                            "a turn with the message that was sent appeared, but the "
+                            "composer could not be read, or it does not hold that "
+                            "message any more, so the page cannot say that our press "
+                            "put it there -- the submit cannot be confirmed",
+                        )
+                    return True
+                if landed is None:
+                    raise SubmitFailure(
+                        SubmitFailureKind.ambiguous,
+                        "a new user turn appeared, but the page does not show what "
+                        "it says, so the submit cannot be confirmed — the prompt may "
+                        "already be on the server",
+                    )
+                # The turn that appeared is not the prompt that was sent.
+                # The prompt may be there all the same -- the page may show
+                # it in its own way -- so the ladder does not send again.
+                last = "foreign"
+            elif rose is None:
+                # The page does not name every turn it shows: it cannot say
+                # whether the turn that holds our prompt has rendered.
+                last = "incomplete"
+            else:
+                # A complete snapshot that names every turn it shows, and
+                # holds no turn that was not there before.
+                last = "none"
             if time.monotonic() >= until:
-                return False
+                break
             await asyncio.sleep(0.3)
+        if last == "foreign":
+            raise SubmitFailure(
+                SubmitFailureKind.ambiguous,
+                "a turn appeared that does not hold the message that was sent, so the "
+                "submit cannot be confirmed — the prompt is not sent again on a guess",
+            )
+        # The page says that no turn appeared, or it cannot say: the ladder
+        # asks the composer whether our press did anything, and only a
+        # composer that still holds the message allows the next rung.
+        return False
 
     async def _ignore(self, action: Awaitable[object]) -> None:
         """Do something whose failure does not matter — except a cancellation.
@@ -918,6 +1163,7 @@ class TurnRunner:
             if self.conversation.convo_id is None and seen_convo is not None:
                 self.progress(f"pinned to conversation {seen_convo}")
                 self.conversation.latch(seen_convo)
+                await self._fire_latch(seen_convo, deadline)
                 lost_polls = 0
             elif (
                 self.conversation.convo_id is not None and seen_convo == self.conversation.convo_id
@@ -1206,6 +1452,7 @@ class TurnRunner:
             if found is not None:
                 self.progress(f"pinned to conversation {found}")
                 self.conversation.latch(found)
+                await self._fire_latch(found, deadline)
         return reply_text
 
     async def await_record(self, budget: float) -> str:
@@ -1329,29 +1576,6 @@ class TurnRunner:
             submitted=Submitted.no,
         )
 
-    async def _file_pending_project(self, deadline: Deadline) -> None:
-        """File the conversation into its project, before this turn types.
-
-        Filing re-routes the open conversation to its project URL and the
-        composer is gone for that moment, so it has to happen at the START of
-        a turn — never in the middle of one.
-        """
-        gizmo = self.conversation.pending_project
-        convo_id = self.conversation.convo_id
-        if gizmo is None or convo_id is None:
-            return
-        filed = await self.page.file_into_project(
-            convo_id, gizmo, deadline.remaining("filing the conversation into its project")
-        )
-        if filed:
-            self.progress(f"filed conversation into project {self.conversation.project!r}")
-            self.conversation.pending_project = None
-        else:
-            self.progress(
-                f"warning: could not file the conversation into "
-                f"{self.conversation.project!r}; it stays in a plain chat"
-            )
-
     # -- the record ---------------------------------------------------------
 
     async def _server_final(
@@ -1397,7 +1621,7 @@ class TurnRunner:
                 raise
             return ""
 
-    async def _rejection(self) -> PromptRejectedTooLong | None:
+    async def _rejection(self, deadline: Deadline) -> PromptRejectedTooLong | None:
         """The too-long refusal this attempt's page is showing, if any.
 
         Only a phrase that was not there before this message was typed counts:
@@ -1406,14 +1630,14 @@ class TurnRunner:
         not evidence of a rejection, so nothing is retried on it.
         """
         rejection = classify_rejection(
-            await self._rejection_reading(), baseline=self._rejection_before
+            await self._rejection_reading(deadline), baseline=self._rejection_before
         )
         if rejection is None:
             return None
         self.progress(f"ChatGPT refused the message as too long: {rejection.evidence!r}")
         return rejection.error()
 
-    async def _rejection_reading(self) -> RejectionReading:
+    async def _rejection_reading(self, deadline: Deadline) -> RejectionReading:
         """What the page says back about a message, best effort.
 
         A read that fails is "the page said nothing": a timeout here is not a
@@ -1427,7 +1651,13 @@ class TurnRunner:
         `_blocking_dialog` already have exactly this policy.
         """
         try:
-            return await self.page.rejection(_REJECTION_READ)
+            # The read is bounded by the turn's deadline: a window of its
+            # own would let the page be asked for more time than the turn
+            # has left, and the answer would arrive after the deadline of
+            # the turn it belongs to (review, round eleven).
+            return await self.page.rejection(
+                deadline.bounded(_REJECTION_READ, "reading the refusal")
+            )
         except AppError as exc:
             if exc.kind is ErrorKind.cancelled:
                 raise

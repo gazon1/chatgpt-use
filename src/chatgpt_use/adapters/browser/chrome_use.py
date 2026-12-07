@@ -266,9 +266,17 @@ class ChromeUse:
         """Click the first element matching `selector`."""
         await self.run(["click", selector], timeout=timeout)
 
-    async def press(self, key: str, *, timeout: float) -> None:
-        """Press a key."""
-        await self.run(["press", key], timeout=timeout)
+    async def press(self, key: str, *, timeout: float, selector: str | None = None) -> None:
+        """Press a key, in a control when the focus may have moved.
+
+        The control is named so that the key goes where it is meant to:
+        a rename that is saved by an Enter has to reach the field the
+        rename opened, not whatever the page focused last.
+        """
+        args = ["press", key]
+        if selector:
+            args += ["--selector", selector]
+        await self.run(args, timeout=timeout)
 
     async def upload(self, paths: Sequence[str], *, timeout: float) -> None:
         """Upload files into the composer."""

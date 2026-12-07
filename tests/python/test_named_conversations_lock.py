@@ -36,11 +36,15 @@ print(rec.conversation_id)
         for i in range(2)
     ]
     outs = [p.communicate(timeout=30) for p in procs]
-    assert all(p.returncode == 0 for p in procs), outs
-    ids = {out.strip() for out, _ in outs}
-    assert len(ids) == 1
+    # One process claims the name; the other is told that the name is
+    # already bound elsewhere, instead of being given the wrong chat.
+    assert sorted(p.returncode == 0 for p in procs) == [False, True], outs
+    winners = [out.strip() for (out, _), p in zip(outs, procs, strict=True) if p.returncode == 0]
+    losers = [err for (_, err), p in zip(outs, procs, strict=True) if p.returncode != 0]
+    assert len(winners) == 1, outs
+    assert "already bound to" in losers[0], losers[0]
     data = json.loads((tmp_path / ".chatgpt-use" / "conversations" / "same.json").read_text())
-    assert data["conversation_id"] in ids
+    assert data["conversation_id"] == winners[0]
 
 
 def test_same_name_processes_share_one_named_conversation(tmp_path: Path) -> None:

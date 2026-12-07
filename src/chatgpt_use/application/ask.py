@@ -14,6 +14,7 @@ none of them says the message was refused for its size.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -143,6 +144,19 @@ class Ports:
     prompt: PromptPort
     receipts: ReceiptPort | None = None
     say: Callable[[str], None] = field(default=lambda _line: None)
+
+
+def _diagnostic(ports: Ports, line: str) -> None:
+    """Say a diagnostic line, best effort.
+
+    A diagnostic is not part of the answer: a stderr that fails -- a
+    closed pipe, a broken terminal -- must not take the reply of the turn
+    with it, and it must not swallow what really happened. The outcome is
+    built from the turn, not from the diagnostics (review, round
+    thirteen).
+    """
+    with suppress(Exception):
+        ports.say(line)
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +318,7 @@ async def _attempts(
         plan = reduce_message(message, attempt)
         if plan.changed:
             for omission in plan.omissions:
-                ports.say(omission.describe())
+                _diagnostic(ports, omission.describe())
             if ports.receipts is not None and request_id is not None:
                 omitted = sum(one.omitted for one in plan.omissions)
                 try:
@@ -312,13 +326,13 @@ async def _attempts(
                 except ReceiptWriteError as exc:
                     # The counter is diagnostic: a receipt that cannot record
                     # it does not stop the turn (PR #48 review, issue 3).
-                    ports.say(f"warning: the attempt count could not be recorded: {exc}")
+                    _diagnostic(ports, f"warning: the attempt count could not be recorded: {exc}")
         payload = plan.message.render()
         if attempt > 1 and len(payload) >= len(previous.render()):
             raise _exhausted_from_schedule()
         previous = plan.message
         if attempt > 1:
-            ports.say(f"attempt {attempt}: sending {len(payload)} characters")
+            _diagnostic(ports, f"attempt {attempt}: sending {len(payload)} characters")
         yield payload
     raise _exhausted_from_schedule()
 
@@ -396,8 +410,48 @@ def _finish(input: AskInput, ports: Ports, outcome: CommandOutcome) -> CommandOu
             # The answer is the answer — but the receipt that records it is
             # not on disk, so the request's state is not durable and the
             # caller has to hear that (PR #48 review, issue 3).
-            ports.say(f"warning: the request state could not be saved: {exc}")
+            _diagnostic(ports, f"warning: the request state could not be saved: {exc}")
+            # The diagnostic is only a diagnostic: a stderr that fails must
+            # not take the report of the failure with it. The outcome says
+            # what happened as well (review, round fifteen).
+            tagged = _receipt_not_saved(tagged, exc)
     return tagged
+
+
+def _receipt_not_saved(outcome: CommandOutcome, exc: Exception) -> CommandOutcome:
+    """The outcome of a turn whose receipt could not be written.
+
+    The reply is the reply: it came back, and it stays. What was lost is
+    the record of the request -- the state of this request id is not on
+    disk, and the caller has to hear that, whether or not stderr works
+    (review, round fifteen).
+
+    `submitted` is what really happened to the prompt: a reply came back,
+    so it was sent; a turn that failed keeps its own answer about it.
+    """
+    message = f"the request state could not be saved: {exc}"
+    submitted = Submitted.yes
+    if outcome.status not in (
+        RequestStatus.completed,
+        RequestStatus.unparseable,
+        RequestStatus.schema_violation,
+    ):
+        submitted = Submitted.unknown
+    if outcome.error is not None:
+        message = f"{outcome.error.message}; {message}"
+        if outcome.error.submitted is not None:
+            submitted = outcome.error.submitted
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        result=outcome.result,
+        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=submitted),
+        conversation_id=outcome.conversation_id,
+        request_id=outcome.request_id,
+        text=outcome.text,
+        stderr=outcome.stderr,
+        extra=outcome.extra,
+        exit_override=outcome.exit_override,
+    )
 
 
 def _with_request_id(outcome: CommandOutcome, request_id: str) -> CommandOutcome:
