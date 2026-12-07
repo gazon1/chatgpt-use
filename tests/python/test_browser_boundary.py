@@ -292,6 +292,11 @@ class FakeSession:
     async def refresh(self, connector: str, url: str, *, timeout: float) -> RefreshOutcome:
         raise NotImplementedError
 
+    async def set_title(self, title: str, *, timeout: float) -> bool:
+        # The title flow is not on this path either: a rename cannot be seen
+        # here, and a fake that said it could would be believing its own word.
+        return False
+
 
 class FakeOpener:
     """What opens the session — and what says whether it was asked to."""
