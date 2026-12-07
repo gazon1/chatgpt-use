@@ -1804,3 +1804,30 @@ def test_the_run_tells_the_user_about_a_creation_it_could_not_write_down() -> No
     )
 
     assert any("could not be written down" in message for message in said), said
+
+
+def test_a_note_that_cannot_be_read_is_reported(paths: Paths) -> None:
+    """The page showed the project, and the note of it cannot be read.
+
+    The same thing said the other way round: the note cannot be read, so
+    the run cannot settle the name -- and it says so instead of keeping
+    quiet about it.
+    """
+
+    class UnreadableState(ProjectState):
+        """A state whose note cannot be read."""
+
+        def lookup_state(self, name: str) -> ProjectNote:
+            raise ProjectStateError("the note could not be read")
+
+    projects = UnreadableState(paths)
+    chrome = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-1", "count": 1}]})
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.id == "gizmo-1", "the project the page showed was thrown away"
+    assert "could not be read" in outcome.detail, outcome.detail
