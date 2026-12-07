@@ -98,6 +98,20 @@ const assertUserTurns = (run, turns, texts) => {
   if (PORT) assert.deepEqual(got.texts, texts);
 };
 
+// The conversations of a project, rendered TWICE.
+//
+// Two collections that are not one inside the other are two independent
+// renderings of the same list, and two renderings that agree about a
+// conversation are the corroboration that one rendering cannot give: a
+// leftover of an earlier render sits in ONE of them, not in both (review,
+// round nineteen).
+const twice = (items, label = "chatgpt-use conversations", id = "gizmo-1") => {
+  const identity = id ? ` data-project-id="${id}"` : "";
+  return `
+  <div${identity} aria-label="${label}">${items}</div>
+  <div${identity} aria-label="${label}">${items}</div>`;
+};
+
 // A case that is about a probe only the port has.
 const portOnly = () => {
   if (!PORT) throw new MissingProbe("user turn texts");
@@ -1415,13 +1429,14 @@ test("filing: the membership needs the project AND the conversation", () => {
   assert.equal(member.state, "unknown", JSON.stringify(member));
 
   // The project's own page, listing the conversation in the page's own
-  // list, is proof. The sidebar is not: it is on every page and lists
-  // the conversations of every project.
+  // list -- in two renderings of that list that agree about it. The
+  // sidebar is not: it is on every page and lists the conversations of
+  // every project.
   const listed = page(
-    `<main><div aria-label="chatgpt-use conversations"><ul>
+    `<main>${twice(`<ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
       <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
-    </ul></div></main>`,
+    </ul>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const inList = project(listed, {
@@ -1431,6 +1446,26 @@ test("filing: the membership needs the project AND the conversation", () => {
     gizmo: "gizmo-1",
   });
   assert.equal(inList.state, "member", JSON.stringify(inList));
+
+  // ONE rendering of the list is not enough: an entry that sits in it may
+  // be a leftover of an earlier render, and a leftover looks exactly like
+  // a current entry. The page cannot tell the two apart, so it says
+  // unknown -- and an unknown never moves a conversation (review, round
+  // nineteen).
+  const once = page(
+    `<main><div aria-label="chatgpt-use conversations"><ul>
+      <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+      <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
+    </ul></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const inOne = project(once, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(inOne.state, "unknown", JSON.stringify(inOne));
 
   // The conversation's own page, with the breadcrumb that shows the
   // project it is in, is proof.
@@ -1520,13 +1555,13 @@ test("filing: a page that says nothing says unknown, never not_member", () => {
 });
 
 test("filing: the project's own list is the only witness on the project's page", () => {
-  // The project's list rendered and it holds the conversation: it is in
-  // the project.
+  // The project's list rendered and it holds the conversation in two
+  // renderings that agree about it: it is in the project.
   const holds = page(
-    `<main><div aria-label="chatgpt-use conversations"><ul>
+    `<main>${twice(`<ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
       <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
-    </ul></div></main>`,
+    </ul>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const inIt = project(holds, {
@@ -1671,10 +1706,9 @@ test("filing: an ancestor that names another project outranks the container that
   // An ancestor that says nothing about any project vetoes nothing: the
   // list of ours is still the list of ours.
   const plain = page(
-    `<section class="panel"><main>
-      <div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
-        <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
-      </ul></div></main></section>`,
+    `<section class="panel"><main>${twice(`<ul>
+      <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+    </ul>`)}</main></section>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const ours = project(plain, {
@@ -1709,12 +1743,10 @@ test("filing: a mention in a message is not an item of the list, and it does not
   // The list of the project holds a real item AND a mention: the mention
   // is not an item, and the item is still an item.
   const both = page(
-    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
-      <div data-message-author-role="user">
+    `<main>${twice(`<div data-message-author-role="user">
         <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">a mention</a>
       </div>
-      <ul><li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li></ul>
-    </div></main>`,
+      <ul><li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li></ul>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const withItem = project(both, {
@@ -1746,11 +1778,12 @@ test("filing: a conversation page of the project is not the listing of the proje
   assert.equal(answered.state, "unknown", JSON.stringify(answered));
 
   // The same collection on the LISTING of the project does answer: the
-  // listing holds the conversation, so it is in the project.
+  // listing holds the conversation in two renderings that agree about
+  // it, so it is in the project.
   const listing = page(
-    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
+    `<main>${twice(`<ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
-    </ul></div></main>`,
+    </ul>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const listed = project(listing, {
@@ -1814,9 +1847,9 @@ test("filing: a body that names another project vetoes the list as well", () => 
 
   // A body that says nothing about any project vetoes nothing.
   const plain = page(
-    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
+    `<main>${twice(`<ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
-    </ul></div></main>`,
+    </ul>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
     {body: {"class": "app"}},
   );
@@ -1857,8 +1890,9 @@ test("filing: a link the page does not show is not a conversation it holds", () 
     height: 20,
   });
   const place = (run, selector, rect) => {
-    const el = run.doc.querySelector(selector);
-    if (el) el.getBoundingClientRect = () => rect;
+    for (const el of run.doc.querySelectorAll(selector)) {
+      el.getBoundingClientRect = () => rect;
+    }
   };
 
   // The list holds a link that is far below the window: the page does
@@ -1885,10 +1919,9 @@ test("filing: a link the page does not show is not a conversation it holds", () 
   // The other way round: the visible link is the conversation, and the
   // link that is out of sight does not take it away.
   const farOther = page(
-    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+    `<main>${twice(`
       <a class="below" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
-      <a class="here" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
-    </div></main>`,
+      <a class="here" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   withGeometry(farOther);
@@ -1985,10 +2018,10 @@ test("filing: a link the page does not show is not a conversation it holds", () 
 test("filing: a list the page names is a list, whatever it holds", () => {
   // The page names the container as a list of conversations: that is the
   // page's own word for it, and one item is still an item of a list.
+  // The list is rendered twice, and the two renderings agree about the
+  // conversation.
   const named = page(
-    `<main><div aria-label="chatgpt-use conversations">
-      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
-    </div></main>`,
+    `<main>${twice(`<a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const inIt = project(named, {
@@ -2086,11 +2119,10 @@ test("filing: a list that belongs to somebody else is not the project's list", (
   assert.equal(recentAnswer.state, "unknown", JSON.stringify(recentAnswer));
 
   // The project's OWN list: the page names the collection and names the
-  // project it belongs to. That is the list, and it is the only witness.
+  // project it belongs to. That is the list, and it is the only witness
+  // -- when it is rendered twice, and the two renderings agree.
   const own = page(
-    `<main><div aria-label="chatgpt-use conversations">
-      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
-    </div></main>`,
+    `<main>${twice(`<a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const ownAnswer = project(own, {
@@ -2231,13 +2263,11 @@ test("filing: a list that belongs to somebody else is not the project's list", (
 
   // A generic list nested INSIDE the project's own list: the inner one is
   // not the project's list, and the list around it is (review, round
-  // eleven).
+  // eleven). The list around it is rendered twice, and the two agree.
   const nested = page(
-    `<main><section aria-label="chatgpt-use conversations">
-      <div aria-label="Conversations">
+    `<main>${twice(`<div aria-label="Conversations">
         <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
-      </div>
-    </section></main>`,
+      </div>`, "chatgpt-use conversations", null)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
   const nestedAnswer = project(nested, {
@@ -2253,10 +2283,15 @@ test("filing: a collection named by its id is the project's list", () => {
   // The page names a container in three ways: its label, its test id and
   // its id. A collection that is named by its id is named as well -- and
   // the container the page marks as the project's own content is still
-  // required (review, round twelve).
+  // required (review, round twelve). The list is rendered twice, and the
+  // two renderings agree about the conversation.
   const owned = page(
     `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
       <section id="gizmo-1-conversations">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </section>
+    </div><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <section id="gizmo-1-conversations-b">
         <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
       </section>
     </div></main>`,
@@ -2470,6 +2505,94 @@ test("filing: a collection named by its id is the project's list", () => {
     gizmo: "gizmo-1",
   });
   assert.equal(foreignAnswer.state, "unknown", JSON.stringify(foreignAnswer));
+});
+
+test("filing: an entry in the collection of the project is not the membership of the conversation", () => {
+  // ONE rendering of the collection holds the conversation. The entry may
+  // be a leftover of an earlier render, and a leftover looks exactly like
+  // a current entry: the page cannot tell the two apart, so it says
+  // unknown -- and an unknown never moves a conversation (review, round
+  // nineteen).
+  const once = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const inOne = project(once, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(inOne.state, "unknown", JSON.stringify(inOne));
+
+  // TWO renderings that hold the same entry in the same place agree about
+  // it -- and a leftover of an earlier render sits in ONE of them, not in
+  // both. That is the corroboration a single rendering cannot give.
+  const twiceRendered = page(
+    `<main>${twice(`<a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>`)}</main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const corroborated = project(twiceRendered, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(corroborated.state, "member", JSON.stringify(corroborated));
+
+  // The collection has rendered and does NOT hold the conversation: the
+  // project holds no such conversation, and the conversation is somewhere
+  // else. That answer survives: the collection is the list of the project,
+  // and what it does not hold it does not hold.
+  const without = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const notInIt = project(without, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(notInIt.state, "not_member", JSON.stringify(notInIt));
+
+  // An entry that puts the conversation under ANOTHER project contradicts
+  // the collection it sits in: the page says nothing about where the
+  // conversation lives, and nothing is not a not_member.
+  const elsewhere = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a href="/g/gizmo-2/c/${CHAT_CONVO}">The chat</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const contradicted = project(elsewhere, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(contradicted.state, "unknown", JSON.stringify(contradicted));
+
+  // The page that IS the conversation in the project says so on its own,
+  // without a collection: the URL is the statement, and it is not a
+  // leftover of an earlier render.
+  const onIt = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/c/" + CHAT_CONVO,
+  );
+  const itsOwnPlace = project(onIt, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(itsOwnPlace.state, "member", JSON.stringify(itsOwnPlace));
 });
 
 test("filing: contradictory evidence says nothing at all", () => {

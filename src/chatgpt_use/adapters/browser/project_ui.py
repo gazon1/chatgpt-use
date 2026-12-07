@@ -174,6 +174,13 @@ class ProjectUi(UiSteps):
         the way out: "not in the project" and "the page cannot say" are
         different facts, and a caller that cannot tell them apart moves a
         conversation on the strength of a page that said nothing.
+
+        An entry in the listing of the project is not membership on its
+        own: an entry of an earlier render looks exactly like a current
+        one, so a listing that holds the conversation in ONE rendering
+        says UNKNOWN. The membership is claimed by the page that IS the
+        conversation, by the breadcrumb of its own page, or by two
+        independent renderings of the listing that agree about it.
         """
         gizmo = await self.find_project(name, deadline)
         if not gizmo:
