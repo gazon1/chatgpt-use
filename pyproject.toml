@@ -3,7 +3,10 @@ name = "chatgpt-use"
 dynamic = ["version"] # the version lives in src/chatgpt_use/__init__.py
 description = "Drive your ChatGPT web subscription as a coding-agent backend (no API key)."
 readme = "README.md"
-requires-python = ">=3.12,<4"
+# The tested range, and nothing wider: CI runs Python 3.12 on Linux alone, so
+# that is the range the classifiers claim and the range a user may install
+# (#68). A wider bound would let a user install a version nobody tested.
+requires-python = ">=3.12,<3.13"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [

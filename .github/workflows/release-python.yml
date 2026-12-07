@@ -82,7 +82,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Linux only, the platform the classifiers claim: a verification job
+        # on a platform the package does not support is a support claim in
+        # disguise (issue #68).
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
