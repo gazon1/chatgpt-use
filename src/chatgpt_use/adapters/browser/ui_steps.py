@@ -41,7 +41,14 @@ from .scripts import (
     step_once,
 )
 
-__all__ = ["CLEANUP_BUDGET", "KeyPresser", "ScriptRenderer", "UiOperation", "UiSteps"]
+__all__ = [
+    "CLEANUP_BUDGET",
+    "KeyPresser",
+    "ScriptRenderer",
+    "UiOperation",
+    "UiSteps",
+    "rethrow_fatal_browser_error",
+]
 
 #: Presses a key on the page, through the browser, in a given control.
 KeyPresser = Callable[[str, float, str], Awaitable[None]]
@@ -74,6 +81,24 @@ CLEANUP_BUDGET = 2.0
 STALE_LIMIT = 64
 
 logger = logging.getLogger(__name__)
+
+
+def rethrow_fatal_browser_error(exc: AppError) -> None:
+    """Raise the browser errors that are not answers.
+
+    A browser that timed out, and a browser whose process was cancelled,
+    did not say anything about the page: the run asked and nobody
+    answered. A caller that turned such an error into a soft answer --
+    "the project is not there", "the membership is unknown" -- would be
+    saying a fact it did not learn, and a cancelled run would look like a
+    failed one.
+
+    So the two are raised, and every other browser error stays soft: a
+    page that cannot be read is a page that has nothing to say, and the
+    flow decides what to do with that.
+    """
+    if exc.kind in (ErrorKind.timeout, ErrorKind.cancelled):
+        raise exc
 
 
 @dataclass

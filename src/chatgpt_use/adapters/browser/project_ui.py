@@ -42,7 +42,7 @@ from ...domain.models import ProjectStateError
 from ...infrastructure.projects import CreatedProject, ProjectNote, ProjectState
 from .js_assets import json_value, render
 from .scripts import BrowserAction, ScriptRunner, as_int, as_text, until_read
-from .ui_steps import UiOperation, UiSteps
+from .ui_steps import UiOperation, UiSteps, rethrow_fatal_browser_error
 
 __all__ = ["Creation", "Membership", "ProjectOutcome", "ProjectUi", "js_project_ui"]
 
@@ -128,7 +128,8 @@ class ProjectOutcome:
     id: str = ""
     #: What the run knows about the creation of it.
     creation: Creation = Creation.UNKNOWN
-    #: Why the answer is what it is.
+    #: Why the answer is what it is -- and, when the answer is a project
+    #: the page showed, what the run could not write down about it.
     detail: str = ""
 
 
@@ -252,6 +253,13 @@ class ProjectUi(UiSteps):
             # The page holds more state than it can be asked to give back,
             # so the run cannot work on it: nothing is created, and the
             # run says what it cannot tell.
+            #
+            # A timeout and a cancellation are NOT that: the browser did
+            # not answer at all, so the run knows nothing about the
+            # project. They are raised, so that a cancelled run stays a
+            # cancelled run and a browser that never answered is not
+            # answered with "the project is not there".
+            rethrow_fatal_browser_error(exc)
             return ProjectOutcome(creation=Creation.UNKNOWN, detail=exc.message)
 
     async def _scenario(self, op: UiOperation, name: str, deadline: float) -> ProjectOutcome:
@@ -289,8 +297,9 @@ class ProjectUi(UiSteps):
             # confirmed is settled now: the page shows the project, so a
             # claim of that name -- of this run or of another -- becomes
             # the confirmed creation.
-            self._observed(name, found)
-            return ProjectOutcome(id=found, creation=Creation.NOT_CREATED)
+            return ProjectOutcome(
+                id=found, creation=Creation.NOT_CREATED, detail=self._observed(name, found)
+            )
         if not rendered:
             # The list never rendered: the absence of the name is not
             # evidence, so nothing is created -- and nothing is claimed.
@@ -317,8 +326,11 @@ class ProjectUi(UiSteps):
             # project of that name is made.
             fresh = await self._fresh_lookup(op, name)
             if fresh[0] is not None:
-                self._observed(name, fresh[0])
-                return ProjectOutcome(id=fresh[0], creation=Creation.NOT_CREATED)
+                return ProjectOutcome(
+                    id=fresh[0],
+                    creation=Creation.NOT_CREATED,
+                    detail=self._observed(name, fresh[0]),
+                )
             return ProjectOutcome(
                 creation=Creation.UNKNOWN,
                 detail=self._confirmed_detail(note.created),
@@ -361,8 +373,11 @@ class ProjectUi(UiSteps):
             # other run created the project.
             fresh = await self._fresh_lookup(op, name)
             if fresh[0] is not None:
-                self._observed(name, fresh[0])
-                return ProjectOutcome(id=fresh[0], creation=Creation.NOT_CREATED)
+                return ProjectOutcome(
+                    id=fresh[0],
+                    creation=Creation.NOT_CREATED,
+                    detail=self._observed(name, fresh[0]),
+                )
             try:
                 made = self._lookup(name).created
             except ProjectStateError:
@@ -412,8 +427,11 @@ class ProjectUi(UiSteps):
             # the list has caught up. The right is settled by what the
             # page shows: nothing is created, and the next run finds the
             # project.
-            self._observed(name, fresh[0])
-            return ProjectOutcome(id=fresh[0], creation=Creation.NOT_CREATED)
+            return ProjectOutcome(
+                id=fresh[0],
+                creation=Creation.NOT_CREATED,
+                detail=self._observed(name, fresh[0]),
+            )
         if fresh[1]:
             self._release(name, token)
             return ProjectOutcome(
@@ -455,8 +473,9 @@ class ProjectUi(UiSteps):
         # The page showed the project: it exists, and this is its id.
         # The claim goes and the creation comes, so that a run that
         # cannot see the project does not make a second one of that name.
-        self._observed(name, found)
-        return ProjectOutcome(id=found, creation=Creation.CREATED)
+        return ProjectOutcome(
+            id=found, creation=Creation.CREATED, detail=self._observed(name, found)
+        )
 
     async def find_project(self, name: str, deadline: float) -> str | None:
         """The id of the project called `name`, if the page's own list holds it.
@@ -472,9 +491,12 @@ class ProjectUi(UiSteps):
                 if ambiguous:
                     return None
                 return found
-        except AppError:
+        except AppError as exc:
             # A lookup that cannot run says nothing about the name, and a
-            # caller that cannot tell must not act on the absence.
+            # caller that cannot tell must not act on the absence. A
+            # timeout and a cancellation are raised: nobody answered, so
+            # the name is unknown -- not absent.
+            rethrow_fatal_browser_error(exc)
             return None
 
     async def verify_membership(self, convo_id: str, name: str, deadline: float) -> Membership:
@@ -507,8 +529,12 @@ class ProjectUi(UiSteps):
                 return await self._membership_of(
                     op, window, convo_id=convo_id, gizmo_id=gizmo, name=name
                 )
-        except AppError:
+        except AppError as exc:
             # The page cannot be asked: the membership is not established.
+            # A timeout and a cancellation are raised: the page said
+            # nothing, and a cancelled run is not a run whose membership
+            # is unknown -- it is a run that was stopped.
+            rethrow_fatal_browser_error(exc)
             return Membership.UNKNOWN
 
     async def _await_list(
@@ -635,7 +661,7 @@ class ProjectUi(UiSteps):
         """
         return self._projects.lookup_state(name)
 
-    def _observed(self, name: str, project_id: str) -> None:
+    def _observed(self, name: str, project_id: str) -> str:
         """The page shows the project: a claim of that name becomes a creation.
 
         The claim may be the claim of ANOTHER run: that run pressed the
@@ -647,24 +673,40 @@ class ProjectUi(UiSteps):
         that shows the project does not prove that another page's list has
         caught up, and a run whose list is behind must not make a second
         project of that name.
+
+        The answer is what the run has to tell: empty when the note was
+        written, and the reason when it was not. A creation that is not
+        written down is a creation the next run cannot see, and the next
+        run has to be told about it -- the project is there, and the note
+        of it is not.
         """
         try:
             note = self._projects.lookup_state(name)
         except ProjectStateError:
             # The notes cannot be read: nothing is settled, and the claim
-            # of that name stays as it is.
-            return
+            # of that name stays as it is. The run says so: the project
+            # is there, and the note of it cannot be read.
+            return (
+                f"the page shows the project {name!r}, but the note of the pending "
+                "creations could not be read, so the creation could not be written "
+                "down; the claim stays and no second project with that name is created"
+            )
         if note.pending is None:
             # There is no claim to settle: a project that was always there
             # is not a creation to remember.
-            return
+            return ""
         try:
             self._projects.confirm(name, project_id)
         except ProjectStateError:
             # The creation could not be written down. The claim stays as
             # it is -- and the run says so, because a creation that is not
             # written down is a creation the next run cannot see.
-            return
+            return (
+                f"the page shows the project {name!r}, but the creation could not be "
+                "written down; the claim stays and no second project with that name "
+                "is created"
+            )
+        return ""
 
     @property
     def _where(self) -> str:

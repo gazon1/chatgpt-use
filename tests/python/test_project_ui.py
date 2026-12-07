@@ -21,7 +21,8 @@ from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation import Conversation, enter_project
 from chatgpt_use.adapters.browser.page import ChromeUsePage
 from chatgpt_use.adapters.browser.project_ui import Creation, Membership, ProjectOutcome
-from chatgpt_use.domain.errors import AppError, ErrorKind, Submitted
+from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
+from chatgpt_use.domain.models import ProjectStateError
 from chatgpt_use.domain.turn import Deadline
 from chatgpt_use.infrastructure.paths import Paths
 from chatgpt_use.infrastructure.projects import ProjectNote, ProjectState
@@ -171,6 +172,49 @@ class CancelChrome(FakeChrome):
             # pressed, and the run that stopped does not know.
             self.clicks.append(selector)
             raise asyncio.CancelledError()
+        await super().click(selector, timeout)
+
+
+class FatalChrome(FakeChrome):
+    """A browser that fails in a way that has a kind.
+
+    A browser that was stopped, or that never answered, says nothing
+    about the page. The flow has to say THAT, and not turn it into a soft
+    answer: "the project is not there" and "the membership is unknown"
+    are facts the run did not learn.
+    """
+
+    def __init__(
+        self,
+        answers: dict[str, list[dict[str, Any]]],
+        *,
+        step: str | None = None,
+        nth: int = 1,
+        kind: ErrorKind = ErrorKind.cancelled,
+        fail_click: bool = False,
+    ) -> None:
+        super().__init__(answers)
+        self._step_name = step
+        self._nth = nth
+        self._kind = kind
+        self._fail_click = fail_click
+        self._seen = 0
+
+    async def eval(self, js: str, *, timeout: float) -> Any:
+        found = re.search(r'step: "([a-z_]+)"', js)
+        assert found is not None, js
+        if self._step_name is not None and found.group(1) == self._step_name:
+            self._seen += 1
+            if self._seen == self._nth:
+                raise AppError(self._kind, "the browser was stopped")
+        return await super().eval(js, timeout=timeout)
+
+    async def click(self, selector: str, timeout: float) -> None:
+        if self._fail_click:
+            # The control was handed to the browser: it may have been
+            # pressed, and the run that was stopped does not know.
+            self.clicks.append(selector)
+            raise AppError(self._kind, "the browser was stopped")
         await super().click(selector, timeout)
 
 
@@ -1490,3 +1534,273 @@ def test_no_project_operation_talks_to_a_private_endpoint() -> None:
         assert "/backend-api/gizmos" not in text, path.name
         if "/backend-api/conversation" in text:
             assert path.name == "server_final.js", path.name
+
+
+def test_a_cancelled_browser_is_not_a_soft_answer() -> None:
+    """A run that was stopped says it was stopped.
+
+    The browser was cancelled, so it never said anything about the
+    project. Turning that into "the project is not there" would be a
+    fact the run did not learn -- and a cancelled run would look like a
+    failed one.
+    """
+    chrome = FatalChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]},
+        step="lookup",
+        kind=ErrorKind.cancelled,
+    )
+
+    with pytest.raises(AppError) as raised:
+        asyncio.run(
+            ChromeUsePage(chrome).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    assert raised.value.kind is ErrorKind.cancelled
+    assert raised.value.status is RequestStatus.cancelled
+
+
+def test_a_browser_that_timed_out_is_not_a_soft_answer() -> None:
+    """A browser that never answered says nothing about the project.
+
+    A timeout is not proof that the project is not there: it is proof
+    that nobody answered. The kind survives the run, so the caller sees
+    a timeout and not an absence.
+    """
+    chrome = FatalChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]},
+        step="lookup",
+        kind=ErrorKind.timeout,
+    )
+
+    with pytest.raises(AppError) as raised:
+        asyncio.run(
+            ChromeUsePage(chrome).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    assert raised.value.kind is ErrorKind.timeout
+    assert raised.value.status is RequestStatus.failed
+
+
+def test_a_cancelled_lookup_is_not_a_missing_project() -> None:
+    """The lookup says nothing, so it does not say "no project"."""
+    chrome = FatalChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]},
+        step="lookup",
+        kind=ErrorKind.cancelled,
+    )
+
+    with pytest.raises(AppError) as raised:
+        asyncio.run(
+            ChromeUsePage(chrome).find_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    assert raised.value.kind is ErrorKind.cancelled
+
+
+def test_a_cancelled_membership_check_is_not_an_unknown() -> None:
+    """A page that says nothing is not a page that says "elsewhere".
+
+    The membership of a conversation is a fact the run reports to the
+    caller, and the caller stops the run on it. A cancelled check has to
+    stay a cancellation: as an unknown it would stop the run with a
+    message about the page instead of about the stop.
+    """
+    chrome = FatalChrome(
+        {"lookup": [{"ok": True, "id": "gizmo-1", "count": 1}]},
+        step="member",
+        kind=ErrorKind.cancelled,
+    )
+
+    with pytest.raises(AppError) as raised:
+        asyncio.run(
+            ChromeUsePage(chrome).verify_membership(  # ty: ignore[invalid-argument-type]
+                "convo-1", "chatgpt-use", 5.0
+            )
+        )
+
+    assert raised.value.kind is ErrorKind.cancelled
+
+
+def test_a_cancelled_browser_gives_the_claim_back(paths: Paths) -> None:
+    """The right was taken and nothing was pressed: the right goes back.
+
+    The cancellation came before the create control was handed to the
+    browser, so no project can have been made. The claim goes back, and
+    the cancellation keeps travelling: it is not an outcome of the flow.
+    """
+    projects = ProjectState(paths)
+    chrome = FatalChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]},
+        step="lookup",
+        nth=2,
+        kind=ErrorKind.cancelled,
+    )
+
+    with pytest.raises(AppError) as raised:
+        asyncio.run(
+            ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    assert raised.value.kind is ErrorKind.cancelled
+    assert projects.pending("chatgpt-use") is None, "the claim was left behind"
+
+    # The next run may take the right again, and it does.
+    second = FakeChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ]
+        )
+    )
+    outcome = asyncio.run(
+        ChromeUsePage(second, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.creation is Creation.CREATED
+    assert outcome.id == "gizmo-2"
+
+
+def test_a_cancelled_browser_keeps_the_claim_of_a_pressed_control(paths: Paths) -> None:
+    """The create control was handed over: the claim stays.
+
+    The browser was cancelled with the control in its hands, so the
+    control may have been pressed. A claim that was given back here
+    would let the next run make a second project of that name.
+    """
+    projects = ProjectState(paths)
+    chrome = FatalChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+            ]
+        ),
+        fail_click=True,
+        kind=ErrorKind.cancelled,
+    )
+
+    with pytest.raises(AppError) as raised:
+        asyncio.run(
+            ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    assert raised.value.kind is ErrorKind.cancelled
+    assert chrome.clicks, "the create control was never pressed"
+    assert projects.pending("chatgpt-use") is not None, "the claim was given back"
+
+    next_run = FakeChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]}
+    )
+    again = asyncio.run(
+        ChromeUsePage(next_run, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert again.creation is Creation.UNKNOWN, again.detail
+    assert next_run.clicks == [], "a second project with the same name was created"
+    assert "open_new" not in next_run.steps, "the create control was pressed again"
+
+
+def test_a_creation_that_could_not_be_written_down_is_reported(paths: Paths) -> None:
+    """The project is there, and the note of it is not.
+
+    The page showed the project, so it exists and the run uses it. The
+    note of the creation could not be written, so the claim stays -- a
+    second project of that name is not made -- and the run says what it
+    could not write down. The user has to know that the next run will
+    not see what this one saw.
+    """
+
+    class BrokenState(ProjectState):
+        """A state whose note cannot be written."""
+
+        def confirm(self, name: str, project_id: str, at: float | None = None) -> None:
+            raise ProjectStateError("the note could not be written")
+
+    projects = BrokenState(paths)
+    chrome = FakeChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ]
+        )
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.id == "gizmo-2", "the project the page showed was thrown away"
+    assert outcome.creation is Creation.CREATED
+    assert "written down" in outcome.detail, outcome.detail
+    assert projects.pending("chatgpt-use") is not None, "the claim was given back"
+
+    # The next run does not make a second project of that name.
+    next_run = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-2", "count": 1}]})
+    again = asyncio.run(
+        ChromeUsePage(next_run, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert again.id == "gizmo-2"
+    assert again.creation is Creation.NOT_CREATED
+    assert next_run.clicks == [], "a second project with the same name was created"
+
+    # The file works again: the note of the creation is settled.
+    working = ProjectState(paths)
+    settled = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-2", "count": 1}]})
+    asyncio.run(
+        ChromeUsePage(settled, working).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+    note = working.lookup_state("chatgpt-use")
+    assert note.pending is None, "the claim was not settled"
+    assert note.created is not None, "the creation was not written down"
+    assert note.created.project_id == "gizmo-2"
+
+
+def test_the_run_tells_the_user_about_a_creation_it_could_not_write_down() -> None:
+    """The diagnostic reaches the user, not only the flow."""
+    page = FakeProjectPage(
+        ProjectOutcome(
+            id="gizmo-1",
+            creation=Creation.CREATED,
+            detail="the creation could not be written down",
+        )
+    )
+    conversation = Conversation(page, project="chatgpt-use")  # ty: ignore[invalid-argument-type]
+    said: list[str] = []
+
+    asyncio.run(
+        enter_project(
+            conversation,
+            page,  # ty: ignore[invalid-argument-type]
+            "chatgpt-use",
+            Deadline.in_seconds(5.0),
+            said.append,
+        )
+    )
+
+    assert any("could not be written down" in message for message in said), said

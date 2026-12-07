@@ -531,6 +531,12 @@ async def enter_project(
         )
     gizmo = outcome.id
     say(f"using project {name!r}" + (" (created)" if outcome.creation is Creation.CREATED else ""))
+    if outcome.detail:
+        # The project is there and the run uses it, but something about it
+        # could not be written down or read -- the note of a creation, for
+        # one. The run says so: the user has to know that the next run
+        # will not see what this one saw.
+        say(f"warning: {outcome.detail}")
     if not await _open_project_page(page, gizmo, deadline):
         # The conversation is not born in the project, so nothing is sent:
         # a chat outside the project would answer a different question.
