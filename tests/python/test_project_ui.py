@@ -130,6 +130,50 @@ class RaisingChrome(FakeChrome):
         return await super().eval(js, timeout=timeout)
 
 
+class CancelChrome(FakeChrome):
+    """A page that is stopped at one step.
+
+    The run is cancelled the N-th time a step is asked: the step never
+    answers, because the run that asked it is gone. A cancellation is not
+    an Exception, and a run that stopped before it pressed anything must
+    not leave the claim of a name behind.
+
+    The click can be stopped as well. That is the one place where the
+    create control may have been pressed, and the claim has to stay.
+    """
+
+    def __init__(
+        self,
+        answers: dict[str, list[dict[str, Any]]],
+        *,
+        step: str | None = None,
+        nth: int = 1,
+        cancel_click: bool = False,
+    ) -> None:
+        super().__init__(answers)
+        self._step_name = step
+        self._nth = nth
+        self._seen = 0
+        self._cancel_click = cancel_click
+
+    async def eval(self, js: str, *, timeout: float) -> Any:
+        found = re.search(r'step: "([a-z_]+)"', js)
+        assert found is not None, js
+        if self._step_name is not None and found.group(1) == self._step_name:
+            self._seen += 1
+            if self._seen == self._nth:
+                raise asyncio.CancelledError()
+        return await super().eval(js, timeout=timeout)
+
+    async def click(self, selector: str, timeout: float) -> None:
+        if self._cancel_click:
+            # The control was handed to the browser: it may have been
+            # pressed, and the run that stopped does not know.
+            self.clicks.append(selector)
+            raise asyncio.CancelledError()
+        await super().click(selector, timeout)
+
+
 def _create_answers(**extra: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """The answers of a creation that goes through.
 
@@ -781,6 +825,151 @@ def test_a_failure_while_the_create_control_is_pressed_keeps_the_claim(paths: Pa
     )
 
     assert outcome.creation is Creation.UNKNOWN
+    assert chrome.clicks, "the create control was never pressed"
+    assert projects.pending("chatgpt-use") is not None, "the claim was given back"
+
+    next_run = FakeChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]}
+    )
+    again = asyncio.run(
+        ChromeUsePage(next_run, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert again.creation is Creation.UNKNOWN, again.detail
+    assert next_run.clicks == [], "a second project with the same name was created"
+    assert "open_new" not in next_run.steps, "the create control was pressed again"
+
+
+def test_a_cancellation_while_the_list_is_read_again_gives_the_claim_back(paths: Paths) -> None:
+    """A run that was stopped before it pressed anything leaves no claim.
+
+    The right was taken, the list was asked again, and the run was stopped
+    there. A cancellation is not an Exception, and a claim that a stopped
+    run left behind is a name that nobody may ever create again. The right
+    goes back, and the run that was stopped keeps saying it was stopped:
+    a cancellation is not an outcome of the flow.
+    """
+    projects = ProjectState(paths)
+    chrome = CancelChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]},
+        step="lookup",
+        nth=2,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    assert projects.pending("chatgpt-use") is None, "the claim was left behind"
+    assert "open_new" not in chrome.steps, "the create control was pressed"
+
+
+@pytest.mark.parametrize("step", ["open_new", "name_field"])
+def test_a_cancellation_before_the_create_control_gives_the_claim_back(
+    paths: Paths, step: str
+) -> None:
+    """The dialog and the name are not the create control.
+
+    The run was stopped while the dialog was opening, or while the name
+    was being written. Neither of them can have made a project, so the
+    right goes back and the next run may take it again.
+    """
+    projects = ProjectState(paths)
+    chrome = CancelChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+            ]
+        ),
+        step=step,
+        nth=1,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    assert projects.pending("chatgpt-use") is None, "the claim was left behind"
+    assert chrome.clicks == [], "the create control was pressed"
+
+
+def test_the_next_run_may_create_the_project_after_a_cancellation(paths: Paths) -> None:
+    """A name that nobody created anything of is not blocked.
+
+    The first run took the right and was stopped before it pressed
+    anything, so it gave the right back. The second run takes it again and
+    creates the project.
+    """
+    projects = ProjectState(paths)
+    stopped = CancelChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]},
+        step="lookup",
+        nth=2,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            ChromeUsePage(stopped, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    second = FakeChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ]
+        )
+    )
+    outcome = asyncio.run(
+        ChromeUsePage(second, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.creation is Creation.CREATED
+    assert outcome.id == "gizmo-2"
+
+
+def test_a_cancellation_while_the_create_control_is_pressed_keeps_the_claim(
+    paths: Paths,
+) -> None:
+    """The one place where a project may exist without anybody seeing it.
+
+    The create control was handed to the browser and the run was stopped
+    there: the control may have been pressed. The claim stays, and the next
+    run reconciles the name instead of creating a second project of it.
+    """
+    projects = ProjectState(paths)
+    chrome = CancelChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+            ]
+        ),
+        cancel_click=True,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
     assert chrome.clicks, "the create control was never pressed"
     assert projects.pending("chatgpt-use") is not None, "the claim was given back"
 

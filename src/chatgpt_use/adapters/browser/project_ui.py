@@ -389,12 +389,22 @@ class ProjectUi(UiSteps):
         # nothing can have made a project, and the next run may look the
         # list up again. It is kept on every outcome that may have
         # pressed it.
+        #
+        # A run that was STOPPED is such an outcome, when it was stopped
+        # before the control was handed over: a cancellation is not an
+        # Exception, and a claim that a stopped run left behind is a name
+        # that nobody may ever create again.
         try:
             fresh = await self._fresh_lookup(op, name)
-        except Exception:
-            # The page cannot say what its list holds. Nothing was
-            # pressed: the right goes back, and the run says that it
-            # cannot tell.
+        except BaseException:
+            # The page cannot say what its list holds -- and a run that
+            # was stopped cannot say it either. Nothing was pressed: the
+            # right goes back, and the run says that it cannot tell.
+            #
+            # EVERY exit is caught, a cancellation included: a
+            # cancellation is not an Exception, and a claim that a
+            # stopped run left behind is a name that nobody may ever
+            # create again.
             self._release(name, token)
             raise
         if fresh[0] is not None:
@@ -580,9 +590,11 @@ class ProjectUi(UiSteps):
         project was made, and the next run may create it. The boundary is
         the create control: the steps BEFORE it may only open a dialog
         and write a name, so a failure there leaves no project behind and
-        the claim goes back. The step that presses it is the boundary
+        the claim goes back -- and a run that was STOPPED there goes back
+        with it, because a cancellation is not an Exception and a stopped
+        run pressed nothing. The step that presses it is the boundary
         itself: a failure in it may have made a project, so the claim
-        stays.
+        stays, and a cancellation in it is such a failure.
         """
         try:
             if not await op.run_step("open_new", name=name):
@@ -591,10 +603,17 @@ class ProjectUi(UiSteps):
             if not await op.run_step("name_field", expect=name, name=name):
                 self._release(name, token)
                 return False, False
-        except Exception:
+        except BaseException:
             # The dialog could not be opened, or the name could not be
             # put in it. Neither of them can have made a project, so the
             # right goes back and the next run may try again.
+            #
+            # EVERY exit is caught, a cancellation included: a stopped
+            # run is a run that pressed nothing, and a claim it left
+            # behind is a name that nobody may ever create again. The
+            # step that presses the create control is NOT in this block:
+            # a cancellation there may have pressed it, and then the
+            # claim has to stay.
             self._release(name, token)
             raise
         confirmed, pressed = await op.press_step("confirm", name=name)
