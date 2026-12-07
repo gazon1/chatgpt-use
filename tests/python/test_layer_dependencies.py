@@ -102,7 +102,16 @@ TARGETS: frozenset[str] = frozenset(
 #: — so treating it as a layer would force a dependency direction that does not
 #: exist. A leaf may be imported by anyone; `test_a_leaf_imports_nothing_of_the_project`
 #: keeps the name honest.
-LEAVES: frozenset[str] = frozenset({"adapters.process.output"})
+LEAVES: frozenset[str] = frozenset(
+    {
+        "adapters.process.output",
+        # The shared library's neutral contracts (ADR 0006): the command
+        # identity and the supervision policy. They import nothing of the
+        # project either, so #86 can lift them into the standalone package.
+        "adapters.process.command",
+        "adapters.process.supervision",
+    }
+)
 
 
 def _layer_of(module: str) -> str:
