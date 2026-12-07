@@ -82,6 +82,17 @@ run = "uv run --locked mutmut run"
 description = "Run the page probes against the DOM fixtures"
 run = "sh scripts/check-dom.sh"
 
+# The FastMCP spike (issue #64). Its pins live here and not in a requirements
+# file: osv-scanner resolves a requirements file by expanding the extras, and
+# FastMCP's extras make that resolver loop forever.
+[tasks.spike-fastmcp]
+description = "Run the FastMCP compatibility spike (its own venv, issue #64)"
+run = [
+    "uv venv --clear spikes/fastmcp/.venv --python 3.12",
+    "uv pip install --python spikes/fastmcp/.venv/bin/python -e . fastmcp==4.2.7 httpx==0.29.0 pytest==9.2.0",
+    "spikes/fastmcp/.venv/bin/python -m pytest -c spikes/fastmcp/pytest.ini spikes/fastmcp",
+]
+
 [tasks.setup]
 description = "Install the pinned tools and the locked Python environment"
 run = ["mise install", "uv sync --locked"]

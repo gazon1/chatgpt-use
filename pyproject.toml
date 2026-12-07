@@ -113,6 +113,11 @@ packages = ["src/chatgpt_use"]
 # of the repository root; the scripts that import it are first-party code.
 known_first_party = ["chatgpt_use"]
 
+# The FastMCP spike (issue #64) is not shipped code: it runs in its own venv,
+# where fastmcp is measured rather than depended on. Its imports are not the
+# package's dependencies, so it is not part of the dependency scan.
+extend_exclude = ["spikes"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"
@@ -140,6 +145,9 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
 # The tests build subprocess arguments and temporary paths; the bandit's
 # findings there are the fixture, not a defect.
 "tests/python/*" = ["S", "S101", "S603", "S607", "S108"]
+# The FastMCP spike (issue #64) is test code too: it asserts, it starts a
+# subprocess and it names a token.
+"spikes/fastmcp/*" = ["S", "S101", "S603", "S607", "S108"]
 
 # The pytest policy (issue #55). Every option here is deliberate:
 #

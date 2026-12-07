@@ -542,6 +542,7 @@ the note on the two process implementations above.
 ## Related
 
 - [ADR 0001 — the runtime, the libraries, the decision](adr/0001-python-migration.md)
+- [ADR 0002 — PrefectHQ FastMCP is measured, and not adopted](adr/0002-fastmcp-spike.md)
 - [ADR 0003 — the type checker is `ty`](adr/0003-type-checker-ty.md)
 - [ADR 0004 — the retry loops stay hand-written](adr/0004-retry-loops-stay-hand-written.md)
 - [ADR 0005 — the process layer stays hand-written (`sh` is not adopted)](adr/0005-sh-process-launching.md)
