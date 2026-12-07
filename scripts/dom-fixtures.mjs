@@ -1859,24 +1859,26 @@ const withGeometry = (run, width = 1024, height = 768) => {
   return run;
 };
 
+// The box of a link, and the placing of one: the layout of the page is
+// given to the fixture, and what the layout says is what counts.
+const box = (top) => ({
+  top: top,
+  left: 0,
+  bottom: top + 20,
+  right: 120,
+  width: 120,
+  height: 20,
+});
+const place = (run, selector, rect) => {
+  for (const el of run.doc.querySelectorAll(selector)) {
+    el.getBoundingClientRect = () => rect;
+  }
+};
+
 test("filing: a link the page does not show is not a conversation it holds", () => {
   // The layout of the page is given to the fixture, and every link is
   // given a box: the page has a geometry now, and what the geometry says
   // is what counts (review, rounds seventeen and eighteen).
-  const box = (top) => ({
-    top: top,
-    left: 0,
-    bottom: top + 20,
-    right: 120,
-    width: 120,
-    height: 20,
-  });
-  const place = (run, selector, rect) => {
-    for (const el of run.doc.querySelectorAll(selector)) {
-      el.getBoundingClientRect = () => rect;
-    }
-  };
-
   // The list holds a link that is far below the window: the page does
   // not show it, so it is not an item of the list, and it cannot say
   // that the conversation is in the project.
@@ -1998,6 +2000,187 @@ test("filing: a link the page does not show is not a conversation it holds", () 
     gizmo: "gizmo-1",
   });
   assert.equal(outOfBox.state, "not_member", JSON.stringify(outOfBox));
+
+  // A scrollport of NO SIZE shows nothing of its content: there is no
+  // room in it for the link, so the link is out of sight -- and a list
+  // that holds an out-of-sight link does not hold a conversation the page
+  // shows (review, round twenty).
+  const noWidth = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <div class="scroller" style="overflow: hidden">
+        <a class="item" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </div>
+      <a class="here" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  withGeometry(noWidth);
+  place(noWidth, ".scroller", {
+    top: 0,
+    left: 0,
+    bottom: 200,
+    right: 0,
+    width: 0,
+    height: 200,
+  });
+  place(noWidth, ".item", box(20));
+  place(noWidth, ".here", box(20));
+  const inNoWidth = project(noWidth, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(inNoWidth.state, "not_member", JSON.stringify(inNoWidth));
+
+  // The same with no height: a scrollport of no height shows nothing of
+  // its content either.
+  const noHeight = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <div class="scroller" style="overflow: hidden">
+        <a class="item" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </div>
+      <a class="here" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  withGeometry(noHeight);
+  place(noHeight, ".scroller", {
+    top: 0,
+    left: 0,
+    bottom: 0,
+    right: 300,
+    width: 300,
+    height: 0,
+  });
+  place(noHeight, ".item", box(20));
+  place(noHeight, ".here", box(20));
+  const inNoHeight = project(noHeight, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(inNoHeight.state, "not_member", JSON.stringify(inNoHeight));
+
+  // Two renderings of ONE invisible entry are not two witnesses either:
+  // the page does not show the entry at all.
+  const invisibleTwice = page(
+    `<main>${twice(
+      `<div class="scroller" style="overflow: hidden">
+        <a class="item" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </div>`,
+    )}</main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  withGeometry(invisibleTwice);
+  place(invisibleTwice, ".scroller", {
+    top: 0,
+    left: 0,
+    bottom: 200,
+    right: 0,
+    width: 0,
+    height: 200,
+  });
+  place(invisibleTwice, ".item", box(20));
+  const twiceInvisible = project(invisibleTwice, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(twiceInvisible.state, "unknown", JSON.stringify(twiceInvisible));
+});
+
+test("filing: a collection the page does not show says nothing", () => {
+  // The list of the project is below the window: the page does not show
+  // it, so what it does not hold is not evidence that the project does
+  // not hold it (review, round twenty).
+  const below = page(
+    `<main><div class="list" data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a class="item" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  withGeometry(below);
+  place(below, ".list", box(2000));
+  place(below, ".item", box(2000));
+  const outOfSight = project(below, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(outOfSight.state, "unknown", JSON.stringify(outOfSight));
+
+  // The same with another conversation in it: a list nobody can see does
+  // not say that the project holds no conversation of ours -- it says
+  // nothing at all, and nothing is not a "no".
+  const other = page(
+    `<main><div class="list" data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a class="item" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  withGeometry(other);
+  place(other, ".list", box(2000));
+  place(other, ".item", box(2000));
+  const notSeen = project(other, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(notSeen.state, "unknown", JSON.stringify(notSeen));
+
+  // A list that a scrollport clips away is a list the page does not show
+  // either, however much of the window its box is in.
+  const clippedAway = page(
+    `<main><div class="scroller" style="overflow: hidden">
+      <div class="list" data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+        <a class="item" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </div>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  withGeometry(clippedAway);
+  place(clippedAway, ".scroller", {
+    top: 0,
+    left: 0,
+    bottom: 200,
+    right: 300,
+    width: 300,
+    height: 200,
+  });
+  place(clippedAway, ".list", box(400));
+  place(clippedAway, ".item", box(400));
+  const clipped = project(clippedAway, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(clipped.state, "unknown", JSON.stringify(clipped));
+
+  // A list that the page SHOWS and that holds another conversation is
+  // still the list of the project, and what it does not hold it does not
+  // hold: that answer survives.
+  const shown = page(
+    `<main><div class="list" data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a class="item" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  withGeometry(shown);
+  place(shown, ".list", box(20));
+  place(shown, ".item", box(20));
+  const inTheList = project(shown, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(inTheList.state, "not_member", JSON.stringify(inTheList));
 });
 
 test("filing: a list the page names is a list, whatever it holds", () => {

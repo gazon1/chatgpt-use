@@ -354,6 +354,10 @@ __CGU_DOM_HELPERS__
       if (!is_convo_collection(n)) continue;
       if (!__cguOnScreen(n)) continue;
       if (__cguInPopup(n)) continue;
+      // A collection the page does not show says nothing: the absence
+      // of a conversation from a list nobody can see is not evidence that
+      // the project does not hold it (review, round twenty).
+      if (__cguOffScreen(n)) continue;
       // And it has to be the list of THIS project: a named list of the page
       // that belongs to somebody else says nothing about what this project
       // holds.
@@ -384,6 +388,10 @@ __CGU_DOM_HELPERS__
       if (!is_convo_collection(n)) continue;
       if (!__cguOnScreen(n)) continue;
       if (__cguInPopup(n)) continue;
+      // A collection the page does not show has not said anything -- and
+      // what it does not hold, it does not hold only if the page showed
+      // it (review, round twenty).
+      if (__cguOffScreen(n)) continue;
       if (!belongs_to_project(n)) continue;
       out.push(n);
     }

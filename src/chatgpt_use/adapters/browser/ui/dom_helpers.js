@@ -159,11 +159,13 @@
         hidden.includes(style.overflowY);
       if (!clips) continue;
       const raw = p.getBoundingClientRect();
-      // An ancestor of no size shows nothing of its content, and there is
-      // no box to compare with.
+      // An ancestor of no size has no box to compare with.
       if (!raw) continue;
       const box = __cguBox(raw);
-      if (!(box.width > 0) || !(box.height > 0)) continue;
+      // A scrollport of no size shows NOTHING of its content: there is
+      // no room in it for the element, and the element is out of sight
+      // (review, round twenty).
+      if (!(box.width > 0) || !(box.height > 0)) return true;
       if (rect.bottom <= box.top || rect.top >= box.bottom) return true;
       if (rect.right <= box.left || rect.left >= box.right) return true;
     }
@@ -191,6 +193,27 @@
     // The scrollport: the window may hold the box of an element that the
     // page has scrolled out of the box of an ancestor.
     return !__cguClipped(n, rect);
+  };
+  // Is this element out of sight -- below the window, or clipped away by
+  // a scrollport that shows none of it?
+  //
+  // A collection of no size is NOT out of sight: it is empty, and whether
+  // an empty collection has rendered is another question. What is out of
+  // sight is a collection the page does not show: the absence of a
+  // conversation from a collection nobody can see is not evidence that
+  // the project does not hold it (review, round twenty).
+  const __cguOffScreen = (n) => {
+    if (!n || typeof n.getBoundingClientRect !== 'function') return false;
+    if (!__cguHasLayout()) return false;
+    const raw = n.getBoundingClientRect();
+    if (!raw) return false;
+    const rect = __cguBox(raw);
+    if (!(rect.width > 0) || !(rect.height > 0)) return false;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (!vw || !vh) return false;
+    if (!(rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw)) return true;
+    return __cguClipped(n, rect);
   };
   // The links of the page's OWN content -- not the app's navigation.
   //
