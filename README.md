@@ -467,6 +467,14 @@ bearer token is fetched once per five minutes rather than per call, and a projec
 in `~/.chatgpt-use/projects.json` rather than re-listing every project each run. Per-invocation cost
 went from roughly 90 requests to single digits.
 
+That file also remembers the projects **this tool created**, so a second project with the same name
+is never made by accident: a page that does not show a project the tool once created leaves the
+name alone -- it says it cannot confirm the project, and it does not create another one. If you
+deleted such a project in ChatGPT yourself, the note is the only thing still holding the name:
+remove its entry from the `created` section of `~/.chatgpt-use/projects.json` and the name is free
+again. The tool never removes that entry on its own -- a list of projects that shows what it showed
+before the creation is not a proof that the project is gone.
+
 Once the throttle does trip, the cheapest request is the one not made:
 
 - **Account-wide cooldown.** A "Too many requests" hit writes `~/.chatgpt-use/throttle.json`, and

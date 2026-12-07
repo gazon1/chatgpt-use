@@ -39,7 +39,7 @@ from typing import Any
 
 from ...domain.errors import AppError
 from ...domain.models import ProjectStateError
-from ...infrastructure.projects import ProjectNote, ProjectState
+from ...infrastructure.projects import CreatedProject, ProjectNote, ProjectState
 from .js_assets import json_value, render
 from .scripts import BrowserAction, ScriptRunner, as_int, as_text, until_read
 from .ui_steps import UiOperation, UiSteps
@@ -220,9 +220,13 @@ class ProjectUi(UiSteps):
         notes use: two runs that want the same name cannot both hold the
         right, so the create control is pressed once. Every claim carries
         a token, and only the run that took the claim may give it back:
-        the claim is given back when it is established that nothing was
-        pressed -- and it is NOT given back because it is old: an unknown
-        outcome does not become safe to repeat because time passed.
+        the claim is given back on every outcome that is known to be
+        BEFORE the create control was handed to the browser -- a list that
+        does not render after the claim, a page that cannot answer, a
+        dialog that did not open -- because nothing was pressed and so no
+        project can have been made. It is NOT given back when the press
+        may have happened, and it is NOT given back because it is old: an
+        unknown outcome does not become safe to repeat because time passed.
 
         When the page SHOWS the project, the claim does not go: it becomes
         the confirmed creation, with the id of the project, in one write.
@@ -317,11 +321,7 @@ class ProjectUi(UiSteps):
                 return ProjectOutcome(id=fresh[0], creation=Creation.NOT_CREATED)
             return ProjectOutcome(
                 creation=Creation.UNKNOWN,
-                detail=(
-                    f"a run of {_when(note.created.at)} created {name!r} and the page showed it "
-                    f"as {note.created.project_id!r}; the list of projects does not show it now, "
-                    "and no second project with that name is created"
-                ),
+                detail=self._confirmed_detail(note.created),
             )
         if note.pending is not None:
             # RECONCILIATION. A previous run took the right to create
@@ -370,11 +370,7 @@ class ProjectUi(UiSteps):
             if made is not None:
                 return ProjectOutcome(
                     creation=Creation.UNKNOWN,
-                    detail=(
-                        f"a run of {_when(made.at)} created {name!r} and the page showed it "
-                        f"as {made.project_id!r}; the list of projects does not show it now, "
-                        "and no second project with that name is created"
-                    ),
+                    detail=self._confirmed_detail(made),
                 )
             return ProjectOutcome(
                 creation=Creation.UNKNOWN,
@@ -386,7 +382,21 @@ class ProjectUi(UiSteps):
         # The right is ours. The list is asked again before anything is
         # created: the run read it before it took the right, and the world
         # may have moved in between.
-        fresh = await self._fresh_lookup(op, name)
+        #
+        # From here on the run holds the right, and the right is given
+        # back on every outcome that is KNOWN to be before the create
+        # control was handed to the browser: nothing was pressed, so
+        # nothing can have made a project, and the next run may look the
+        # list up again. It is kept on every outcome that may have
+        # pressed it.
+        try:
+            fresh = await self._fresh_lookup(op, name)
+        except Exception:
+            # The page cannot say what its list holds. Nothing was
+            # pressed: the right goes back, and the run says that it
+            # cannot tell.
+            self._release(name, token)
+            raise
         if fresh[0] is not None:
             # The project is there after all -- somebody else made it, or
             # the list has caught up. The right is settled by what the
@@ -403,8 +413,10 @@ class ProjectUi(UiSteps):
         if not fresh[2]:
             # The list does not show what it holds: the run cannot say
             # that the project is not there, and it does not create on
-            # that ground. The claim stays: nobody may press the create
-            # control while the run cannot see the list.
+            # that ground. Nothing was pressed, so the right goes back:
+            # the next run may look the list up again, and a name that is
+            # not blocked by a creation nobody made is not blocked at all.
+            self._release(name, token)
             return ProjectOutcome(
                 creation=Creation.UNKNOWN,
                 detail="the list of projects did not render",
@@ -565,18 +577,33 @@ class ProjectUi(UiSteps):
 
         The claim is given back -- by the run that holds it, and only with
         its token -- when it is established that nothing was pressed: no
-        project was made, and the next run may create it.
+        project was made, and the next run may create it. The boundary is
+        the create control: the steps BEFORE it may only open a dialog
+        and write a name, so a failure there leaves no project behind and
+        the claim goes back. The step that presses it is the boundary
+        itself: a failure in it may have made a project, so the claim
+        stays.
         """
-        if not await op.run_step("open_new", name=name):
+        try:
+            if not await op.run_step("open_new", name=name):
+                self._release(name, token)
+                return False, False
+            if not await op.run_step("name_field", expect=name, name=name):
+                self._release(name, token)
+                return False, False
+        except Exception:
+            # The dialog could not be opened, or the name could not be
+            # put in it. Neither of them can have made a project, so the
+            # right goes back and the next run may try again.
             self._release(name, token)
-            return False, False
-        if not await op.run_step("name_field", expect=name, name=name):
-            self._release(name, token)
-            return False, False
+            raise
         confirmed, pressed = await op.press_step("confirm", name=name)
         if not pressed:
             # Nothing was pressed: no project was made, and the claim goes
-            # back to the pool -- to the run that holds it.
+            # back to the pool -- to the run that holds it. A failure IN
+            # this step may have pressed the control, and the claim stays:
+            # that is the one place where a project may exist without
+            # anybody having seen it.
             self._release(name, token)
         return pressed, confirmed
 
@@ -627,6 +654,26 @@ class ProjectUi(UiSteps):
         if note is None:
             return "; the note is kept in this process only"
         return f"; the note is in {note}"
+
+    def _confirmed_detail(self, created: CreatedProject) -> str:
+        """What the run says about a project the page confirmed once.
+
+        The project exists -- the page showed it -- and the list of this
+        tab does not show it now. That is not a licence to make a second
+        project of that name, so the run says what it cannot tell. And it
+        says how the name is used again, because the note of a confirmed
+        creation is not dropped on its own: a list that shows what it
+        showed before the creation is not a proof that the project is gone.
+        """
+        note = self._projects.path
+        where = "" if note is None else f" in {note}"
+        return (
+            f"a run of {_when(created.at)} created {created.name!r} and the page showed it "
+            f"as {created.project_id!r}; the list of projects does not show it now, "
+            "and no second project with that name is created; if the project was deleted "
+            "in ChatGPT, its entry has to be removed from the note"
+            f"{where} before the name can be used again"
+        )
 
     def _release(self, name: str, token: str) -> None:
         """Give the claim of `name` back: nothing was pressed.

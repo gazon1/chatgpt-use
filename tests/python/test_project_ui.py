@@ -21,7 +21,7 @@ from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation import Conversation, enter_project
 from chatgpt_use.adapters.browser.page import ChromeUsePage
 from chatgpt_use.adapters.browser.project_ui import Creation, Membership, ProjectOutcome
-from chatgpt_use.domain.errors import AppError, Submitted
+from chatgpt_use.domain.errors import AppError, ErrorKind, Submitted
 from chatgpt_use.domain.turn import Deadline
 from chatgpt_use.infrastructure.paths import Paths
 from chatgpt_use.infrastructure.projects import ProjectNote, ProjectState
@@ -98,6 +98,36 @@ class FakeChrome:
     async def click(self, selector: str, timeout: float) -> None:
         """The browser pressing a control the page proved."""
         self.clicks.append(selector)
+
+
+class RaisingChrome(FakeChrome):
+    """A page that stops answering at one step.
+
+    The page is asked again and again; the N-th time a step is asked, the
+    page does not answer at all. That is what a page that cannot be
+    reached looks like from here.
+    """
+
+    def __init__(
+        self,
+        answers: dict[str, list[dict[str, Any]]],
+        *,
+        step: str,
+        nth: int = 1,
+    ) -> None:
+        super().__init__(answers)
+        self._step_name = step
+        self._nth = nth
+        self._seen = 0
+
+    async def eval(self, js: str, *, timeout: float) -> Any:
+        found = re.search(r'step: "([a-z_]+)"', js)
+        assert found is not None, js
+        if found.group(1) == self._step_name:
+            self._seen += 1
+            if self._seen == self._nth:
+                raise AppError(ErrorKind.error, "the page did not answer")
+        return await super().eval(js, timeout=timeout)
 
 
 def _create_answers(**extra: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -614,6 +644,158 @@ def test_a_run_whose_list_is_behind_does_not_create_a_second_project(paths: Path
     assert again.creation is Creation.UNKNOWN, again.detail
     assert behind.clicks == [], "a second project with the same name was created"
     assert "open_new" not in behind.steps, "the create control was pressed again"
+
+
+def test_the_claim_is_given_back_when_the_list_does_not_render_after_it(paths: Paths) -> None:
+    """Nothing was pressed, so the right goes back.
+
+    The list is read again after the claim was taken, and this time it
+    cannot say what it holds. The create control was never pressed, so no
+    project can have been made -- and the claim of a name that nobody
+    created anything of is a name that stays blocked for nothing.
+    """
+    projects = ProjectState(paths)
+    chrome = FakeChrome(
+        {
+            "lookup": [
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "the list is not there", "count": 0},
+            ]
+        }
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.creation is Creation.UNKNOWN
+    assert "open_new" not in chrome.steps, "the create control was pressed"
+    assert projects.pending("chatgpt-use") is None, "the claim was not given back"
+
+
+def test_the_claim_is_given_back_when_the_second_read_of_the_list_fails(paths: Paths) -> None:
+    """The page that cannot answer the second read leaves no claim behind.
+
+    The claim was taken, the page stopped answering, and the run ended.
+    Nothing was pressed, so the right goes back: the next run may take it
+    again and create the project.
+    """
+    projects = ProjectState(paths)
+    chrome = RaisingChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]},
+        step="lookup",
+        nth=2,
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.creation is Creation.UNKNOWN
+    assert "open_new" not in chrome.steps, "the create control was pressed"
+    assert projects.pending("chatgpt-use") is None, "the claim was not given back"
+
+
+@pytest.mark.parametrize("broken", ["not rendered", "no answer"])
+def test_the_next_run_may_create_the_project_after_a_failed_second_read(
+    paths: Paths, broken: str
+) -> None:
+    """The name is not blocked by a run that never pressed anything.
+
+    The first run took the right and gave it back -- it never pressed the
+    create control. The second run may take it again and create the
+    project, and it does.
+    """
+    projects = ProjectState(paths)
+    if broken == "not rendered":
+        first = FakeChrome(
+            {
+                "lookup": [
+                    {"ok": False, "error": "no project", "count": 0, "ready": True},
+                    {"ok": False, "error": "the list is not there", "count": 0},
+                ]
+            }
+        )
+    else:
+        first = RaisingChrome(
+            {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]},
+            step="lookup",
+            nth=2,
+        )
+
+    outcome = asyncio.run(
+        ChromeUsePage(first, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+    assert outcome.creation is Creation.UNKNOWN
+
+    second = FakeChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ]
+        )
+    )
+
+    again = asyncio.run(
+        ChromeUsePage(second, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert again.creation is Creation.CREATED, again.detail
+    assert second.clicks, "the create control was never pressed"
+
+
+def test_a_failure_while_the_create_control_is_pressed_keeps_the_claim(paths: Paths) -> None:
+    """The one place where a project may exist without anybody seeing it.
+
+    The browser pressed the create control and the page stopped answering
+    right after. The project may be there -- so the claim stays, and the
+    next run reconciles it instead of creating a second project of that
+    name.
+    """
+    projects = ProjectState(paths)
+    chrome = RaisingChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+            ]
+        ),
+        step="confirm",
+        nth=2,
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.creation is Creation.UNKNOWN
+    assert chrome.clicks, "the create control was never pressed"
+    assert projects.pending("chatgpt-use") is not None, "the claim was given back"
+
+    next_run = FakeChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]}
+    )
+    again = asyncio.run(
+        ChromeUsePage(next_run, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert again.creation is Creation.UNKNOWN, again.detail
+    assert next_run.clicks == [], "a second project with the same name was created"
+    assert "open_new" not in next_run.steps, "the create control was pressed again"
 
 
 def test_a_run_that_cannot_take_the_right_asks_the_list_again() -> None:
