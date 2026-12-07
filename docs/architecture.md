@@ -58,6 +58,15 @@ remote MCP server with #18, and the browser channel with #15. What each holds
 is the table above — there is no layer here that is a placeholder for a later
 issue.
 
+**One change is decided but not made.**
+[ADR 0002](adr/0002-fastmcp-spike.md) decides that both MCP servers move to
+PrefectHQ FastMCP: the protocol glue in `adapters/mcp` — the framing shim,
+the catalog builder, the error plumbing, the token gate — goes, and the policy
+layer (the body limits, the call cap, the refusal, the registry), the business
+layer (the catalog, the executor) and the process layer (uvicorn, the signals,
+the shutdown) stay. The migration is its own change; until it lands, this
+document describes the SDK-based servers.
+
 ### The enforced contracts
 
 `pyproject.toml` → `[tool.importlinter.contracts]` states the SAME permissions
@@ -542,7 +551,7 @@ the note on the two process implementations above.
 ## Related
 
 - [ADR 0001 — the runtime, the libraries, the decision](adr/0001-python-migration.md)
-- [ADR 0002 — PrefectHQ FastMCP is measured, and not adopted](adr/0002-fastmcp-spike.md)
+- [ADR 0002 — FastMCP is adopted for both MCP servers](adr/0002-fastmcp-spike.md)
 - [ADR 0003 — the type checker is `ty`](adr/0003-type-checker-ty.md)
 - [ADR 0004 — the retry loops stay hand-written](adr/0004-retry-loops-stay-hand-written.md)
 - [ADR 0005 — the process layer stays hand-written (`sh` is not adopted)](adr/0005-sh-process-launching.md)
