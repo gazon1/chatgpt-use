@@ -39,7 +39,7 @@ from typing import Any
 
 from ...domain.errors import AppError
 from ...domain.models import ProjectStateError
-from ...infrastructure.projects import CreatedProject, PendingProject, ProjectState
+from ...infrastructure.projects import ProjectNote, ProjectState
 from .js_assets import json_value, render
 from .scripts import BrowserAction, ScriptRunner, as_int, as_text, until_read
 from .ui_steps import UiOperation, UiSteps
@@ -218,11 +218,20 @@ class ProjectUi(UiSteps):
         The claim is taken BEFORE the create control is handed to the
         browser, and the taking is one atomic step under the lock the
         notes use: two runs that want the same name cannot both hold the
-        right, so the create control is pressed once. The claim is given
-        back when the page shows the project, or when it is established
-        that nothing was pressed -- and it is NOT given back because it is
-        old: an unknown outcome does not become safe to repeat because
-        time passed.
+        right, so the create control is pressed once. Every claim carries
+        a token, and only the run that took the claim may give it back:
+        the claim is given back when it is established that nothing was
+        pressed -- and it is NOT given back because it is old: an unknown
+        outcome does not become safe to repeat because time passed.
+
+        When the page SHOWS the project, the claim does not go: it becomes
+        the confirmed creation, with the id of the project, in one write.
+        Any run may do that -- the claim it replaces may be the claim of
+        another run, and the page settles the name for everybody. The
+        confirmed creation is not dropped because one page showed the
+        project: the list of another tab may still show what it showed
+        before the creation, and a run whose list is behind must not make
+        a second project of that name.
 
         The list is read AGAIN after the claim, because the world may
         have moved while the right was being taken: another run may have
@@ -273,8 +282,10 @@ class ProjectUi(UiSteps):
             )
         if found is not None:
             # The project is there. A creation of it that was never
-            # confirmed is settled now: the page shows the project.
-            self._settled(name)
+            # confirmed is settled now: the page shows the project, so a
+            # claim of that name -- of this run or of another -- becomes
+            # the confirmed creation.
+            self._observed(name, found)
             return ProjectOutcome(id=found, creation=Creation.NOT_CREATED)
         if not rendered:
             # The list never rendered: the absence of the name is not
@@ -284,8 +295,7 @@ class ProjectUi(UiSteps):
                 detail="the list of projects did not render",
             )
         try:
-            pending = self._pending(name)
-            created = self._created(name)
+            note = self._lookup(name)
         except ProjectStateError:
             # The state of the pending creations could not be read, so
             # the run cannot say that no creation of this name is in
@@ -294,7 +304,7 @@ class ProjectUi(UiSteps):
                 creation=Creation.UNKNOWN,
                 detail="the pending creations could not be read",
             )
-        if created is not None:
+        if note.created is not None:
             # An earlier run pressed the create control and the page SHOWED
             # the project: the project exists, and this is its id. The list
             # this run read may still show what it showed before that
@@ -303,17 +313,17 @@ class ProjectUi(UiSteps):
             # project of that name is made.
             fresh = await self._fresh_lookup(op, name)
             if fresh[0] is not None:
-                self._settled(name)
+                self._observed(name, fresh[0])
                 return ProjectOutcome(id=fresh[0], creation=Creation.NOT_CREATED)
             return ProjectOutcome(
                 creation=Creation.UNKNOWN,
                 detail=(
-                    f"a run of {_when(created.at)} created {name!r} and the page showed it "
-                    f"as {created.project_id!r}; the list of projects does not show it now, "
+                    f"a run of {_when(note.created.at)} created {name!r} and the page showed it "
+                    f"as {note.created.project_id!r}; the list of projects does not show it now, "
                     "and no second project with that name is created"
                 ),
             )
-        if pending is not None:
+        if note.pending is not None:
             # RECONCILIATION. A previous run took the right to create
             # this project and never learned what came of it. The
             # page's list has rendered and does not show the project,
@@ -325,14 +335,14 @@ class ProjectUi(UiSteps):
             return ProjectOutcome(
                 creation=Creation.UNKNOWN,
                 detail=(
-                    f"a run of {_when(pending.at)} took the right to create {name!r} "
+                    f"a run of {_when(note.pending.at)} took the right to create {name!r} "
                     "and never learned whether the project was made, and the list "
                     "does not show it now; no second project with that name is created"
                     f"{self._where}"
                 ),
             )
         try:
-            claimed = self._claim(name)
+            token = self._claim(name)
         except ProjectStateError:
             # The right to create the project could not be taken, so
             # the run cannot say that nobody else is creating it. No
@@ -341,7 +351,7 @@ class ProjectUi(UiSteps):
                 creation=Creation.UNKNOWN,
                 detail="the right to create the project could not be taken",
             )
-        if not claimed:
+        if token is None:
             # Another run holds the right -- or has taken it and used it
             # since the list was read. The list is asked again: it may
             # have caught up with the project that was made in the
@@ -351,10 +361,10 @@ class ProjectUi(UiSteps):
             # other run created the project.
             fresh = await self._fresh_lookup(op, name)
             if fresh[0] is not None:
-                self._settled(name)
+                self._observed(name, fresh[0])
                 return ProjectOutcome(id=fresh[0], creation=Creation.NOT_CREATED)
             try:
-                made = self._created(name)
+                made = self._lookup(name).created
             except ProjectStateError:
                 made = None
             if made is not None:
@@ -379,12 +389,13 @@ class ProjectUi(UiSteps):
         fresh = await self._fresh_lookup(op, name)
         if fresh[0] is not None:
             # The project is there after all -- somebody else made it, or
-            # the list has caught up. The right goes back: nothing is
-            # created, and the next run finds the project.
-            self._settled(name)
+            # the list has caught up. The right is settled by what the
+            # page shows: nothing is created, and the next run finds the
+            # project.
+            self._observed(name, fresh[0])
             return ProjectOutcome(id=fresh[0], creation=Creation.NOT_CREATED)
         if fresh[1]:
-            self._release(name)
+            self._release(name, token)
             return ProjectOutcome(
                 creation=Creation.NOT_CREATED,
                 detail=f"two projects are named {name!r}",
@@ -398,7 +409,7 @@ class ProjectUi(UiSteps):
                 creation=Creation.UNKNOWN,
                 detail="the list of projects did not render",
             )
-        pressed, confirmed = await self._create(op, name, deadline)
+        pressed, confirmed = await self._create(op, name, deadline, token)
         if not pressed:
             # Nothing was pressed that could have made a project.
             return ProjectOutcome(
@@ -422,7 +433,7 @@ class ProjectUi(UiSteps):
         # The page showed the project: it exists, and this is its id.
         # The claim goes and the creation comes, so that a run that
         # cannot see the project does not make a second one of that name.
-        self._settle(name, found)
+        self._observed(name, found)
         return ProjectOutcome(id=found, creation=Creation.CREATED)
 
     async def find_project(self, name: str, deadline: float) -> str | None:
@@ -533,7 +544,9 @@ class ProjectUi(UiSteps):
             return as_text(data.get("id")), False
         return None, as_int(data.get("count")) > 1
 
-    async def _create(self, op: UiOperation, name: str, deadline: float) -> tuple[bool, bool]:
+    async def _create(
+        self, op: UiOperation, name: str, deadline: float, token: str
+    ) -> tuple[bool, bool]:
         """Create the project through the page's own controls.
 
         Three reads of the page: the new-project control, the name field of
@@ -550,74 +563,62 @@ class ProjectUi(UiSteps):
         the name stays with it, so that the next run does not press it a
         second time.
 
-        The claim is given back when it is established that nothing was
-        pressed: no project was made, and the next run may create it.
+        The claim is given back -- by the run that holds it, and only with
+        its token -- when it is established that nothing was pressed: no
+        project was made, and the next run may create it.
         """
         if not await op.run_step("open_new", name=name):
-            self._release(name)
+            self._release(name, token)
             return False, False
         if not await op.run_step("name_field", expect=name, name=name):
-            self._release(name)
+            self._release(name, token)
             return False, False
         confirmed, pressed = await op.press_step("confirm", name=name)
         if not pressed:
             # Nothing was pressed: no project was made, and the claim goes
-            # back to the pool.
-            self._release(name)
+            # back to the pool -- to the run that holds it.
+            self._release(name, token)
         return pressed, confirmed
 
-    def _pending(self, name: str) -> PendingProject | None:
-        """The claim on the name, if a run holds one.
+    def _lookup(self, name: str) -> ProjectNote:
+        """What the notes say about the name: the claim, the creation, or both.
 
         A state that cannot be read is not a state that says nothing
         happened: it is a state this tool cannot trust, and the run has to
         say so instead of creating a project that may already be there.
         """
-        return self._projects.pending(name)
+        return self._projects.lookup_state(name)
 
-    def _created(self, name: str) -> CreatedProject | None:
-        """The creation of the name that the page confirmed, if there is one."""
-        return self._projects.created(name)
+    def _observed(self, name: str, project_id: str) -> None:
+        """The page shows the project: a claim of that name becomes a creation.
 
-    def _settle(self, name: str, project_id: str) -> None:
-        """Record the creation of the name and give the claim back.
+        The claim may be the claim of ANOTHER run: that run pressed the
+        create control and the page showed the result, so the name is
+        settled for everybody -- the claim goes and the confirmed creation
+        comes, in one write.
 
-        The page showed the project, so it exists: the id is written down
-        and the claim goes, in one write. A run that finds neither would
-        take the right and create a second project of a name the page
-        already showed.
+        A creation that is written down already stays as it is: one page
+        that shows the project does not prove that another page's list has
+        caught up, and a run whose list is behind must not make a second
+        project of that name.
         """
         try:
-            self._projects.settle(name, project_id)
+            note = self._projects.lookup_state(name)
+        except ProjectStateError:
+            # The notes cannot be read: nothing is settled, and the claim
+            # of that name stays as it is.
+            return
+        if note.pending is None:
+            # There is no claim to settle: a project that was always there
+            # is not a creation to remember.
+            return
+        try:
+            self._projects.confirm(name, project_id)
         except ProjectStateError:
             # The creation could not be written down. The claim stays as
             # it is -- and the run says so, because a creation that is not
             # written down is a creation the next run cannot see.
             return
-
-    def _forget(self, name: str) -> None:
-        """Forget the creation of the name: the page shows the project.
-
-        A creation that the page showed is not a thing to remember once
-        the page shows it again -- the project is there, and the next run
-        finds it in the list.
-        """
-        try:
-            self._projects.forget(name)
-        except ProjectStateError:
-            # The note stays: a run that cannot read it does not create a
-            # second project of the name.
-            return
-
-    def _settled(self, name: str) -> None:
-        """The creation of the name is settled: the page shows the project.
-
-        The claim goes and the note of the creation goes with it: the
-        project is there, and the next run finds it in the list. A claim
-        that is left behind would block a name that needs no blocking.
-        """
-        self._release(name)
-        self._forget(name)
 
     @property
     def _where(self) -> str:
@@ -627,23 +628,29 @@ class ProjectUi(UiSteps):
             return "; the note is kept in this process only"
         return f"; the note is in {note}"
 
-    def _release(self, name: str) -> None:
-        """Give the claim of `name` back: it was settled, or nothing was pressed."""
+    def _release(self, name: str, token: str) -> None:
+        """Give the claim of `name` back: nothing was pressed.
+
+        Only the run that took the claim gives it back, and only with its
+        token: a claim of another run is that run's right, and an old token
+        must not drop the claim of a newer run.
+        """
         try:
-            self._projects.release(name)
+            self._projects.release(name, token)
         except ProjectStateError:
             # The claim stays: the next run reconciles it instead of
             # creating a second project with the same name.
             return
 
-    def _claim(self, name: str) -> bool:
+    def _claim(self, name: str) -> str | None:
         """Take the right to create the project called `name`.
 
         The right is taken before the create control is handed to the
         browser, and the taking happens under the lock the notes use: two
         runs cannot both hold it, so the create control is pressed once.
 
-        The answer is whether this run took the right. A state that cannot
+        The answer is the token of the claim, or nothing at all: the token
+        is what this run shows to give the claim back. A state that cannot
         be read or written is not a state that says nobody else is
         creating the project, and the run says so instead of creating it.
         """

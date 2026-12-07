@@ -6,19 +6,24 @@ The file holds two mappings, and both are about the NAME of a project.
 was taken by a run, and the outcome of that creation was never
 established. A run that takes the claim presses the Create control; a run
 that finds the claim does not press it, and says that it cannot tell.
+Every claim carries a TOKEN: the run that took it may give it back, and
+no other run may take it away from it.
 
 `created` holds the CREATIONS that were confirmed: the run pressed the
 Create control and the page SHOWED the project afterwards, and this is its
-id. The entry stays until a run looks the project up and finds it -- the
-list of projects may show what it showed before the creation, and a run
-that cannot see the project must not make a second one of that name.
+id. The entry is not dropped because ONE page showed the project: the list
+of projects may show what it showed before the creation, and a run whose
+list is behind must not make a second one of that name. The entry goes
+only when somebody reconciles the name on purpose.
 
 The claim is taken BEFORE the create control is handed to the browser, so
 two runs cannot both press it: the check and the write happen together
-under the file lock, and the first one wins. It is given back when the
-page shows the project, or when it is established that nothing was pressed.
-It is NOT given back because it is old: an unknown outcome does not become
-safe to repeat because time passed.
+under the file lock, and the first one wins. It is given back -- BY THE RUN
+THAT TOOK IT, and only with its token -- when it is established that
+nothing was pressed. When the page shows the project, the claim does not
+go: it becomes the confirmed creation, which holds the name just as well
+and says more. It is NOT given back because it is old: an unknown outcome
+does not become safe to repeat because time passed.
 
 An entry that is not what it claims to be -- not an object, a name that is
 not the name of its key, a time that is not a time -- is a state this tool
@@ -35,6 +40,7 @@ from __future__ import annotations
 import json
 import math
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -45,7 +51,7 @@ from . import atomic
 from .filelock import LockTimeoutError, file_lock
 from .paths import Paths
 
-__all__ = ["CreatedProject", "PendingProject", "ProjectState"]
+__all__ = ["CreatedProject", "PendingProject", "ProjectNote", "ProjectState"]
 
 #: How long a run waits for the note's lock. The note is small and it is
 #: held for a moment, so a lock that cannot be taken is a state that
@@ -55,13 +61,19 @@ LOCK_TIMEOUT = 5.0
 
 @dataclass(frozen=True, slots=True)
 class PendingProject:
-    """A claim on the right to create a project of that name."""
+    """A claim on the right to create a project of that name.
+
+    The token says WHICH run took the claim. Only that run may give it
+    back: a claim of another run is that run's right, and nobody else may
+    take it away from it.
+    """
 
     name: str
     at: float
+    token: str
 
     def to_json(self) -> dict[str, Any]:
-        return {"name": self.name, "at": self.at}
+        return {"name": self.name, "at": self.at, "token": self.token}
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +94,18 @@ class _Notes:
 
     pending: dict[str, Any]
     created: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectNote:
+    """What the file says about one name: a claim, a creation, or both.
+
+    The two are read together, under one lock: a run that read the claim
+    and the creation in two goes could see a world that never was.
+    """
+
+    pending: PendingProject | None = None
+    created: CreatedProject | None = None
 
 
 class ProjectState:
@@ -113,11 +137,7 @@ class ProjectState:
         path = self.path
         if path is None:
             return self._memory.get(name)
-        notes = self._read(path)
-        entry = notes.pending.get(name)
-        if entry is None:
-            return None
-        return self._claim_entry(name, entry)
+        return self.lookup_state(name).pending
 
     def created(self, name: str) -> CreatedProject | None:
         """The creation of `name` that the page confirmed, if there is one.
@@ -130,19 +150,35 @@ class ProjectState:
         path = self.path
         if path is None:
             return self._created.get(name)
-        notes = self._read(path)
-        entry = notes.created.get(name)
-        if entry is None:
-            return None
-        return self._created_entry(name, entry)
+        return self.lookup_state(name).created
 
-    def claim(self, name: str, at: float | None = None) -> bool:
+    def lookup_state(self, name: str) -> ProjectNote:
+        """What the file says about the name `name`, read in one go.
+
+        The claim and the creation are read together: a run that read them
+        in two goes could see a world that never was -- a claim that was
+        given back and a creation that was not written yet, or the other
+        way round.
+        """
+        path = self.path
+        if path is None:
+            return ProjectNote(pending=self._memory.get(name), created=self._created.get(name))
+        notes = self._read(path)
+        entry = notes.pending.get(name)
+        pending = None if entry is None else self._claim_entry(name, entry)
+        entry = notes.created.get(name)
+        created = None if entry is None else self._created_entry(name, entry)
+        return ProjectNote(pending=pending, created=created)
+
+    def claim(self, name: str, at: float | None = None) -> str | None:
         """Take the right to create the project called `name`.
 
         The check and the write happen together under the lock, so two runs
         cannot both take the right: the first one wins, and the second one
-        is told that somebody else holds it. The answer is whether this
-        run took it.
+        is told that somebody else holds it. The answer is the TOKEN of the
+        claim -- or nothing at all. The token is what this run has to show
+        to give the claim back, and the token of another run gives nothing
+        away.
 
         A name that was CREATED holds the right too -- nobody may make a
         second project of a name the page already showed.
@@ -152,73 +188,104 @@ class ProjectState:
         reported as such.
         """
         when = time.time() if at is None else at
+        token = uuid.uuid4().hex
         path = self.path
         if path is None:
             if name in self._memory or name in self._created:
-                return False
-            self._memory[name] = PendingProject(name=name, at=when)
-            return True
+                return None
+            self._memory[name] = PendingProject(name=name, at=when, token=token)
+            return token
         try:
             with file_lock(path, timeout=LOCK_TIMEOUT):
                 notes = self._read(path)
                 if name in notes.pending or name in notes.created:
-                    return False
-                notes.pending[name] = PendingProject(name=name, at=when).to_json()
+                    return None
+                notes.pending[name] = PendingProject(name=name, at=when, token=token).to_json()
                 self._write(path, notes)
         except LockTimeoutError as exc:
             raise ProjectStateError(f"could not claim the pending projects: {exc}") from exc
-        return True
+        return token
 
-    def settle(self, name: str, project_id: str, at: float | None = None) -> None:
-        """Record the creation of `name`, and give the claim back.
+    def confirm(self, name: str, project_id: str, at: float | None = None) -> None:
+        """Record the creation of `name`: the page SHOWED the project.
 
         The page showed the project, so the project exists -- and the id
         is known. The claim goes and the creation comes, in ONE write: a
         run that finds neither would take the right and create a second
         project of a name the page already showed.
+
+        Any run may confirm: the claim it replaces may be the claim of
+        another run -- that run pressed the create control and the page
+        showed the result, so the name is settled for everybody. The
+        creation that is written down already stays as it is: one page
+        that shows the project does not prove that another page's list has
+        caught up, and a run whose list is behind must not make a second
+        project of that name.
         """
         when = time.time() if at is None else at
         path = self.path
         if path is None:
             self._memory.pop(name, None)
-            self._created[name] = CreatedProject(name=name, at=when, project_id=project_id)
+            self._created.setdefault(
+                name, CreatedProject(name=name, at=when, project_id=project_id)
+            )
             return
         try:
             with file_lock(path, timeout=LOCK_TIMEOUT):
                 notes = self._read(path)
+                if name not in notes.pending and name in notes.created:
+                    # Nothing to settle, and the creation that is written
+                    # down is not this run's to rewrite.
+                    return
                 notes.pending.pop(name, None)
-                notes.created[name] = CreatedProject(
-                    name=name, at=when, project_id=project_id
-                ).to_json()
+                notes.created.setdefault(
+                    name,
+                    CreatedProject(name=name, at=when, project_id=project_id).to_json(),
+                )
                 self._write(path, notes)
         except LockTimeoutError as exc:
             raise ProjectStateError(f"could not save the pending projects: {exc}") from exc
 
-    def release(self, name: str) -> None:
+    def release(self, name: str, token: str) -> bool:
         """Give the claim on the name back: nothing was pressed.
 
         Only the run that took the claim gives it back: a claim of another
         run is that run's right, and nobody else may take it away from it.
+        The token says that this run is that run. A token that does not
+        match the claim in the file takes nothing away -- an old token must
+        not be able to drop the claim of a newer run.
+
+        The answer is whether the claim was given back.
         """
         path = self.path
         if path is None:
-            self._memory.pop(name, None)
-            return
+            entry = self._memory.get(name)
+            if entry is None or entry.token != token:
+                return False
+            del self._memory[name]
+            return True
         try:
             with file_lock(path, timeout=LOCK_TIMEOUT):
                 notes = self._read(path)
-                if name not in notes.pending:
-                    return
+                entry = notes.pending.get(name)
+                if entry is None:
+                    return False
+                if self._claim_entry(name, entry).token != token:
+                    return False
                 del notes.pending[name]
                 self._write(path, notes)
         except LockTimeoutError as exc:
             raise ProjectStateError(f"could not save the pending projects: {exc}") from exc
+        return True
 
     def forget(self, name: str) -> None:
-        """Forget the creation of the name: the page showed the project.
+        """Forget the creation of the name, on purpose.
 
-        The creation is confirmed by the page itself, and a confirmed
-        creation that the page shows again is not a thing to remember.
+        This is the RECONCILIATION, and it is never done because one page
+        showed the project: a list of projects that shows what it showed
+        before the creation is not a proof that the project is gone. A run
+        that wants the name back has to say that the project is gone --
+        the page does not say that by itself.
         """
         path = self.path
         if path is None:
@@ -267,8 +334,13 @@ class ProjectState:
 
     def _claim_entry(self, name: str, entry: Any) -> PendingProject:
         """One claim of the file, when it says what it claims to say."""
-        self._fields(name, entry)
-        return PendingProject(name=name, at=float(entry["at"]))
+        fields = self._fields(name, entry)
+        token = fields.get("token")
+        if not isinstance(token, str) or not token:
+            raise ProjectStateError(
+                f"the pending projects are corrupted: the claim of {name!r} has no token"
+            )
+        return PendingProject(name=name, at=float(fields["at"]), token=token)
 
     def _created_entry(self, name: str, entry: Any) -> CreatedProject:
         """One creation of the file, when it says what it claims to say."""

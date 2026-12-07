@@ -9,6 +9,7 @@ cannot be read has to be said so rather than read as "nothing happened".
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,7 @@ def paths(tmp_path: Path) -> Paths:
 def test_a_claim_is_kept_where_the_next_run_will_find_it(paths: Paths) -> None:
     state = ProjectState(paths)
 
-    assert state.claim("chatgpt-use") is True, "the run did not get the right to create"
+    assert state.claim("chatgpt-use") is not None, "the run did not get the right to create"
 
     assert paths.projects_file.exists(), "the claim did not reach the file"
     again = ProjectState(paths)
@@ -35,6 +36,7 @@ def test_a_claim_is_kept_where_the_next_run_will_find_it(paths: Paths) -> None:
     assert note is not None
     assert note.name == "chatgpt-use"
     assert note.at > 0, "the claim does not say when the creation happened"
+    assert note.token, "the claim does not say which run took it"
 
 
 def test_the_right_to_create_a_name_is_taken_only_once(paths: Paths) -> None:
@@ -47,8 +49,8 @@ def test_the_right_to_create_a_name_is_taken_only_once(paths: Paths) -> None:
     first = ProjectState(paths)
     second = ProjectState(paths)
 
-    assert first.claim("chatgpt-use") is True
-    assert second.claim("chatgpt-use") is False, "two runs took the right to create"
+    assert first.claim("chatgpt-use") is not None
+    assert second.claim("chatgpt-use") is None, "two runs took the right to create"
 
 
 def test_a_claim_of_another_name_is_not_this_claim(paths: Paths) -> None:
@@ -56,26 +58,28 @@ def test_a_claim_of_another_name_is_not_this_claim(paths: Paths) -> None:
     state.claim("chatgpt-use")
 
     assert state.pending("other-project") is None
-    assert state.claim("other-project") is True, "the claim of another name was refused"
+    assert state.claim("other-project") is not None, "the claim of another name was refused"
 
 
 def test_a_claim_is_given_back(paths: Paths) -> None:
     state = ProjectState(paths)
-    state.claim("chatgpt-use")
+    token = state.claim("chatgpt-use")
+    assert token is not None
 
-    state.release("chatgpt-use")
+    assert state.release("chatgpt-use", token) is True
 
     assert state.pending("chatgpt-use") is None
     assert ProjectState(paths).pending("chatgpt-use") is None
-    assert state.claim("chatgpt-use") is True, "the right was not given back"
+    assert state.claim("chatgpt-use") is not None, "the right was not given back"
 
 
 def test_a_claim_of_one_name_does_not_take_another_one(paths: Paths) -> None:
     state = ProjectState(paths)
-    state.claim("chatgpt-use")
-    state.claim("other-project")
+    token = state.claim("chatgpt-use")
+    other = state.claim("other-project")
+    assert token is not None and other is not None
 
-    state.release("chatgpt-use")
+    state.release("chatgpt-use", token)
 
     assert state.pending("chatgpt-use") is None
     assert state.pending("other-project") is not None
@@ -91,7 +95,7 @@ def test_a_creation_the_page_showed_is_remembered_with_its_id(paths: Paths) -> N
     state = ProjectState(paths)
     state.claim("chatgpt-use")
 
-    state.settle("chatgpt-use", "gizmo-2")
+    state.confirm("chatgpt-use", "gizmo-2")
 
     assert state.pending("chatgpt-use") is None, "the claim was not given back"
     made = state.created("chatgpt-use")
@@ -104,16 +108,19 @@ def test_a_creation_the_page_showed_is_remembered_with_its_id(paths: Paths) -> N
 def test_a_name_that_was_created_may_not_be_created_again(paths: Paths) -> None:
     """The project exists: nobody may make a second one of that name."""
     state = ProjectState(paths)
-    state.settle("chatgpt-use", "gizmo-2")
+    state.confirm("chatgpt-use", "gizmo-2")
 
-    assert state.claim("chatgpt-use") is False, "a second project of that name may be created"
+    assert state.claim("chatgpt-use") is None, "a second project of that name may be created"
 
 
 def test_a_release_touches_the_claim_and_not_the_creation(paths: Paths) -> None:
+    """Giving a claim back does not touch the creation of the name."""
     state = ProjectState(paths)
-    state.settle("chatgpt-use", "gizmo-2")
+    token = state.claim("chatgpt-use")
+    assert token is not None
+    state.confirm("chatgpt-use", "gizmo-2")
 
-    state.release("chatgpt-use")
+    assert state.release("chatgpt-use", token) is False, "the claim was settled already"
 
     assert state.created("chatgpt-use") is not None, "the creation was forgotten by a release"
 
@@ -121,7 +128,7 @@ def test_a_release_touches_the_claim_and_not_the_creation(paths: Paths) -> None:
 def test_a_forget_touches_the_creation_and_not_the_claim(paths: Paths) -> None:
     state = ProjectState(paths)
     state.claim("chatgpt-use")
-    state.settle("chatgpt-use", "gizmo-2")
+    state.confirm("chatgpt-use", "gizmo-2")
     state.claim("other-project")
 
     state.forget("chatgpt-use")
@@ -160,6 +167,8 @@ def _write(paths: Paths, payload: dict[str, Any]) -> None:
         [],
         {"name": "chatgpt-use"},
         {"at": 1700000000.0},
+        {"name": "chatgpt-use", "at": 1700000000.0},
+        {"name": "chatgpt-use", "at": 1700000000.0, "token": ""},
         {"name": "chatgpt-use", "at": "soon"},
         {"name": "other-project", "at": 1700000000.0},
     ],
@@ -206,7 +215,10 @@ def test_a_time_that_no_calendar_could_hold_is_not_a_time(paths: Paths, at: floa
     with an exception of its own -- and it must not be read as the
     absence of a creation either.
     """
-    _write(paths, {"pending": {"chatgpt-use": {"name": "chatgpt-use", "at": at}}})
+    _write(
+        paths,
+        {"pending": {"chatgpt-use": {"name": "chatgpt-use", "at": at, "token": "abc"}}},
+    )
 
     with pytest.raises(ProjectStateError):
         ProjectState(paths).pending("chatgpt-use")
@@ -218,8 +230,118 @@ def test_a_time_that_no_calendar_could_hold_is_not_a_time(paths: Paths, at: floa
 def test_a_claim_without_a_state_directory_lives_in_the_process_only() -> None:
     state = ProjectState()
 
-    assert state.claim("chatgpt-use") is True
+    token = state.claim("chatgpt-use")
+    assert token is not None
     assert state.pending("chatgpt-use") is not None
-    assert state.claim("chatgpt-use") is False, "the right was taken twice"
-    state.release("chatgpt-use")
+    assert state.claim("chatgpt-use") is None, "the right was taken twice"
+    state.release("chatgpt-use", token)
     assert state.pending("chatgpt-use") is None
+
+
+def test_a_run_that_does_not_hold_the_claim_cannot_give_it_back(paths: Paths) -> None:
+    """A claim of another run is that run's right.
+
+    The claim says which run took it, and only that run may give it back:
+    a run that did not take it may not drop the protection it gives.
+    """
+    state = ProjectState(paths)
+    token = state.claim("chatgpt-use")
+    assert token is not None
+
+    other = ProjectState(paths)
+
+    assert other.release("chatgpt-use", "a-token-of-another-run") is False
+    assert other.release("chatgpt-use", "") is False
+    assert ProjectState(paths).pending("chatgpt-use") is not None, "the claim was taken away"
+
+
+def test_an_old_token_cannot_drop_the_claim_of_a_newer_run(paths: Paths) -> None:
+    """A token of a claim that is gone cannot touch the claim that took its place."""
+    state = ProjectState(paths)
+    old = state.claim("chatgpt-use")
+    assert old is not None
+    state.release("chatgpt-use", old)
+    new = state.claim("chatgpt-use")
+    assert new is not None and new != old
+
+    assert state.release("chatgpt-use", old) is False
+    assert ProjectState(paths).pending("chatgpt-use") is not None, "the newer claim was dropped"
+
+
+def test_a_run_that_sees_the_project_settles_the_claim_of_another_run(paths: Paths) -> None:
+    """The page settles the name for everybody.
+
+    The claim may be the claim of another run: that run pressed the create
+    control and the page showed the project. The claim becomes the
+    confirmed creation -- and a third run may not take the right to create
+    a second project of that name.
+    """
+    first = ProjectState(paths)
+    assert first.claim("chatgpt-use") is not None
+
+    second = ProjectState(paths)
+    second.confirm("chatgpt-use", "gizmo-2")
+
+    note = ProjectState(paths).lookup_state("chatgpt-use")
+    assert note.pending is None, "the claim of the other run was not settled"
+    assert note.created is not None, "the creation was not written down"
+    assert note.created.project_id == "gizmo-2"
+    assert ProjectState(paths).claim("chatgpt-use") is None, "a second project may be created"
+
+
+def test_the_creation_of_a_name_is_not_dropped_by_another_run_that_sees_it(paths: Paths) -> None:
+    """One page that shows the project does not free the name.
+
+    The list of another tab may still show what it showed before the
+    creation, and a run whose list is behind must not make a second
+    project of that name. So the creation stays written down.
+    """
+    state = ProjectState(paths)
+    state.confirm("chatgpt-use", "gizmo-2")
+
+    other = ProjectState(paths)
+    other.confirm("chatgpt-use", "gizmo-2")
+
+    note = ProjectState(paths).lookup_state("chatgpt-use")
+    assert note.created is not None, "the creation was forgotten by a run that saw it"
+    assert note.created.project_id == "gizmo-2"
+    assert ProjectState(paths).claim("chatgpt-use") is None
+
+
+def test_the_claim_and_the_creation_are_read_together(paths: Paths) -> None:
+    """The state of a name is one thing, not two reads that may disagree."""
+    state = ProjectState(paths)
+    token = state.claim("chatgpt-use")
+    assert token is not None
+
+    note = state.lookup_state("chatgpt-use")
+
+    assert note.pending is not None
+    assert note.pending.token == token
+    assert note.created is None
+
+
+def test_only_one_of_many_runs_takes_the_right(paths: Paths) -> None:
+    """The claim is taken under the lock: one right, many runs.
+
+    The check and the write happen together, so the runs that lose do not
+    press the create control -- and the file holds exactly one claim, with
+    the token of the run that won it.
+    """
+    tokens: list[str] = []
+
+    def take() -> None:
+        token = ProjectState(paths).claim("chatgpt-use")
+        if token is not None:
+            tokens.append(token)
+
+    threads = [threading.Thread(target=take) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert len(tokens) == 1, "more than one run took the right to create"
+    note = ProjectState(paths).lookup_state("chatgpt-use")
+    assert note.pending is not None
+    assert note.pending.token == tokens[0]

@@ -24,7 +24,7 @@ from chatgpt_use.adapters.browser.project_ui import Creation, Membership, Projec
 from chatgpt_use.domain.errors import AppError, Submitted
 from chatgpt_use.domain.turn import Deadline
 from chatgpt_use.infrastructure.paths import Paths
-from chatgpt_use.infrastructure.projects import PendingProject, ProjectState
+from chatgpt_use.infrastructure.projects import ProjectNote, ProjectState
 
 #: Where the page's own scripts live: the probes in `js/` and the two
 #: UI flows' scripts in `ui/`.
@@ -401,7 +401,12 @@ def test_a_run_after_an_unconfirmed_creation_does_not_create_a_second_project() 
 
 
 def test_a_project_that_shows_up_later_settles_the_pending_creation() -> None:
-    """The note is forgotten once the page shows the project."""
+    """The claim becomes the confirmed creation once the page shows it.
+
+    The claim goes -- it was settled -- and the creation comes: the name
+    stays taken, and the id of the project is written down, so a run whose
+    list is behind does not make a second project of that name.
+    """
     projects = ProjectState()
     projects.claim("chatgpt-use")
 
@@ -416,14 +421,19 @@ def test_a_project_that_shows_up_later_settles_the_pending_creation() -> None:
     assert outcome.id == "gizmo-2"
     assert outcome.creation is Creation.NOT_CREATED
     assert projects.pending("chatgpt-use") is None, "the note was not settled"
+    made = projects.created("chatgpt-use")
+    assert made is not None, "the creation was not written down"
+    assert made.project_id == "gizmo-2", made.project_id
 
 
-def test_a_created_project_gives_the_right_to_create_it_back() -> None:
-    """A creation the page showed is settled: the right goes back.
+def test_a_created_project_keeps_its_name_taken() -> None:
+    """A creation the page showed is settled: the claim goes, the name stays.
 
     The claim was taken before the create control was pressed, so it has
-    to be given back when the page shows the project -- otherwise the next
-    run would find a claim of a project that is already there.
+    to be settled when the page shows the project -- otherwise the next
+    run would find a claim of a project that is already there. The name
+    stays taken by the confirmed creation: the list of another tab may
+    still show what it showed before the creation.
     """
     projects = ProjectState()
     chrome = FakeChrome(
@@ -444,6 +454,7 @@ def test_a_created_project_gives_the_right_to_create_it_back() -> None:
 
     assert outcome.creation is Creation.CREATED
     assert projects.pending("chatgpt-use") is None, "the claim was not given back"
+    assert projects.created("chatgpt-use") is not None, "the name was not kept"
 
 
 def test_two_runs_do_not_both_press_the_create_control(paths: Paths) -> None:
@@ -510,11 +521,12 @@ def test_a_run_whose_list_catches_up_finds_the_project_the_other_run_created(pat
 
     The list of this tab does not show the project yet, but the notes do:
     a run created it and the page showed it. The list is asked again --
-    and when it shows the project, that is the project, and the note is
-    forgotten: the next run finds it in the list.
+    and when it shows the project, that is the project. The note of the
+    creation stays: one tab that shows the project does not prove that
+    another tab's list has caught up.
     """
     projects = ProjectState(paths)
-    projects.settle("chatgpt-use", "gizmo-2")
+    projects.confirm("chatgpt-use", "gizmo-2")
     chrome = FakeChrome(
         {
             "lookup": [
@@ -533,7 +545,75 @@ def test_a_run_whose_list_catches_up_finds_the_project_the_other_run_created(pat
     assert outcome.id == "gizmo-2"
     assert outcome.creation is Creation.NOT_CREATED
     assert chrome.clicks == [], "a project that is already there was created again"
-    assert projects.created("chatgpt-use") is None, "the note of the creation was not forgotten"
+    assert projects.created("chatgpt-use") is not None, "the note of the creation was forgotten"
+
+
+def test_a_run_that_sees_the_project_settles_the_claim_of_another_run(paths: Paths) -> None:
+    """The page settles the name for everybody.
+
+    The first run holds the claim and has not written anything down yet.
+    The second run's list shows the project -- the create control was
+    pressed and the page showed the result -- so the claim becomes the
+    confirmed creation. A third run may not take the right to create a
+    second project of that name.
+    """
+    first = ProjectState(paths)
+    assert first.claim("chatgpt-use") is not None
+
+    seeing = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-2", "count": 1}]})
+
+    outcome = asyncio.run(
+        ChromeUsePage(seeing, ProjectState(paths)).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.id == "gizmo-2"
+    assert outcome.creation is Creation.NOT_CREATED
+
+    note = ProjectState(paths).lookup_state("chatgpt-use")
+    assert note.pending is None, "the claim of the other run was not settled"
+    assert note.created is not None, "the creation was not written down"
+    assert note.created.project_id == "gizmo-2", note.created.project_id
+    assert ProjectState(paths).claim("chatgpt-use") is None, (
+        "a third run may create a second project of that name"
+    )
+
+
+def test_a_run_whose_list_is_behind_does_not_create_a_second_project(paths: Paths) -> None:
+    """The creation that another run confirmed holds the name.
+
+    One run's list shows the project, and the note of the creation stays:
+    one tab that shows the project does not prove that another tab's list
+    has caught up. The run whose list is behind does not create a second
+    project of that name -- it says that it cannot tell.
+    """
+    projects = ProjectState(paths)
+    projects.confirm("chatgpt-use", "gizmo-2")
+
+    seeing = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-2", "count": 1}]})
+    asyncio.run(
+        ChromeUsePage(seeing, ProjectState(paths)).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+    assert ProjectState(paths).created("chatgpt-use") is not None, (
+        "the note was dropped by a run that saw the project"
+    )
+
+    behind = FakeChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]}
+    )
+
+    again = asyncio.run(
+        ChromeUsePage(behind, ProjectState(paths)).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert again.creation is Creation.UNKNOWN, again.detail
+    assert behind.clicks == [], "a second project with the same name was created"
+    assert "open_new" not in behind.steps, "the create control was pressed again"
 
 
 def test_a_run_that_cannot_take_the_right_asks_the_list_again() -> None:
@@ -548,11 +628,11 @@ def test_a_run_that_cannot_take_the_right_asks_the_list_again() -> None:
     class TakenState(ProjectState):
         """A state whose right is held by somebody else."""
 
-        def pending(self, name: str) -> PendingProject | None:
-            return None
+        def lookup_state(self, name: str) -> ProjectNote:
+            return ProjectNote()
 
-        def claim(self, name: str, at: float | None = None) -> bool:
-            return False
+        def claim(self, name: str, at: float | None = None) -> str | None:
+            return None
 
     chrome = FakeChrome(
         {
@@ -607,11 +687,11 @@ def _late_run(paths: Paths, read: threading.Event, created: threading.Event) -> 
     """
 
     class LateState(ProjectState):
-        def pending(self, name: str) -> PendingProject | None:
+        def lookup_state(self, name: str) -> ProjectNote:
             read.set()
-            return super().pending(name)
+            return super().lookup_state(name)
 
-        def claim(self, name: str, at: float | None = None) -> bool:
+        def claim(self, name: str, at: float | None = None) -> str | None:
             assert created.wait(timeout=30), "the other run did not create the project"
             return super().claim(name, at)
 
