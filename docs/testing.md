@@ -132,6 +132,13 @@ The strict warning policy found a defect in the package: the drain readers of
 held, and the process warned about it on the way out. It is fixed at the
 source — the readers are closed there, not silenced in the tests.
 
+The shared process library (`packages/process-kit`, ADR 0007) has its own
+contract suite, and the gate runs it with everything else: every test in it
+starts a real child and carries the `os` marker. Its wheel is built and
+installed outside the checkout by the `process-kit-wheel` step, so the
+package is proved to work without this repository and without either
+consumer.
+
 ## The coverage baseline
 
 The coverage of the package is measured, not asserted (issue #55). The

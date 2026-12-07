@@ -28,7 +28,7 @@ shell facade (#85), and it does that in the consumer, not here.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Set
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -47,9 +47,12 @@ class CommandSpec:
     arguments are a tuple, the working directory a Path, the environment a
     frozen mapping - so two specs that say the same thing are the same value.
 
-    The constructor takes any sequence for the arguments and the
-    descriptors; the ATTRIBUTES are always tuples, so a consumer of the
-    value never has to ask what it got.
+    The constructor takes any ORDERED iterable for the arguments and
+    the descriptors - a list, a tuple, a generator - and refuses an
+    unordered one: a set has no order, so the arguments it holds are not
+    a command line, and a mapping is a table and not a list of arguments.
+    The ATTRIBUTES are always tuples, so a consumer of the value never
+    has to ask what it got.
     """
 
     executable: str
@@ -61,10 +64,10 @@ class CommandSpec:
     def __init__(
         self,
         executable: str,
-        args: Sequence[str] = (),
+        args: Iterable[str] = (),
         cwd: Path | str | None = None,
         env: Mapping[str, str] | None = None,
-        pass_fds: Sequence[int] = (),
+        pass_fds: Iterable[int] = (),
     ) -> None:
         set_field = object.__setattr__
         set_field(self, "executable", _executable(executable))
@@ -109,12 +112,17 @@ def _executable(value: str) -> str:
     return value
 
 
-def _args(value: Sequence[str]) -> tuple[str, ...]:
+def _args(value: Iterable[str]) -> tuple[str, ...]:
     if isinstance(value, (str, bytes)):
         # A string here would be iterated character by character, and every
         # character would become an argument: a silent, catastrophic
         # difference between one argument and many.
         raise ValueError("the arguments must be a sequence of strings, not one string")
+    if isinstance(value, Set | Mapping):
+        # An unordered collection has no order to keep, and a mapping has
+        # keys rather than arguments. Either way the command line would be
+        # whatever the collection happened to yield today.
+        raise ValueError("the arguments must be an ordered sequence of strings")
     try:
         args = tuple(value)
     except TypeError:
@@ -172,12 +180,16 @@ def _env(value: Mapping[str, str] | None) -> Mapping[str, str] | None:
     return MappingProxyType(env)
 
 
-def _fds(value: Sequence[int]) -> tuple[int, ...]:
+def _fds(value: Iterable[int]) -> tuple[int, ...]:
     if isinstance(value, (str, bytes, bytearray, memoryview)):
         # Text and buffers of bytes here would be iterated number by number,
         # and every number would become a descriptor: `b"\x03"` would mean
         # descriptor 3, and nobody meant that.
         raise ValueError("the passed descriptors must be a sequence of numbers, not text or bytes")
+    if isinstance(value, Set | Mapping):
+        # The same as the arguments: an unordered collection has no order
+        # to keep, and a mapping has keys rather than descriptors.
+        raise ValueError("the passed descriptors must be an ordered sequence of numbers")
     try:
         fds = tuple(value)
     except TypeError:

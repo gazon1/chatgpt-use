@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from chatgpt_use.adapters.process.command import CommandSpec
+from process_kit.command import CommandSpec
 
 
 def test_the_executable_must_be_a_non_empty_string() -> None:
@@ -33,6 +33,27 @@ def test_one_string_is_not_a_sequence_of_arguments() -> None:
     """A string passed as the arguments would become one argument per character."""
     with pytest.raises(ValueError, match="not one string"):
         CommandSpec("echo", "hello")
+
+
+def test_an_unordered_collection_is_not_a_sequence_of_arguments() -> None:
+    """A set has no order, so it is not a command line.
+
+    The order of the arguments IS the command line, so a collection that
+    has none is refused instead of being flattened into whatever order
+    it happened to yield today.
+    """
+    with pytest.raises(ValueError, match="ordered sequence"):
+        CommandSpec("echo", {"a", "b"})
+    with pytest.raises(ValueError, match="ordered sequence"):
+        CommandSpec("echo", {"a": 1})
+
+
+def test_an_unordered_collection_is_not_a_sequence_of_descriptors() -> None:
+    """The same rule for the descriptors."""
+    with pytest.raises(ValueError, match="ordered sequence"):
+        CommandSpec("rg", pass_fds={3, 4})
+    with pytest.raises(ValueError, match="ordered sequence"):
+        CommandSpec("rg", pass_fds={3: 4})
 
 
 def test_the_argv_boundaries_survive_verbatim() -> None:

@@ -35,7 +35,7 @@ nothing else.
 | `adapters/browser` | The `chrome-use` subprocess adapter, the DOM probes, the conversation transport, the turn state machine. | `domain`, `infrastructure` |
 | `adapters/tools` | The tool catalog and schemas, the filesystem/shell/search implementations, the permission and approval policy, and the dispatcher the agent loop and the MCP server call. | `domain`, `application.ports` (the interfaces it implements — never a use case), `adapters/git` (the one place git runs), `adapters/process.output` (the shared bounded capture) |
 | `adapters/git` | The one place `git` runs: discovery and every command through the shared bounded runner, with hooks, filter drivers and redirectors neutralised. | `domain`, `adapters/process.output` (the shared bounded capture) |
-| `adapters/process` | The one bounded-capture mechanism every subprocess owner shares (`output.py`, a leaf), the `handoff` runner over it, and the shared library's neutral contracts (`command.py`, `supervision.py` — leaves, ADR 0006). | `application.ports` (the port it implements), `domain` |
+| `adapters/process` | The one bounded-capture mechanism every subprocess owner shares (`output.py`, a leaf) and the `handoff` runner over it. The shared library's neutral contracts live in their own project (`packages/process-kit`, ADR 0007). | `application.ports` (the port it implements), `domain` |
 | `adapters/mcp`, `adapters/http` | The MCP servers and the Anthropic-compatible endpoint. | `application`, `domain` |
 | `infrastructure` | The receipt persistence, the surface lock, the paths, the update check, the process-wide SIGTERM owner (`infrastructure/lifecycle.py`, #36). | `domain` |
 | `cli` | The Typer commands and the composition root. | everything — but only to wire |
@@ -120,15 +120,16 @@ step: a layer that appears in the tree without a row here fails the suite.
 
 ### The shared library's contracts
 
-`adapters/process/command.py` and `adapters/process/supervision.py` hold the
-two neutral values the shared process library is built on (ADR 0006, issues
-#82 and #83): the IDENTITY of a command (argv, cwd, environment, passed
-descriptors) and the POLICY of a supervised run (deadline, streams, byte
-caps, termination strategy). Both import nothing of this project — they are
-leaves — so #86 can lift them into the standalone package unchanged.
+`packages/process-kit` holds the shared process library (ADR 0007): the
+IDENTITY of a command (argv, cwd, environment, passed descriptors), the
+POLICY of a supervised run (deadline, streams, byte caps, termination
+strategy), the runner that owns the child, and the one typed result (bytes,
+a return code and a closed set of outcomes).
 
-They are not wired into any call site yet: #85 builds chatgpt-use's shell
-facade over them, and #84 gives the library its one typed result.
+It is its own project — its own `pyproject.toml`, its own contract suite and
+its own wheel — and it imports nothing of this project. It is not a
+dependency of `chatgpt-use` yet: it is not published, and #85 wires the call
+sites to it once it has a registry to be pinned from.
 
 ### The ports
 

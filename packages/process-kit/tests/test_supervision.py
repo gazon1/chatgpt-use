@@ -13,7 +13,7 @@ from dataclasses import FrozenInstanceError, fields
 
 import pytest
 
-from chatgpt_use.adapters.process.supervision import (
+from process_kit.supervision import (
     DirectChildOnly,
     OwnedProcessGroup,
     ProcessPolicy,
