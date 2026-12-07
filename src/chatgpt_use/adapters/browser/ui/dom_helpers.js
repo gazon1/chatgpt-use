@@ -110,25 +110,87 @@
   // conversation's place, and is no evidence of where it lives.
   const __cguSidebarConvoLinks = (convoId) =>
     __cguConvoLinks(convoId).filter((a) => a.closest('nav, aside, [role="navigation"]'));
+  // Does this page have a layout at all?
+  //
+  // A page with no layout -- a harness, a page that has not rendered yet
+  // -- has no geometry to ask about, and nothing in it can be out of
+  // sight. A page that HAS a layout is asked about every element: an
+  // element of no size cannot be seen, and neither can an element the
+  // page has scrolled out of the box of an ancestor.
+  const __cguHasLayout = () => {
+    const root = document.documentElement || document.body;
+    if (!root || typeof root.getBoundingClientRect !== 'function') return false;
+    const rect = root.getBoundingClientRect();
+    if (!rect) return false;
+    return !!(rect.width > 0 || rect.height > 0);
+  };
+  // Has the page scrolled this element out of the box of an ancestor?
+  //
+  // An ancestor with a scrollport -- overflow hidden, scroll or auto --
+  // shows a part of its content and hides the rest. An element outside
+  // that part is clipped: the window may well hold its box, and the user
+  // still cannot read it.
+  const __cguClipped = (n, rect) => {
+    for (let p = n.parentElement; p; p = p.parentElement) {
+      const style = getComputedStyle(p);
+      if (!style) continue;
+      const hidden = ['hidden', 'scroll', 'auto', 'clip'];
+      const clips =
+        hidden.includes(style.overflow) ||
+        hidden.includes(style.overflowX) ||
+        hidden.includes(style.overflowY);
+      if (!clips) continue;
+      const raw = p.getBoundingClientRect();
+      // An ancestor of no size shows nothing of its content, and there is
+      // no box to compare with.
+      if (!raw) continue;
+      const box = __cguBox(raw);
+      if (!(box.width > 0) || !(box.height > 0)) continue;
+      if (rect.bottom <= box.top || rect.top >= box.bottom) return true;
+      if (rect.right <= box.left || rect.left >= box.right) return true;
+    }
+    return false;
+  };
   // Is this element inside the window the user is looking at?
   //
   // A link that the page has scrolled out of sight is not a conversation
   // the user can see, and a list that holds one holds a conversation the
   // page does not show. The page says nothing about where an element is
   // -- the layout does -- so the question is asked of the layout, and the
-  // question is not asked at all where there is no layout to ask: an
-  // element with no size, or a window of no size, has no off-screen
-  // elements either.
+  // question is not asked at all where there is no layout to ask.
+  // The box of an element, with all four edges.
+  //
+  // A box that names only two of them is completed: an element at the
+  // top-left with a size of ten is a box of ten by ten.
+  const __cguBox = (rect) => {
+    const top = rect.top || 0;
+    const left = rect.left || 0;
+    const width = rect.width || 0;
+    const height = rect.height || 0;
+    return {
+      top: top,
+      left: left,
+      width: width,
+      height: height,
+      bottom: rect.bottom === undefined ? top + height : rect.bottom,
+      right: rect.right === undefined ? left + width : rect.right,
+    };
+  };
   const __cguInViewport = (n) => {
     if (!n || typeof n.getBoundingClientRect !== 'function') return true;
-    const rect = n.getBoundingClientRect();
-    if (!rect) return true;
-    // No size means no geometry: nothing can be out of sight.
-    if (!(rect.width > 0) || !(rect.height > 0)) return true;
+    if (!__cguHasLayout()) return true;
+    const raw = n.getBoundingClientRect();
+    if (!raw) return true;
+    const rect = __cguBox(raw);
+    // An element of no size is not an element the user can see.
+    if (!(rect.width > 0) || !(rect.height > 0)) return false;
     const vw = window.innerWidth || 0;
     const vh = window.innerHeight || 0;
     if (!vw || !vh) return true;
-    return rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw;
+    if (!(rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw)) return false;
+    // The scrollport: the window may hold the box of an element that the
+    // page has scrolled out of the box of an ancestor.
+    return !__cguClipped(n, rect);
   };
   // The links of the page's OWN content -- not the app's navigation.
   //

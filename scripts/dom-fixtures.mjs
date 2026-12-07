@@ -1829,25 +1829,51 @@ test("filing: a body that names another project vetoes the list as well", () => 
   assert.equal(ours.state, "member", JSON.stringify(ours));
 });
 
-test("filing: a link that is off the screen is not a conversation the page shows", () => {
-  // The list holds a link that is far below the window: the page does
-  // not show it, so it is not an item of the list, and it cannot say
-  // that the conversation is in the project (review, round seventeen).
-  const far = page(
-    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
-      <a class="below" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
-      <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
-    </div></main>`,
-    "https://chatgpt.com/g/gizmo-1/project",
-  );
-  far.doc.querySelector(".below").getBoundingClientRect = () => ({
-    top: 4000,
+// The harness has no layout of its own, so a fixture that talks about
+// WHERE an element is has to give the page one: the element of the
+// document itself carries the size of the window.
+const withGeometry = (run, width = 1024, height = 768) => {
+  run.doc.documentElement.getBoundingClientRect = () => ({
+    top: 0,
     left: 0,
-    bottom: 4020,
+    bottom: height,
+    right: width,
+    width: width,
+    height: height,
+  });
+  return run;
+};
+
+test("filing: a link the page does not show is not a conversation it holds", () => {
+  // The layout of the page is given to the fixture, and every link is
+  // given a box: the page has a geometry now, and what the geometry says
+  // is what counts (review, rounds seventeen and eighteen).
+  const box = (top) => ({
+    top: top,
+    left: 0,
+    bottom: top + 20,
     right: 120,
     width: 120,
     height: 20,
   });
+  const place = (run, selector, rect) => {
+    const el = run.doc.querySelector(selector);
+    if (el) el.getBoundingClientRect = () => rect;
+  };
+
+  // The list holds a link that is far below the window: the page does
+  // not show it, so it is not an item of the list, and it cannot say
+  // that the conversation is in the project.
+  const far = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a class="below" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      <a class="here" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  withGeometry(far);
+  place(far, ".below", box(4000));
+  place(far, ".here", box(20));
   const offScreen = project(far, {
     step: "member",
     name: "chatgpt-use",
@@ -1861,18 +1887,13 @@ test("filing: a link that is off the screen is not a conversation the page shows
   const farOther = page(
     `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
       <a class="below" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
-      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      <a class="here" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
     </div></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
-  farOther.doc.querySelector(".below").getBoundingClientRect = () => ({
-    top: 4000,
-    left: 0,
-    bottom: 4020,
-    right: 120,
-    width: 120,
-    height: 20,
-  });
+  withGeometry(farOther);
+  place(farOther, ".below", box(4000));
+  place(farOther, ".here", box(20));
   const onScreen = project(farOther, {
     step: "member",
     name: "chatgpt-use",
@@ -1887,10 +1908,12 @@ test("filing: a link that is off the screen is not a conversation the page shows
     `<nav><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></nav>
     <main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
       <a hidden href="/g/gizmo-1/c/template">Template</a>
-      <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+      <a class="here" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
     </div></main>`,
     "https://chatgpt.com/g/gizmo-1/project",
   );
+  withGeometry(mixed);
+  place(mixed, ".here", box(20));
   const onlyVisible = project(mixed, {
     step: "member",
     name: "chatgpt-use",
@@ -1898,6 +1921,65 @@ test("filing: a link that is off the screen is not a conversation the page shows
     gizmo: "gizmo-1",
   });
   assert.equal(onlyVisible.state, "not_member", JSON.stringify(onlyVisible));
+
+  // An element of no size is not an element the user can see: the page
+  // has a layout here, so the size is the layout's answer and not the
+  // absence of one.
+  const flat = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a class="flat" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      <a class="here" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  withGeometry(flat);
+  place(flat, ".flat", {
+    top: 0,
+    left: 0,
+    bottom: 0,
+    right: 0,
+    width: 0,
+    height: 0,
+  });
+  place(flat, ".here", box(20));
+  const withoutSize = project(flat, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(withoutSize.state, "not_member", JSON.stringify(withoutSize));
+
+  // The window may well hold the box of a link that the page has
+  // scrolled out of the box of an ancestor: the ancestor clips it, and a
+  // clipped link is not a conversation the page shows.
+  const clipped = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <div class="scroller" style="overflow: hidden">
+        <a class="item" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </div>
+      <a class="here" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  withGeometry(clipped);
+  place(clipped, ".scroller", {
+    top: 0,
+    left: 0,
+    bottom: 200,
+    right: 300,
+    width: 300,
+    height: 200,
+  });
+  place(clipped, ".item", box(400));
+  place(clipped, ".here", box(20));
+  const outOfBox = project(clipped, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(outOfBox.state, "not_member", JSON.stringify(outOfBox));
 });
 
 test("filing: a list the page names is a list, whatever it holds", () => {
