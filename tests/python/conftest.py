@@ -13,9 +13,10 @@ from __future__ import annotations
 import ast
 import contextlib
 import os
+import signal
 import subprocess
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
@@ -31,6 +32,65 @@ from chatgpt_use.infrastructure.receipts import ReceiptStore
 #: is a signal that a property got slow.
 settings.register_profile("ci", max_examples=50, deadline=None)
 settings.load_profile("ci" if os.environ.get("CI") else "default")
+
+#: The signals whose disposition a test may change and must not keep.
+#: `SIGALRM` is NOT here: `pytest-timeout` owns it, and restoring it while
+#: its timer is armed would turn a pending alarm into a killed process.
+RESTORED_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
+def without_git_environment(env: Mapping[str, str]) -> dict[str, str]:
+    """The environment a `git` child gets: the caller's, without any `GIT_*`.
+
+    The suite runs inside a git hook — the pre-push gate is exactly that — and
+    a hook exports `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`. A `git`
+    that inherits them answers about the caller's repository instead of the
+    directory it was given.
+    """
+    return {key: value for key, value in env.items() if not key.startswith("GIT_")}
+
+
+@contextlib.contextmanager
+def restored_process_state() -> Generator[None]:
+    """The cwd, the environment and the signal handlers are put back.
+
+    The restore happens in a `finally`, so it happens whether the block
+    finished or raised: a test that changed a process-global and failed
+    before its last line still leaves the state it found.
+    """
+    cwd = os.getcwd()
+    env = dict(os.environ)
+    handlers = {sig: signal.getsignal(sig) for sig in RESTORED_SIGNALS}
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.chdir(cwd)
+        for key in [key for key in os.environ if key not in env]:
+            del os.environ[key]
+        for key, value in env.items():
+            if os.environ.get(key) != value:
+                os.environ[key] = value
+        for sig, handler in handlers.items():
+            if handler is None:
+                # The handler was not set from Python, so there is nothing
+                # to put back: Python cannot restore what it never owned.
+                continue
+            with contextlib.suppress(ValueError, TypeError):
+                signal.signal(sig, handler)
+
+
+@pytest.fixture(autouse=True)
+def _the_process_global_state_is_restored() -> Iterator[None]:
+    """The cwd, the environment and the signal handlers are the caller's again.
+
+    The suite runs in a shuffled order (issue #58), so a test that changes a
+    process-global and fails before its last line hands the next test a state
+    nobody wrote. The restore lives in a fixture, so it happens whatever the
+    test did — including when the test never got to its own cleanup.
+    """
+    with restored_process_state():
+        yield
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -65,7 +125,7 @@ def git() -> Callable[..., str]:
     """
 
     def run(*args: str, cwd: Path | None = None) -> str:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = without_git_environment(os.environ)
         done = subprocess.run(
             ("git", *args),
             cwd=cwd,

@@ -7,7 +7,7 @@ name: release-python
 #   uv tool install chatgpt-use           (persistent, on PATH)
 #
 # The Rust binary release lived in release-binaries.yml until issue #7 replaced
-# it with this one; the Rust sources stay until issue #20 removes them.
+# it with this one, and issue #20 removed the Rust sources with it.
 
 on:
   push:
@@ -82,7 +82,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Linux only, the platform the classifiers claim: a verification job
+        # on a platform the package does not support is a support claim in
+        # disguise (issue #68).
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

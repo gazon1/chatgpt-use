@@ -223,11 +223,12 @@ class ChromeUse:
             ) from exc
         except ProcessCancelled as exc:
             # The adapter knows the child was killed, not whether the prompt it
-            # carried reached ChatGPT — so it says nothing about that. The
-            # layer above does know: the turn's own flag says whether the
-            # submit had landed, and `classify` writes it into the envelope.
-            # Only the submit step may say "unknown"; that is what the Rust
-            # reference does, and the corpus is decided by it.
+            # carried reached ChatGPT — and it does not know whether the
+            # command it was running was a submit, so it cannot say. The
+            # layer above does know: the turn knows when it dispatched a
+            # submit action, and it raises the cancellation as `unknown`
+            # from that moment on (issue #43). Until then "no" is the
+            # honest answer: nothing was sent.
             raise AppError(
                 ErrorKind.cancelled,
                 f"chrome-use {list(args)} was cancelled and killed",

@@ -26,8 +26,11 @@ ripgrep = "16.0.0"
 [hooks]
 postinstall = "hk install --mise"
 
-# `mise run check` is the canonical developer command. It is the same set of
-# steps CI runs.
+# `mise run check` is the canonical developer command: the same set of steps
+# CI runs as its `python-check` job. CI runs one thing more on top of it — the
+# suite under the other recorded seeds (issue #58) — and `mise run test-order`
+# reproduces those orders locally, so the ordinary feedback loop stays one
+# suite run long.
 [tasks.check]
 description = "Run every quality gate (the set CI runs)"
 run = "hk check --all"
@@ -39,6 +42,18 @@ run = "hk fix --all"
 [tasks.test]
 description = "Run the Python test suite"
 run = "uv run --locked pytest"
+
+# The recorded seeds (issue #58): the suite is shuffled by pytest-randomly,
+# and these are the orders CI runs it in. The plugin prints the seed it
+# used, so a failure replays with `pytest --randomly-seed=<seed>`.
+[tasks.test-order]
+description = "Run the Python test suite under each recorded seed"
+run = """
+set -e
+for seed in 1 2 3; do
+  uv run --locked pytest -p randomly --randomly-seed="$seed"
+done
+"""
 
 [tasks.test-os]
 description = "Run the offline OS process and lock integration tests"

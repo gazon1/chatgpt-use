@@ -41,7 +41,7 @@ if the commit is not reachable, and it fails if the crate's own CI job comes
 back. The one place where the port deliberately differs from that reference is
 the OAuth mode, and it is in the deviations table below.
 
-### Regenerating
+### Maintaining the contract files
 
 **The Rust tree is gone**, and with it the generators. `contract.json` and
 `failure-corpus.json` are now hand-maintained files that the Python suite reads
@@ -83,7 +83,7 @@ metadata: the `output` section (per-command stdout, stderr and writes), the
 file and nowhere else** — they used to be literals in the deleted
 `src/contract.rs`, and no code derives them now. A change to a real path or a
 runtime default is therefore a change to `contract.json`, and the tests that
-hold it are the ones in the table under *Regenerating* above: they guard the
+hold it are the ones in the table under *Maintaining the contract files* above: they guard the
 SHAPE (every command has an entry and a stdout/stderr line; `status` declares
 no request-state write) and compare the parts that ARE code — the CLI surface,
 the tool catalog, the MCP tool list and `CONTRACT_VERSION` — but they do not
@@ -93,7 +93,7 @@ Where a literal is checked, the checker is named: `test_paths.py` decides the
 paths the state directory actually resolves to.
 
 That leaves a real limitation, stated plainly: if a default changes in the code,
-`contract.json` is regenerated, the golden test passes, and the prose may still
+`contract.json` is edited, the golden test passes, and the prose may still
 describe the old value. The prose is a reading aid for a reviewer, and a reviewer
 is expected to check it against the JSON.
 

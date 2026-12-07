@@ -11,6 +11,17 @@ permissions:
 jobs:
   # The canonical Python gate: exactly `mise run check`, the command a
   # developer runs locally, with the toolchain pinned by mise.toml.
+  #
+  # This is the ONE job that runs the complete suite on Linux/Python 3.12
+  # (issue #59): the `python-test` job below used to run it a second time on
+  # the same environment and found nothing the gate had not found already.
+  #
+  # The suite runs under three recorded orders here (issue #58).
+  # `pytest-randomly` shuffles the tests and prints the seed it used, so an
+  # order-dependent failure replays with `pytest --randomly-seed=<seed>`;
+  # the three seeds are fixed, so a failure is a failure of the suite and not
+  # of the luck of the draw.
+  #
   # Offline with respect to ChatGPT and the browser: the tests never reach
   # chatgpt.com and never start Chrome.
   python-check:
@@ -32,7 +43,17 @@ jobs:
       - name: sync the locked environment
         run: uv sync --locked
       - name: run every quality gate
+        env:
+          # The seed of the gate run itself, so it is in the log with the
+          # rest of the run.
+          PYTEST_ADDOPTS: "-p randomly --randomly-seed=1"
         run: mise run check
+      - name: run the suite in the other recorded orders
+        run: |
+          set -euo pipefail
+          for seed in 2 3; do
+            uv run --locked pytest -p randomly --randomly-seed="$seed"
+          done
 
   # The coverage floor is a MANDATORY gate, in a job of its own: the plain
   # gate above runs the suite without the coverage instrumentation, so it
@@ -85,18 +106,28 @@ jobs:
         # DOM gate compares the port's probes with the reference's here.
         run: uv run --locked pytest tests/python/test_dom_fixtures.py
 
-  # pytest on the minimum supported Python version, plus a packaging smoke
-  # test that installs the built wheel instead of the source tree. The `grep`
-  # tool needs ripgrep at runtime, so the job installs the version mise.toml
-  # pins, and the floor of the MCP SDK range is checked in the same job.
-  # Linux and one Python version: the suite is platform-aware, but a matrix
-  # of every OS and every Python version costs more time than it finds. The
-  # platform-specific behavior (the process tree, the lock) is exercised by
-  # the tests themselves; the release runs on Linux.
+  # The packaging and the SDK floor on the minimum supported Python version:
+  # a smoke test that installs the built wheel instead of the source tree,
+  # and the MCP tests against the oldest SDK the declared range allows. The
+  # `grep` tool needs ripgrep at runtime, so the job installs the version
+  # mise.toml pins.
+  #
+  # The complete suite is NOT run here: `python-check` above is the one job
+  # that runs it, on the same Linux/Python 3.12 environment (issue #59).
+  # What is left here is what only this environment can answer: the wheel,
+  # built and installed outside the checkout, and the MCP tests against the
+  # oldest SDK the declared range allows.
+  #
+  # The matrix is the declared support, and it is the one the classifiers
+  # claim: Linux and Python 3.12 (`tests/python/test_platform_claims.py`
+  # holds the two together). A matrix of every OS and every Python version
+  # would claim support nobody tested; the platform-specific behavior (the
+  # process tree, the lock) is exercised by the suite in the canonical gate,
+  # and the release runs on Linux.
   # The uv cache only makes this faster; every step still verifies the
   # lockfile against the network.
   python-test:
-    name: pytest (${{ matrix.os }}, py${{ matrix.python-version }})
+    name: packaging and MCP floor (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -160,7 +191,6 @@ jobs:
       - name: check ripgrep is on PATH
         run: rg --version
       - run: uv sync --locked
-      - run: uv run --locked pytest
       - name: packaging smoke test
         shell: bash
         # Builds the wheel, installs it into an isolated environment and runs

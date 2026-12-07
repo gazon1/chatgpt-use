@@ -635,13 +635,17 @@ This is a clever hack on a surface that was never meant to be an API. We're upfr
   logged-in ChatGPT (esp. Pro) as a high-quality planner/reviewer in a local coding workflow; execution
   stays with Codex / Claude Code / local tools."* Stay within your plan's terms; this is a personal
   productivity bridge, not a resale/automation-at-scale tool.
-- **Linux first** — the platform the classifiers claim; other platforms follow `chrome-use`.
+- **Linux only** — the platform the classifiers claim and CI tests. The shell tool is POSIX `sh`
+  and the process handling is Linux's process groups, so other platforms are not supported.
 
 ---
 
 ## Install
 
 `chatgpt-use` ships as a Python package on PyPI and is managed with [uv](https://docs.astral.sh/uv/).
+
+**Requirements:** Linux and Python 3.12 — the platform and the version the package is
+tested on, and the ones the classifiers claim.
 
 **Ephemeral — nothing gets installed.** `uvx` runs the command in a throwaway environment:
 

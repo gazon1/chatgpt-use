@@ -3,14 +3,14 @@
 Everything a caller can observe from `chatgpt-use`, frozen. The machine-readable
 copy of the same facts is [`contract.json`](contract.json); this file is the
 prose that explains what the JSON means. Where they disagree, the JSON wins —
-it is generated from the code, this file is not.
+it is the normative document, this file is only the prose.
 
 **What is normative.** The command tree, the flag names, the defaults, the
 values a flag accepts, the exit codes, the JSON envelopes, the file paths and
 the environment variables. A port must match these.
 
-**What is not normative.** The wording of `--help`. The Rust port renders it
-with clap; the Python port will render it with Typer, and the two will not
+**What is not normative.** The wording of `--help`. The retired reference
+rendered it with clap; this tree renders it with Typer, and the two do not
 look the same. `help.txt` is kept as a snapshot of today's output, not as a
 target.
 
@@ -402,9 +402,9 @@ the environment list itself is maintained in
   on Windows. `chrome-use` must be on `PATH` as well, and a Chrome profile
   logged in to chatgpt.com.
 - **Upgrade**: `chatgpt-use upgrade` reinstalls through the route it was
-  installed with — the install script into the binary's directory, or
-  `cargo install --git … --tag vX.Y.Z` — then refreshes each copy of the
-  installed skill. `--check` changes nothing; `--json` reports the same thing
+  installed with — `uv tool install --force chatgpt-use`, `pipx install
+  --force chatgpt-use`, or a reinstall into a checkout — then refreshes each
+  copy of the installed skill. `--check` changes nothing; `--json` reports the same thing
   as JSON.
 - **Release check**: every other command checks for a newer release at most
   once a day and prints one line to stderr when there is one. The three
