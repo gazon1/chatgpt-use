@@ -1604,6 +1604,118 @@ test("filing: a block of the page that holds links is not the project's list", (
   assert.equal(blocked.state, "unknown", JSON.stringify(blocked));
 });
 
+test("filing: an ancestor that names another project outranks the container that names ours", () => {
+  // The container says it is ours, but the page wraps it in a section
+  // that says it belongs to ANOTHER project. The page contradicts
+  // itself, and a contradiction is not a proof: the whole ancestry is
+  // read before anything is accepted (review, round sixteen).
+  const populated = page(
+    `<section data-gizmo-id="gizmo-2"><main>
+      <div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
+        <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+      </ul></div></main></section>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const conflicted = project(populated, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(conflicted.state, "unknown", JSON.stringify(conflicted));
+
+  // The same contradiction with an empty list: the empty list of another
+  // project is not this project's empty list, and it says nothing about
+  // what this project holds.
+  const empty = page(
+    `<section data-gizmo-id="gizmo-2"><main>
+      <div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"></div>
+    </main></section>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const emptyConflict = project(empty, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(emptyConflict.state, "unknown", JSON.stringify(emptyConflict));
+
+  // A name of another project on an ancestor vetoes as well: the value
+  // of the attribute IS the project, and it is compared exactly.
+  const named = page(
+    `<section data-project-name="other"><main>
+      <div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
+        <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+      </ul></div></main></section>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const namedConflict = project(named, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(namedConflict.state, "unknown", JSON.stringify(namedConflict));
+
+  // An ancestor that says nothing about any project vetoes nothing: the
+  // list of ours is still the list of ours.
+  const plain = page(
+    `<section class="panel"><main>
+      <div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
+        <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+      </ul></div></main></section>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const ours = project(plain, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(ours.state, "member", JSON.stringify(ours));
+});
+
+test("filing: a mention in a message is not an item of the list, and it does not fill it either", () => {
+  // The list of the project shows nothing but a mention in a message: a
+  // mention is not an item of a list, so the list holds no items. The two
+  // paths count the SAME links -- the one that looks for the list and
+  // the one that looks for an empty list (review, round sixteen).
+  const mentioned = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <div data-message-author-role="user">
+        <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">a mention</a>
+      </div></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const answer = project(mentioned, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(answer.state, "not_member", JSON.stringify(answer));
+
+  // The list of the project holds a real item AND a mention: the mention
+  // is not an item, and the item is still an item.
+  const both = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <div data-message-author-role="user">
+        <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">a mention</a>
+      </div>
+      <ul><li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li></ul>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const withItem = project(both, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(withItem.state, "member", JSON.stringify(withItem));
+});
+
 test("filing: a list the page names is a list, whatever it holds", () => {
   // The page names the container as a list of conversations: that is the
   // page's own word for it, and one item is still an item of a list.

@@ -178,6 +178,16 @@ __CGU_DOM_HELPERS__
     }
     return false;
   };
+  // The links that can be ITEMS of a list of conversations.
+  //
+  // A link in a MESSAGE is a mention of a conversation, not an item of
+  // any list. The search for the project's list and the check that a
+  // list holds nothing have to count THE SAME links: when one path
+  // ignored a mention and the other counted it, the same container was
+  // full for one and empty for the other, and the page could answer
+  // two different things about one list (review, round sixteen).
+  const content_list_links = () =>
+    __cguContentLinks().filter((a) => !a.closest(MESSAGE));
   // The attributes that carry the IDENTITY of a project.
   //
   // Their value IS the project, and it is compared exactly: an id that
@@ -272,33 +282,40 @@ __CGU_DOM_HELPERS__
   const belongs_to_project = (n) => {
     const gizmo = (cfg.gizmo || '').trim();
     const name = (cfg.name || '').trim();
+    // Does this value name OUR project?
+    const is_ours = (value) =>
+      (gizmo && value === gizmo) || (name && value.toLowerCase() === name.toLowerCase());
+    // The VETO first: the whole ancestry is read before anything is
+    // accepted. A container that says it is ours is not enough while an
+    // ancestor of it says it belongs to ANOTHER project: the page
+    // contradicts itself, and the contradiction is read to the end
+    // (review, round sixteen).
     for (let area = n; area && area !== document.body; area = area.parentElement) {
-      if (area.matches(PROJECT_AREA)) return false;
-      // The identity of the project: an exact match, on the container or on
-      // an ancestor the page marks as the project's own content.
-      let ours = false;
-      let foreign = false;
       for (const attr of IDENTITY) {
         const value = (area.getAttribute(attr) || '').trim();
         if (!value) continue;
-        if ((gizmo && value === gizmo) || (name && value.toLowerCase() === name.toLowerCase())) {
-          ours = true;
-          continue;
-        }
+        if (is_ours(value)) continue;
         // The identity of ANOTHER project. A value can only be called
         // somebody else's when there is something to compare it with: an
         // id we do not know cannot be compared with anything, and a name
         // we were not given cannot either (review, round fifteen).
         const comparable = attr === 'data-project-name' ? !!name : !!gizmo;
         if (comparable) {
-          foreign = true;
+          return false;
         }
       }
-      // Contradictory identities do not establish ownership: a container
-      // that says it is OURS in one attribute and ANOTHER in another says
-      // nothing that can be trusted, and the other identity is the veto
-      // (review, round fifteen).
-      if (foreign) return false;
+    }
+    // The PROOF: the identity of the project -- an exact match, on the
+    // container or on an ancestor the page marks as the project's own
+    // content.
+    for (let area = n; area && area !== document.body; area = area.parentElement) {
+      if (area.matches(PROJECT_AREA)) return false;
+      let ours = false;
+      for (const attr of IDENTITY) {
+        const value = (area.getAttribute(attr) || '').trim();
+        if (!value) continue;
+        if (is_ours(value)) ours = true;
+      }
       if (ours) {
         // An ancestor's identity counts only when the page marks that
         // ancestor as the project's own content.
@@ -347,12 +364,9 @@ __CGU_DOM_HELPERS__
   // page never said that it is the list OF this project (review, round
   // nine).
   const project_convo_list = (gizmo) => {
-    const links = __cguContentLinks().filter((a) => {
+    const links = content_list_links().filter((a) => {
       const ids = __cguUrlIds(a.getAttribute('href') || '');
-      if (ids.project !== gizmo || !ids.conversation) return false;
-      // A link in a message is a mention of the conversation, not an item
-      // of the project's list.
-      return !a.closest(MESSAGE);
+      return ids.project === gizmo && !!ids.conversation;
     });
     // The list may have rendered and be empty: a list the page names as a
     // collection of conversations, that belongs to this project, and that
@@ -403,8 +417,11 @@ __CGU_DOM_HELPERS__
       // The links of the CONTENT of the page are the links that count: a
       // hidden template, a link that is off the screen, or a link of the
       // navigation is not a conversation the page shows, and the list that
-      // holds one of them is not empty (review, round fifteen).
-      if (__cguContentLinks().some((a) => n.contains(a))) continue;
+      // holds one of them is not empty (review, round fifteen). A mention
+      // in a message is not an item of the list, and it does not make the
+      // list hold something either: the two paths count the same links
+      // (review, round sixteen).
+      if (content_list_links().some((a) => n.contains(a))) continue;
       candidates.push(n);
     }
     return candidates.length === 1;
