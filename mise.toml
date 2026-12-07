@@ -82,6 +82,17 @@ run = "uv run --locked mutmut run"
 description = "Run the page probes against the DOM fixtures"
 run = "sh scripts/check-dom.sh"
 
+# The FastMCP spike (issue #64). Its own project, its own lock file and its
+# own venv: a measurement is only a measurement if it can be repeated, and
+# the product's lock file must not carry a dependency the product does not
+# have.
+[tasks.spike-fastmcp]
+description = "Run the FastMCP compatibility spike (its own venv, issue #64)"
+run = [
+    "uv sync --project spikes/fastmcp --locked",
+    "spikes/fastmcp/.venv/bin/python -m pytest -c spikes/fastmcp/pytest.ini spikes/fastmcp",
+]
+
 [tasks.setup]
 description = "Install the pinned tools and the locked Python environment"
 run = ["mise install", "uv sync --locked"]

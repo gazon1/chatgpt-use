@@ -1,0 +1,28 @@
+# The spike's OWN project (issue #64).
+#
+# The spike measures FastMCP against the frozen contract, and a measurement
+# is only a measurement if it can be repeated: so the spike has its own
+# lock file, its own venv and its own pins, and none of them touch the
+# product's.
+#
+# The pins are exact on purpose. A range would make the measurement a
+# function of the day it was taken.
+[project]
+name = "chatgpt-use-fastmcp-spike"
+version = "0.0.0"
+description = "The FastMCP decision spike (issue #64)"
+requires-python = ">=3.12"
+dependencies = [
+    # The product itself: the spike imports the project's own argument
+    # models, its tool catalog and its executor, because the question is
+    # what OUR code costs, not what a toy server costs.
+    "chatgpt-use",
+    # The framework under test, and the two things the spike drives the
+    # HTTP transport with.
+    "fastmcp==4.2.7",
+    "httpx==0.29.0",
+    "pytest==9.2.0",
+]
+
+[tool.uv.sources]
+chatgpt-use = { path = "../..", editable = true }
