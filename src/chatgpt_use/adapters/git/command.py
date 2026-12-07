@@ -455,9 +455,17 @@ def _hooks_dir() -> str:
 
 
 def _remove_hooks_dir() -> None:
-    """Remove the hooks directory, if one was made."""
+    """Remove the hooks directory, if one was made.
+
+    The path is forgotten as well as the directory: a cached path to a
+    directory that is gone is a dead `core.hooksPath`, and the next command
+    would point git at it. Forgetting it makes the next `_hooks_dir()` make a
+    fresh one.
+    """
+    global _HOOKS_DIR
     if _HOOKS_DIR is not None:
         shutil.rmtree(_HOOKS_DIR, ignore_errors=True)
+        _HOOKS_DIR = None
 
 
 def _configured_filters(

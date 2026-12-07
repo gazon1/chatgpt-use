@@ -161,11 +161,11 @@ def test_a_failed_marker_leaves_no_directory_behind(
     monkeypatch.setattr(worktree, "_write_owner_marker", _boom)
 
     def _reserved() -> set[str]:
-        return {
-            name
-            for name in os.listdir(tempfile.gettempdir())
-            if name.startswith("chatgpt-use-review-")
-        }
+        # The name carries the pid of the process that made it, so another
+        # suite running at the same time — another worktree of this
+        # repository — is not mistaken for a leftover of this call.
+        prefix = f"chatgpt-use-review-{os.getpid()}-"
+        return {name for name in os.listdir(tempfile.gettempdir()) if name.startswith(prefix)}
 
     before = _reserved()
     with pytest.raises(OSError):

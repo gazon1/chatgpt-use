@@ -12,8 +12,8 @@ which also skips the bot's own chore(release) commits. CI commits, tags and
 pushes.
 
 The Python package is the version authority (issue #7): the released wheel
-carries `src/chatgpt_use/__init__.py`, and the Rust tree reads the version from
-there instead of keeping one of its own.
+carries `src/chatgpt_use/__init__.py`, and the contract snapshot and the help
+snapshot carry the version from there instead of keeping one of their own.
 """
 
 import os
@@ -34,8 +34,8 @@ VERSION_SOURCE = "src/chatgpt_use/__init__.py"
 # caught instead of rewritten. A file is listed once.
 VERSION_FILES = [
     (VERSION_SOURCE, r'(__version__ = ")({version})', 1),
-    # The contract snapshot is generated from the code, and the Rust test gate
-    # proves it fresh on every commit, so only the version can be stale here.
+    # The contract snapshot is maintained by hand and held to the code by the
+    # test suite, so only the version can be stale here.
     # The recorded MCP example keeps the version it was recorded with and is
     # not one of these three.
     ("docs/contract/contract.json", r'("version": ")({version})', 3),

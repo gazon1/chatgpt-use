@@ -13,8 +13,7 @@
       "reason": null,
       "required": "Turn lands; id recorded after persistence",
       "scope": "in_scope",
-      "section": "1. Conversation identity",
-      "test": "contract::corpus::tests::case_1_1_an_unpinned_turn_is_not_blocked"
+      "section": "1. Conversation identity"
     },
     {
       "action": "Send turn N",
@@ -29,8 +28,7 @@
       "reason": null,
       "required": "Steer back to `/c/A` once, then send",
       "scope": "in_scope",
-      "section": "1. Conversation identity",
-      "test": null
+      "section": "1. Conversation identity"
     },
     {
       "action": "Send turn N",
@@ -45,8 +43,7 @@
       "reason": null,
       "required": "Hard error naming the drift",
       "scope": "in_scope",
-      "section": "1. Conversation identity",
-      "test": "contract::corpus::tests::case_1_3_a_drifted_conversation_fails_closed"
+      "section": "1. Conversation identity"
     },
     {
       "action": "Send turn N",
@@ -61,8 +58,7 @@
       "reason": null,
       "required": "Error, no new chat created silently",
       "scope": "in_scope",
-      "section": "1. Conversation identity",
-      "test": null
+      "section": "1. Conversation identity"
     },
     {
       "action": "Wait for the turn",
@@ -77,8 +73,7 @@
       "reason": null,
       "required": "Reopen `/c/A`, keep observing, return the completed reply",
       "scope": "in_scope",
-      "section": "2. Reconnect during generation",
-      "test": null
+      "section": "2. Reconnect during generation"
     },
     {
       "action": "Wait for the turn",
@@ -93,8 +88,7 @@
       "reason": null,
       "required": "Explicit \"nothing to reconnect to — rerun\"",
       "scope": "in_scope",
-      "section": "2. Reconnect during generation",
-      "test": null
+      "section": "2. Reconnect during generation"
     },
     {
       "action": "Keep observing",
@@ -109,8 +103,7 @@
       "reason": null,
       "required": "No reattach on one miss",
       "scope": "in_scope",
-      "section": "2. Reconnect during generation",
-      "test": "contract::corpus::tests::case_2_3_one_miss_does_not_reattach"
+      "section": "2. Reconnect during generation"
     },
     {
       "action": "Caller retries \"the send\"",
@@ -125,8 +118,7 @@
       "reason": null,
       "required": "Failure is typed *ambiguous*; caller must not resend",
       "scope": "in_scope",
-      "section": "3. Ambiguous submit",
-      "test": "contract::corpus::tests::case_3_1_an_ambiguous_submit_is_typed_and_never_resent"
+      "section": "3. Ambiguous submit"
     },
     {
       "action": "Fallback",
@@ -141,8 +133,7 @@
       "reason": null,
       "required": "Click send button once; confirm by a new user turn",
       "scope": "in_scope",
-      "section": "3. Ambiguous submit",
-      "test": null
+      "section": "3. Ambiguous submit"
     },
     {
       "action": "Fallback fires anyway",
@@ -157,8 +148,7 @@
       "reason": null,
       "required": "Fallback must be inert",
       "scope": "in_scope",
-      "section": "3. Ambiguous submit",
-      "test": null
+      "section": "3. Ambiguous submit"
     },
     {
       "action": "Recovery",
@@ -173,8 +163,7 @@
       "reason": null,
       "required": "Reattach to `/c/A`; never re-send",
       "scope": "in_scope",
-      "section": "3. Ambiguous submit",
-      "test": null
+      "section": "3. Ambiguous submit"
     },
     {
       "action": "Observe",
@@ -189,8 +178,7 @@
       "reason": null,
       "required": "Must NOT return the previous turn's text",
       "scope": "in_scope",
-      "section": "4. Completion observation",
-      "test": "contract::corpus::tests::case_4_1_an_unfinished_turn_yields_no_reply"
+      "section": "4. Completion observation"
     },
     {
       "action": "Observe",
@@ -205,8 +193,7 @@
       "reason": null,
       "required": "Must NOT count as a failed submit",
       "scope": "in_scope",
-      "section": "4. Completion observation",
-      "test": null
+      "section": "4. Completion observation"
     },
     {
       "action": "Observe",
@@ -221,8 +208,7 @@
       "reason": null,
       "required": "Heartbeat, no false timeout",
       "scope": "in_scope",
-      "section": "4. Completion observation",
-      "test": null
+      "section": "4. Completion observation"
     },
     {
       "action": "Both send",
@@ -237,8 +223,7 @@
       "reason": null,
       "required": "Turns serialize; neither clobbers the other's tab",
       "scope": "in_scope",
-      "section": "5. Cross-process contention (not in the original list; routine, not edge)",
-      "test": "channel::lock_tests::explicit_home_preserves_shared_lock_location"
+      "section": "5. Cross-process contention (not in the original list; routine, not edge)"
     },
     {
       "action": "Send turn 1",
@@ -253,8 +238,7 @@
       "reason": null,
       "required": "Open a fresh chat and continue",
       "scope": "in_scope",
-      "section": "5. Cross-process contention (not in the original list; routine, not edge)",
-      "test": null
+      "section": "5. Cross-process contention (not in the original list; routine, not edge)"
     },
     {
       "action": "Wait",
@@ -269,8 +253,7 @@
       "reason": null,
       "required": "Reattach to `/c/A`",
       "scope": "in_scope",
-      "section": "5. Cross-process contention (not in the original list; routine, not edge)",
-      "test": null
+      "section": "5. Cross-process contention (not in the original list; routine, not edge)"
     },
     {
       "action": null,
@@ -285,8 +268,7 @@
       "reason": "out of scope: no attachment path exists",
       "required": null,
       "scope": "out_of_scope",
-      "section": "6. Out of scope for chatgpt-use (kept so the corpus is honest)",
-      "test": null
+      "section": "6. Out of scope for chatgpt-use (kept so the corpus is honest)"
     },
     {
       "action": null,
@@ -301,8 +283,7 @@
       "reason": "out of scope: no upload or download path exists",
       "required": null,
       "scope": "out_of_scope",
-      "section": "6. Out of scope for chatgpt-use (kept so the corpus is honest)",
-      "test": null
+      "section": "6. Out of scope for chatgpt-use (kept so the corpus is honest)"
     },
     {
       "action": null,
@@ -317,8 +298,7 @@
       "reason": "out of scope: the transport is text in, text out",
       "required": null,
       "scope": "out_of_scope",
-      "section": "6. Out of scope for chatgpt-use (kept so the corpus is honest)",
-      "test": null
+      "section": "6. Out of scope for chatgpt-use (kept so the corpus is honest)"
     },
     {
       "action": "The recovery runs",
@@ -333,8 +313,7 @@
       "reason": null,
       "required": "Retry is clicked once; the same pinned conversation becomes ready",
       "scope": "in_scope",
-      "section": "7. Browser/page recovery (decided by #32)",
-      "test": null
+      "section": "7. Browser/page recovery (decided by #32)"
     },
     {
       "action": "The recovery runs",
@@ -349,8 +328,7 @@
       "reason": null,
       "required": "A bounded in-place reattach; the conversation id is still `/c/A`",
       "scope": "in_scope",
-      "section": "7. Browser/page recovery (decided by #32)",
-      "test": null
+      "section": "7. Browser/page recovery (decided by #32)"
     },
     {
       "action": "The recovery runs",
@@ -365,8 +343,7 @@
       "reason": null,
       "required": "One bounded navigation back to the pinned `/c/A`",
       "scope": "in_scope",
-      "section": "7. Browser/page recovery (decided by #32)",
-      "test": null
+      "section": "7. Browser/page recovery (decided by #32)"
     },
     {
       "action": "The recovery runs",
@@ -381,8 +358,7 @@
       "reason": null,
       "required": "A cooldown outcome, reported as a cooldown",
       "scope": "in_scope",
-      "section": "7. Browser/page recovery (decided by #32)",
-      "test": null
+      "section": "7. Browser/page recovery (decided by #32)"
     },
     {
       "action": "The recovery runs",
@@ -397,8 +373,7 @@
       "reason": null,
       "required": "Reattach, then recover the composer and the result",
       "scope": "in_scope",
-      "section": "7. Browser/page recovery (decided by #32)",
-      "test": null
+      "section": "7. Browser/page recovery (decided by #32)"
     },
     {
       "action": "The recovery runs",
@@ -413,8 +388,7 @@
       "reason": null,
       "required": "Keep observing, with a heartbeat",
       "scope": "in_scope",
-      "section": "7. Browser/page recovery (decided by #32)",
-      "test": null
+      "section": "7. Browser/page recovery (decided by #32)"
     },
     {
       "action": "The recovery runs",
@@ -429,8 +403,7 @@
       "reason": null,
       "required": "Reconnect and observe",
       "scope": "in_scope",
-      "section": "7. Browser/page recovery (decided by #32)",
-      "test": null
+      "section": "7. Browser/page recovery (decided by #32)"
     },
     {
       "action": "The recovery runs",
@@ -445,8 +418,7 @@
       "reason": null,
       "required": "Reduce the explicitly reducible context and retry",
       "scope": "in_scope",
-      "section": "8. Oversized prompt recovery (owned by #33)",
-      "test": null
+      "section": "8. Oversized prompt recovery (owned by #33)"
     },
     {
       "action": "The recovery runs",
@@ -461,8 +433,7 @@
       "reason": null,
       "required": "No reduction; the current attempt is untouched",
       "scope": "in_scope",
-      "section": "8. Oversized prompt recovery (owned by #33)",
-      "test": null
+      "section": "8. Oversized prompt recovery (owned by #33)"
     },
     {
       "action": "The recovery runs",
@@ -477,8 +448,7 @@
       "reason": null,
       "required": "An incomplete assistant output",
       "scope": "in_scope",
-      "section": "8. Oversized prompt recovery (owned by #33)",
-      "test": null
+      "section": "8. Oversized prompt recovery (owned by #33)"
     },
     {
       "action": "The recovery runs",
@@ -493,8 +463,7 @@
       "reason": null,
       "required": "No reduction and no resend",
       "scope": "in_scope",
-      "section": "8. Oversized prompt recovery (owned by #33)",
-      "test": null
+      "section": "8. Oversized prompt recovery (owned by #33)"
     },
     {
       "action": "The recovery runs",
@@ -509,8 +478,7 @@
       "reason": null,
       "required": "An actionable terminal error",
       "scope": "in_scope",
-      "section": "8. Oversized prompt recovery (owned by #33)",
-      "test": null
+      "section": "8. Oversized prompt recovery (owned by #33)"
     },
     {
       "action": "The recovery runs",
@@ -525,11 +493,10 @@
       "reason": null,
       "required": "Both survive the reduction intact",
       "scope": "in_scope",
-      "section": "8. Oversized prompt recovery (owned by #33)",
-      "test": null
+      "section": "8. Oversized prompt recovery (owned by #33)"
     }
   ],
   "corpus_version": 2,
-  "note": "The case text comes from the markdown; only the automation metadata is hand-written. `test` is the Rust test that decides the case, `python_test` the test in the Python tree that decides it, and `owner` the issue that owns the case until a test does. A case with `automated: false` is NOT verified — it needs a browser, or the code that decides it has not landed yet, and it is listed with the reason.",
+  "note": "The case text comes from the markdown; only the automation metadata is hand-written. `python_test` is the test in the Python tree that decides the case, and `owner` is the issue that owns the case until a test does. A case with `automated: false` is NOT verified — it needs a browser, or the code that decides it has not landed yet, and it is listed with the reason.",
   "source": "docs/failure-semantics-corpus.md"
 }

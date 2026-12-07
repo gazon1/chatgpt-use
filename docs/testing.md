@@ -13,16 +13,75 @@ by request count. Everything below is offline, deterministic and checked in.
 mise run setup     # mise install + uv sync --locked
 mise run check     # the whole gate: ruff, ty, pytest, import-linter, typos, …
 mise run test      # pytest only
+mise run test-order  # pytest under each recorded seed (the orders CI runs)
 mise run test-os   # the OS-level process and lock tests only
 mise run coverage  # pytest with the branch coverage report
 mise run mutation  # the mutation tests (opt-in, slow)
 mise run test-dom  # the page probes against the DOM fixtures (node + npm)
 ```
 
-`mise run check` is what CI runs, so a green local run is a green CI run.
-CI runs the suite on Linux with the minimum supported Python (3.12): the
-suite itself is platform-aware, and a matrix of every OS and every Python
-version cost more time than it found.
+`mise run check` is the canonical developer gate, and it is the job CI runs as
+`python-check`: a green local gate is a green CI gate. CI runs one thing
+more — the suite under the two other recorded seeds (issue #58) — and
+`mise run test-order` is how a developer reproduces every order CI runs.
+So "a green local run is a green CI run" is true of the gate, and the extra
+orders are one command away, not four minutes of CI.
+
+CI runs the suite on Linux with the minimum supported Python (3.12) — the
+platform and the version the classifiers claim, and the ones
+`tests/python/test_platform_claims.py` holds together. A matrix of every OS
+and every Python version would claim support nobody tested, and it cost more
+time than it found. The full suite runs in ONE job (`python-check`); the
+other jobs are the gates that need an environment of their own: the
+instrumented coverage run, the DOM harness, the wheel smoke test and the
+floor of the MCP SDK range (issue #59).
+
+## The order of the tests
+
+The suite runs in a shuffled order: `pytest-randomly` (pinned to 5.1.0 in
+`uv.lock`) reorders the tests and prints the seed it used, so a failure
+replays with
+
+```bash
+uv run --locked pytest --randomly-seed=<seed>
+```
+
+The recorded seeds are **1, 2 and 3**. `mise run test-order` runs the suite
+under each of them, and CI runs the same three, so the seed of every run is
+in the log. A test that only passed because of the order it ran in passed by
+luck: the shuffle is how that luck was found.
+
+The order is only half of it. Five things make a test independent of its
+neighbours:
+
+| What | Who owns it |
+|---|---|
+| the `GIT_*` variables of the caller | the session fixture `_the_caller_repository_is_not_ours` removes them before the first test — the pre-push gate is a git hook, and a hook exports `GIT_DIR`, which makes `git` answer about the caller's repository instead of the directory it was given (issue #42) |
+| the cwd, the environment, the signal handlers | the autouse fixture `_the_process_global_state_is_restored` puts them back when the test ends, whether it passed or failed |
+| the children a test started | the `child` fixture closes their pipes, stops them and reaps them |
+| the files a test wrote | `tmp_path`, and `monkeypatch` for the environment |
+| the directories the review worktree reserves | their name carries the pid of the process that made them, so two suites running at once — two worktrees of this repository on one machine — do not see each other's directories |
+
+`tests/python/test_test_isolation.py` holds both properties down: it fails
+if the suite inherits a `GIT_*`, and it fails if the global state is not put
+back after a failing test.
+
+### Why xdist is still off
+
+`pytest-xdist` was measured, not guessed: on a busy sixteen-core machine the
+serial suite takes ~240s and `-n 4` takes 64–77s over the three seeds, all
+green. The ratio is about 3.5×; the absolute numbers belong to the machine,
+not to the suite. It is still not the default, because a green parallel run
+is evidence that the shared resources did not collide, not a proof that they
+cannot:
+
+* the surface lock follows `$HOME`, so two workers share one lock file;
+* the socket tests bind real ports;
+* the process tests spawn real executables and wait for their markers.
+
+Until each of those is proven isolated per worker, the suite runs serially
+and in a recorded order. `pytest-rerunfailures` is not used either: a test
+that fails is a failure, not a flake to be retried until it is green.
 
 ## The pytest policy
 
@@ -165,6 +224,7 @@ that has to be:
 | Fixture | What it is |
 |---|---|
 | `_the_caller_repository_is_not_ours` | session-scoped and autouse: it removes every `GIT_*` variable from the environment, so a `git init` in a test cannot re-initialize the caller's repository |
+| `_the_process_global_state_is_restored` | function-scoped and autouse: it puts the cwd, the environment and the signal handlers back when the test ends, so a test that fails before its last line does not hand the next one a state nobody wrote |
 | `git` | `git` without the caller's `GIT_*` |
 | `store` | the receipt store, over a temporary home (`tmp_path`) |
 | `test_names` | the names of the test functions a file declares |

@@ -32,6 +32,18 @@ from chatgpt_use.adapters.tools.worktree import (
 from chatgpt_use.application.ports import ReviewWorkspace
 
 
+def _this_process_review_dirs() -> set[Path]:
+    """The review directories this process made, and nobody else's.
+
+    The reserved directories live in the shared temp directory, and their name
+    carries the pid of the process that made them. Two suites running at once
+    — two worktrees of this repository, two developers on one machine — would
+    otherwise see each other's directories and fail a test that did nothing
+    wrong.
+    """
+    return set(Path(tempfile.gettempdir()).glob(f"chatgpt-use-review-{os.getpid()}-*"))
+
+
 @pytest.fixture
 def repo(tmp_path: Path, git: Callable[..., str]) -> Path:
     """A repository with one commit, on a `feature` branch with a change."""
@@ -516,12 +528,12 @@ def test_a_failed_budget_check_leaves_no_worktree_behind(repo: Path) -> None:
     """`prepare_workspace` cleans up after its own failure."""
     from chatgpt_use.adapters.tools import worktree as worktree_module
 
-    before = set(Path(tempfile.gettempdir()).glob("chatgpt-use-review-*"))
+    before = _this_process_review_dirs()
     with (repo / "dump.bin").open("wb") as stream:
         stream.truncate(worktree_module.UNTRACKED_MAX_BYTES + 1)
     with pytest.raises(GitError):
         prepare_workspace(repo, "main")
-    after = set(Path(tempfile.gettempdir()).glob("chatgpt-use-review-*"))
+    after = _this_process_review_dirs()
     assert after <= before, f"a worktree was left behind: {after - before}"
 
 
@@ -621,7 +633,6 @@ def test_the_hooks_directory_is_removed_at_exit(repo: Path) -> None:
     git_command._remove_hooks_dir()
     assert not hooks.exists()
     # And the next ask makes a fresh one, rather than returning a dead path.
-    git_command._HOOKS_DIR = None
     again = Path(git_command._hooks_dir())
     try:
         assert again.is_dir() and again != hooks
