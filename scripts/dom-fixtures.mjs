@@ -28,11 +28,21 @@ const probe = (name) => {
   return fs.readFileSync(file, "utf8");
 };
 
-function page(html, url) {
+// `root` puts attributes on the roots of the document itself -- the body
+// and the html element -- so a fixture can put an identity where a real
+// page would put one. The ancestry of a container reaches them, and the
+// ancestry is what the ownership rule reads.
+function page(html, url, root) {
   const dom = new JSDOM(`<body>${html}</body>`, {
     runScripts: "outside-only",
     url: url || "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555",
   });
+  if (root) {
+    for (const [name, attrs] of Object.entries(root)) {
+      const target = name === "html" ? dom.window.document.documentElement : dom.window.document.body;
+      for (const [key, value] of Object.entries(attrs || {})) target.setAttribute(key, value);
+    }
+  }
   // jsdom has no layout, so no innerText; textContent is close enough here.
   dom.window.eval(
     "Object.defineProperty(HTMLElement.prototype,'innerText',{get(){return this.textContent}})",
@@ -1714,6 +1724,180 @@ test("filing: a mention in a message is not an item of the list, and it does not
     gizmo: "gizmo-1",
   });
   assert.equal(withItem.state, "member", JSON.stringify(withItem));
+});
+
+test("filing: a conversation page of the project is not the listing of the project", () => {
+  // The page is a DIFFERENT conversation of the project. It may hold a
+  // collection of its own, and that collection says nothing about what
+  // the project holds: only the LISTING of the project may answer that
+  // (review, round seventeen).
+  const other = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
+      <li><a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a></li>
+    </ul></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/c/bbbbbbbb-1111-2222-3333-444444444444",
+  );
+  const answered = project(other, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(answered.state, "unknown", JSON.stringify(answered));
+
+  // The same collection on the LISTING of the project does answer: the
+  // listing holds the conversation, so it is in the project.
+  const listing = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
+      <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+    </ul></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const listed = project(listing, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(listed.state, "member", JSON.stringify(listed));
+});
+
+test("filing: a body that names another project vetoes the list as well", () => {
+  // The ancestry of the container reaches the body of the document, and
+  // the body is part of it: a body that says it belongs to ANOTHER
+  // project contradicts the container, and the contradiction is read to
+  // the end (review, round seventeen).
+  const populated = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
+      <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+    </ul></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+    {body: {"data-gizmo-id": "gizmo-2"}},
+  );
+  const conflicted = project(populated, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(conflicted.state, "unknown", JSON.stringify(conflicted));
+
+  // The same contradiction with an empty list says nothing either.
+  const empty = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+    {body: {"data-gizmo-id": "gizmo-2"}},
+  );
+  const emptyConflict = project(empty, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(emptyConflict.state, "unknown", JSON.stringify(emptyConflict));
+
+  // The document element is an ancestor as well.
+  const onHtml = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
+      <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+    </ul></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+    {html: {"data-gizmo-id": "gizmo-2"}},
+  );
+  const htmlConflict = project(onHtml, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(htmlConflict.state, "unknown", JSON.stringify(htmlConflict));
+
+  // A body that says nothing about any project vetoes nothing.
+  const plain = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations"><ul>
+      <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
+    </ul></div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+    {body: {"class": "app"}},
+  );
+  const ours = project(plain, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(ours.state, "member", JSON.stringify(ours));
+});
+
+test("filing: a link that is off the screen is not a conversation the page shows", () => {
+  // The list holds a link that is far below the window: the page does
+  // not show it, so it is not an item of the list, and it cannot say
+  // that the conversation is in the project (review, round seventeen).
+  const far = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a class="below" href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  far.doc.querySelector(".below").getBoundingClientRect = () => ({
+    top: 4000,
+    left: 0,
+    bottom: 4020,
+    right: 120,
+    width: 120,
+    height: 20,
+  });
+  const offScreen = project(far, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(offScreen.state, "not_member", JSON.stringify(offScreen));
+
+  // The other way round: the visible link is the conversation, and the
+  // link that is out of sight does not take it away.
+  const farOther = page(
+    `<main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a class="below" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  farOther.doc.querySelector(".below").getBoundingClientRect = () => ({
+    top: 4000,
+    left: 0,
+    bottom: 4020,
+    right: 120,
+    width: 120,
+    height: 20,
+  });
+  const onScreen = project(farOther, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(onScreen.state, "member", JSON.stringify(onScreen));
+
+  // A hidden template and a link of the navigation are not conversations
+  // the page shows either: only the visible link of the content counts.
+  const mixed = page(
+    `<nav><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></nav>
+    <main><div data-project-id="gizmo-1" aria-label="chatgpt-use conversations">
+      <a hidden href="/g/gizmo-1/c/template">Template</a>
+      <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const onlyVisible = project(mixed, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(onlyVisible.state, "not_member", JSON.stringify(onlyVisible));
 });
 
 test("filing: a list the page names is a list, whatever it holds", () => {

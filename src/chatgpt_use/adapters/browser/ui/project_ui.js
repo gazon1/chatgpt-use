@@ -286,11 +286,12 @@ __CGU_DOM_HELPERS__
     const is_ours = (value) =>
       (gizmo && value === gizmo) || (name && value.toLowerCase() === name.toLowerCase());
     // The VETO first: the whole ancestry is read before anything is
-    // accepted. A container that says it is ours is not enough while an
-    // ancestor of it says it belongs to ANOTHER project: the page
-    // contradicts itself, and the contradiction is read to the end
-    // (review, round sixteen).
-    for (let area = n; area && area !== document.body; area = area.parentElement) {
+    // accepted -- every ancestor of the container, the body and the
+    // document element included. A container that says it is ours is not
+    // enough while an ancestor of it says it belongs to ANOTHER project:
+    // the page contradicts itself, and the contradiction is read to the
+    // end (review, rounds sixteen and seventeen).
+    for (let area = n; area; area = area.parentElement) {
       for (const attr of IDENTITY) {
         const value = (area.getAttribute(attr) || '').trim();
         if (!value) continue;
@@ -416,11 +417,11 @@ __CGU_DOM_HELPERS__
       if (!belongs_to_project(n)) continue;
       // The links of the CONTENT of the page are the links that count: a
       // hidden template, a link that is off the screen, or a link of the
-      // navigation is not a conversation the page shows, and the list that
-      // holds one of them is not empty (review, round fifteen). A mention
-      // in a message is not an item of the list, and it does not make the
-      // list hold something either: the two paths count the same links
-      // (review, round sixteen).
+      // navigation is not a conversation the page shows, and it is not an
+      // item of the list either (review, round fifteen). A mention in a
+      // message is not an item either, and it does not make the list hold
+      // something: the two paths count the same links (review, rounds
+      // sixteen and seventeen).
       if (content_list_links().some((a) => n.contains(a))) continue;
       candidates.push(n);
     }
@@ -802,17 +803,18 @@ __CGU_DOM_HELPERS__
       // not_member, so nothing is moved on the strength of it.
       return answer('unknown');
     }
-    if (here.project === cfg.gizmo) {
-      // The page is the project: its own list holds the conversation, or
-      // it does not -- but only when the page shows a list at all. The
-      // list is the page's own content: the sidebar is on every page and
-      // lists the conversations of every project, so a link in it says
-      // nothing about what THIS project shows. And the list is what the
-      // page says it is: a block of the page that happens to hold links
-      // is not a list, and a link that stands alone -- in a message, in an
-      // unrelated block, left over from an earlier render -- is not one
-      // either: they say nothing about what the project holds, and the
-      // absence of the conversation in them is not evidence.
+    if (here.project === cfg.gizmo && !here.conversation) {
+      // The page is the LISTING of the project: its own list holds the
+      // conversation, or it does not -- but only when the page shows a
+      // list at all. The list is the page's own content: the sidebar is
+      // on every page and lists the conversations of every project, so a
+      // link in it says nothing about what THIS project shows. And the
+      // list is what the page says it is: a block of the page that
+      // happens to hold links is not a list, and a link that stands
+      // alone -- in a message, in an unrelated block, left over from an
+      // earlier render -- is not one either: they say nothing about what
+      // the project holds, and the absence of the conversation in them is
+      // not evidence.
       const list = project_convo_list(cfg.gizmo);
       if (!list) return answer('unknown');
       if (list.some((a) => __cguUrlIds(a.getAttribute('href') || '').conversation === cfg.convo)) {
@@ -823,7 +825,11 @@ __CGU_DOM_HELPERS__
       // this conversation: it is somewhere else.
       return answer('not_member');
     }
-    // The page is about neither of them: it cannot say anything.
+    // The page is about neither of them -- or it is a CONVERSATION of the
+    // project, which is not the listing of it. A conversation page under
+    // the project may hold a collection of its own, and that collection
+    // says nothing about what the project holds: the page cannot say, and
+    // an unknown is not a not_member (review, round seventeen).
     return answer('unknown');
   }
 

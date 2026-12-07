@@ -110,6 +110,26 @@
   // conversation's place, and is no evidence of where it lives.
   const __cguSidebarConvoLinks = (convoId) =>
     __cguConvoLinks(convoId).filter((a) => a.closest('nav, aside, [role="navigation"]'));
+  // Is this element inside the window the user is looking at?
+  //
+  // A link that the page has scrolled out of sight is not a conversation
+  // the user can see, and a list that holds one holds a conversation the
+  // page does not show. The page says nothing about where an element is
+  // -- the layout does -- so the question is asked of the layout, and the
+  // question is not asked at all where there is no layout to ask: an
+  // element with no size, or a window of no size, has no off-screen
+  // elements either.
+  const __cguInViewport = (n) => {
+    if (!n || typeof n.getBoundingClientRect !== 'function') return true;
+    const rect = n.getBoundingClientRect();
+    if (!rect) return true;
+    // No size means no geometry: nothing can be out of sight.
+    if (!(rect.width > 0) || !(rect.height > 0)) return true;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (!vw || !vh) return true;
+    return rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw;
+  };
   // The links of the page's OWN content -- not the app's navigation.
   //
   // The sidebar is a navigation area on every page, and it lists the
@@ -120,6 +140,8 @@
   const __cguContentLinks = () =>
     __cguAll('a[href]').filter((a) => {
       if (!__cguOnScreen(a)) return false;
+      // A link that is out of sight is not a conversation the page shows.
+      if (!__cguInViewport(a)) return false;
       if (__cguInPopup(a)) return false;
       if (a.closest('nav, aside, [role="navigation"]')) return false;
       return true;
