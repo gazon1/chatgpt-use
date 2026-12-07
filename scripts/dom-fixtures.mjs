@@ -2094,6 +2094,124 @@ test("filing: a collection named by its id is the project's list", () => {
   assert.equal(foreignAnswer.state, "unknown", JSON.stringify(foreignAnswer));
 });
 
+test("filing: contradictory evidence says nothing at all", () => {
+  // A container that says it is OURS in one attribute and ANOTHER project
+  // in another says nothing that can be trusted: the other identity is
+  // the veto (review, round fifteen).
+  const conflicting = page(
+    `<main><section aria-label="chatgpt-use conversations"
+        data-project-id="gizmo-1" data-gizmo-id="gizmo-2">
+      <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+    </section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const conflictingAnswer = project(conflicting, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(conflictingAnswer.state, "unknown", JSON.stringify(conflictingAnswer));
+
+  // The same, empty: a list that belongs to nobody in particular says
+  // nothing about what this project holds.
+  const conflictingEmpty = page(
+    `<main><section aria-label="chatgpt-use conversations"
+        data-project-id="gizmo-1" data-gizmo-id="gizmo-2"></section></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const conflictingEmptyAnswer = project(conflictingEmpty, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(conflictingEmptyAnswer.state, "unknown", JSON.stringify(conflictingEmptyAnswer));
+
+  // A ROWHEADER is a row of a table, not the list of the conversations: a
+  // row is never a collection, however its id reads (review, round
+  // fifteen).
+  const rowHeader = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <div role="rowheader" id="gizmo-1-conversations">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </div>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const rowHeaderAnswer = project(rowHeader, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(rowHeaderAnswer.state, "unknown", JSON.stringify(rowHeaderAnswer));
+
+  // The same, empty: an empty row is still a row.
+  const rowHeaderEmpty = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <div role="rowheader" id="gizmo-1-conversations"></div>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const rowHeaderEmptyAnswer = project(rowHeaderEmpty, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(rowHeaderEmptyAnswer.state, "unknown", JSON.stringify(rowHeaderEmptyAnswer));
+
+  // A COLUMNHEADER is a row as well.
+  const columnHeader = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <div role="columnheader" id="gizmo-1-conversations">
+        <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
+      </div>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const columnHeaderAnswer = project(columnHeader, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(columnHeaderAnswer.state, "unknown", JSON.stringify(columnHeaderAnswer));
+
+  // The same, empty.
+  const columnHeaderEmpty = page(
+    `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
+      <div role="columnheader" id="gizmo-1-conversations"></div>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const columnHeaderEmptyAnswer = project(columnHeaderEmpty, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });;
+  assert.equal(columnHeaderEmptyAnswer.state, "unknown", JSON.stringify(columnHeaderEmptyAnswer));
+
+  // The list of the project, rendered and empty: a hidden template is not
+  // a conversation the page shows, so the list really is empty and the
+  // conversation is somewhere else (review, round fifteen).
+  const hiddenTemplate = page(
+    `<main><div aria-label="chatgpt-use conversations">
+      <a hidden href="/g/gizmo-1/c/template">Template</a>
+    </div></main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const hiddenTemplateAnswer = project(hiddenTemplate, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(hiddenTemplateAnswer.state, "not_member", JSON.stringify(hiddenTemplateAnswer));
+});
+
 test("filing: a name that is not a collection is not a list", () => {
   // A block called 'conversation details' is one conversation and its
   // details -- not the list of the conversations of the project. The

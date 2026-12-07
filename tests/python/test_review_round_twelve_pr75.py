@@ -136,7 +136,10 @@ def test_a_warning_that_fails_does_not_strand_the_write() -> None:
         saved.writes = writes
         outcome = CommandOutcome(status=RequestStatus.completed, text="the reply")
 
-        failed = await _saved_or_failed(outcome, Failing(), saved, "the name")
+        def broken_say(_line: str) -> None:
+            raise RuntimeError("the stderr said no")
+
+        failed = await _saved_or_failed(outcome, Failing(), saved, "the name", broken_say)
 
         assert write.done(), "the write never finished"
         assert isinstance(write.error, OSError)

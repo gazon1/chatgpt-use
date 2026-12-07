@@ -402,13 +402,13 @@ async def _review_command(
             conversation_id = record.conversation_id if record is not None else None
             outcome = await workflows.run_review(
                 request,
-                channel_factory=_pinned(factory, convo, conversation_id, say, saved),
+                channel_factory=_pinned(factory, convo, conversation_id, saved),
                 tool_executor=agent.tool_executor,
                 specs_for_profile=agent.tool_specs,
                 workspace=agent.workspace,
                 say=say,
             )
-            return await _saved_or_failed(outcome, convo, saved, name)
+            return await _saved_or_failed(outcome, convo, saved, name, say)
     except TimeoutError as exc:
         return _failure_of(
             AppError(
@@ -609,20 +609,10 @@ def _save_in_background(
     return write
 
 
-def _warn_on_failure(say: Callable[[str], None]) -> Callable[[Exception], None]:
-    """Say what the background write said, when it said something."""
-
-    def report(error: Exception) -> None:
-        say(f"warning: the conversation name could not be saved: {error}")
-
-    return report
-
-
 def _pinned(
     factory: ChannelFactory,
     convo: object,
     conversation_id: str | None,
-    say: Callable[[str], None],
     saved: _Saved,
 ) -> Callable[[Any], Any]:
     """The channel factory, pinned to the named conversation.
@@ -642,8 +632,10 @@ def _pinned(
             # The write is a file write with an fsync in it: it belongs to a
             # worker thread, so a server that serves other requests keeps
             # serving them while the disk is busy. The outcome waits for the
-            # write -- a save that failed is reported, not forgotten.
-            write = _save_in_background(convo, cid, _warn_on_failure(say))
+            # write -- a save that failed is reported, not forgotten. The
+            # report waits for the retry: a write that failed once and then
+            # worked is not a failure of the name (review, round fifteen).
+            write = _save_in_background(convo, cid)
             saved.writes.add(write)
 
         return factory(options, conversation_id=conversation_id, on_latch=on_latch)
@@ -656,14 +648,16 @@ async def _saved_or_failed(
     convo: object,
     saved: _Saved,
     name: str,
+    say: Callable[[str], None],
 ) -> CommandOutcome:
     """The outcome of a review whose name could not be saved.
 
     The write is tried once more: a disk that was busy for a moment is
     not a disk that is broken. What is left is a failure of this run, and
     it says what is true: the conversation was created, and only the local
-    binding to the name was lost — so the prompt WAS sent, and the next
-    run of this name creates another conversation.
+    binding to the name could not be confirmed as durably saved — so the
+    prompt WAS sent, and the next run of this name may create another
+    conversation.
     """
     # The write of the id is waited for: it may still be running, and what
     # it says is part of the outcome.
@@ -675,20 +669,20 @@ async def _saved_or_failed(
         return outcome
     if saved.conversation_id is not None:
         # The write is tried once more: a disk that was busy for a moment is
-        # not a disk that is broken. When the retry fails as well, the FIRST
-        # failure is the honest one -- it is the write that lost the name,
-        # and the retry only says that the disk is still unhappy. The error
-        # of the write is kept, and the message below reports it (review,
-        # round fourteen).
-        with suppress(Exception):
-            await anyio.to_thread.run_sync(
-                convo.ensure,  # ty: ignore[missing-attribute]
-                saved.conversation_id,
-            )
+        # not a disk that is broken. When the retry works, the name IS on the
+        # disk: the write that failed once is not a failure of the name, and
+        # nothing is warned about (review, rounds fourteen and fifteen).
+        retry = await _write_again(convo, saved.conversation_id)
+        if retry is None:
             return outcome
+    # The name could not be saved. The warning is said ONCE, and it is said
+    # now that the retry has told us how the write ended (review, round
+    # fifteen).
+    with suppress(Exception):
+        say(f"warning: the conversation name could not be saved: {saved.error}")
     message = (
         f"the conversation name {name!r} could not be saved: {saved.error}. The "
-        "name on disk was not changed."
+        "mapping could not be confirmed as durably saved."
     )
     if outcome.error is not None:
         message = f"{outcome.error.message}; {message}"
@@ -704,6 +698,24 @@ async def _saved_or_failed(
         conversation_id=outcome.conversation_id,
         request_id=outcome.request_id,
     )
+
+
+async def _write_again(convo: object, conversation_id: str) -> Exception | None:
+    """The write of the id, tried once more.
+
+    A disk that was busy for a moment is not a disk that is broken. The
+    retry is a second chance for the name, and what it says decides
+    whether the name is on the disk (review, round fifteen). The error it
+    said, or `None` when the write worked.
+    """
+    try:
+        await anyio.to_thread.run_sync(
+            convo.ensure,  # ty: ignore[missing-attribute]
+            conversation_id,
+        )
+    except Exception as exc:
+        return exc
+    return None
 
 
 def _say(ports: Ports | None) -> Callable[[str], None]:
@@ -980,13 +992,6 @@ async def _ask_once(
         await write.wait()
         if write.error is not None:  # pragma: no cover - exercised through ask flow
             save_error.append(write.error)
-            # The warning is a DIAGNOSTIC, not a part of the outcome: a
-            # stderr that fails must not take the answer of the turn with
-            # it, and it must not swallow the failure the write said. The
-            # failure is kept above, and the outcome below reports it
-            # (review, round thirteen).
-            with suppress(Exception):
-                say(f"warning: the conversation name could not be saved: {write.error}")
     named = request.conversation is not None and convo is not None
     # The name reaches the disk through the write that latched the id.
     # That write is tried ONCE more when it failed -- a disk that was busy
@@ -997,32 +1002,43 @@ async def _ask_once(
     needs_write = bool(save_error) or not writes.writes
     if named and channel.conversation_id and needs_write:
         first = save_error[0] if save_error else None
-        try:
-            await anyio.to_thread.run_sync(
-                convo.ensure,  # ty: ignore[missing-attribute]
-                channel.conversation_id,
-            )
-        except Exception as exc:
-            # The retry failed too. The FIRST failure is the honest one:
-            # it is the write that lost the name, and the retry only says
-            # that the disk is still unhappy. The outcome reports the
-            # first (review, round fourteen).
-            if first is None:
-                first = exc
-            # The warning is a diagnostic, and a diagnostic that fails
-            # must not replace the outcome that says what really
-            # happened (review, round thirteen).
-            with suppress(Exception):
-                say(f"warning: the conversation name could not be saved: {first}")
-            # The failure of the name reaches the outcome whatever the
-            # turn did: a reply that could not be parsed, a schema that
-            # did not validate, an incomplete answer -- the prompt was
-            # sent, and the name is not on the disk, and the caller has
-            # to hear both (review, round fourteen).
-            return _asked(
-                _name_not_saved(outcome, request, channel.conversation_id, first),
-                request,
-            )
+        error = await _write_again(convo, channel.conversation_id)
+        if error is None:
+            # The retry worked: the name IS on the disk, and a write that
+            # failed once is not a failure of the name. Nothing is warned
+            # about (review, round fifteen).
+            return _asked(outcome, request)
+        # The retry failed too. The FIRST failure is the honest one:
+        # it is the write that lost the name, and the retry only says
+        # that the disk is still unhappy. The outcome reports the
+        # first (review, round fourteen).
+        if first is None:
+            first = error
+        # The warning is a diagnostic, and a diagnostic that fails
+        # must not replace the outcome that says what really
+        # happened (review, round thirteen).
+        with suppress(Exception):
+            say(f"warning: the conversation name could not be saved: {first}")
+        # The failure of the name reaches the outcome whatever the
+        # turn did: a reply that could not be parsed, a schema that
+        # did not validate, an incomplete answer -- the prompt was
+        # sent, and the name is not on the disk, and the caller has
+        # to hear both (review, round fourteen).
+        return _asked(
+            _name_not_saved(outcome, request, channel.conversation_id, first),
+            request,
+        )
+    if save_error:
+        # There was nothing to retry -- no id to write, or no name to write
+        # it under -- so the failure of the write is the last word about the
+        # name, and it is said ONCE (review, round fifteen).
+        #
+        # The warning is a DIAGNOSTIC, not a part of the outcome: a stderr
+        # that fails must not take the answer of the turn with it, and it
+        # must not swallow the failure the write said (review, round
+        # thirteen).
+        with suppress(Exception):
+            say(f"warning: the conversation name could not be saved: {save_error[0]}")
     return _asked(outcome, request)
 
 

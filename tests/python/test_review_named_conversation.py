@@ -767,6 +767,7 @@ def test_a_name_that_could_not_be_written_fails_the_run_and_says_the_prompt_was_
     assert outcome.error is not None
     assert outcome.error.submitted is Submitted.yes, "the prompt WAS sent"
     assert "could not be saved" in outcome.error.message
-    assert "was not changed" in outcome.error.message
+    assert "durably saved" in outcome.error.message
+    assert "was not changed" not in outcome.error.message, "the disk may have been changed"
     assert outcome.text == "the review", "the review is reported, not thrown away"
     assert store.attempts == ["c-first", "c-first"], "the write is tried once more"

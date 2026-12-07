@@ -332,7 +332,7 @@ def test_a_cancelled_request_does_not_release_the_name_before_its_write() -> Non
                 writes.add(_save_in_background(held, "c-1"))
                 # The outcome waits for the write -- this is the wait the
                 # cancellation arrives in.
-                await _saved_or_failed(outcome, held, saved, "the name")
+                await _saved_or_failed(outcome, held, saved, "the name", lambda _line: None)
 
         task = asyncio.create_task(body())
         # Let the write start, and let the request be cancelled while it
@@ -385,10 +385,13 @@ def test_a_failed_write_reaches_the_outcome() -> None:
         saved = _Saved()
         saved.writes = writes
         outcome = CommandOutcome(status=RequestStatus.completed, text="the reply")
-        failed = await _saved_or_failed(outcome, Failing(), saved, "the name")
+        said: list[str] = []
+        failed = await _saved_or_failed(outcome, Failing(), saved, "the name", said.append)
         assert failed.status is RequestStatus.failed
         assert failed.error is not None
         assert isinstance(failed.error, ErrorInfo)
         assert "could not be saved" in failed.error.message
+        warnings = [line for line in said if "could not be saved" in line]
+        assert len(warnings) == 1, f"the failure is said once: {warnings}"
 
     asyncio.run(run())

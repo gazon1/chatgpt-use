@@ -167,7 +167,8 @@ __CGU_DOM_HELPERS__
     '[role="button"], [role="link"], [role="menuitem"], ' +
     '[role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], ' +
     '[role="listitem"], [role="row"], [role="rowgroup"], [role="gridcell"], ' +
-    '[role="cell"], [role="treeitem"], [role="tab"], [role="switch"], ' +
+    '[role="cell"], [role="rowheader"], [role="columnheader"], ' +
+    '[role="treeitem"], [role="tab"], [role="switch"], ' +
     '[role="radio"], [role="checkbox"]';
   const is_convo_collection = (n) => {
     if (n.matches(ROW)) return false;
@@ -282,19 +283,26 @@ __CGU_DOM_HELPERS__
         if (!value) continue;
         if ((gizmo && value === gizmo) || (name && value.toLowerCase() === name.toLowerCase())) {
           ours = true;
-        } else {
+          continue;
+        }
+        // The identity of ANOTHER project. A value can only be called
+        // somebody else's when there is something to compare it with: an
+        // id we do not know cannot be compared with anything, and a name
+        // we were not given cannot either (review, round fifteen).
+        const comparable = attr === 'data-project-name' ? !!name : !!gizmo;
+        if (comparable) {
           foreign = true;
         }
       }
+      // Contradictory identities do not establish ownership: a container
+      // that says it is OURS in one attribute and ANOTHER in another says
+      // nothing that can be trusted, and the other identity is the veto
+      // (review, round fifteen).
+      if (foreign) return false;
       if (ours) {
         // An ancestor's identity counts only when the page marks that
         // ancestor as the project's own content.
         if (area === n || is_project_content(area)) return true;
-      } else if (foreign) {
-        // The identity of ANOTHER project: this container belongs to
-        // somebody else, and a name that holds our name does not make it
-        // ours (review, round fourteen).
-        return false;
       }
       // A name: only the container itself may be named after the project.
       if (area === n) {
@@ -392,7 +400,11 @@ __CGU_DOM_HELPERS__
       // that belongs to somebody else says nothing about what this project
       // holds.
       if (!belongs_to_project(n)) continue;
-      if (__cguAll('a[href]', n).length) continue;
+      // The links of the CONTENT of the page are the links that count: a
+      // hidden template, a link that is off the screen, or a link of the
+      // navigation is not a conversation the page shows, and the list that
+      // holds one of them is not empty (review, round fifteen).
+      if (__cguContentLinks().some((a) => n.contains(a))) continue;
       candidates.push(n);
     }
     return candidates.length === 1;

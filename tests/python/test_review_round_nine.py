@@ -91,7 +91,7 @@ def test_a_write_that_failed_still_reaches_the_outcome() -> None:
             status=RequestStatus.completed,
             text="the review",
         )
-        return await _saved_or_failed(outcome, convo, saved, "the name")
+        return await _saved_or_failed(outcome, convo, saved, "the name", lambda _line: None)
 
     outcome = asyncio.run(run())
 
@@ -116,7 +116,7 @@ def test_a_write_that_worked_leaves_the_outcome_alone() -> None:
             status=RequestStatus.completed,
             text="the review",
         )
-        return await _saved_or_failed(outcome, convo, saved, "the name"), convo
+        return await _saved_or_failed(outcome, convo, saved, "the name", lambda _line: None), convo
 
     outcome, convo = asyncio.run(run())
 
@@ -143,7 +143,7 @@ def test_the_error_of_a_failed_outcome_is_kept() -> None:
                 submitted=Submitted.no,
             ),
         )
-        return await _saved_or_failed(outcome, convo, saved, "the name")
+        return await _saved_or_failed(outcome, convo, saved, "the name", lambda _line: None)
 
     outcome = asyncio.run(run())
 

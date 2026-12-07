@@ -411,7 +411,47 @@ def _finish(input: AskInput, ports: Ports, outcome: CommandOutcome) -> CommandOu
             # not on disk, so the request's state is not durable and the
             # caller has to hear that (PR #48 review, issue 3).
             _diagnostic(ports, f"warning: the request state could not be saved: {exc}")
+            # The diagnostic is only a diagnostic: a stderr that fails must
+            # not take the report of the failure with it. The outcome says
+            # what happened as well (review, round fifteen).
+            tagged = _receipt_not_saved(tagged, exc)
     return tagged
+
+
+def _receipt_not_saved(outcome: CommandOutcome, exc: Exception) -> CommandOutcome:
+    """The outcome of a turn whose receipt could not be written.
+
+    The reply is the reply: it came back, and it stays. What was lost is
+    the record of the request -- the state of this request id is not on
+    disk, and the caller has to hear that, whether or not stderr works
+    (review, round fifteen).
+
+    `submitted` is what really happened to the prompt: a reply came back,
+    so it was sent; a turn that failed keeps its own answer about it.
+    """
+    message = f"the request state could not be saved: {exc}"
+    submitted = Submitted.yes
+    if outcome.status not in (
+        RequestStatus.completed,
+        RequestStatus.unparseable,
+        RequestStatus.schema_violation,
+    ):
+        submitted = Submitted.unknown
+    if outcome.error is not None:
+        message = f"{outcome.error.message}; {message}"
+        if outcome.error.submitted is not None:
+            submitted = outcome.error.submitted
+    return CommandOutcome(
+        status=RequestStatus.failed,
+        result=outcome.result,
+        error=ErrorInfo(kind=ErrorKind.error, message=message, submitted=submitted),
+        conversation_id=outcome.conversation_id,
+        request_id=outcome.request_id,
+        text=outcome.text,
+        stderr=outcome.stderr,
+        extra=outcome.extra,
+        exit_override=outcome.exit_override,
+    )
 
 
 def _with_request_id(outcome: CommandOutcome, request_id: str) -> CommandOutcome:

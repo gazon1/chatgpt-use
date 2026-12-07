@@ -1925,7 +1925,8 @@ def test_the_answer_is_returned_when_the_receipt_cannot_be_saved(
     """ChatGPT answered; only the record of it is missing.
 
     The answer is still the answer — but the request's state is not durable,
-    and the caller has to hear that.
+    and the caller has to hear that: the outcome says so, whether or not the
+    stderr that could have said it works.
     """
     said: list[str] = []
     _broken_write(monkeypatch)
@@ -1935,8 +1936,10 @@ def test_the_answer_is_returned_when_the_receipt_cannot_be_saved(
             Ports(prompt=FakePrompt("the answer"), receipts=store, say=said.append),
         )
     )
-    assert outcome.status is RequestStatus.completed
+    assert outcome.status is RequestStatus.failed, "the state of the request is not durable"
     assert outcome.result == {"text": "the answer"}
+    assert outcome.error is not None
+    assert "the request state could not be saved" in outcome.error.message
     assert said, "the caller has to hear that the state was not saved"
     assert "could not be saved" in said[0]
 
