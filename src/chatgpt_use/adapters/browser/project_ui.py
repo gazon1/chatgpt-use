@@ -31,6 +31,7 @@ clicked something, and a second click would do it twice.
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -48,6 +49,8 @@ __all__ = ["Creation", "Membership", "ProjectOutcome", "ProjectUi", "js_project_
 
 #: How long a membership read waits for the page to settle.
 MEMBER_WINDOW = 10.0
+
+logger = logging.getLogger(__name__)
 
 
 def js_project_ui(
@@ -179,6 +182,11 @@ def _read_lookup(data: dict[str, Any]) -> tuple[str | None, bool, bool]:
 def _when(at: float) -> str:
     """The moment of a run, in words a person can read."""
     return datetime.fromtimestamp(at, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _join(*parts: str) -> str:
+    """The parts of a detail that are there, in one string."""
+    return "; ".join(part for part in parts if part)
 
 
 class ProjectUi(UiSteps):
@@ -420,7 +428,12 @@ class ProjectUi(UiSteps):
             # cancellation is not an Exception, and a claim that a
             # stopped run left behind is a name that nobody may ever
             # create again.
-            self._release(name, token)
+            warning = self._release(name, token)
+            if warning:
+                # The run that was stopped keeps saying it was stopped:
+                # the failure of the release is a diagnostic, not a
+                # second reason, and it does not replace the cause.
+                logger.warning("%s", warning)
             raise
         if fresh[0] is not None:
             # The project is there after all -- somebody else made it, or
@@ -433,10 +446,10 @@ class ProjectUi(UiSteps):
                 detail=self._observed(name, fresh[0]),
             )
         if fresh[1]:
-            self._release(name, token)
+            warning = self._release(name, token)
             return ProjectOutcome(
                 creation=Creation.NOT_CREATED,
-                detail=f"two projects are named {name!r}",
+                detail=_join(f"two projects are named {name!r}", warning),
             )
         if not fresh[2]:
             # The list does not show what it holds: the run cannot say
@@ -444,17 +457,17 @@ class ProjectUi(UiSteps):
             # that ground. Nothing was pressed, so the right goes back:
             # the next run may look the list up again, and a name that is
             # not blocked by a creation nobody made is not blocked at all.
-            self._release(name, token)
+            warning = self._release(name, token)
             return ProjectOutcome(
                 creation=Creation.UNKNOWN,
-                detail="the list of projects did not render",
+                detail=_join("the list of projects did not render", warning),
             )
-        pressed, confirmed = await self._create(op, name, deadline, token)
+        pressed, confirmed, warning = await self._create(op, name, deadline, token)
         if not pressed:
             # Nothing was pressed that could have made a project.
             return ProjectOutcome(
                 creation=Creation.NOT_CREATED,
-                detail="the create control was not pressed",
+                detail=_join("the create control was not pressed", warning),
             )
         found, ambiguous = await self._await_name(op, name, deadline)
         if ambiguous or found is None:
@@ -594,7 +607,7 @@ class ProjectUi(UiSteps):
 
     async def _create(
         self, op: UiOperation, name: str, deadline: float, token: str
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, str]:
         """Create the project through the page's own controls.
 
         Three reads of the page: the new-project control, the name field of
@@ -609,7 +622,9 @@ class ProjectUi(UiSteps):
         be known: a control that was pressed and never confirmed leaves the
         run unable to say whether the project exists -- and the claim of
         the name stays with it, so that the next run does not press it a
-        second time.
+        second time. The third part of the answer is what the run has to
+        tell about a claim it could not give back: the claim stays, the
+        name is blocked, and the user has to know it.
 
         The claim is given back -- by the run that holds it, and only with
         its token -- when it is established that nothing was pressed: no
@@ -624,11 +639,9 @@ class ProjectUi(UiSteps):
         """
         try:
             if not await op.run_step("open_new", name=name):
-                self._release(name, token)
-                return False, False
+                return False, False, self._release(name, token)
             if not await op.run_step("name_field", expect=name, name=name):
-                self._release(name, token)
-                return False, False
+                return False, False, self._release(name, token)
         except BaseException:
             # The dialog could not be opened, or the name could not be
             # put in it. Neither of them can have made a project, so the
@@ -640,17 +653,21 @@ class ProjectUi(UiSteps):
             # step that presses the create control is NOT in this block:
             # a cancellation there may have pressed it, and then the
             # claim has to stay.
-            self._release(name, token)
+            warning = self._release(name, token)
+            if warning:
+                # The run that was stopped keeps saying it was stopped:
+                # the failure of the release is a diagnostic, not a
+                # second reason, and it does not replace the cause.
+                logger.warning("%s", warning)
             raise
         confirmed, pressed = await op.press_step("confirm", name=name)
-        if not pressed:
-            # Nothing was pressed: no project was made, and the claim goes
-            # back to the pool -- to the run that holds it. A failure IN
-            # this step may have pressed the control, and the claim stays:
-            # that is the one place where a project may exist without
-            # anybody having seen it.
-            self._release(name, token)
-        return pressed, confirmed
+        # Nothing was pressed: no project was made, and the claim goes back
+        # to the pool -- to the run that holds it. A failure IN this step
+        # may have pressed the control, and the claim stays: that is the
+        # one place where a project may exist without anybody having seen
+        # it.
+        warning = self._release(name, token) if not pressed else ""
+        return pressed, confirmed, warning
 
     def _lookup(self, name: str) -> ProjectNote:
         """What the notes say about the name: the claim, the creation, or both.
@@ -736,19 +753,32 @@ class ProjectUi(UiSteps):
             f"{where} before the name can be used again"
         )
 
-    def _release(self, name: str, token: str) -> None:
+    def _release(self, name: str, token: str) -> str:
         """Give the claim of `name` back: nothing was pressed.
 
         Only the run that took the claim gives it back, and only with its
         token: a claim of another run is that run's right, and an old token
         must not drop the claim of a newer run.
+
+        The answer is what the run has to tell: empty when the claim was
+        given back, and the reason when it was not. A claim that could
+        not be given back is a claim that stays -- the next run reconciles
+        it instead of creating a second project of that name -- and the
+        user has to know that the name is blocked until the note is fixed
+        by hand. The claim is never taken away in any other way.
         """
         try:
             self._projects.release(name, token)
         except ProjectStateError:
             # The claim stays: the next run reconciles it instead of
             # creating a second project with the same name.
-            return
+            return (
+                f"the claim of {name!r} could not be given back: the note could not be "
+                f"written{self._where}; the claim stays, the next run reconciles it "
+                "instead of creating a second project of that name, and the name is "
+                "blocked until the note is fixed by hand"
+            )
+        return ""
 
     def _claim(self, name: str) -> str | None:
         """Take the right to create the project called `name`.

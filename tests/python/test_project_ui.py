@@ -1831,3 +1831,120 @@ def test_a_note_that_cannot_be_read_is_reported(paths: Paths) -> None:
 
     assert outcome.id == "gizmo-1", "the project the page showed was thrown away"
     assert "could not be read" in outcome.detail, outcome.detail
+
+
+class StuckState(ProjectState):
+    """A state whose note cannot be written back.
+
+    The claim of a name is written in the note, and giving it back is a
+    write of the same file: a lock that cannot be taken, or a disk that
+    says no, leaves the claim where it is.
+    """
+
+    def release(self, name: str, token: str) -> bool:
+        raise ProjectStateError("the note could not be written")
+
+
+@pytest.mark.parametrize("step", ["open_new", "name_field"])
+def test_a_claim_that_could_not_be_given_back_is_reported(paths: Paths, step: str) -> None:
+    """The name is blocked, and the run says that it is blocked.
+
+    Nothing was pressed, so the claim was to be given back -- and the
+    write of the note failed. The claim stays: that is what keeps the
+    next run from making a second project of that name. But the user has
+    to know that the name is blocked until the note is fixed by hand.
+    """
+    projects = StuckState(paths)
+    chrome = FakeChrome(
+        {
+            "lookup": [
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+            ],
+            "open_new": (
+                [{"ok": True}] if step == "name_field" else [{"ok": False, "error": "refused"}]
+            ),
+            "name_field": [{"ok": False, "error": "refused"}],
+        }
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.creation is Creation.NOT_CREATED, "the outcome of the flow changed"
+    assert step in chrome.steps, "the run did not reach the step that refused"
+    assert "could not be given back" in outcome.detail, outcome.detail
+    assert "chatgpt-use" in outcome.detail, outcome.detail
+    assert str(projects.path) in outcome.detail, outcome.detail
+    assert projects.pending("chatgpt-use") is not None, "the claim was taken away"
+
+    # The next run reconciles the name instead of pressing Create again.
+    next_run = FakeChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]}
+    )
+    again = asyncio.run(
+        ChromeUsePage(next_run, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert again.creation is Creation.UNKNOWN, again.detail
+    assert next_run.clicks == [], "a second project with the same name was created"
+    assert "open_new" not in next_run.steps, "the create control was pressed again"
+
+
+def test_a_claim_that_was_given_back_says_nothing(paths: Paths) -> None:
+    """The ordinary case stays ordinary: no claim, no warning."""
+    projects = ProjectState(paths)
+    chrome = FakeChrome(
+        {
+            "lookup": [
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+            ],
+            "open_new": [{"ok": False, "error": "the page refused"}],
+        }
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.creation is Creation.NOT_CREATED
+    assert outcome.detail == "the create control was not pressed", outcome.detail
+    assert projects.pending("chatgpt-use") is None, "the claim was left behind"
+
+
+def test_a_cancellation_does_not_hide_a_claim_that_could_not_be_given_back(
+    paths: Paths,
+) -> None:
+    """The run that was stopped keeps saying it was stopped.
+
+    The release of the claim failed on the way out, and the run was
+    stopped there. The failure of the release is a diagnostic: it does
+    not replace the cancellation, and the claim stays.
+    """
+    projects = StuckState(paths)
+    chrome = CancelChrome(
+        {
+            "lookup": [
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+            ]
+        },
+        step="open_new",
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+                "chatgpt-use", 5.0
+            )
+        )
+
+    assert projects.pending("chatgpt-use") is not None, "the claim was taken away"
