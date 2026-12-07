@@ -1,6 +1,6 @@
 """chatgpt-use — drive your ChatGPT web subscription as a coding-agent backend."""
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 #: The version of the wire contract in `docs/contract/contract.json`.
 #:
