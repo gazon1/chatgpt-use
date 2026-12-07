@@ -44,10 +44,11 @@ from ...domain.turn import (
     ServerTurn,
     UserTurns,
 )
+from ...infrastructure.projects import ProjectState
 from .chrome_use import ChromeUse
 from .conversation_title import ConversationTitleUi
 from .js_assets import json_value, render
-from .project_ui import Membership, ProjectUi
+from .project_ui import Membership, ProjectOutcome, ProjectUi
 from .scripts import as_bool, as_int, as_mapping, as_text
 
 __all__ = [
@@ -397,14 +398,15 @@ class Page(Protocol):
         """Open a project through the sidebar."""
         ...
 
-    async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
-        """The id of the project called `name`, creating it through the UI."""
-        ...
+    async def ensure_project(self, name: str, timeout: float) -> ProjectOutcome:
+        """The project called `name`, creating it through the UI.
 
-    async def file_into_project(
-        self, convo_id: str, gizmo_id: str, name: str, timeout: float
-    ) -> bool:
-        """Move a conversation into a project, through the page's own UI."""
+        The answer keeps three values: a project that was created, a
+        project that was not, and a creation whose outcome nobody saw.
+        The last one is not a project that does not exist -- it is a
+        project that may exist, and no second one is made on the strength
+        of it.
+        """
         ...
 
     async def find_project(self, name: str, timeout: float) -> str | None:
@@ -449,11 +451,14 @@ class Page(Protocol):
 class ChromeUsePage:
     """A page driven through `chrome-use`."""
 
-    def __init__(self, chrome: ChromeUse) -> None:
+    def __init__(self, chrome: ChromeUse, projects: ProjectState | None = None) -> None:
         self.chrome = chrome
         # The two UI flows work through this page's script port; neither
         # opens a browser of its own.
-        self._projects = ProjectUi(self._run_script, self.click)
+        # The project flow also keeps what it remembers about a creation it
+        # could not confirm: the note has to outlive the run that left it,
+        # or the next run would create a second project with the same name.
+        self._projects = ProjectUi(self._run_script, self.click, projects)
         # The title flow needs two more things than a script: the key press
         # that saves a rename the dialog has no save button for, and the
         # browser that presses the control a step chose.
@@ -659,20 +664,16 @@ class ChromeUsePage:
         value = await self.chrome.eval(js_open_project_in_place(gizmo_id), timeout=timeout)
         return as_bool((as_mapping(value) or {}).get("ok"))
 
-    async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
-        """The id of the project called `name`, created through the UI.
+    async def ensure_project(self, name: str, timeout: float) -> ProjectOutcome:
+        """The project called `name`, created through the UI.
 
         The flow itself belongs to `ProjectUi`; the page runs its scripts
-        and gives the operation one deadline to spend.
+        and gives the operation one deadline to spend. The answer keeps
+        its three values: a project that was created, one that was not,
+        and a creation whose outcome nobody saw -- the last one may
+        exist, and no second one is made on the strength of it.
         """
         return await self._projects.ensure_project(name, time.monotonic() + timeout)
-
-    async def file_into_project(
-        self, convo_id: str, gizmo_id: str, name: str, timeout: float
-    ) -> bool:
-        """Move a conversation into a project, through the page's own UI."""
-        deadline = time.monotonic() + timeout
-        return await self._projects.file_into_project(convo_id, gizmo_id, name, deadline)
 
     async def find_project(self, name: str, timeout: float) -> str | None:
         """The id of the project called `name`, if the page's own list holds it."""

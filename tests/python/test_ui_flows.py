@@ -17,7 +17,7 @@ import pytest
 
 from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation_title import ConversationTitleUi
-from chatgpt_use.adapters.browser.project_ui import ProjectUi
+from chatgpt_use.adapters.browser.project_ui import Creation, ProjectUi
 from chatgpt_use.domain.errors import AppError, ErrorKind
 
 
@@ -118,9 +118,10 @@ def _no_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_the_project_flow_asks_the_page_through_one_port() -> None:
     port = FakeScripts({"lookup": [{"ok": True, "id": "gizmo-1", "count": 1}]})
 
-    resolved = asyncio.run(ProjectUi(port).ensure_project("chatgpt-use", _deadline()))
+    outcome = asyncio.run(ProjectUi(port).ensure_project("chatgpt-use", _deadline()))
 
-    assert resolved == ("gizmo-1", False)
+    assert outcome.id == "gizmo-1"
+    assert outcome.creation is Creation.NOT_CREATED
     assert port.steps == ["lookup", "cleanup"], "the operation gives its state back"
 
 
@@ -128,9 +129,10 @@ def test_a_project_that_the_page_does_not_show_is_not_created() -> None:
     """The list says the project is there, but it is not: nothing is created."""
     port = FakeScripts({"lookup": [{"ok": False, "error": "no project", "count": 0}]})
 
-    resolved = asyncio.run(ProjectUi(port).ensure_project("chatgpt-use", _deadline()))
+    outcome = asyncio.run(ProjectUi(port).ensure_project("chatgpt-use", _deadline()))
 
-    assert resolved is None
+    assert outcome.id == ""
+    assert outcome.creation is Creation.UNKNOWN
     assert "open_new" not in port.steps
 
 
@@ -209,9 +211,9 @@ def test_a_name_the_page_rewrote_is_not_a_project() -> None:
         }
     )
 
-    resolved = asyncio.run(ProjectUi(port).ensure_project("chatgpt-use", _deadline()))
+    outcome = asyncio.run(ProjectUi(port).ensure_project("chatgpt-use", _deadline()))
 
-    assert resolved is None
+    assert outcome.id == ""
     assert "confirm" not in port.steps, "the project was created with another name"
 
 
@@ -358,10 +360,12 @@ def test_a_rename_with_a_save_control_does_not_press_a_key() -> None:
 def test_a_deadline_that_is_gone_stops_the_rename() -> None:
     """The rename entry is not taken once the budget is spent.
 
-    The cleanup is not taken either: it is a change of the page, and a
-    change is not started once the deadline is gone. What the operation
-    leaves behind stays -- and that is safe, because every target and
-    every popup carries the id of the operation that made it.
+    The cleanup IS taken: it presses nothing, it only takes back the names
+    the operation left on the page. What it leaves behind is safe either
+    way -- every target and every popup carries the id of the operation
+    that made it -- but an operation that expires with its state still in
+    the page's global object would leave it there for as long as the tab
+    lives.
     """
     port = FakeScripts({"menu": [{"ok": True}]}, sleeps={"menu": 0.1})
 
@@ -370,7 +374,7 @@ def test_a_deadline_that_is_gone_stops_the_rename() -> None:
     )
 
     assert renamed is False
-    assert port.steps == ["menu"], "the page was changed after the deadline was gone"
+    assert port.steps == ["menu", "cleanup"], "the page was changed after the deadline was gone"
 
 
 def test_a_deadline_that_is_gone_between_the_steps_stops_the_next_one() -> None:
@@ -395,7 +399,12 @@ def test_a_deadline_that_is_gone_between_the_steps_stops_the_next_one() -> None:
 
 
 def test_a_step_is_never_given_more_than_what_is_left() -> None:
-    """The browser gets the rest of the budget, not a floor of its own."""
+    """The browser gets the rest of the budget, not a floor of its own.
+
+    The cleanup is the one exception: it is not work, it is giving back
+    what the operation left on the page, and it has a short budget of its
+    own.
+    """
     port = FakeScripts(
         {
             "menu": [{"ok": True}],
@@ -408,8 +417,9 @@ def test_a_step_is_never_given_more_than_what_is_left() -> None:
 
     asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", time.monotonic() + 0.2))
 
-    assert port.timeouts
-    assert max(port.timeouts) <= 0.2, f"a step was given a budget of its own: {port.timeouts}"
+    work = [t for step, t in zip(port.steps, port.timeouts, strict=True) if step != "cleanup"]
+    assert work
+    assert max(work) <= 0.2, f"a step was given a budget of its own: {port.timeouts}"
 
 
 # -- the browser is the one that presses ------------------------------------
@@ -531,9 +541,10 @@ def test_the_project_controls_are_pressed_by_the_browser() -> None:
         }
     )
 
-    resolved = asyncio.run(ProjectUi(port, click).ensure_project("chatgpt-use", _deadline()))
+    outcome = asyncio.run(ProjectUi(port, click).ensure_project("chatgpt-use", _deadline()))
 
-    assert resolved == ("gizmo-2", True)
+    assert outcome.id == "gizmo-2"
+    assert outcome.creation is Creation.CREATED
     assert clicks == [
         f'[data-cgu-target="a{port.ops[0]}-1"]',
         f'[data-cgu-target="a{port.ops[0]}-2"]',

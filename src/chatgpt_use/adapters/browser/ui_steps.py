@@ -39,7 +39,7 @@ from .scripts import (
     step_once,
 )
 
-__all__ = ["KeyPresser", "ScriptRenderer", "UiOperation", "UiSteps"]
+__all__ = ["CLEANUP_BUDGET", "KeyPresser", "ScriptRenderer", "UiOperation", "UiSteps"]
 
 #: Presses a key on the page, through the browser, in a given control.
 KeyPresser = Callable[[str, float, str], Awaitable[None]]
@@ -50,6 +50,17 @@ KeyPresser = Callable[[str, float, str], Awaitable[None]]
 #: to, and the values the step takes: the operation's id is what tells
 #: the page whose state the step may read and whose it may leave.
 ScriptRenderer = Callable[[str, str, dict[str, str]], str]
+
+#: The budget the cleanup of an operation gets.
+#:
+#: The cleanup is not part of the work of the operation: it is the
+#: operation giving back what it left on the page. So it gets a budget of
+#: its own -- a short one -- instead of what is left of the deadline.
+#: An operation whose deadline is gone still has to take its markers
+#: back: the state of an expired operation would otherwise stay in the
+#: page's global object for as long as the tab lives, and every expired
+#: operation would leave another entry and another set of markers there.
+CLEANUP_BUDGET = 2.0
 
 
 @dataclass
@@ -163,7 +174,29 @@ class UiOperation:
         and the next step must not press Create.
         """
 
+        ok, _ = await self._step(step, expect, **cfg)
+        return ok
+
+    async def press_step(
+        self, step: str, expect: str | None = None, **cfg: str
+    ) -> tuple[bool, bool]:
+        """One step of the flow, and whether it pressed anything.
+
+        The first answer is whether the step succeeded; the second is
+        whether the browser was asked to press a control. A step that
+        pressed something may have changed the page, and the caller has
+        to know: a press whose outcome nobody saw is not a step that may
+        be done again.
+        """
+
+        return await self._step(step, expect, **cfg)
+
+    async def _step(self, step: str, expect: str | None, **cfg: str) -> tuple[bool, bool]:
+        """One step of the flow: the press, the read-back, and the answers."""
+        pressed = False
+
         async def attempt() -> dict[str, Any]:
+            nonlocal pressed
             data = await self.probe(step, False, **cfg)
             act = as_mapping(data.get("act"))
             if act is None:
@@ -174,17 +207,17 @@ class UiOperation:
             evidence = as_mapping(data.get("evidence")) or {}
             if not await self.press_target(act, evidence):
                 return {"ok": False, "error": "the browser could not press the control"}
+            pressed = True
             return await self.probe(step, False, **cfg)
 
         def done(data: dict[str, Any]) -> bool:
             return bool(data.get("ok")) or not data.get("wait")
 
         data = await step_once(self.deadline, attempt, done)
-        if not data.get("ok"):
-            return False
-        if expect is None:
-            return True
-        return as_text(data.get("value")) == expect
+        ok = bool(data.get("ok"))
+        if ok and expect is not None:
+            ok = as_text(data.get("value")) == expect
+        return ok, pressed
 
     async def cleanup(self) -> None:
         """Give back what the operation left on the page.
@@ -194,18 +227,20 @@ class UiOperation:
         not a failed operation: the operation is over either way, and the
         next one starts from its own state.
 
-        A cleanup is a change of the page, and a change is not started
-        once the deadline is gone -- nor with what is left of a deadline
-        that is nearly gone: the page is not asked to do something after
-        the run is over. What the operation leaves behind then stays -- and
-        that is safe, because every target and every popup carries the id
-        of the operation that made it, so the next operation does not take
-        it for its own.
+        The cleanup is not a change of the page in the sense the steps
+        are: it presses nothing, closes nothing and changes nothing the
+        user can see. It only takes back the names THIS operation left,
+        so it is asked even when the deadline is gone -- otherwise an
+        expired operation would keep its entry in the page's global state
+        and its markers on the elements for as long as the tab lives.
+
+        It gets a budget of its own, and it is short: the cleanup of an
+        operation may not outlive the run that asked for it. A browser
+        that cannot answer leaves the markers where they are -- and the
+        Python side holds no reference to them, so nothing leaks here.
         """
-        if left(self.deadline) <= 0:
-            return
         with contextlib.suppress(Exception):
-            await self.probe("cleanup", False)
+            await self.run(self.render("cleanup", self.operation_id, {}), CLEANUP_BUDGET)
 
 
 class UiSteps:

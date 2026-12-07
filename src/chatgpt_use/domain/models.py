@@ -143,6 +143,17 @@ class ConversationBusyError(TimeoutError):
     """A named-conversation lock could not be acquired in time."""
 
 
+class ProjectStateError(RuntimeError):
+    """The pending state of a project creation could not be read or written.
+
+    The note that says "a creation of this name may have happened" is what
+    keeps a second project with the same name from being created. A state
+    that cannot be read is not a state that says nothing happened: it is a
+    state this tool cannot trust, and whoever asked for the project has to
+    be told that.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class CommandOutcome:
     """What a command returns: a status, an optional result, an optional error.

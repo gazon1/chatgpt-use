@@ -32,14 +32,18 @@ clicked something, and a second click would do it twice.
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
+from ...domain.models import ProjectStateError
+from ...infrastructure.projects import PendingProject, ProjectState
 from .js_assets import json_value, render
 from .scripts import BrowserAction, ScriptRunner, as_bool, as_int, as_text, until_read
 from .ui_steps import UiOperation, UiSteps
 
-__all__ = ["Membership", "ProjectUi", "js_project_ui"]
+__all__ = ["Creation", "Membership", "ProjectOutcome", "ProjectUi", "js_project_ui"]
 
 #: How long a membership read waits for the page to settle.
 MEMBER_WINDOW = 10.0
@@ -92,6 +96,39 @@ class Membership(Enum):
     UNKNOWN = "unknown"
 
 
+class Creation(Enum):
+    """What a run knows about the creation of a project.
+
+    Three answers, not two. A creation that was pressed and never
+    confirmed is not a creation that did not happen: the difference
+    between one project with a name and two is made here, not guessed
+    at later.
+    """
+
+    CREATED = "created"
+    """The run created it, and the page shows it."""
+
+    NOT_CREATED = "not_created"
+    """The run did not create it: the page showed it already, or the
+    page's list of projects rendered and does not hold it."""
+
+    UNKNOWN = "unknown"
+    """The create control was pressed and the outcome could not be
+    established. The project may exist -- and no second one is made."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectOutcome:
+    """What the page could say about the project that was asked for."""
+
+    #: The id of the project, when the page showed it.
+    id: str = ""
+    #: What the run knows about the creation of it.
+    creation: Creation = Creation.UNKNOWN
+    #: Why the answer is what it is.
+    detail: str = ""
+
+
 def _membership(data: dict[str, Any]) -> Membership:
     """The membership a page answered with."""
     state = as_text(data.get("state"))
@@ -102,20 +139,31 @@ def _membership(data: dict[str, Any]) -> Membership:
     return Membership.UNKNOWN
 
 
+def _when(at: float) -> str:
+    """The moment of a run, in words a person can read."""
+    return datetime.fromtimestamp(at, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
 class ProjectUi(UiSteps):
     """The Project operations, through the page's own controls."""
 
-    def __init__(self, run: ScriptRunner, click: BrowserAction | None = None) -> None:
+    def __init__(
+        self,
+        run: ScriptRunner,
+        click: BrowserAction | None = None,
+        projects: ProjectState | None = None,
+    ) -> None:
         super().__init__(run, _render, click=click)
+        #: What the tool remembers about a creation it could not confirm.
+        self._projects = projects or ProjectState()
 
-    async def ensure_project(self, name: str, deadline: float) -> tuple[str, bool] | None:
-        """The id of the project called `name`, created through the UI if needed.
+    async def ensure_project(self, name: str, deadline: float) -> ProjectOutcome:
+        """The project called `name`, created through the UI if needed.
 
         The lookup is by exact display name in the page's own list of
         projects. A project that is only nearly named is not the one asked
         for, and two projects with that name are ambiguous -- neither of them
-        is picked. `None` means the project could not be found or created,
-        and the caller must not go on as if it had.
+        is picked.
 
         A project is created only when the page's own list of projects has
         rendered and does not hold the name. A list that has not rendered
@@ -125,27 +173,103 @@ class ProjectUi(UiSteps):
         The creation is a creation only when the page shows it afterwards:
         the list may still hold what it held before the create, and a
         project that cannot be seen is not one this run can vouch for.
+        When the create control was pressed and the page never showed the
+        project, the outcome is UNKNOWN -- the project may exist -- and the
+        run leaves a note behind: the next run reconciles that note
+        instead of pressing Create a second time, because a second project
+        with the same name is not a smaller mistake than an unknown one.
         """
         async with self.operation(deadline) as op:
             found, ambiguous, rendered = await self._await_list(op, name, deadline)
             if ambiguous:
                 # Two projects with that name: neither is the one asked for, and
                 # creating a third would only hide the problem.
-                return None
+                return ProjectOutcome(
+                    creation=Creation.NOT_CREATED,
+                    detail=f"two projects are named {name!r}",
+                )
             if found is not None:
-                return found, False
+                # The project is there. A creation of it that was never
+                # confirmed is settled now: the page shows the project.
+                self._settle(name)
+                return ProjectOutcome(id=found, creation=Creation.NOT_CREATED)
             if not rendered:
                 # The list never rendered: the absence of the name is not
-                # evidence, so nothing is created.
-                return None
-            if not await self._create(op, name, deadline):
-                return None
+                # evidence, so nothing is created -- and nothing is claimed.
+                return ProjectOutcome(
+                    creation=Creation.UNKNOWN,
+                    detail="the list of projects did not render",
+                )
+            try:
+                pending = self._pending(name)
+            except ProjectStateError:
+                # The state of the pending creations could not be read, so
+                # the run cannot say that no creation of this name is in
+                # flight. Nothing is created on that ground.
+                return ProjectOutcome(
+                    creation=Creation.UNKNOWN,
+                    detail="the pending creations could not be read",
+                )
+            if pending is not None:
+                # RECONCILIATION. A previous run pressed the create control
+                # and never learned what came of it. The page's list has
+                # rendered and does not show the project, so the outcome
+                # of that creation is still not established -- and a second
+                # project with the same name is not created on the
+                # strength of it.
+                note = self._projects.path
+                how = (
+                    f"; the note is in {note}"
+                    if note is not None
+                    else "; the note is kept in this process only"
+                )
+                return ProjectOutcome(
+                    creation=Creation.UNKNOWN,
+                    detail=(
+                        f"a run of {_when(pending.at)} pressed the create control for {name!r} "
+                        "and never learned whether the project was made, and the list "
+                        "does not show it now; no second project with that name is created"
+                        f"{how}"
+                    ),
+                )
+            pressed, confirmed = await self._create(op, name, deadline)
+            if not pressed:
+                # Nothing was pressed that could have made a project.
+                return ProjectOutcome(
+                    creation=Creation.NOT_CREATED,
+                    detail="the create control was not pressed",
+                )
             found, ambiguous = await self._await_name(op, name, deadline)
             if ambiguous or found is None:
                 # The project was created but the page does not show it: the
-                # run cannot say which project it made.
-                return None
-            return found, True
+                # run cannot say which project it made. The note goes into
+                # the state, so that the next run reconciles it instead of
+                # creating a second project with the same name.
+                kept = self._remember(name)
+                if not kept:
+                    # The note could not be kept, so the next run cannot
+                    # reconcile it -- and it would create a second project
+                    # with the same name. The run says so: the project may
+                    # exist, and the next run has to be checked by hand.
+                    return ProjectOutcome(
+                        creation=Creation.UNKNOWN,
+                        detail=(
+                            f"the project {name!r} was created and the list of projects "
+                            "does not show it yet, and the note that would keep the next "
+                            "run from creating a second one could not be saved; check "
+                            "the browser before running again"
+                        ),
+                    )
+                how = "; the page confirmed the press" if confirmed else ""
+                return ProjectOutcome(
+                    creation=Creation.UNKNOWN,
+                    detail=(
+                        f"the project {name!r} was created and the list of projects "
+                        f"does not show it yet{how}"
+                    ),
+                )
+            self._settle(name)
+            return ProjectOutcome(id=found, creation=Creation.CREATED)
 
     async def find_project(self, name: str, deadline: float) -> str | None:
         """The id of the project called `name`, if the page's own list holds it.
@@ -191,42 +315,6 @@ class ProjectUi(UiSteps):
                 op, window, convo_id=convo_id, gizmo_id=gizmo, name=name
             )
         return state
-
-    async def file_into_project(
-        self, convo_id: str, gizmo_id: str, name: str, deadline: float
-    ) -> bool:
-        """Move the conversation into the project, through the page's own UI.
-
-        The chat's menu, its move-to-project entry, the project in the
-        picker -- and then the membership is read back. A move that cannot
-        be seen is not a move, so the answer is false.
-
-        The membership is read BEFORE the move as well: a conversation that
-        is already in the project is not moved again, and a read-back that
-        cannot tell our move from a state we found is no proof at all. A
-        page that cannot say where the conversation lives is not a page to
-        move it on: an unknown membership moves nothing.
-        """
-        async with self.operation(deadline) as op:
-            state = await self._membership_of(
-                op, deadline, convo_id=convo_id, gizmo_id=gizmo_id, name=name
-            )
-            if state is Membership.MEMBER:
-                return True
-            if state is Membership.UNKNOWN:
-                # The page has not shown where the conversation lives. It may
-                # be in the project already, and a move on that ground would
-                # change something this run cannot vouch for.
-                return False
-            if not await op.run_step("menu", convo_id=convo_id, gizmo_id=gizmo_id):
-                return False
-            if not await op.run_step("move", convo_id=convo_id, gizmo_id=gizmo_id):
-                return False
-            if not await op.run_step("pick", name=name, convo_id=convo_id, gizmo_id=gizmo_id):
-                return False
-            return await self._is_member(
-                op, deadline, convo_id=convo_id, gizmo_id=gizmo_id, name=name
-            )
 
     async def _await_list(
         self, op: UiOperation, name: str, deadline: float
@@ -274,7 +362,7 @@ class ProjectUi(UiSteps):
             return as_text(data.get("id")), False
         return None, as_int(data.get("count")) > 1
 
-    async def _create(self, op: UiOperation, name: str, deadline: float) -> bool:
+    async def _create(self, op: UiOperation, name: str, deadline: float) -> tuple[bool, bool]:
         """Create the project through the page's own controls.
 
         Three reads of the page: the new-project control, the name field of
@@ -282,12 +370,62 @@ class ProjectUi(UiSteps):
         that has not appeared yet is waited for; one that fails outright
         ends the creation -- a project made any other way would not be one
         this run can vouch for.
+
+        The answer is whether the create control was PRESSED, and whether
+        the page confirmed it. The create control is the one control that
+        may make a project, so it is the one control whose outcome has to
+        be known: a control that was pressed and never confirmed leaves the
+        run unable to say whether the project exists -- and it is the run
+        that has to remember that.
         """
         if not await op.run_step("open_new", name=name):
-            return False
+            return False, False
         if not await op.run_step("name_field", expect=name, name=name):
+            return False, False
+        try:
+            confirmed, pressed = await op.press_step("confirm", name=name)
+        except Exception:
+            # The create control may have been pressed: the note goes into
+            # the state, so that the next run reconciles it instead of
+            # creating a second project with the same name.
+            self._remember(name)
+            raise
+        return pressed, confirmed
+
+    def _pending(self, name: str) -> PendingProject | None:
+        """The creation of `name` that was never confirmed, if there is one.
+
+        A state that cannot be read is not a state that says nothing
+        happened: it is a state this tool cannot trust, and the run has to
+        say so instead of creating a project that may already be there.
+        """
+        return self._projects.pending(name)
+
+    def _remember(self, name: str) -> bool:
+        """Note that a creation of `name` may have happened.
+
+        The answer is whether the note was kept: a note that could not be
+        written is not a note, and the next run would create a second
+        project with the same name.
+        """
+        try:
+            self._projects.mark(name)
+        except ProjectStateError:
+            # The note could not be written, so the next run cannot
+            # reconcile it. The run that pressed the control has to report
+            # that: a state that cannot be kept is not a state that says
+            # nothing happened.
             return False
-        return await op.run_step("confirm", name=name)
+        return True
+
+    def _settle(self, name: str) -> None:
+        """Forget the creation of `name`: the page shows the project."""
+        try:
+            self._projects.clear(name)
+        except ProjectStateError:
+            # The note stays, and the next run finds the project and tries
+            # again. Nothing is created either way.
+            return
 
     async def _membership_of(self, op: UiOperation, deadline: float, **cfg: str) -> Membership:
         """Where the page says the conversation lives.
@@ -305,17 +443,3 @@ class ProjectUi(UiSteps):
 
         data = await until_read(deadline, attempt, done)
         return _membership(data)
-
-    async def _is_member(self, op: UiOperation, deadline: float, **cfg: str) -> bool:
-        """Is the conversation in the project? Read back from the page.
-
-        A read: it waits for the page to show the membership, and it is
-        asked at least once even when the deadline is gone -- a read changes
-        nothing, and its answer is the one the caller has to report.
-        """
-
-        async def attempt() -> dict[str, Any]:
-            return await op.probe("member", True, **cfg)
-
-        data = await until_read(deadline, attempt, lambda d: _membership(d) is Membership.MEMBER)
-        return _membership(data) is Membership.MEMBER

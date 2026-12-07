@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ...domain.turn import RefreshOutcome, SendOptions
+from ...infrastructure.projects import ProjectState
 from .conversation import Connected, connect
 from .turn import POLL_INTERVAL, TurnRunner
 
@@ -88,6 +89,7 @@ class BrowserOpener:
         connector: str | None = None,
         conversation_id: str | None = None,
         on_latch: Callable[[str], None] | None = None,
+        projects: ProjectState | None = None,
     ) -> None:
         self.binary = binary
         self.session = session
@@ -103,6 +105,9 @@ class BrowserOpener:
         #: A conversation to pin from the first turn (named conversations).
         self.conversation_id = conversation_id
         self.on_latch = on_latch
+        #: What the project flow remembers about a creation it could not
+        #: confirm. The note has to outlive the run that left it.
+        self.projects = projects
 
     async def open(self) -> BrowserSession:
         """Open ChatGPT and return the session."""
@@ -116,6 +121,7 @@ class BrowserOpener:
             cancelled=self.cancelled,
             conversation_id=self.conversation_id,
             on_latch=self.on_latch,
+            projects=self.projects,
         )
         return BrowserSession(
             connected,

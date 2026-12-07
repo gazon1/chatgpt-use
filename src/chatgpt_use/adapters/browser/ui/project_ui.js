@@ -10,9 +10,6 @@
 //   open_new    the new-project control
 //   name_field  the name field of the dialog that control opens
 //   confirm     the dialog's own create control
-//   menu        the chat's own menu
-//   move        that menu's move-to-project entry
-//   pick        the project in the picker, matched by exact name
 //   member      whether the conversation is in the project
 //
 // A step that reports 'wait' has touched nothing: the control it needs
@@ -333,60 +330,6 @@ __CGU_DOM_HELPERS__
     }
     return false;
   };
-  // The container that holds the project's own conversations, when the page
-  // names one that belongs to this project.
-  //
-  // The page has to name the container as a collection of conversations AND
-  // tie it to this project. A container the page merely MARKS as a list is
-  // not enough: an unrelated list of the page -- one that holds a
-  // conversation of this project, say -- is a list of something else, and
-  // the conversation it does not hold proves nothing.
-  //
-  // A collection that is not the project's own does not end the search: a
-  // generic list nested INSIDE the project's own list is not a list of the
-  // project, and the list around it is (review, round eleven).
-  const project_collection = (n) => {
-    for (let area = n; area && area !== document.body; area = area.parentElement) {
-      if (area.matches(PROJECT_AREA)) return null;
-      if (is_convo_collection(area) && belongs_to_project(area)) return area;
-    }
-    return null;
-  };
-  // The one list of a project's own conversations, when the page shows one.
-  //
-  // The list is what the page says it is AND whose it is: a container the
-  // page names as a collection of conversations and that belongs to this
-  // project, holding this project's conversation links. A link that stands
-  // alone -- a link in a message, a link somebody mentioned, a leftover of
-  // an earlier render -- is not a list, and it says nothing about what the
-  // project holds: the absence of the conversation in it is not evidence
-  // either. An unrelated list of the page is not the project's list either:
-  // it holds a conversation of this project, and that is not enough -- the
-  // page never said that it is the list OF this project (review, round
-  // nine).
-  const project_convo_list = (gizmo) => {
-    const links = content_list_links().filter((a) => {
-      const ids = __cguUrlIds(a.getAttribute('href') || '');
-      return ids.project === gizmo && !!ids.conversation;
-    });
-    // The list may have rendered and be empty: a list the page names as a
-    // collection of conversations, that belongs to this project, and that
-    // holds no link at all.
-    if (!links.length) return empty_convo_list() ? [] : null;
-    // The list of every link: the container the page names as a collection
-    // of conversations and that belongs to this project.
-    const areas = [];
-    for (const a of links) {
-      const area = project_collection(a);
-      if (area && areas.indexOf(area) < 0) areas.push(area);
-    }
-    // A container that holds only SOME of the links is a part of the page,
-    // not the list of them. And more than one list says nothing either:
-    // the page does not show THE list of this project.
-    const whole = areas.filter((area) => links.every((a) => area.contains(a)));
-    if (whole.length !== 1) return null;
-    return links.filter((a) => whole[0].contains(a));
-  };
   // The list of a project's conversations, rendered and empty.
   //
   // A list the page NAMES as a collection of conversations, that belongs to
@@ -446,39 +389,39 @@ __CGU_DOM_HELPERS__
     }
     return out;
   };
-  // The collections of the project that hold the conversation IN the
-  // project -- the entries that agree about where it lives.
+  // The collections that are not inside another collection.
   //
-  // Two collections that hold one another are one collection: a list
-  // inside the list around it is not a second rendering of it.
-  const project_holders = (links, gizmo, convo) => {
-    const out = [];
-    for (const area of project_collections()) {
-      const holds = links.some(
-        (a) => {
-          if (!area.contains(a)) return false;
-          const ids = __cguUrlIds(a.getAttribute('href') || '');
-          return ids.project === gizmo && ids.conversation === convo;
-        },
-      );
-      if (holds) out.push(area);
-    }
-    return out.filter((a) => !out.some((b) => b !== a && b.contains(a)));
+  // A collection inside another collection is not a second rendering of
+  // the list: it is a part of the one around it, and the list around it
+  // is the list (review, round eleven).
+  const outermost = (areas) =>
+    areas.filter((a) => !areas.some((b) => b !== a && b.contains(a)));
+  // The list of the conversations of the project, when the page shows one.
+  //
+  // The list is what the page says it is AND whose it is: a container the
+  // page names as a collection of conversations, that belongs to this
+  // project, on the screen and not in a popup. And there has to be ONE of
+  // them. Two containers are not two witnesses: the page may keep one
+  // state and paint it twice, and the DOM cannot tell two renderings of
+  // one state from two states (review, round twenty).
+  //
+  // The list has to have rendered as well: it holds conversations of the
+  // project, or it is the list of this project that holds nothing at all.
+  // A container that has not filled yet says nothing about what the
+  // project holds -- neither about the conversation it does not hold nor
+  // about the one it does.
+  const project_list = (gizmo) => {
+    const areas = outermost(project_collections());
+    if (areas.length !== 1) return null;
+    const area = areas[0];
+    const links = content_list_links().filter((a) => area.contains(a));
+    const mine = links.filter((a) => {
+      const ids = __cguUrlIds(a.getAttribute('href') || '');
+      return ids.project === gizmo && !!ids.conversation;
+    });
+    if (!mine.length && !empty_convo_list()) return null;
+    return {area: area, links: links};
   };
-  // Does any collection of the project hold the conversation under
-  // ANOTHER project?
-  //
-  // Such an entry contradicts the collection it sits in: the page says
-  // the conversation lives elsewhere while the list says it lives here.
-  // A page that contradicts itself says nothing -- and an unknown is not
-  // a not_member.
-  const contradicts = (links, convo) =>
-    project_collections().some((area) =>
-      links.some((a) => {
-        if (!area.contains(a)) return false;
-        return __cguUrlIds(a.getAttribute('href') || '').conversation === convo;
-      }),
-    );
   // Has the page's own list of projects rendered?
   //
   // A sidebar that has not rendered yet says nothing about the name
@@ -659,154 +602,28 @@ __CGU_DOM_HELPERS__
     );
   }
 
-  if (cfg.step === 'menu') {
-    // The menu control is already with the browser.
-    if (__cguActed(cfg.op, 'p-menu:' + cfg.convo)) return JSON.stringify({ok: true});
-    // The menu of THIS conversation: the sidebar entry of that
-    // conversation, and the control inside its own row. Another
-    // conversation's menu is never the one that gets filed.
-    const entries = __cguSidebarConvoLinks(cfg.convo);
-    if (entries.length === 0) {
-      return wait('not_found', 'the page has no entry for the conversation');
-    }
-    if (entries.length > 1) {
-      return fail(
-        'ambiguous',
-        entries.length + ' sidebar entries are the conversation',
-        entries.length,
-      );
-    }
-    const found = __cguMenuButton(entries[0]);
-    if (!found.button) {
-      // The page does not say whose the control is, or says there is one
-      // and cannot use it: the kind carries which of the two it is.
-      return fail(found.kind, 'the conversation has no menu of its own', 0, false, found.why);
-    }
-    __cguMarkRow(cfg.op, cfg.convo, found.scope);
-    // The menu this press opens is ours; a menu that was already open
-    // belongs to somebody else. The button itself is the browser's to
-    // press.
-    __cguArm(cfg.op, 'p-menu', found.button, found.scope);
-    return __cguAct(
-      cfg.op,
-      'p-menu:' + cfg.convo,
-      found.button,
-      __cguEvidence('the conversation ' + cfg.convo, found.why),
-    );
-  }
-
-  if (cfg.step === 'move') {
-    // The entry is already with the browser.
-    if (__cguActed(cfg.op, 'p-move:' + cfg.convo)) return JSON.stringify({ok: true});
-    // The move-to-project entry, in the menu this conversation opened.
-    const popups = __cguOwned(cfg.op, 'p-menu');
-    if (popups.length > 1) {
-      return fail(
-        'ambiguous',
-        popups.length + ' menus could be the chat menu',
-        popups.length,
-      );
-    }
-    const menu = popups[0];
-    if (!menu) return wait('not_found', 'the chat menu has not opened');
-    const hits = __cguPopupHits(
-      menu,
-      '[role="menuitem"], button, [role="option"]',
-      (n) => __cguOnScreen(n) && /move to project|add to project|move to/i.test(__cguText(n)),
-    );
-    if (hits.length === 0) return wait('not_found', 'the chat menu has not opened');
-    if (hits.length > 1) {
-      return fail(
-        'ambiguous',
-        hits.length + ' entries offer to move the chat',
-        hits.length,
-      );
-    }
-    if (!__cguPressable(hits[0])) {
-      return fail('not_actionable', 'the move-to-project entry cannot be pressed');
-    }
-    // The picker this press opens is ours.
-    __cguArm(cfg.op, 'p-move', hits[0], menu);
-    return __cguAct(
-      cfg.op,
-      'p-move:' + cfg.convo,
-      hits[0],
-      __cguEvidence('the chat menu', 'the only entry that offers to move the chat'),
-    );
-  }
-
-  if (cfg.step === 'pick') {
-    // The project is already with the browser.
-    if (__cguActed(cfg.op, 'p-pick:' + cfg.convo)) return JSON.stringify({ok: true});
-    // The project in the picker the move opened, matched by exact name.
-    const popups = __cguOwned(cfg.op, 'p-move');
-    if (popups.length > 1) {
-      return fail(
-        'ambiguous',
-        popups.length + ' pickers could be the project picker',
-        popups.length,
-      );
-    }
-    const picker = popups[0];
-    if (!picker) return wait('not_found', 'the project picker has not opened');
-    const hits = __cguPopupHits(
-      picker,
-      CLICKABLE,
-      (n) => __cguOnScreen(n) && __cguText(n) === cfg.name,
-    );
-    if (hits.length > 1) {
-      return fail(
-        'ambiguous',
-        hits.length + ' entries in the picker are named ' + JSON.stringify(cfg.name),
-        hits.length,
-      );
-    }
-    if (hits.length === 1) {
-      if (!__cguPressable(hits[0])) {
-        return fail('not_actionable', 'the project in the picker cannot be pressed');
-      }
-      return __cguAct(
-        cfg.op,
-        'p-pick:' + cfg.convo,
-        hits[0],
-        __cguEvidence('the project picker', 'the only entry named ' + JSON.stringify(cfg.name)),
-      );
-    }
-    // A picker that has rendered and holds no project with that name is
-    // evidence: another project is not this one. A picker that is still
-    // empty says nothing, and asking again is safe.
-    const shown = __cguPopupHits(picker, CLICKABLE, (n) => __cguOnScreen(n)).length;
-    if (shown === 0) return wait('not_found', 'the project picker has not opened');
-    return fail(
-      'not_found',
-      'the picker holds no project named ' + JSON.stringify(cfg.name),
-      0,
-    );
-  }
-
   if (cfg.step === 'member') {
-    // Membership is the conversation IN the project, and three things can
+    // Membership is the conversation IN the project, and two things can
     // prove it:
     //
     //   1. the page itself is the conversation in the project -- the URL
     //      carries both ids;
     //   2. the page is the conversation, and its own breadcrumb shows
     //      the project it is in -- a link to that project in the
-    //      breadcrumb, not in a message and not in the sidebar;
-    //   3. the page is the project, and the project's own list does NOT
-    //      hold the conversation -- a list that has rendered says what
-    //      the project holds.
+    //      breadcrumb, not in a message and not in the sidebar.
     //
-    // What the list HOLDS is not a proof of its own. An entry that sits
-    // in a rendered collection may be a leftover of an earlier render,
-    // and a leftover looks exactly like a current entry: the page has no
-    // second statement about the conversation to tell the two apart. So
-    // a collection that holds the conversation is an UNKNOWN -- the page
-    // cannot say whether the entry is current -- and an unknown never
-    // moves a conversation (review, round nineteen). A membership is
-    // claimed by the page that IS the conversation, or by the breadcrumb
-    // of its own page: those are the statements about a conversation
-    // that do not come out of a collection.
+    // The LIST of the project cannot prove it, either way. An entry that
+    // sits in a rendered collection may be a leftover of an earlier
+    // render, and a leftover looks exactly like a current entry: the
+    // page has no second statement about the conversation to tell the two
+    // apart. Two renderings of the list do not help either -- the page
+    // may keep ONE state and paint it twice, and the DOM cannot tell two
+    // paintings of one state from two states (review, rounds nineteen and
+    // twenty). So a collection that HOLDS the conversation is an
+    // UNKNOWN, and an unknown never moves a conversation. A membership
+    // is claimed by the page that IS the conversation, or by the
+    // breadcrumb of its own page: those are the statements about a
+    // conversation that do not come out of a collection.
     //
     // A link the app left behind proves nothing: the page is not the
     // project, so a link to the conversation in it is stale.
@@ -868,41 +685,25 @@ __CGU_DOM_HELPERS__
       return answer('unknown');
     }
     if (here.project === cfg.gizmo && !here.conversation) {
-      // The page is the LISTING of the project: its own list holds the
-      // conversation, or it does not -- but only when the page shows a
-      // list at all. The list is the page's own content: the sidebar is
-      // on every page and lists the conversations of every project, so a
-      // link in it says nothing about what THIS project shows. And the
-      // list is what the page says it is: a block of the page that
-      // happens to hold links is not a list, and a link that stands
-      // alone -- in a message, in an unrelated block, left over from an
-      // earlier render -- is not one either: they say nothing about what
-      // the project holds, and the absence of the conversation in them is
-      // not evidence.
-      const collections = project_collections();
-      if (!collections.length) return answer('unknown');
-      const links = content_list_links();
-      const holders = project_holders(links, cfg.gizmo, cfg.convo);
-      if (holders.length > 1) {
-        // Two independent renderings of the conversations of the project
-        // hold the conversation: they agree about it, and a leftover of
-        // an earlier render sits in ONE rendering, not in two.
-        return answer('member');
-      }
-      if (holders.length === 1) {
-        // ONE rendering holds the conversation. The entry may be a
-        // leftover of an earlier render, and nothing on this page tells
-        // a leftover from a current entry: the page says UNKNOWN, and an
-        // unknown never moves a conversation (review, round nineteen).
-        return answer('unknown');
-      }
-      // A collection that holds the conversation under ANOTHER project
-      // contradicts itself: the page says nothing about where the
-      // conversation lives, and nothing is not a not_member.
-      if (contradicts(links, cfg.convo)) return answer('unknown');
-      // The project's own list has rendered -- it holds the other
-      // conversations, or it holds nothing at all -- and it does not hold
-      // this conversation: it is somewhere else.
+      // The page is the LISTING of the project. Its own list is the only
+      // thing on it that speaks about what the project holds -- and only
+      // when the page shows ONE such list, and that list has rendered.
+      // The sidebar is on every page and lists the conversations of every
+      // project, so a link in it says nothing about what THIS project
+      // shows; and a block of the page that happens to hold links is not
+      // a list at all.
+      const list = project_list(cfg.gizmo);
+      if (!list) return answer('unknown');
+      // The list HOLDS the conversation: the page says the conversation
+      // is in the project -- or it says that a leftover of an earlier
+      // render is, and the two look exactly the same. Either way the page
+      // cannot say, and an unknown is not a not_member.
+      const holds = list.links.some(
+        (a) => __cguUrlIds(a.getAttribute('href') || '').conversation === cfg.convo,
+      );
+      if (holds) return answer('unknown');
+      // The list is the list of this project, it has rendered, and it does
+      // not hold this conversation: it is somewhere else.
       return answer('not_member');
     }
     // The page is about neither of them -- or it is a CONVERSATION of the

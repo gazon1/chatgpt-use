@@ -20,7 +20,7 @@ from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation_title import ConversationTitleUi
 from chatgpt_use.adapters.browser.project_ui import ProjectUi
 from chatgpt_use.adapters.browser.scripts import MIN_BUDGET
-from chatgpt_use.adapters.browser.ui_steps import UiOperation
+from chatgpt_use.adapters.browser.ui_steps import CLEANUP_BUDGET, UiOperation
 
 #: The selector of a target, with the operation's id in it. The id is
 #: random, so the answers write a placeholder and the port fills in the
@@ -60,6 +60,8 @@ class RecordingPort:
         self.steps: list[str] = []
         #: The operation every call belonged to, in order.
         self.ops: list[str] = []
+        #: The budget every call was given, in order.
+        self.budgets: list[float] = []
 
     async def __call__(self, script: str, timeout: float) -> Any:
         step = re.search(r'step: "([a-z_]+)"', script)
@@ -68,6 +70,7 @@ class RecordingPort:
         assert op is not None, script
         self.steps.append(step.group(1))
         self.ops.append(op.group(1))
+        self.budgets.append(timeout)
         queue = self.answers.get(step.group(1))
         if not queue:
             return {"ok": False, "error": f"no answer for {step.group(1)}"}
@@ -129,40 +132,14 @@ def test_two_project_workflows_in_a_row_are_two_operations() -> None:
     port = RecordingPort({"lookup": [{"ok": True, "id": "gizmo-1", "count": 1}]})
     ui = ProjectUi(port)
 
-    assert asyncio.run(ui.ensure_project("chatgpt-use", _deadline())) == ("gizmo-1", False)
-    assert asyncio.run(ui.ensure_project("chatgpt-use", _deadline())) == ("gizmo-1", False)
+    first = asyncio.run(ui.ensure_project("chatgpt-use", _deadline()))
+    second = asyncio.run(ui.ensure_project("chatgpt-use", _deadline()))
+
+    assert first.id == "gizmo-1"
+    assert second.id == "gizmo-1"
 
     assert len(set(port.ops)) == 2, "the two workflows shared one operation"
     assert port.steps == ["lookup", "cleanup", "lookup", "cleanup"]
-
-
-def test_one_conversation_in_two_projects_is_two_operations() -> None:
-    """The same conversation, filed into two projects, is two operations.
-
-    The conversation's id is the same in both, and so is the name of the
-    menu step -- but the operation's id is not, so the second filing does
-    not mistake the first one's press for its own.
-    """
-    port = RecordingPort(
-        {
-            "member": [
-                {"ok": True, "member": False, "state": "not_member"},
-                {"ok": True, "member": True, "state": "member"},
-                {"ok": True, "member": False, "state": "not_member"},
-                {"ok": True, "member": True, "state": "member"},
-            ],
-            "menu": [{"ok": True}],
-            "move": [{"ok": True}],
-            "pick": [{"ok": True, "count": 1}],
-        }
-    )
-    ui = ProjectUi(port)
-
-    assert asyncio.run(ui.file_into_project("convo-1", "gizmo-1", "chatgpt-use", _deadline()))
-    assert asyncio.run(ui.file_into_project("convo-1", "gizmo-2", "chatgpt-use", _deadline()))
-
-    assert len(set(port.ops)) == 2, "the two filings shared one operation"
-    assert port.steps.count("menu") == 2, "the second filing asked for its own menu"
 
 
 def test_a_rename_that_failed_does_not_stop_the_next_one() -> None:
@@ -191,12 +168,14 @@ def test_an_operation_gives_its_state_back_even_when_it_failed() -> None:
     assert port.ops[0] == port.ops[1], "the cleanup cleaned up somebody else's state"
 
 
-def test_an_operation_that_ran_out_of_time_leaves_the_page_alone() -> None:
-    """A cleanup is a change, and a change is not made after the deadline.
+def test_an_operation_that_ran_out_of_time_still_gives_its_state_back() -> None:
+    """The cleanup is asked even when the deadline is gone.
 
-    The state the operation leaves behind stays on the page, and that is
-    safe: every target and every popup carries the id of the operation
-    that made it, so the next operation does not take it for its own.
+    The cleanup presses nothing: it only takes back the names the
+    operation left on the page. An operation that expired with its state
+    still in the page's global object would leave it there for as long as
+    the tab lives, and every expired operation would leave another entry
+    and another set of markers behind.
     """
     port = RecordingPort({"menu": [{"ok": True}]})
 
@@ -205,7 +184,48 @@ def test_an_operation_that_ran_out_of_time_leaves_the_page_alone() -> None:
     )
 
     assert spent is False
-    assert "cleanup" not in port.steps, "the page was changed after the deadline was gone"
+    assert port.steps == ["cleanup"], "the operation did not give its state back"
+
+
+def test_the_cleanup_gets_a_budget_of_its_own() -> None:
+    """The cleanup is bounded, and it is not the deadline of the work.
+
+    The cleanup may not outlive the run that asked for it, and it may
+    not take the budget of the operation: a step of the flow that is
+    still working gets what is left of the deadline, and the cleanup gets
+    a short budget of its own.
+    """
+    port = RecordingPort({"menu": [{"ok": True}]})
+
+    assert asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline())) is False
+
+    cleanup = port.budgets[-1]
+    assert cleanup == CLEANUP_BUDGET, "the cleanup did not get the budget of its own"
+    assert cleanup <= 5.0, "the cleanup may not outlive the run that asked for it"
+
+
+def test_a_cleanup_that_cannot_ask_the_page_does_not_fail_the_operation() -> None:
+    """A browser that cannot answer leaves the markers, and the run goes on.
+
+    The cleanup is not the work of the operation: an operation that is
+    over is over whether the page answered or not. The markers stay where
+    they are -- every one of them carries the id of the operation that
+    made it, so the next operation does not take it for its own -- and
+    the Python side holds no reference to them.
+    """
+
+    class BrokenPort(RecordingPort):
+        async def __call__(self, script: str, timeout: float) -> Any:
+            if 'step: "cleanup"' in script:
+                self.steps.append("cleanup")
+                raise OSError("the browser is gone")
+            return await super().__call__(script, timeout)
+
+    port = BrokenPort({"menu": [{"ok": True}]})
+
+    assert asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline())) is False
+
+    assert port.steps[-1] == "cleanup", "the cleanup was not asked"
 
 
 def test_a_control_the_page_cannot_see_is_not_pressed() -> None:
@@ -344,7 +364,9 @@ def test_a_change_with_less_than_the_floor_is_not_started() -> None:
     The browser adapter raises every budget below the floor to it, so a
     change that is started with less than the floor runs past the deadline
     it was given. A deadline that is nearly gone starts no change at all:
-    neither the step, nor the cleanup.
+    neither the step, nor anything the user could see. The cleanup is
+    still asked -- it presses nothing, and it only takes back the names
+    the operation left on the page.
     """
     port = RecordingPort({"menu": [{"ok": True}]})
 
@@ -353,7 +375,7 @@ def test_a_change_with_less_than_the_floor_is_not_started() -> None:
     )
 
     assert renamed is False
-    assert port.steps == [], "the page was asked to change something it had no time for"
+    assert port.steps == ["cleanup"], "the page was asked to change something it had no time for"
 
 
 def test_a_press_with_less_than_the_floor_is_not_made() -> None:

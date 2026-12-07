@@ -21,7 +21,7 @@ import pytest
 
 from chatgpt_use.adapters.browser.conversation import Conversation
 from chatgpt_use.adapters.browser.page import SEND_BUTTON_SELECTOR
-from chatgpt_use.adapters.browser.project_ui import Membership
+from chatgpt_use.adapters.browser.project_ui import Creation, Membership, ProjectOutcome
 from chatgpt_use.adapters.browser.turn import (
     EXPIRED_DIALOG_WINDOW,
     EXPIRED_RECOVERY_GRACE,
@@ -679,13 +679,8 @@ class FakePage:
     async def open_project_in_place(self, gizmo_id: str, timeout: float) -> bool:
         return True
 
-    async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
-        return None
-
-    async def file_into_project(
-        self, convo_id: str, gizmo_id: str, name: str, timeout: float
-    ) -> bool:
-        return True
+    async def ensure_project(self, name: str, timeout: float) -> ProjectOutcome:
+        return ProjectOutcome(creation=Creation.NOT_CREATED)
 
     async def find_project(self, name: str, timeout: float) -> str | None:
         return None

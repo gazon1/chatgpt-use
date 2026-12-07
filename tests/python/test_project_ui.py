@@ -2,8 +2,8 @@
 
 The DOM fixtures live in scripts/dom-fixtures.mjs; what is tested here is
 the flow around them: the lookup that must not pick a similar name, the
-creation that must reuse an existing project, the filing that must be
-verified, and the failures that must happen before the prompt is sent.
+creation that must reuse an existing project, the creation nobody saw, and
+the failures that must happen before the prompt is sent.
 """
 
 from __future__ import annotations
@@ -19,12 +19,44 @@ from chatgpt_use.adapters.browser import page as page_module
 from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation import Conversation, enter_project
 from chatgpt_use.adapters.browser.page import ChromeUsePage
+from chatgpt_use.adapters.browser.project_ui import Creation, Membership, ProjectOutcome
 from chatgpt_use.domain.errors import AppError, Submitted
 from chatgpt_use.domain.turn import Deadline
+from chatgpt_use.infrastructure.projects import ProjectState
 
 #: Where the page's own scripts live: the probes in `js/` and the two
 #: UI flows' scripts in `ui/`.
 JS_DIRS = [Path(page_module.__file__).parent / "js", Path(page_module.__file__).parent / "ui"]
+
+#: The selector of a target, with the operation's id in it. The id is
+#: random, so the answers write a placeholder and the page fills in the id
+#: of the operation the call belonged to.
+TARGET = '[data-cgu-target="a{op}-1"]'
+
+
+def proof(selector: str, **overrides: Any) -> dict[str, Any]:
+    """The proof of the control a step chose."""
+    found = {
+        "found": True,
+        "unique": True,
+        "visible": True,
+        "owner": "the project list",
+        "why": "the only one",
+        "selector": selector,
+    }
+    found.update(overrides)
+    return found
+
+
+def _with_op(answer: Any, op_id: str) -> Any:
+    """Put the operation's id into the selectors the answer names."""
+    if isinstance(answer, dict):
+        return {key: _with_op(value, op_id) for key, value in answer.items()}
+    if isinstance(answer, list):
+        return [_with_op(value, op_id) for value in answer]
+    if isinstance(answer, str):
+        return answer.replace("{op}", op_id)
+    return answer
 
 
 class FakeChrome:
@@ -42,11 +74,15 @@ class FakeChrome:
         self.steps: list[str] = []
         #: The timeout every step was given, in order.
         self.timeouts: list[float] = []
+        #: The controls the browser was asked to press, in order.
+        self.clicks: list[str] = []
 
     async def eval(self, js: str, *, timeout: float) -> Any:
         found = re.search(r'step: "([a-z_]+)"', js)
         assert found is not None, js
         step = found.group(1)
+        op = re.search(r'op: "([a-z0-9]*)"', js)
+        assert op is not None, js
         self.steps.append(step)
         self.timeouts.append(timeout)
         delay = self.sleeps.get(step)
@@ -55,7 +91,34 @@ class FakeChrome:
         queue = self.answers.get(step)
         if not queue:
             return {"ok": False, "error": f"no answer for {step}"}
-        return queue.pop(0) if len(queue) > 1 else queue[0]
+        return _with_op(queue.pop(0) if len(queue) > 1 else queue[0], op.group(1))
+
+    async def click(self, selector: str, timeout: float) -> None:
+        """The browser pressing a control the page proved."""
+        self.clicks.append(selector)
+
+
+def _create_answers(**extra: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """The answers of a creation that goes through.
+
+    The create control is handed to the browser the way the page hands it
+    over: with the proof of what it is. The browser presses it, and the
+    step is asked again -- and then the page says it is done.
+    """
+    answers: dict[str, list[dict[str, Any]]] = {
+        "open_new": [{"ok": True}],
+        "name_field": [{"ok": True, "value": "chatgpt-use"}],
+        "confirm": [
+            {
+                "ok": False,
+                "act": {"selector": TARGET, "action": "click"},
+                "evidence": proof(TARGET),
+            },
+            {"ok": True},
+        ],
+    }
+    answers.update(extra)
+    return answers
 
 
 @pytest.fixture(autouse=True)
@@ -67,43 +130,52 @@ def _no_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_an_existing_project_is_reused_and_nothing_is_created() -> None:
     chrome = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-1", "count": 1}]})
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved == ("gizmo-1", False)
+    assert outcome.id == "gizmo-1"
+    assert outcome.creation is Creation.NOT_CREATED
     assert chrome.steps == ["lookup", "cleanup"], "the operation gives its state back"
 
 
 def test_a_missing_project_is_created_and_read_back() -> None:
     chrome = FakeChrome(
-        {
-            "lookup": [
+        _create_answers(
+            lookup=[
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
-            ],
-            "open_new": [{"ok": True}],
-            "name_field": [{"ok": True, "value": "chatgpt-use"}],
-            "confirm": [{"ok": True}],
-        }
+            ]
+        )
     )
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved == ("gizmo-2", True)
-    assert chrome.steps == ["lookup", "open_new", "name_field", "confirm", "lookup", "cleanup"]
+    assert outcome.id == "gizmo-2"
+    assert outcome.creation is Creation.CREATED
+    assert chrome.steps == [
+        "lookup",
+        "open_new",
+        "name_field",
+        "confirm",
+        "confirm",
+        "lookup",
+        "cleanup",
+    ]
+    assert len(chrome.clicks) == 1, "the create control was pressed once"
 
 
 def test_two_projects_with_one_name_are_ambiguous_and_not_a_project() -> None:
     chrome = FakeChrome({"lookup": [{"ok": False, "error": "ambiguous", "count": 2}]})
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved is None
+    assert outcome.id == ""
+    assert outcome.creation is Creation.NOT_CREATED
     assert "open_new" not in chrome.steps, "an ambiguous name must not create a project"
 
 
@@ -115,108 +187,84 @@ def test_a_creation_that_cannot_happen_is_a_failure() -> None:
         }
     )
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved is None
+    assert outcome.id == ""
+    assert outcome.creation is Creation.NOT_CREATED
+    assert chrome.clicks == [], "nothing was pressed"
 
 
 def test_a_list_that_has_not_rendered_creates_nothing() -> None:
     """The absence of the name is evidence only in a list that is there."""
     chrome = FakeChrome({"lookup": [{"ok": False, "error": "no project", "count": 0}]})
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.01)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved is None
+    assert outcome.creation is Creation.UNKNOWN
     assert "open_new" not in chrome.steps, "a list that never rendered proves nothing"
 
 
 def test_the_lookup_waits_for_the_list_to_render() -> None:
     """A sidebar that renders late is waited for, not taken for an empty list."""
     chrome = FakeChrome(
-        {
-            "lookup": [
+        _create_answers(
+            lookup=[
                 {"ok": False, "error": "no project", "count": 0},
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
-            ],
-            "open_new": [{"ok": True}],
-            "name_field": [{"ok": True, "value": "chatgpt-use"}],
-            "confirm": [{"ok": True}],
-        }
+            ]
+        )
     )
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved == ("gizmo-2", True)
+    assert outcome.id == "gizmo-2"
+    assert outcome.creation is Creation.CREATED
     assert chrome.steps == [
         "lookup",
         "lookup",
         "open_new",
         "name_field",
         "confirm",
+        "confirm",
         "lookup",
         "cleanup",
     ]
 
 
-def test_a_filing_counts_only_when_the_membership_can_be_seen() -> None:
-    chrome = FakeChrome(
-        {
-            "menu": [{"ok": True}],
-            "move": [{"ok": True}],
-            "pick": [{"ok": True, "count": 1}],
-            "member": [
-                {"ok": True, "member": False, "state": "not_member"},
-                {"ok": True, "member": True, "state": "member"},
-            ],
-        }
-    )
-
-    filed = asyncio.run(
-        ChromeUsePage(chrome).file_into_project(  # ty: ignore[invalid-argument-type]
-            "convo-1", "gizmo-1", "chatgpt-use", 5.0
-        )
-    )
-
-    assert filed is True
-    # The membership is read first: a read-back that cannot tell our move
-    # from the state we found is no proof at all.
-    assert chrome.steps == ["member", "menu", "move", "pick", "member", "cleanup"]
-
-
 def test_a_step_that_touched_nothing_is_asked_again() -> None:
     """A `wait` answer means nothing was clicked, so asking again is safe."""
     chrome = FakeChrome(
-        {
-            "lookup": [
+        _create_answers(
+            lookup=[
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
             ],
-            "open_new": [
+            open_new=[
                 {"ok": False, "error": "the dialog has not opened", "wait": True},
                 {"ok": True},
             ],
-            "name_field": [{"ok": True, "value": "chatgpt-use"}],
-            "confirm": [{"ok": True}],
-        }
+        )
     )
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved == ("gizmo-2", True)
+    assert outcome.id == "gizmo-2"
+    assert outcome.creation is Creation.CREATED
     assert chrome.steps == [
         "lookup",
         "open_new",
         "open_new",
         "name_field",
+        "confirm",
         "confirm",
         "lookup",
         "cleanup",
@@ -232,11 +280,11 @@ def test_a_step_that_may_have_clicked_is_not_asked_again() -> None:
         }
     )
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved is None
+    assert outcome.id == ""
     assert chrome.steps == [
         "lookup",
         "open_new",
@@ -247,28 +295,26 @@ def test_a_step_that_may_have_clicked_is_not_asked_again() -> None:
 def test_a_created_project_is_waited_for_and_never_created_twice() -> None:
     """The create happens once; afterwards the name is waited for."""
     chrome = FakeChrome(
-        {
-            "lookup": [
+        _create_answers(
+            lookup=[
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": False, "error": "no project", "count": 0, "ready": True},
                 {"ok": True, "id": "gizmo-2", "count": 1},
-            ],
-            "open_new": [{"ok": True}],
-            "name_field": [{"ok": True, "value": "chatgpt-use"}],
-            "confirm": [{"ok": True}],
-        }
+            ]
+        )
     )
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved == ("gizmo-2", True)
+    assert outcome.id == "gizmo-2"
     assert chrome.steps.count("open_new") == 1, "a project is created once"
     assert chrome.steps == [
         "lookup",
         "open_new",
         "name_field",
+        "confirm",
         "confirm",
         "lookup",
         "lookup",
@@ -277,25 +323,85 @@ def test_a_created_project_is_waited_for_and_never_created_twice() -> None:
 
 
 def test_a_created_project_the_page_never_shows_is_not_a_project() -> None:
-    """A project that cannot be seen is not one this run can vouch for."""
+    """A project that cannot be seen is not one this run can vouch for.
+
+    The create control was pressed, so the project MAY be there: the run
+    says so, and it does not say that it is not.
+    """
     chrome = FakeChrome(
-        {
-            "lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}],
-            "open_new": [{"ok": True}],
-            "name_field": [{"ok": True, "value": "chatgpt-use"}],
-            "confirm": [{"ok": True}],
-        }
+        _create_answers(
+            lookup=[{"ok": False, "error": "no project", "count": 0, "ready": True}],
+        )
     )
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.5)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved is None
+    assert outcome.id == ""
+    assert outcome.creation is Creation.UNKNOWN
     assert chrome.steps.count("open_new") == 1, "the create is not repeated"
 
 
-def test_a_membership_the_page_cannot_say_moves_nothing() -> None:
+def test_a_run_after_an_unconfirmed_creation_does_not_create_a_second_project() -> None:
+    """A creation nobody saw is not created again by the next run.
+
+    The first run pressed the create control and the page never showed the
+    project. The next run reconciles that: it looks the name up, and if the
+    list does not hold it, it says that it cannot tell -- instead of
+    pressing Create a second time and leaving two projects with one name.
+    """
+    projects = ProjectState()
+    first = FakeChrome(
+        _create_answers(
+            lookup=[{"ok": False, "error": "no project", "count": 0, "ready": True}],
+        )
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(first, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 0.5
+        )
+    )
+
+    assert outcome.creation is Creation.UNKNOWN
+    assert first.clicks, "the create control was pressed"
+
+    second = FakeChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]}
+    )
+
+    again = asyncio.run(
+        ChromeUsePage(second, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert again.creation is Creation.UNKNOWN
+    assert "a run of" in again.detail, again.detail
+    assert second.clicks == [], "a second project with the same name was created"
+    assert "open_new" not in second.steps, "the create control was pressed again"
+
+
+def test_a_project_that_shows_up_later_settles_the_pending_creation() -> None:
+    """The note is forgotten once the page shows the project."""
+    projects = ProjectState()
+    projects.mark("chatgpt-use")
+
+    chrome = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-2", "count": 1}]})
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.id == "gizmo-2"
+    assert outcome.creation is Creation.NOT_CREATED
+    assert projects.pending("chatgpt-use") is None, "the note was not settled"
+
+
+def test_a_membership_the_page_cannot_say_is_an_unknown() -> None:
     """An unknown membership is not a "not in the project".
 
     The page has not shown where the conversation lives. It may be in the
@@ -304,73 +410,67 @@ def test_a_membership_the_page_cannot_say_moves_nothing() -> None:
     """
     chrome = FakeChrome(
         {
-            "menu": [{"ok": True}],
-            "move": [{"ok": True}],
-            "pick": [{"ok": True, "count": 1}],
+            "lookup": [{"ok": True, "id": "gizmo-1", "count": 1}],
             "member": [{"ok": True, "member": False, "state": "unknown"}],
         }
     )
 
-    filed = asyncio.run(
-        ChromeUsePage(chrome).file_into_project(  # ty: ignore[invalid-argument-type]
-            "convo-1", "gizmo-1", "chatgpt-use", 5.0
+    state = asyncio.run(
+        ChromeUsePage(chrome).verify_membership(  # ty: ignore[invalid-argument-type]
+            "convo-1", "chatgpt-use", 0.05
         )
     )
 
-    assert filed is False
-    assert "menu" not in chrome.steps, "the conversation was moved on an unknown membership"
+    assert state is Membership.UNKNOWN
+    assert chrome.steps[:3] == ["lookup", "cleanup", "member"]
 
 
-def test_a_membership_that_cannot_be_seen_is_not_a_filing() -> None:
+def test_a_conversation_in_the_project_is_a_member() -> None:
     chrome = FakeChrome(
         {
-            "menu": [{"ok": True}],
-            "move": [{"ok": True}],
-            "pick": [{"ok": True, "count": 1}],
+            "lookup": [{"ok": True, "id": "gizmo-1", "count": 1}],
+            "member": [{"ok": True, "member": True, "state": "member"}],
+        }
+    )
+
+    state = asyncio.run(
+        ChromeUsePage(chrome).verify_membership(  # ty: ignore[invalid-argument-type]
+            "convo-1", "chatgpt-use", 5.0
+        )
+    )
+
+    assert state is Membership.MEMBER
+
+
+def test_a_conversation_in_another_project_is_not_a_member() -> None:
+    chrome = FakeChrome(
+        {
+            "lookup": [{"ok": True, "id": "gizmo-1", "count": 1}],
             "member": [{"ok": True, "member": False, "state": "not_member"}],
         }
     )
 
-    filed = asyncio.run(
-        ChromeUsePage(chrome).file_into_project(  # ty: ignore[invalid-argument-type]
-            "convo-1", "gizmo-1", "chatgpt-use", 0.05
+    state = asyncio.run(
+        ChromeUsePage(chrome).verify_membership(  # ty: ignore[invalid-argument-type]
+            "convo-1", "chatgpt-use", 5.0
         )
     )
 
-    assert filed is False
+    assert state is Membership.NOT_MEMBER
 
 
-def test_a_conversation_already_in_the_project_is_not_moved_again() -> None:
-    """It is filed already, so there is nothing to move -- and a move would
-    make the read-back prove nothing."""
-    chrome = FakeChrome({"member": [{"ok": True, "member": True, "state": "member"}]})
+def test_a_project_that_cannot_be_found_makes_the_membership_unknown() -> None:
+    """Without the project there is nothing to compare the page with."""
+    chrome = FakeChrome({"lookup": [{"ok": False, "error": "no project", "count": 0}]})
 
-    filed = asyncio.run(
-        ChromeUsePage(chrome).file_into_project(  # ty: ignore[invalid-argument-type]
-            "convo-1", "gizmo-1", "chatgpt-use", 5.0
+    state = asyncio.run(
+        ChromeUsePage(chrome).verify_membership(  # ty: ignore[invalid-argument-type]
+            "convo-1", "chatgpt-use", 5.0
         )
     )
 
-    assert filed is True
-    assert chrome.steps == ["member", "cleanup"], "the conversation was moved again"
-
-
-def test_a_name_the_page_rewrote_is_not_a_project() -> None:
-    """The page holds another name: the create control is not pressed."""
-    chrome = FakeChrome(
-        {
-            "lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}],
-            "open_new": [{"ok": True}],
-            "name_field": [{"ok": True, "value": "chatgpt-use DEV"}],
-        }
-    )
-
-    resolved = asyncio.run(
-        ChromeUsePage(chrome).ensure_project("chatgpt-use", 5.0)  # ty: ignore[invalid-argument-type]
-    )
-
-    assert resolved is None
-    assert "confirm" not in chrome.steps, "the create control was pressed with another name"
+    assert state is Membership.UNKNOWN
+    assert "member" not in chrome.steps
 
 
 # -- the deadline is absolute -----------------------------------------------
@@ -382,11 +482,11 @@ def test_a_deadline_that_is_gone_stops_the_create() -> None:
         {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]}
     )
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.0)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved is None
+    assert outcome.id == ""
     assert "open_new" not in chrome.steps, "the create control was clicked after the deadline"
 
 
@@ -402,24 +502,29 @@ def test_a_deadline_that_is_gone_stops_the_dialog() -> None:
         sleeps={"name_field": 0.1},
     )
 
-    resolved = asyncio.run(
+    outcome = asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.05)  # ty: ignore[invalid-argument-type]
     )
 
-    assert resolved is None
+    assert outcome.id == ""
     assert "confirm" not in chrome.steps, "the create control was clicked after the deadline"
 
 
 def test_a_step_is_never_given_more_than_what_is_left() -> None:
-    """The browser gets the rest of the budget, not a floor of its own."""
+    """The browser gets the rest of the budget, not a floor of its own.
+
+    The cleanup is the one exception: it is not work, it is giving back
+    what the operation left on the page, and it has a budget of its own.
+    """
     chrome = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-1", "count": 1}]})
 
     asyncio.run(
         ChromeUsePage(chrome).ensure_project("chatgpt-use", 0.2)  # ty: ignore[invalid-argument-type]
     )
 
-    assert chrome.timeouts
-    assert max(chrome.timeouts) <= 0.2, f"a step was given a budget of its own: {chrome.timeouts}"
+    work = [t for step, t in zip(chrome.steps, chrome.timeouts, strict=True) if step != "cleanup"]
+    assert work
+    assert max(work) <= 0.2, f"a step was given a budget of its own: {chrome.timeouts}"
 
 
 class FakeProjectPage:
@@ -430,13 +535,15 @@ class FakeProjectPage:
     conversation cannot be born in.
     """
 
-    def __init__(self, resolved: tuple[str, bool] | None, *, loads: bool = True) -> None:
-        self.resolved = resolved
+    def __init__(self, outcome: ProjectOutcome | None, *, loads: bool = True) -> None:
+        self.outcome = outcome
         self.loads = loads
         self.opened: list[str] = []
 
-    async def ensure_project(self, name: str, timeout: float) -> tuple[str, bool] | None:
-        return self.resolved
+    async def ensure_project(self, name: str, timeout: float) -> ProjectOutcome:
+        if self.outcome is None:
+            return ProjectOutcome(creation=Creation.NOT_CREATED, detail="no project")
+        return self.outcome
 
     async def open_project_in_place(self, gizmo_id: str, timeout: float) -> bool:
         return self.loads
@@ -466,13 +573,39 @@ def test_a_project_that_cannot_be_found_is_a_failure_and_not_a_plain_chat() -> N
     assert page.opened == [], "the run must not go on in a chat without the project"
 
 
+def test_an_unconfirmed_creation_stops_the_run_before_the_prompt() -> None:
+    """A creation nobody saw is not a project to file the conversation into.
+
+    The project may exist: the run cannot say that it does not, and it does
+    not create a second one to find out.
+    """
+    page = FakeProjectPage(
+        ProjectOutcome(creation=Creation.UNKNOWN, detail="the list of projects did not render")
+    )
+    conversation = Conversation(page, project="chatgpt-use")  # ty: ignore[invalid-argument-type]
+
+    with pytest.raises(AppError) as raised:
+        asyncio.run(
+            enter_project(
+                conversation,
+                page,  # ty: ignore[invalid-argument-type]
+                "chatgpt-use",
+                Deadline.in_seconds(5.0),
+            )
+        )
+
+    assert raised.value.submitted is Submitted.no
+    assert "no second project" in raised.value.message
+    assert page.opened == [], "the run went on without a project to file into"
+
+
 def test_a_project_page_that_does_not_load_stops_the_run_before_the_prompt() -> None:
     """The conversation must be born inside the project, so nothing is sent.
 
     There is no plain-chat fallback: a chat outside the project would
     answer a different question than the one that was asked.
     """
-    page = FakeProjectPage(("gizmo-1", False), loads=False)
+    page = FakeProjectPage(ProjectOutcome(id="gizmo-1", creation=Creation.NOT_CREATED), loads=False)
     conversation = Conversation(page, project="chatgpt-use")  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(AppError) as raised:

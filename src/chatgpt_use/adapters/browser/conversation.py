@@ -33,10 +33,11 @@ from typing import Any
 from ...domain.errors import AppError, ErrorKind, Submitted
 from ...domain.models import validate_conversation_id
 from ...domain.turn import Deadline, convo_drift
+from ...infrastructure.projects import ProjectState
 from .chrome_use import ChromeUse, is_explicit_profile, profile_candidates
 from .page import ChromeUsePage, Page
 from .profiles import detect_logged_in_profiles
-from .project_ui import Membership
+from .project_ui import Creation, Membership
 
 __all__ = [
     "RATE_LIMIT_MSG",
@@ -246,6 +247,7 @@ async def connect(
     cancelled: Callable[[], bool] | None = None,
     conversation_id: str | None = None,
     on_latch: Callable[[str], None] | None = None,
+    projects: ProjectState | None = None,
 ) -> Connected:
     """Open ChatGPT in the session's tab and make sure it is usable.
 
@@ -259,10 +261,14 @@ async def connect(
 
     `conversation_id` pins the session to an existing ChatGPT conversation:
     the tab is moved to it before the first turn, instead of starting fresh.
+
+    `projects` is what the project flow remembers about a creation it could
+    not confirm. It is passed in rather than built here, so that the note
+    lives in the state directory the whole tool shares.
     """
     say = progress or (lambda _message: None)
     chrome = ChromeUse(binary, session, cancelled=cancelled)
-    page = ChromeUsePage(chrome)
+    page = ChromeUsePage(chrome, projects)
     conversation = Conversation(page, project=project, on_latch=on_latch)
     deadline = Deadline.in_seconds(timeout)
     convo_id = validate_conversation_id(conversation_id) if conversation_id else None
@@ -504,16 +510,27 @@ async def enter_project(
     name = project.strip()
     if not name:
         return
-    resolved = await page.ensure_project(name, deadline.bounded(30.0, "resolving the project"))
-    if resolved is None:
+    outcome = await page.ensure_project(name, deadline.bounded(30.0, "resolving the project"))
+    if outcome.creation is Creation.UNKNOWN:
+        # The creation may have happened and nobody saw it. That is not a
+        # project that does not exist, and it is not a reason to make a
+        # second one: the run stops and says what it cannot tell.
+        raise AppError(
+            ErrorKind.error,
+            f"the ChatGPT project {name!r} could not be confirmed: {outcome.detail}; "
+            "no second project with that name is created, so the conversation "
+            "cannot be filed into it",
+            submitted=Submitted.no,
+        )
+    if not outcome.id:
         raise AppError(
             ErrorKind.error,
             f"the ChatGPT project {name!r} could not be found or created through the "
             "ChatGPT UI, so the conversation cannot be filed into it",
             submitted=Submitted.no,
         )
-    gizmo, created = resolved
-    say(f"using project {name!r}" + (" (created)" if created else ""))
+    gizmo = outcome.id
+    say(f"using project {name!r}" + (" (created)" if outcome.creation is Creation.CREATED else ""))
     if not await _open_project_page(page, gizmo, deadline):
         # The conversation is not born in the project, so nothing is sent:
         # a chat outside the project would answer a different question.

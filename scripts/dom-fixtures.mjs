@@ -100,11 +100,12 @@ const assertUserTurns = (run, turns, texts) => {
 
 // The conversations of a project, rendered TWICE.
 //
-// Two collections that are not one inside the other are two independent
-// renderings of the same list, and two renderings that agree about a
-// conversation are the corroboration that one rendering cannot give: a
-// leftover of an earlier render sits in ONE of them, not in both (review,
-// round nineteen).
+// Two collections that are not one inside the other may be two paintings
+// of ONE state: the page may keep one cache and render it twice, and the
+// DOM cannot tell that apart from two independent snapshots. So the
+// number of containers is never a proof -- two renderings that agree
+// about a conversation prove nothing that one rendering does not (review,
+// round twenty).
 const twice = (items, label = "chatgpt-use conversations", id = "gizmo-1") => {
   const identity = id ? ` data-project-id="${id}"` : "";
   return `
@@ -1332,50 +1333,21 @@ test("project create: the sidebar's search box is never taken for the name field
 
 test("project create: a control that is not there is reported, not worked around", () => {
   const run = page(`<nav></nav>`);
-  for (const step of ["open_new", "name_field", "confirm", "menu", "move", "pick"]) {
+  for (const step of ["open_new", "name_field", "confirm"]) {
     const answer = project(run, {step, name: "chatgpt-use"});
     assert.equal(answer.ok, false, step);
     assert.ok(answer.error, step);
   }
 });
 
-test("filing: the chat menu, the move entry, the picker and the membership", () => {
-  const run = page(`<nav><div class="row">
-      <a href="/c/${CHAT_CONVO}">The chat</a>
-      <button aria-label="More" aria-controls="chat-menu">…</button>
-    </div></nav>
-    <div role="menu" id="chat-menu" hidden><button role="menuitem" aria-controls="project-picker">Move to project</button></div>
-    <div role="dialog" id="project-picker" hidden><button>chatgpt-use</button><button>chatgpt-use DEV</button></div>`);
-  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
-    run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
-  });
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
-  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => {
-    run.doc.querySelector('[role="dialog"]').removeAttribute("hidden");
-  });
-  assert.equal(project(run, {step: "move"}).ok, true);
-  run.doc.querySelector('[role="dialog"] button').addEventListener("click", () => {
-    run.window.history.pushState({}, "", "/g/gizmo-1/c/" + CHAT_CONVO);
-  });
-  const picked = project(run, {step: "pick", name: "chatgpt-use"});
-  assert.equal(picked.ok, true, JSON.stringify(picked));
-  const member = project(run, {
-    step: "member",
-    name: "chatgpt-use",
-    convo: CHAT_CONVO,
-    gizmo: "gizmo-1",
-  });
-  assert.equal(member.member, true, JSON.stringify(member));
-});
-
-test("filing: the conversation's own menu is opened, not another one's", () => {
+test("the conversation's own menu is opened, not another one's", () => {
   const run = page(`<nav>
       <div class="row"><a href="/c/aaaaaaaa-1111-2222-3333-444444444444">Other chat</a>
         <button aria-label="More">…</button></div>
       <div class="row"><a href="/c/${CHAT_CONVO}">The chat</a>
         <button aria-label="More">…</button></div>
     </nav>
-    <div role="menu" hidden><button role="menuitem">Move to project</button></div>`);
+    <div role="menu" hidden><button role="menuitem">Rename</button></div>`);
   const rows = run.doc.querySelectorAll(".row");
   rows[0].querySelector("button").addEventListener("click", () => {
     run.doc.body.dataset.opened = "other chat";
@@ -1384,16 +1356,17 @@ test("filing: the conversation's own menu is opened, not another one's", () => {
     run.doc.body.dataset.opened = "the chat";
     run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
   });
-  const answer = project(run, {step: "menu", convo: CHAT_CONVO});
+  const answer = chatTitle(run, {step: "menu"});
   assert.equal(answer.ok, true, JSON.stringify(answer));
   assert.equal(run.doc.body.dataset.opened, "the chat", "another conversation's menu was opened");
-  const missing = project(run, {step: "menu", convo: "bbbbbbbb-1111-2222-3333-444444444444"});
+  run.window.__cguTitle = {convo: "bbbbbbbb-1111-2222-3333-444444444444", step: "menu"};
+  const missing = JSON.parse(run.window.eval(probe("chat_title")));
   assert.equal(missing.ok, false, "a conversation the page does not show has no menu");
 });
 
-test("filing: a conversation without a menu of its own is reported", () => {
+test("a conversation without a menu of its own is reported", () => {
   const run = page(`<nav><div class="row"><a href="/c/${CHAT_CONVO}">The chat</a></div></nav>`);
-  const answer = project(run, {step: "menu", convo: CHAT_CONVO});
+  const answer = chatTitle(run, {step: "menu"});
   assert.equal(answer.ok, false);
   assert.ok(answer.error);
 });
@@ -1431,7 +1404,10 @@ test("filing: the membership needs the project AND the conversation", () => {
   // The project's own page, listing the conversation in the page's own
   // list -- in two renderings of that list that agree about it. The
   // sidebar is not: it is on every page and lists the conversations of
-  // every project.
+  // every project. And the list itself does not prove membership: an
+  // entry of a collection may be a leftover of an earlier render, and
+  // two renderings may be two paintings of ONE state (review, rounds
+  // nineteen and twenty).
   const listed = page(
     `<main>${twice(`<ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
@@ -1445,9 +1421,9 @@ test("filing: the membership needs the project AND the conversation", () => {
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(inList.state, "member", JSON.stringify(inList));
+  assert.equal(inList.state, "unknown", JSON.stringify(inList));
 
-  // ONE rendering of the list is not enough: an entry that sits in it may
+  // ONE rendering of the list says the same: an entry that sits in it may
   // be a leftover of an earlier render, and a leftover looks exactly like
   // a current entry. The page cannot tell the two apart, so it says
   // unknown -- and an unknown never moves a conversation (review, round
@@ -1556,7 +1532,9 @@ test("filing: a page that says nothing says unknown, never not_member", () => {
 
 test("filing: the project's own list is the only witness on the project's page", () => {
   // The project's list rendered and it holds the conversation in two
-  // renderings that agree about it: it is in the project.
+  // renderings that agree about it -- and that is still no proof: the
+  // page may keep ONE state and paint it twice, and the DOM cannot tell
+  // two paintings of one state from two states (review, round twenty).
   const holds = page(
     `<main>${twice(`<ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
@@ -1570,7 +1548,7 @@ test("filing: the project's own list is the only witness on the project's page",
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(inIt.state, "member", JSON.stringify(inIt));
+  assert.equal(inIt.state, "unknown", JSON.stringify(inIt));
 
   // The project's list rendered and it does NOT hold the conversation:
   // the conversation is somewhere else. This is the one case where the
@@ -1704,7 +1682,8 @@ test("filing: an ancestor that names another project outranks the container that
   assert.equal(namedConflict.state, "unknown", JSON.stringify(namedConflict));
 
   // An ancestor that says nothing about any project vetoes nothing: the
-  // list of ours is still the list of ours.
+  // list of ours is still the list of ours -- and two renderings of it
+  // are not two witnesses (review, round twenty).
   const plain = page(
     `<section class="panel"><main>${twice(`<ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
@@ -1717,7 +1696,7 @@ test("filing: an ancestor that names another project outranks the container that
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(ours.state, "member", JSON.stringify(ours));
+  assert.equal(ours.state, "unknown", JSON.stringify(ours));
 });
 
 test("filing: a mention in a message is not an item of the list, and it does not fill it either", () => {
@@ -1741,7 +1720,8 @@ test("filing: a mention in a message is not an item of the list, and it does not
   assert.equal(answer.state, "not_member", JSON.stringify(answer));
 
   // The list of the project holds a real item AND a mention: the mention
-  // is not an item, and the item is still an item.
+  // is not an item, and the item is still an item -- in two renderings
+  // that are not two witnesses (review, round twenty).
   const both = page(
     `<main>${twice(`<div data-message-author-role="user">
         <a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">a mention</a>
@@ -1755,7 +1735,7 @@ test("filing: a mention in a message is not an item of the list, and it does not
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(withItem.state, "member", JSON.stringify(withItem));
+  assert.equal(withItem.state, "unknown", JSON.stringify(withItem));
 });
 
 test("filing: a conversation page of the project is not the listing of the project", () => {
@@ -1777,9 +1757,10 @@ test("filing: a conversation page of the project is not the listing of the proje
   });
   assert.equal(answered.state, "unknown", JSON.stringify(answered));
 
-  // The same collection on the LISTING of the project does answer: the
-  // listing holds the conversation in two renderings that agree about
-  // it, so it is in the project.
+  // The same collection on the LISTING of the project does not answer
+  // either: two renderings of the list may be two paintings of one state,
+  // and an entry of a collection may be a leftover of an earlier render
+  // (review, round twenty).
   const listing = page(
     `<main>${twice(`<ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
@@ -1792,7 +1773,7 @@ test("filing: a conversation page of the project is not the listing of the proje
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(listed.state, "member", JSON.stringify(listed));
+  assert.equal(listed.state, "unknown", JSON.stringify(listed));
 });
 
 test("filing: a body that names another project vetoes the list as well", () => {
@@ -1845,7 +1826,8 @@ test("filing: a body that names another project vetoes the list as well", () => 
   });
   assert.equal(htmlConflict.state, "unknown", JSON.stringify(htmlConflict));
 
-  // A body that says nothing about any project vetoes nothing.
+  // A body that says nothing about any project vetoes nothing -- but two
+  // renderings of the list are not two witnesses (review, round twenty).
   const plain = page(
     `<main>${twice(`<ul>
       <li><a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a></li>
@@ -1859,7 +1841,7 @@ test("filing: a body that names another project vetoes the list as well", () => 
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(ours.state, "member", JSON.stringify(ours));
+  assert.equal(ours.state, "unknown", JSON.stringify(ours));
 });
 
 // The harness has no layout of its own, so a fixture that talks about
@@ -1917,7 +1899,10 @@ test("filing: a link the page does not show is not a conversation it holds", () 
   assert.equal(offScreen.state, "not_member", JSON.stringify(offScreen));
 
   // The other way round: the visible link is the conversation, and the
-  // link that is out of sight does not take it away.
+  // link that is out of sight does not take it away -- but a list that
+  // HOLDS the conversation does not prove membership either: an entry of
+  // a collection may be a leftover of an earlier render, and two
+  // renderings may be two paintings of ONE state (review, round twenty).
   const farOther = page(
     `<main>${twice(`
       <a class="below" href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>
@@ -1933,7 +1918,7 @@ test("filing: a link the page does not show is not a conversation it holds", () 
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(onScreen.state, "member", JSON.stringify(onScreen));
+  assert.equal(onScreen.state, "unknown", JSON.stringify(onScreen));
 
   // A hidden template and a link of the navigation are not conversations
   // the page shows either: only the visible link of the content counts.
@@ -2019,7 +2004,8 @@ test("filing: a list the page names is a list, whatever it holds", () => {
   // The page names the container as a list of conversations: that is the
   // page's own word for it, and one item is still an item of a list.
   // The list is rendered twice, and the two renderings agree about the
-  // conversation.
+  // conversation -- which is no proof: they may be two paintings of ONE
+  // state (review, round twenty).
   const named = page(
     `<main>${twice(`<a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
@@ -2030,7 +2016,7 @@ test("filing: a list the page names is a list, whatever it holds", () => {
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(inIt.state, "member", JSON.stringify(inIt));
+  assert.equal(inIt.state, "unknown", JSON.stringify(inIt));
 
   // A list the page names and that holds nothing at all has rendered and
   // holds nothing: the project holds no conversations.
@@ -2119,8 +2105,9 @@ test("filing: a list that belongs to somebody else is not the project's list", (
   assert.equal(recentAnswer.state, "unknown", JSON.stringify(recentAnswer));
 
   // The project's OWN list: the page names the collection and names the
-  // project it belongs to. That is the list, and it is the only witness
-  // -- when it is rendered twice, and the two renderings agree.
+  // project it belongs to. That is the list -- and it is rendered twice,
+  // which is no proof of anything: the two may be two paintings of ONE
+  // state (review, round twenty).
   const own = page(
     `<main>${twice(`<a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
@@ -2131,7 +2118,7 @@ test("filing: a list that belongs to somebody else is not the project's list", (
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(ownAnswer.state, "member", JSON.stringify(ownAnswer));
+  assert.equal(ownAnswer.state, "unknown", JSON.stringify(ownAnswer));
 
   // The same list, owned by the project by its ID rather than by its name:
   // the page says whose list it is either way.
@@ -2263,7 +2250,8 @@ test("filing: a list that belongs to somebody else is not the project's list", (
 
   // A generic list nested INSIDE the project's own list: the inner one is
   // not the project's list, and the list around it is (review, round
-  // eleven). The list around it is rendered twice, and the two agree.
+  // eleven). The list around it is rendered twice -- and two renderings
+  // are not two witnesses (review, round twenty).
   const nested = page(
     `<main>${twice(`<div aria-label="Conversations">
         <a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>
@@ -2276,7 +2264,7 @@ test("filing: a list that belongs to somebody else is not the project's list", (
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(nestedAnswer.state, "member", JSON.stringify(nestedAnswer));
+  assert.equal(nestedAnswer.state, "unknown", JSON.stringify(nestedAnswer));
 });
 
 test("filing: a collection named by its id is the project's list", () => {
@@ -2284,7 +2272,8 @@ test("filing: a collection named by its id is the project's list", () => {
   // its id. A collection that is named by its id is named as well -- and
   // the container the page marks as the project's own content is still
   // required (review, round twelve). The list is rendered twice, and the
-  // two renderings agree about the conversation.
+  // two renderings agree about the conversation -- which proves nothing:
+  // they may be two paintings of ONE state (review, round twenty).
   const owned = page(
     `<main><div data-gizmo-id="gizmo-1" aria-label="chatgpt-use">
       <section id="gizmo-1-conversations">
@@ -2303,7 +2292,7 @@ test("filing: a collection named by its id is the project's list", () => {
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(ownedAnswer.state, "member", JSON.stringify(ownedAnswer));
+  assert.equal(ownedAnswer.state, "unknown", JSON.stringify(ownedAnswer));
 
   // The same, empty: a collection the page names -- by its id -- that
   // belongs to this project and that holds no link has rendered and holds
@@ -2527,9 +2516,12 @@ test("filing: an entry in the collection of the project is not the membership of
   });
   assert.equal(inOne.state, "unknown", JSON.stringify(inOne));
 
-  // TWO renderings that hold the same entry in the same place agree about
-  // it -- and a leftover of an earlier render sits in ONE of them, not in
-  // both. That is the corroboration a single rendering cannot give.
+  // TWO renderings that hold the same entry in the same place are NOT two
+  // witnesses: the page may keep ONE state and paint it twice, and the DOM
+  // cannot tell two paintings of one state from two states. So the entry
+  // that sits in both is still only an entry of a collection, and an entry
+  // of a collection is not the membership of a conversation (review, round
+  // twenty).
   const twiceRendered = page(
     `<main>${twice(`<a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>`)}</main>`,
     "https://chatgpt.com/g/gizmo-1/project",
@@ -2540,7 +2532,7 @@ test("filing: an entry in the collection of the project is not the membership of
     convo: CHAT_CONVO,
     gizmo: "gizmo-1",
   });
-  assert.equal(corroborated.state, "member", JSON.stringify(corroborated));
+  assert.equal(corroborated.state, "unknown", JSON.stringify(corroborated));
 
   // The collection has rendered and does NOT hold the conversation: the
   // project holds no such conversation, and the conversation is somewhere
@@ -2593,6 +2585,44 @@ test("filing: an entry in the collection of the project is not the membership of
     gizmo: "gizmo-1",
   });
   assert.equal(itsOwnPlace.state, "member", JSON.stringify(itsOwnPlace));
+});
+
+test("filing: two containers of one stale entry do not prove membership", () => {
+  // Two containers that hold the SAME stale entry -- the leftover of an
+  // earlier render -- are not two witnesses. The page may keep ONE state
+  // and paint it twice, and the DOM cannot tell two renderings of one
+  // state from two states. A membership that rests on the NUMBER of
+  // containers is not a membership at all: when the independence of the
+  // snapshots cannot be established, the answer is unknown (review, round
+  // twenty).
+  const stale = page(
+    `<main>${twice(`<a href="/g/gizmo-1/c/${CHAT_CONVO}">The chat</a>`)}</main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const inBoth = project(stale, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(inBoth.state, "unknown", JSON.stringify(inBoth));
+
+  // The same two containers without the conversation in them: the page
+  // shows TWO lists, and the DOM cannot say which of them is THE list of
+  // the project. A negative answer needs that proof -- the list has to be
+  // this project's list, and it has to have rendered -- so the answer is
+  // unknown as well.
+  const others = page(
+    `<main>${twice(`<a href="/g/gizmo-1/c/aaaaaaaa-1111-2222-3333-444444444444">Another</a>`)}</main>`,
+    "https://chatgpt.com/g/gizmo-1/project",
+  );
+  const inNeither = project(others, {
+    step: "member",
+    name: "chatgpt-use",
+    convo: CHAT_CONVO,
+    gizmo: "gizmo-1",
+  });
+  assert.equal(inNeither.state, "unknown", JSON.stringify(inNeither));
 });
 
 test("filing: contradictory evidence says nothing at all", () => {
@@ -2858,39 +2888,7 @@ test("project lookup: the container that holds the projects is the list", () => 
   assert.equal(found.ready, true);
 });
 
-test("filing: a similarly named entry in the picker is not the project", () => {
-  const run = page(`<div role="dialog"><button>chatgpt-use DEV</button></div>`);
-  const picked = project(run, {step: "pick", name: "chatgpt-use"});
-  assert.equal(picked.ok, false, JSON.stringify(picked));
-  assert.equal(picked.count, 0);
-});
-
-test("filing: two entries with the project's name are ambiguous, and nothing is picked", () => {
-  const run = page(`<nav><div class="row">
-      <a href="/c/${CHAT_CONVO}">The chat</a>
-      <button aria-label="More" aria-controls="chat-menu">…</button>
-    </div></nav>
-    <div role="menu" id="chat-menu" hidden><button role="menuitem" aria-controls="project-picker">Move to project</button></div>
-    <div role="dialog" id="project-picker" hidden><button>chatgpt-use</button><button>chatgpt-use</button></div>`);
-  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
-    run.doc.querySelector('[role="menu"]').removeAttribute("hidden");
-  });
-  run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => {
-    run.doc.querySelector('[role="dialog"]').removeAttribute("hidden");
-  });
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
-  assert.equal(project(run, {step: "move"}).ok, true);
-  let clicks = 0;
-  for (const button of run.doc.querySelectorAll('[role="dialog"] button')) {
-    button.addEventListener("click", () => clicks++);
-  }
-  const picked = project(run, {step: "pick", name: "chatgpt-use"});
-  assert.equal(picked.ok, false, JSON.stringify(picked));
-  assert.equal(picked.count, 2);
-  assert.equal(clicks, 0, "neither entry was picked");
-});
-
-test("filing: a membership that cannot be seen is not a membership", () => {
+test("a membership that cannot be seen is not a membership", () => {
   const run = page(`<main>a plain chat</main>`);
   const member = project(run, {step: "member", name: "chatgpt-use", convo: "c-1", gizmo: "gizmo-9"});
   assert.equal(member.ok, true);
@@ -3170,19 +3168,19 @@ test("the save control of another dialog is never clicked", () => {
 });
 
 test("a menu that was already open is not the conversation's menu", () => {
-  // Somebody else's menu is on the page: it offers a move, and it must
+  // Somebody else's menu is on the page: it is not ours, and it must
   // not be touched.
   const run = page(`<nav><div class="row">
       <a href="/c/${CHAT_CONVO}">The chat</a>
       <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" id="chat-menu"><button role="menuitem">Move to project</button></div>`);
+    <div role="menu" id="chat-menu"><button role="menuitem">Rename</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {});
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
   let clicks = 0;
   run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => clicks++);
-  const move = project(run, {step: "move"});
-  assert.equal(move.ok, false, JSON.stringify(move));
+  const rename = chatTitle(run, {step: "rename"});
+  assert.equal(rename.ok, false, JSON.stringify(rename));
   assert.equal(clicks, 0, "a menu somebody else left open is not ours to click");
 });
 
@@ -3329,15 +3327,15 @@ test("a popup that appeared after the click is not ours without a DOM link", () 
       <a href="/c/${CHAT_CONVO}">The chat</a>
       <button aria-label="More">…</button>
     </div></nav>
-    <div role="dialog" hidden><button role="menuitem">Move to project</button></div>`);
+    <div role="dialog" hidden><button role="menuitem">Rename</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
     run.doc.querySelector('[role="dialog"]').removeAttribute("hidden");
   });
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
   let clicks = 0;
   run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => clicks++);
-  const move = project(run, {step: "move"});
-  assert.equal(move.ok, false, JSON.stringify(move));
+  const rename = chatTitle(run, {step: "rename"});
+  assert.equal(rename.ok, false, JSON.stringify(rename));
   assert.equal(clicks, 0, "a popup the DOM does not tie to the click is not ours");
 });
 
@@ -3348,21 +3346,21 @@ test("the popup the DOM ties to the click is used, and the other one is not", ()
       <a href="/c/${CHAT_CONVO}">The chat</a>
       <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" id="chat-menu" hidden><button role="menuitem">Move to project</button></div>
-    <div role="dialog" hidden><button role="menuitem">Move to project</button></div>`);
+    <div role="menu" id="chat-menu" hidden><button role="menuitem">Rename</button></div>
+    <div role="dialog" hidden><button role="menuitem">Rename</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
     for (const popup of run.doc.querySelectorAll('[role="menu"], [role="dialog"]')) {
       popup.removeAttribute("hidden");
     }
   });
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
   let ours = 0;
   let theirs = 0;
   run.doc.querySelector('[role="menu"] [role="menuitem"]').addEventListener("click", () => ours++);
   run.doc.querySelector('[role="dialog"] [role="menuitem"]')
     .addEventListener("click", () => theirs++);
-  const move = project(run, {step: "move"});
-  assert.equal(move.ok, true, JSON.stringify(move));
+  const rename = chatTitle(run, {step: "rename"});
+  assert.equal(rename.ok, true, JSON.stringify(rename));
   assert.equal(ours, 1, "the menu the control names was used");
   assert.equal(theirs, 0, "the other popup was not touched");
 });
@@ -3372,18 +3370,18 @@ test("two popups the DOM ties to the click are ambiguous, and neither is used", 
       <a href="/c/${CHAT_CONVO}">The chat</a>
       <button aria-label="More" aria-controls="menu-a menu-b">…</button>
     </div></nav>
-    <div role="menu" id="menu-a" hidden><button role="menuitem">Move to project</button></div>
-    <div role="menu" id="menu-b" hidden><button role="menuitem">Move to project</button></div>`);
+    <div role="menu" id="menu-a" hidden><button role="menuitem">Rename</button></div>
+    <div role="menu" id="menu-b" hidden><button role="menuitem">Rename</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
     for (const menu of run.doc.querySelectorAll('[role="menu"]')) menu.removeAttribute("hidden");
   });
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO}).ok, true);
+  assert.equal(chatTitle(run, {step: "menu"}).ok, true);
   let clicks = 0;
   for (const item of run.doc.querySelectorAll('[role="menuitem"]')) {
     item.addEventListener("click", () => clicks++);
   }
-  const move = project(run, {step: "move"});
-  assert.equal(move.ok, false, JSON.stringify(move));
+  const rename = chatTitle(run, {step: "rename"});
+  assert.equal(rename.ok, false, JSON.stringify(rename));
   assert.equal(clicks, 0, "neither menu was used");
 });
 
@@ -3679,28 +3677,6 @@ const projectPage = () => {
   return run;
 };
 
-// The chat's own menu. The page renders a NEW menu every time it opens
-// one -- the way an app that re-renders its menus does.
-const filingPage = () => {
-  const run = page(`<nav><div class="row">
-      <a href="/c/${CHAT_CONVO}">The chat</a>
-      <button aria-label="More" aria-controls="chat-menu">…</button>
-    </div></nav>
-    <div role="menu" id="chat-menu" hidden><button role="menuitem">Rename</button></div>`);
-  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
-    const old = run.doc.querySelector("#chat-menu");
-    const fresh = old.cloneNode(true);
-    fresh.removeAttribute("hidden");
-    // The move entry is in the menu from the second opening on.
-    if (run.doc.body.dataset.opened) {
-      fresh.insertAdjacentHTML("afterbegin", '<button role="menuitem">Move to project</button>');
-    }
-    run.doc.body.dataset.opened = "yes";
-    old.replaceWith(fresh);
-  });
-  return run;
-};
-
 // -- the state of one operation -----------------------------------------
 //
 // Every step is a separate script, so what one step learns has to live on
@@ -3740,29 +3716,35 @@ test("the state of one project workflow is not the state of the next", () => {
   assert.ok(answer.act, "the second workflow asks for its own control: " + JSON.stringify(answer));
 });
 
-test("one conversation in two projects is two operations", () => {
-  const run = filingPage();
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO, op: "op1"}).ok, true);
-  assert.equal(project(run, {step: "cleanup", op: "op1"}).ok, true);
-  // The second filing asks for the menu control of its own: the
-  // conversation's id is the same, and the operation's id is not.
-  run.window.__cguProject = {step: "menu", convo: CHAT_CONVO, op: "op2"};
-  const answer = JSON.parse(run.window.eval(probe("project_ui")));
-  assert.ok(answer.act, "the second filing asks for its own menu: " + JSON.stringify(answer));
-});
-
 test("a workflow that failed after the menu was opened does not stop the next one", () => {
-  const run = filingPage();
-  // The first workflow opens the menu -- and finds no move entry in it.
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO, op: "op1"}).ok, true);
-  const failed = project(run, {step: "move", convo: CHAT_CONVO, op: "op1"});
+  // The page renders a NEW menu every time it opens one -- the way an app
+  // that re-renders its menus does. The rename entry is in the menu from
+  // the second opening on.
+  const run = page(`<nav><div class="row">
+      <a href="/c/${CHAT_CONVO}">The chat</a>
+      <button aria-label="More" aria-controls="chat-menu">…</button>
+    </div></nav>
+    <div role="menu" id="chat-menu" hidden></div>`);
+  run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {
+    const old = run.doc.querySelector("#chat-menu");
+    const fresh = old.cloneNode(true);
+    fresh.removeAttribute("hidden");
+    if (run.doc.body.dataset.opened) {
+      fresh.insertAdjacentHTML("afterbegin", '<button role="menuitem">Rename</button>');
+    }
+    run.doc.body.dataset.opened = "yes";
+    old.replaceWith(fresh);
+  });
+  // The first workflow opens the menu -- and finds no rename entry in it.
+  assert.equal(chatTitle(run, {step: "menu", op: "op1"}).ok, true);
+  const failed = chatTitle(run, {step: "rename", op: "op1"});
   assert.equal(failed.ok, false, JSON.stringify(failed));
-  assert.equal(project(run, {step: "cleanup", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "cleanup", op: "op1"}).ok, true);
   // The second workflow goes through: the menu the page rendered is a
-  // new one, and the move entry is in it.
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO, op: "op2"}).ok, true);
-  const move = project(run, {step: "move", convo: CHAT_CONVO, op: "op2"});
-  assert.equal(move.ok, true, JSON.stringify(move));
+  // new one, and the rename entry is in it.
+  assert.equal(chatTitle(run, {step: "menu", op: "op2"}).ok, true);
+  const rename = chatTitle(run, {step: "rename", op: "op2"});
+  assert.equal(rename.ok, true, JSON.stringify(rename));
 });
 
 test("a popup another operation left open is not this operation's", () => {
@@ -3771,19 +3753,19 @@ test("a popup another operation left open is not this operation's", () => {
       <a href="/c/${CHAT_CONVO}">The chat</a>
       <button aria-label="More" aria-controls="chat-menu">…</button>
     </div></nav>
-    <div role="menu" id="chat-menu"><button role="menuitem">Move to project</button></div>`);
+    <div role="menu" id="chat-menu"><button role="menuitem">Rename</button></div>`);
   run.doc.querySelector('[aria-label="More"]').addEventListener("click", () => {});
   let clicks = 0;
   run.doc.querySelector('[role="menuitem"]').addEventListener("click", () => clicks++);
   // The first operation presses the menu control -- and the menu it finds
   // is the one that was already open, which is not its own.
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO, op: "op1"}).ok, true);
-  const first = project(run, {step: "move", convo: CHAT_CONVO, op: "op1"});
+  assert.equal(chatTitle(run, {step: "menu", op: "op1"}).ok, true);
+  const first = chatTitle(run, {step: "rename", op: "op1"});
   assert.equal(first.ok, false, JSON.stringify(first));
-  assert.equal(project(run, {step: "cleanup", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "cleanup", op: "op1"}).ok, true);
   // The second operation is no more allowed to use it.
-  assert.equal(project(run, {step: "menu", convo: CHAT_CONVO, op: "op2"}).ok, true);
-  const second = project(run, {step: "move", convo: CHAT_CONVO, op: "op2"});
+  assert.equal(chatTitle(run, {step: "menu", op: "op2"}).ok, true);
+  const second = chatTitle(run, {step: "rename", op: "op2"});
   assert.equal(second.ok, false, JSON.stringify(second));
   assert.equal(clicks, 0, "the menu another operation left open was not used");
 });
@@ -3802,6 +3784,45 @@ test("the cleanup of one operation leaves the state of another alone", () => {
   assert.equal(left.ops.op1, undefined, "the operation's own state is gone");
   assert.ok(left.ops.op2, "the other operation's state is still there");
   assert.ok(left.ops.op2.rows[CHAT_CONVO], "the other operation's row is still there");
+});
+
+test("the cleanup of one operation frees its own markers", () => {
+  // An operation that expires leaves its state in the page's global
+  // object and its markers on the elements. The cleanup takes them back:
+  // its own entry, its own marked controls, its own named popups -- and
+  // nobody else's, so a cleanup cannot take the markers of an operation
+  // that is still running (review, round twenty).
+  const run = renamableChat();
+  assert.equal(chatTitle(run, {step: "menu", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "menu", op: "op2"}).ok, true);
+  const marked = (name) =>
+    [...run.doc.querySelectorAll(`[${name}]`)].map((n) => n.getAttribute(name));
+  assert.ok(
+    marked("data-cgu-target").some((t) => t.indexOf("aop1-") === 0),
+    "the first operation marked a control",
+  );
+  assert.ok(
+    marked("data-cgu-popup").some((p) => p.indexOf("pop1-") === 0),
+    "the first operation named the popup it opened",
+  );
+
+  assert.equal(chatTitle(run, {step: "cleanup", op: "op1"}).ok, true);
+
+  const targets = marked("data-cgu-target");
+  const popups = marked("data-cgu-popup");
+  assert.ok(
+    targets.every((t) => t.indexOf("aop1-") !== 0),
+    "the first operation's marker is still on the page",
+  );
+  assert.ok(
+    popups.every((p) => p.indexOf("pop1-") !== 0),
+    "the first operation's popup is still named on the page",
+  );
+  assert.ok(
+    targets.some((t) => t.indexOf("aop2-") === 0),
+    "the cleanup took the marker of an operation that is still running",
+  );
 });
 
 
