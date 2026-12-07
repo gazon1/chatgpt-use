@@ -4008,6 +4008,55 @@ test("the cleanup of one operation frees its own markers", () => {
   );
 });
 
+test("the cleanup of a later operation takes an expired one back", () => {
+  // A cleanup that did not reach the page leaves the state of the expired
+  // operation and its markers in the page: the tab lives long, and every
+  // expired operation would leave another entry and another set of
+  // markers behind. The next operation NAMES the ones that are known to
+  // be over -- and only those: an operation that may still be running
+  // keeps its state and its markers.
+  const run = renamableChat();
+  assert.equal(chatTitle(run, {step: "menu", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "rename", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "menu", op: "op2"}).ok, true);
+  const marked = (name) =>
+    [...run.doc.querySelectorAll(`[${name}]`)].map((n) => n.getAttribute(name));
+  assert.ok(
+    marked("data-cgu-target").some((t) => t.indexOf("aop1-") === 0),
+    "the expired operation marked a control",
+  );
+
+  // The cleanup of the second operation names the first one: it is over.
+  assert.equal(chatTitle(run, {step: "cleanup", op: "op2", stale: "op1"}).ok, true);
+
+  const left = run.window.__cguState;
+  assert.equal(left.ops.op1, undefined, "the expired operation's state is still there");
+  assert.equal(left.ops.op2, undefined, "the operation's own state is still there");
+  const targets = marked("data-cgu-target");
+  assert.ok(
+    targets.every((t) => t.indexOf("aop1-") !== 0),
+    "the expired operation's marker is still on the page",
+  );
+  assert.ok(
+    targets.every((t) => t.indexOf("aop2-") !== 0),
+    "the operation's own marker is still on the page",
+  );
+});
+
+test("the cleanup of an operation leaves an expired one it does not name", () => {
+  // Only the named ones are taken back. An operation that is not named
+  // may still be running, and its state is not this cleanup's to take.
+  const run = renamableChat();
+  assert.equal(chatTitle(run, {step: "menu", op: "op1"}).ok, true);
+  assert.equal(chatTitle(run, {step: "menu", op: "op2"}).ok, true);
+
+  assert.equal(chatTitle(run, {step: "cleanup", op: "op2", stale: "op3"}).ok, true);
+
+  const left = run.window.__cguState;
+  assert.equal(left.ops.op2, undefined, "the operation's own state is still there");
+  assert.ok(left.ops.op1, "the cleanup took the state of an operation it was not told about");
+});
+
 
 // -- the transparency of a control -----------------------------------------
 //

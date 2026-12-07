@@ -22,6 +22,7 @@ from chatgpt_use.adapters.browser.page import ChromeUsePage
 from chatgpt_use.adapters.browser.project_ui import Creation, Membership, ProjectOutcome
 from chatgpt_use.domain.errors import AppError, Submitted
 from chatgpt_use.domain.turn import Deadline
+from chatgpt_use.infrastructure.paths import Paths
 from chatgpt_use.infrastructure.projects import ProjectState
 
 #: Where the page's own scripts live: the probes in `js/` and the two
@@ -125,6 +126,12 @@ def _create_answers(**extra: list[dict[str, Any]]) -> dict[str, list[dict[str, A
 def _no_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
     """The flow waits for the page; the tests do not."""
     monkeypatch.setattr(scripts_module, "STEP_WAIT", 0.0)
+
+
+@pytest.fixture()
+def paths(tmp_path: Path) -> Paths:
+    """Where the claims of the projects live: a file the next run reads."""
+    return Paths(home=tmp_path)
 
 
 def test_an_existing_project_is_reused_and_nothing_is_created() -> None:
@@ -386,7 +393,7 @@ def test_a_run_after_an_unconfirmed_creation_does_not_create_a_second_project() 
 def test_a_project_that_shows_up_later_settles_the_pending_creation() -> None:
     """The note is forgotten once the page shows the project."""
     projects = ProjectState()
-    projects.mark("chatgpt-use")
+    projects.claim("chatgpt-use")
 
     chrome = FakeChrome({"lookup": [{"ok": True, "id": "gizmo-2", "count": 1}]})
 
@@ -399,6 +406,92 @@ def test_a_project_that_shows_up_later_settles_the_pending_creation() -> None:
     assert outcome.id == "gizmo-2"
     assert outcome.creation is Creation.NOT_CREATED
     assert projects.pending("chatgpt-use") is None, "the note was not settled"
+
+
+def test_a_created_project_gives_the_right_to_create_it_back() -> None:
+    """A creation the page showed is settled: the right goes back.
+
+    The claim was taken before the create control was pressed, so it has
+    to be given back when the page shows the project -- otherwise the next
+    run would find a claim of a project that is already there.
+    """
+    projects = ProjectState()
+    chrome = FakeChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ]
+        )
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.creation is Creation.CREATED
+    assert projects.pending("chatgpt-use") is None, "the claim was not given back"
+
+
+def test_two_runs_do_not_both_press_the_create_control(paths: Paths) -> None:
+    """Two runs that want one name: the create control is pressed once.
+
+    The right to create the name is taken under the lock, before the
+    control is handed to the browser, so the second run is told that
+    somebody else holds it -- and it does not even open the dialog.
+    """
+    first = ProjectState(paths)
+    second = ProjectState(paths)
+
+    one = FakeChrome(
+        _create_answers(
+            lookup=[{"ok": False, "error": "no project", "count": 0, "ready": True}],
+        )
+    )
+    outcome = asyncio.run(
+        ChromeUsePage(one, first).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 0.5
+        )
+    )
+    assert outcome.creation is Creation.UNKNOWN, "the first run pressed the control"
+    assert one.clicks, "the create control was never pressed"
+
+    two = FakeChrome({"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]})
+    again = asyncio.run(
+        ChromeUsePage(two, second).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert again.creation is Creation.UNKNOWN
+    assert two.clicks == [], "a second project with the same name was created"
+    assert "open_new" not in two.steps, "the dialog was opened by a run that holds no right"
+
+
+def test_a_run_that_cannot_take_the_right_does_not_open_the_dialog(paths: Paths) -> None:
+    """A state that cannot be trusted stops the run before the dialog.
+
+    A claim that cannot be read is not a claim that says nobody else is
+    creating the project: the run says it cannot tell, and presses
+    nothing.
+    """
+    paths.projects_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.projects_file.write_text('{"pending": {"chatgpt-use": null}}', encoding="utf-8")
+    projects = ProjectState(paths)
+    chrome = FakeChrome(
+        {"lookup": [{"ok": False, "error": "no project", "count": 0, "ready": True}]}
+    )
+
+    outcome = asyncio.run(
+        ChromeUsePage(chrome, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.creation is Creation.UNKNOWN
+    assert "open_new" not in chrome.steps, "the dialog was opened on a state that cannot be read"
 
 
 def test_a_membership_the_page_cannot_say_is_an_unknown() -> None:
@@ -457,6 +550,48 @@ def test_a_conversation_in_another_project_is_not_a_member() -> None:
     )
 
     assert state is Membership.NOT_MEMBER
+
+
+def test_a_membership_that_contradicts_itself_is_an_unknown() -> None:
+    """An answer that says two things at once says nothing.
+
+    The page says the conversation is not in the project and says at the
+    same time that it is in the project. The Python side is the boundary
+    of the trust in the page's answer, so a contradiction there is an
+    unknown -- not a choice between the two.
+    """
+    chrome = FakeChrome(
+        {
+            "lookup": [{"ok": True, "id": "gizmo-1", "count": 1}],
+            "member": [{"ok": True, "member": True, "state": "not_member"}],
+        }
+    )
+
+    state = asyncio.run(
+        ChromeUsePage(chrome).verify_membership(  # ty: ignore[invalid-argument-type]
+            "convo-1", "chatgpt-use", 0.05
+        )
+    )
+
+    assert state is Membership.UNKNOWN
+
+
+def test_a_membership_that_says_member_and_not_is_an_unknown() -> None:
+    """The other way round is a contradiction as well."""
+    chrome = FakeChrome(
+        {
+            "lookup": [{"ok": True, "id": "gizmo-1", "count": 1}],
+            "member": [{"ok": True, "member": False, "state": "member"}],
+        }
+    )
+
+    state = asyncio.run(
+        ChromeUsePage(chrome).verify_membership(  # ty: ignore[invalid-argument-type]
+            "convo-1", "chatgpt-use", 0.05
+        )
+    )
+
+    assert state is Membership.UNKNOWN
 
 
 def test_a_project_that_cannot_be_found_makes_the_membership_unknown() -> None:

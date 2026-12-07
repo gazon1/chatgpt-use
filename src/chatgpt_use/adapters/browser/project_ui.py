@@ -40,7 +40,7 @@ from typing import Any
 from ...domain.models import ProjectStateError
 from ...infrastructure.projects import PendingProject, ProjectState
 from .js_assets import json_value, render
-from .scripts import BrowserAction, ScriptRunner, as_bool, as_int, as_text, until_read
+from .scripts import BrowserAction, ScriptRunner, as_int, as_text, until_read
 from .ui_steps import UiOperation, UiSteps
 
 __all__ = ["Creation", "Membership", "ProjectOutcome", "ProjectUi", "js_project_ui"]
@@ -55,6 +55,7 @@ def js_project_ui(
     convo_id: str = "",
     gizmo_id: str = "",
     operation_id: str = "",
+    stale: str = "",
 ) -> str:
     """One page script for the Project operations, with the step baked in.
 
@@ -75,6 +76,7 @@ def js_project_ui(
         __CGU_CONVO_ID__=json_value(convo_id),
         __CGU_GIZMO_ID__=json_value(gizmo_id),
         __CGU_OP_ID__=json_value(operation_id),
+        __CGU_STALE__=json_value(stale),
     )
 
 
@@ -130,12 +132,32 @@ class ProjectOutcome:
 
 
 def _membership(data: dict[str, Any]) -> Membership:
-    """The membership a page answered with."""
+    """The membership a page answered with.
+
+    The page says it in two ways -- the state and the flag -- and the two
+    have to agree. An answer that contradicts itself is not an answer: it
+    is a page that said two things at once, and the membership it claims
+    is not established. The boundary of the trust is here, and a
+    contradiction at it is an unknown, not a choice between the two.
+    """
     state = as_text(data.get("state"))
-    if state == "member" or as_bool(data.get("member")):
+    flag = data.get("member")
+    says = flag if isinstance(flag, bool) else None
+    if state == "member":
+        if says is False:
+            return Membership.UNKNOWN
         return Membership.MEMBER
     if state == "not_member":
+        if says is True:
+            return Membership.UNKNOWN
         return Membership.NOT_MEMBER
+    if state == "unknown":
+        return Membership.UNKNOWN
+    # The page said no state: only the flag is left, and a flag of its own
+    # cannot say that the conversation is somewhere else -- only that it
+    # is in the project.
+    if says is True:
+        return Membership.MEMBER
     return Membership.UNKNOWN
 
 
@@ -175,9 +197,18 @@ class ProjectUi(UiSteps):
         project that cannot be seen is not one this run can vouch for.
         When the create control was pressed and the page never showed the
         project, the outcome is UNKNOWN -- the project may exist -- and the
-        run leaves a note behind: the next run reconciles that note
+        run keeps the claim it took: the next run reconciles that claim
         instead of pressing Create a second time, because a second project
         with the same name is not a smaller mistake than an unknown one.
+
+        The claim is taken BEFORE the create control is handed to the
+        browser, and the taking is one atomic step under the lock the
+        notes use: two runs that want the same name cannot both hold the
+        right, so the create control is pressed once. The claim is given
+        back when the page shows the project, or when it is established
+        that nothing was pressed -- and it is NOT given back because it is
+        old: an unknown outcome does not become safe to repeat because
+        time passed.
         """
         async with self.operation(deadline) as op:
             found, ambiguous, rendered = await self._await_list(op, name, deadline)
@@ -191,7 +222,7 @@ class ProjectUi(UiSteps):
             if found is not None:
                 # The project is there. A creation of it that was never
                 # confirmed is settled now: the page shows the project.
-                self._settle(name)
+                self._release(name)
                 return ProjectOutcome(id=found, creation=Creation.NOT_CREATED)
             if not rendered:
                 # The list never rendered: the absence of the name is not
@@ -211,12 +242,14 @@ class ProjectUi(UiSteps):
                     detail="the pending creations could not be read",
                 )
             if pending is not None:
-                # RECONCILIATION. A previous run pressed the create control
-                # and never learned what came of it. The page's list has
-                # rendered and does not show the project, so the outcome
-                # of that creation is still not established -- and a second
-                # project with the same name is not created on the
-                # strength of it.
+                # RECONCILIATION. A previous run took the right to create
+                # this project and never learned what came of it. The
+                # page's list has rendered and does not show the project,
+                # so the outcome of that creation is still not established
+                # -- and a second project with the same name is not
+                # created on the strength of it. The claim is NOT given
+                # back because it is old: an unknown outcome does not
+                # become safe to repeat because time passed.
                 note = self._projects.path
                 how = (
                     f"; the note is in {note}"
@@ -226,10 +259,31 @@ class ProjectUi(UiSteps):
                 return ProjectOutcome(
                     creation=Creation.UNKNOWN,
                     detail=(
-                        f"a run of {_when(pending.at)} pressed the create control for {name!r} "
+                        f"a run of {_when(pending.at)} took the right to create {name!r} "
                         "and never learned whether the project was made, and the list "
                         "does not show it now; no second project with that name is created"
                         f"{how}"
+                    ),
+                )
+            try:
+                claimed = self._claim(name)
+            except ProjectStateError:
+                # The right to create the project could not be taken, so
+                # the run cannot say that nobody else is creating it. No
+                # create control is pressed on that ground.
+                return ProjectOutcome(
+                    creation=Creation.UNKNOWN,
+                    detail="the right to create the project could not be taken",
+                )
+            if not claimed:
+                # Another run holds the right: it is creating the project,
+                # or it cannot tell what came of it. Either way this run
+                # does not press the create control.
+                return ProjectOutcome(
+                    creation=Creation.UNKNOWN,
+                    detail=(
+                        f"another run holds the right to create {name!r}; "
+                        "no second project with that name is created"
                     ),
                 )
             pressed, confirmed = await self._create(op, name, deadline)
@@ -242,24 +296,9 @@ class ProjectUi(UiSteps):
             found, ambiguous = await self._await_name(op, name, deadline)
             if ambiguous or found is None:
                 # The project was created but the page does not show it: the
-                # run cannot say which project it made. The note goes into
-                # the state, so that the next run reconciles it instead of
-                # creating a second project with the same name.
-                kept = self._remember(name)
-                if not kept:
-                    # The note could not be kept, so the next run cannot
-                    # reconcile it -- and it would create a second project
-                    # with the same name. The run says so: the project may
-                    # exist, and the next run has to be checked by hand.
-                    return ProjectOutcome(
-                        creation=Creation.UNKNOWN,
-                        detail=(
-                            f"the project {name!r} was created and the list of projects "
-                            "does not show it yet, and the note that would keep the next "
-                            "run from creating a second one could not be saved; check "
-                            "the browser before running again"
-                        ),
-                    )
+                # run cannot say which project it made. The claim stays, so
+                # that the next run reconciles it instead of creating a
+                # second project with the same name.
                 how = "; the page confirmed the press" if confirmed else ""
                 return ProjectOutcome(
                     creation=Creation.UNKNOWN,
@@ -268,7 +307,7 @@ class ProjectUi(UiSteps):
                         f"does not show it yet{how}"
                     ),
                 )
-            self._settle(name)
+            self._release(name)
             return ProjectOutcome(id=found, creation=Creation.CREATED)
 
     async def find_project(self, name: str, deadline: float) -> str | None:
@@ -375,21 +414,24 @@ class ProjectUi(UiSteps):
         the page confirmed it. The create control is the one control that
         may make a project, so it is the one control whose outcome has to
         be known: a control that was pressed and never confirmed leaves the
-        run unable to say whether the project exists -- and it is the run
-        that has to remember that.
+        run unable to say whether the project exists -- and the claim of
+        the name stays with it, so that the next run does not press it a
+        second time.
+
+        The claim is given back when it is established that nothing was
+        pressed: no project was made, and the next run may create it.
         """
         if not await op.run_step("open_new", name=name):
+            self._release(name)
             return False, False
         if not await op.run_step("name_field", expect=name, name=name):
+            self._release(name)
             return False, False
-        try:
-            confirmed, pressed = await op.press_step("confirm", name=name)
-        except Exception:
-            # The create control may have been pressed: the note goes into
-            # the state, so that the next run reconciles it instead of
-            # creating a second project with the same name.
-            self._remember(name)
-            raise
+        confirmed, pressed = await op.press_step("confirm", name=name)
+        if not pressed:
+            # Nothing was pressed: no project was made, and the claim goes
+            # back to the pool.
+            self._release(name)
         return pressed, confirmed
 
     def _pending(self, name: str) -> PendingProject | None:
@@ -401,31 +443,27 @@ class ProjectUi(UiSteps):
         """
         return self._projects.pending(name)
 
-    def _remember(self, name: str) -> bool:
-        """Note that a creation of `name` may have happened.
-
-        The answer is whether the note was kept: a note that could not be
-        written is not a note, and the next run would create a second
-        project with the same name.
-        """
-        try:
-            self._projects.mark(name)
-        except ProjectStateError:
-            # The note could not be written, so the next run cannot
-            # reconcile it. The run that pressed the control has to report
-            # that: a state that cannot be kept is not a state that says
-            # nothing happened.
-            return False
-        return True
-
-    def _settle(self, name: str) -> None:
-        """Forget the creation of `name`: the page shows the project."""
+    def _release(self, name: str) -> None:
+        """Give the claim of `name` back: it was settled, or nothing was pressed."""
         try:
             self._projects.clear(name)
         except ProjectStateError:
-            # The note stays, and the next run finds the project and tries
-            # again. Nothing is created either way.
+            # The claim stays: the next run reconciles it instead of
+            # creating a second project with the same name.
             return
+
+    def _claim(self, name: str) -> bool:
+        """Take the right to create the project called `name`.
+
+        The right is taken before the create control is handed to the
+        browser, and the taking happens under the lock the notes use: two
+        runs cannot both hold it, so the create control is pressed once.
+
+        The answer is whether this run took the right. A state that cannot
+        be read or written is not a state that says nobody else is
+        creating the project, and the run says so instead of creating it.
+        """
+        return self._projects.claim(name)
 
     async def _membership_of(self, op: UiOperation, deadline: float, **cfg: str) -> Membership:
         """Where the page says the conversation lives.

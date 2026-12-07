@@ -20,7 +20,7 @@ from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation_title import ConversationTitleUi
 from chatgpt_use.adapters.browser.project_ui import ProjectUi
 from chatgpt_use.adapters.browser.scripts import MIN_BUDGET
-from chatgpt_use.adapters.browser.ui_steps import CLEANUP_BUDGET, UiOperation
+from chatgpt_use.adapters.browser.ui_steps import CLEANUP_BUDGET, STALE_LIMIT, UiOperation
 
 #: The selector of a target, with the operation's id in it. The id is
 #: random, so the answers write a placeholder and the port fills in the
@@ -226,6 +226,94 @@ def test_a_cleanup_that_cannot_ask_the_page_does_not_fail_the_operation() -> Non
     assert asyncio.run(ConversationTitleUi(port).rename("#3373", "convo-1", _deadline())) is False
 
     assert port.steps[-1] == "cleanup", "the cleanup was not asked"
+
+
+def test_a_cleanup_the_page_never_answers_is_named_in_the_next_one() -> None:
+    """A cleanup that did not reach the page is tried again by name.
+
+    The page still holds the state of the operation and its markers, and
+    the tab lives long: the next operation names the ones that are known
+    to be over, so the page can take them back. Only the named ones are
+    named -- an operation that may still be running is not touched.
+    """
+    scripts: list[str] = []
+
+    class BrokenPort(RecordingPort):
+        async def __call__(self, script: str, timeout: float) -> Any:
+            scripts.append(script)
+            if 'step: "cleanup"' in script:
+                self.steps.append("cleanup")
+                raise OSError("the browser is gone")
+            return await super().__call__(script, timeout)
+
+    port = BrokenPort({"menu": [{"ok": True}]})
+    ui = ConversationTitleUi(port)
+
+    asyncio.run(ui.rename("#3373", "convo-1", _deadline()))
+    first = port.ops[0]
+    asyncio.run(ui.rename("#3373", "convo-1", _deadline()))
+
+    cleanups = [script for script in scripts if 'step: "cleanup"' in script]
+    assert cleanups, "the cleanup was not asked"
+    assert f'stale: "{first}"' in cleanups[-1], cleanups[-1]
+    assert f'stale: "{first}"' not in cleanups[0], (
+        "the first cleanup named an operation that was not over"
+    )
+
+
+def test_a_cleanup_that_reaches_the_page_clears_the_names_it_carried() -> None:
+    """A cleanup the page answered takes the names with it.
+
+    The page took the state back, so the next cleanup has nothing left to
+    name: the list of the expired operations is empty again.
+    """
+    scripts: list[str] = []
+
+    class FlakyPort(RecordingPort):
+        async def __call__(self, script: str, timeout: float) -> Any:
+            scripts.append(script)
+            if 'step: "cleanup"' in script and len(scripts) == 2:
+                self.steps.append("cleanup")
+                raise OSError("the browser is gone")
+            return await super().__call__(script, timeout)
+
+    port = FlakyPort({"menu": [{"ok": True}]})
+    ui = ConversationTitleUi(port)
+
+    asyncio.run(ui.rename("#3373", "convo-1", _deadline()))
+    asyncio.run(ui.rename("#3373", "convo-1", _deadline()))
+    asyncio.run(ui.rename("#3373", "convo-1", _deadline()))
+
+    cleanups = [script for script in scripts if 'step: "cleanup"' in script]
+    assert len(cleanups) == 3, cleanups
+    assert 'stale: ""' in cleanups[-1], cleanups[-1]
+
+
+def test_a_cleanup_that_fails_often_does_not_grow_without_end() -> None:
+    """The names of the expired operations are a safety net, not a store.
+
+    A browser that never answers would otherwise leave a name for every
+    operation of the run, and the list would grow with the run.
+    """
+    scripts: list[str] = []
+
+    class BrokenPort(RecordingPort):
+        async def __call__(self, script: str, timeout: float) -> Any:
+            scripts.append(script)
+            if 'step: "cleanup"' in script:
+                self.steps.append("cleanup")
+                raise OSError("the browser is gone")
+            return await super().__call__(script, timeout)
+
+    port = BrokenPort({"menu": [{"ok": True}]})
+    ui = ConversationTitleUi(port)
+
+    for _ in range(STALE_LIMIT + 5):
+        asyncio.run(ui.rename("#3373", "convo-1", _deadline()))
+
+    cleanups = [script for script in scripts if 'step: "cleanup"' in script]
+    names = cleanups[-1].split('stale: "')[1].split('"')[0].split(",")
+    assert len(names) == STALE_LIMIT, names
 
 
 def test_a_control_the_page_cannot_see_is_not_pressed() -> None:

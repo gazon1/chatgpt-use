@@ -22,6 +22,7 @@ rows.
 from __future__ import annotations
 
 import contextlib
+import logging
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
@@ -62,6 +63,16 @@ ScriptRenderer = Callable[[str, str, dict[str, str]], str]
 #: operation would leave another entry and another set of markers there.
 CLEANUP_BUDGET = 2.0
 
+#: How many operations whose cleanup the page did not take are remembered.
+#:
+#: The list is a safety net, not a store: it holds the ids of the
+#: operations this process knows are over and whose state the page still
+#: holds. A browser that never answers would otherwise grow it without
+#: end, and the ids are of no use once the page cannot be asked at all.
+STALE_LIMIT = 64
+
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class UiOperation:
@@ -75,6 +86,8 @@ class UiOperation:
     click: BrowserAction | None = None
     #: The browser presses a key, in a control a step chose.
     press: KeyPresser | None = None
+    #: The operations that are over, and whose state the page still holds.
+    stale: tuple[str, ...] = ()
 
     async def probe(self, step: str, read: bool = False, /, **cfg: str) -> dict[str, Any]:
         """One step of the operation, and what the page said about it.
@@ -219,7 +232,7 @@ class UiOperation:
             ok = as_text(data.get("value")) == expect
         return ok, pressed
 
-    async def cleanup(self) -> None:
+    async def cleanup(self) -> bool:
         """Give back what the operation left on the page.
 
         The state, the marked controls and the named popups of THIS
@@ -238,9 +251,30 @@ class UiOperation:
         operation may not outlive the run that asked for it. A browser
         that cannot answer leaves the markers where they are -- and the
         Python side holds no reference to them, so nothing leaks here.
+
+        The operations that are OVER and whose state the page still holds
+        are taken back as well: they are named, so nothing that may still
+        be running is touched. The answer is whether the page took the
+        state back: a cleanup that failed is not hidden, and the next
+        operation tries again with the names of the ones left over.
         """
-        with contextlib.suppress(Exception):
-            await self.run(self.render("cleanup", self.operation_id, {}), CLEANUP_BUDGET)
+        try:
+            await self.run(
+                self.render(
+                    "cleanup",
+                    self.operation_id,
+                    {"stale": ",".join(self.stale)},
+                ),
+                CLEANUP_BUDGET,
+            )
+        except Exception as exc:
+            logger.debug(
+                "the cleanup of operation %s did not reach the page: %s",
+                self.operation_id,
+                exc,
+            )
+            return False
+        return True
 
 
 class UiSteps:
@@ -262,6 +296,10 @@ class UiSteps:
         self._render = render
         self._click = click
         self._press = press
+        #: The operations that are over and whose state the page still
+        #: holds: the cleanups that did not reach the page. The next
+        #: operation names them, and the page takes them back.
+        self._stale: list[str] = []
 
     @contextlib.asynccontextmanager
     async def operation(self, deadline: float) -> AsyncGenerator[UiOperation]:
@@ -277,8 +315,15 @@ class UiSteps:
             render=self._render,
             click=self._click,
             press=self._press,
+            stale=tuple(self._stale),
         )
         try:
             yield op
         finally:
-            await op.cleanup()
+            if await op.cleanup():
+                # The page took the state back -- this operation's, and the
+                # ones that were left over.
+                self._stale.clear()
+            else:
+                self._stale.append(op.operation_id)
+                del self._stale[:-STALE_LIMIT]

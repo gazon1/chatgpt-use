@@ -349,17 +349,35 @@
   // owns, the controls it marked, the popups it named. Another operation's
   // state is not touched -- it belongs to another flow, and that flow may
   // still be running.
-  const __cguCleanup = (opId) => {
-    const key = __cguOpKey(opId);
+  //
+  // The operations that are OVER may be named as well: a cleanup that did
+  // not reach the page leaves its state and its markers behind, and the
+  // next operation names the ones that are known to be over. Only the
+  // named ones are touched: an operation that may still be running keeps
+  // its state.
+  const __cguCleanup = (opId, stale) => {
+    const keys = [__cguOpKey(opId)];
+    for (const other of String(stale || '').split(',')) {
+      const name = other.trim();
+      if (!name) continue;
+      const key = __cguOpKey(name);
+      if (keys.indexOf(key) < 0) keys.push(key);
+    }
     const root = window.__cguState;
-    if (root && root.ops && typeof root.ops === 'object') delete root.ops[key];
+    if (root && root.ops && typeof root.ops === 'object') {
+      for (const key of keys) delete root.ops[key];
+    }
     for (const node of __cguAll('[data-cgu-target]')) {
       const token = node.getAttribute('data-cgu-target') || '';
-      if (token.indexOf('a' + key + '-') === 0) node.removeAttribute('data-cgu-target');
+      for (const key of keys) {
+        if (token.indexOf('a' + key + '-') === 0) node.removeAttribute('data-cgu-target');
+      }
     }
     for (const node of __cguAll('[data-cgu-popup]')) {
       const name = node.getAttribute('data-cgu-popup') || '';
-      if (name.indexOf('p' + key + '-') === 0) node.removeAttribute('data-cgu-popup');
+      for (const key of keys) {
+        if (name.indexOf('p' + key + '-') === 0) node.removeAttribute('data-cgu-popup');
+      }
     }
     return true;
   };

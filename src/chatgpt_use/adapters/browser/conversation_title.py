@@ -42,7 +42,13 @@ from .ui_steps import KeyPresser, UiOperation, UiSteps
 __all__ = ["ConversationTitleUi", "KeyPresser", "js_chat_title"]
 
 
-def js_chat_title(step: str, title: str = "", convo_id: str = "", operation_id: str = "") -> str:
+def js_chat_title(
+    step: str,
+    title: str = "",
+    convo_id: str = "",
+    operation_id: str = "",
+    stale: str = "",
+) -> str:
     """One page script for the visible chat title, with the step baked in.
 
     The steps are the flow of one rename -- open the conversation's menu,
@@ -59,6 +65,7 @@ def js_chat_title(step: str, title: str = "", convo_id: str = "", operation_id: 
         __CGU_TITLE__=json_value(title),
         __CGU_CONVO_ID__=json_value(convo_id),
         __CGU_OP_ID__=json_value(operation_id),
+        __CGU_STALE__=json_value(stale),
     )
 
 

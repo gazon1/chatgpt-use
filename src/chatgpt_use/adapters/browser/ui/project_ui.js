@@ -36,6 +36,7 @@ __CGU_DOM_HELPERS__
       convo: __CGU_CONVO_ID__,
       gizmo: __CGU_GIZMO_ID__,
       op: __CGU_OP_ID__,
+      stale: __CGU_STALE__,
     },
     window.__cguProject || {},
   );
@@ -725,8 +726,10 @@ __CGU_DOM_HELPERS__
   if (cfg.step === 'cleanup') {
     // The operation is over: the state it left on the page goes with it.
     // Only its own state goes -- the markers of another operation are not
-    // ours to remove.
-    __cguCleanup(cfg.op);
+    // ours to remove -- and the operations that are OVER and whose state
+    // the page still holds: they are named, so nothing that may still be
+    // running is touched.
+    __cguCleanup(cfg.op, cfg.stale);
     return JSON.stringify({ok: true});
   }
 
