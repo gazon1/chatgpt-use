@@ -451,10 +451,10 @@ __CGU_DOM_HELPERS__
   //
   // Two collections that hold one another are one collection: a list
   // inside the list around it is not a second rendering of it.
-  const project_holders = (gizmo, convo) => {
+  const project_holders = (links, gizmo, convo) => {
     const out = [];
     for (const area of project_collections()) {
-      const holds = content_list_links().some(
+      const holds = links.some(
         (a) => {
           if (!area.contains(a)) return false;
           const ids = __cguUrlIds(a.getAttribute('href') || '');
@@ -472,9 +472,9 @@ __CGU_DOM_HELPERS__
   // the conversation lives elsewhere while the list says it lives here.
   // A page that contradicts itself says nothing -- and an unknown is not
   // a not_member.
-  const contradicts = (convo) =>
+  const contradicts = (links, convo) =>
     project_collections().some((area) =>
-      content_list_links().some((a) => {
+      links.some((a) => {
         if (!area.contains(a)) return false;
         return __cguUrlIds(a.getAttribute('href') || '').conversation === convo;
       }),
@@ -881,7 +881,8 @@ __CGU_DOM_HELPERS__
       // not evidence.
       const collections = project_collections();
       if (!collections.length) return answer('unknown');
-      const holders = project_holders(cfg.gizmo, cfg.convo);
+      const links = content_list_links();
+      const holders = project_holders(links, cfg.gizmo, cfg.convo);
       if (holders.length > 1) {
         // Two independent renderings of the conversations of the project
         // hold the conversation: they agree about it, and a leftover of
@@ -898,7 +899,7 @@ __CGU_DOM_HELPERS__
       // A collection that holds the conversation under ANOTHER project
       // contradicts itself: the page says nothing about where the
       // conversation lives, and nothing is not a not_member.
-      if (contradicts(cfg.convo)) return answer('unknown');
+      if (contradicts(links, cfg.convo)) return answer('unknown');
       // The project's own list has rendered -- it holds the other
       // conversations, or it holds nothing at all -- and it does not hold
       // this conversation: it is somewhere else.
