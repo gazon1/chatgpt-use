@@ -901,6 +901,26 @@ def test_a_cancellation_before_the_create_control_gives_the_claim_back(
     assert projects.pending("chatgpt-use") is None, "the claim was left behind"
     assert chrome.clicks == [], "the create control was pressed"
 
+    # The next run may take the right again, and it does.
+    second = FakeChrome(
+        _create_answers(
+            lookup=[
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": False, "error": "no project", "count": 0, "ready": True},
+                {"ok": True, "id": "gizmo-2", "count": 1},
+            ]
+        )
+    )
+    outcome = asyncio.run(
+        ChromeUsePage(second, projects).ensure_project(  # ty: ignore[invalid-argument-type]
+            "chatgpt-use", 5.0
+        )
+    )
+
+    assert outcome.creation is Creation.CREATED
+    assert outcome.id == "gizmo-2"
+
 
 def test_the_next_run_may_create_the_project_after_a_cancellation(paths: Paths) -> None:
     """A name that nobody created anything of is not blocked.
