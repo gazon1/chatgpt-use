@@ -5,7 +5,7 @@ start a child, how to supervise it and how to say how it ended, and it knows
 NOTHING about shells, permissions, browsers, sandboxes or the applications
 that use it.
 
-The public API is seven things:
+The public API is these things:
 
 - `CommandSpec` - what to run (argv, cwd, environment, passed descriptors);
 - `ProcessPolicy` - how to supervise it (deadline, streams, byte caps, the
@@ -17,11 +17,13 @@ The public API is seven things:
 - `left_running_of` - how a caller gets the child a failed run could not stop.
 - `capabilities` - what the platform backend does on this host, and what it
   cannot do.
+- `UnsupportedHost` - the host is in a mode the library cannot support, and
+  a run is refused in it rather than made on a guess.
 """
 
 from __future__ import annotations
 
-from .backend import Capabilities, capabilities
+from .backend import Capabilities, UnsupportedHost, capabilities
 from .command import CommandSpec
 from .result import (
     Cancelled,
@@ -64,6 +66,7 @@ __all__ = [
     "SpawnFailureKind",
     "StreamMode",
     "TimedOut",
+    "UnsupportedHost",
     "capabilities",
     "left_running_of",
     "run",

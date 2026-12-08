@@ -35,8 +35,6 @@ class Budgets:
       window passes whatever the leader does.
     - `reap` is how long a stopped child is given to be gone before it is
       left alone, for the strategy that is allowed to wait at all.
-    - `reap_slack` is the same wait for the strategy that may NOT add a
-      second to the deadline: the child is asked, never waited for.
     - `tail` is how long the pipes are drained after the group that held
       them was stopped.
     - `settle` is how long the readers of a child that ended on its own are
@@ -47,7 +45,6 @@ class Budgets:
     poll: float = 0.05
     terminate_grace: float = 0.5
     reap: float = 1.0
-    reap_slack: float = 0.05
     tail: float = 0.2
     settle: float = 2.0
 
@@ -56,7 +53,6 @@ class Budgets:
             "poll",
             "terminate_grace",
             "reap",
-            "reap_slack",
             "tail",
             "settle",
         ):

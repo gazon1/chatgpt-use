@@ -34,7 +34,7 @@ if result.complete:
     print(result.stdout.decode("utf-8", errors="replace"))
 ```
 
-Seven things, and nothing else:
+These things, and nothing else:
 
 | Value | What it is |
 |---|---|
@@ -45,6 +45,7 @@ Seven things, and nothing else:
 | `stop_left_running` | how a caller ends a child that refused the signal and was handed back |
 | `left_running_of` | how a caller gets the child a failed run could not stop |
 | `capabilities` | what the platform backend does on this host, and what it cannot do |
+| `UnsupportedHost` | the host is in a mode the library cannot support, and a run is refused in it |
 
 `LeftRunning` is the handle the result carries when the child refused the
 signal. It is a CLOSED handle: it holds the child itself - the process the
@@ -150,6 +151,16 @@ supports Linux only, and a fallback that quietly gave the ownership up
 would put the group back in the hands of a number that may belong to
 somebody else.
 
+The proof rests on ONE thing, and it is the host's own: the leader has to
+be waitable as our child. A process that set `SIGCHLD` to `SIG_IGN` - or
+one that inherited `SA_NOCLDWAIT` - has its children reaped by the kernel
+the moment they end, and nobody may wait for them: the leader is not
+waitable, its exit status cannot be taken, and the number of the group may
+be handed to somebody else. Such a host is NOT supported: `run` refuses it
+with `UnsupportedHost` BEFORE the child is started, and the refusal says
+why. `SA_NOCLDWAIT` is set from C and cannot be seen from Python, so it is
+a documented limit and not a checked one.
+
 A descendant that LEFT the group on its own is not stopped by the group
 kill, and that is the documented limit of a group, not a containment
 mechanism. What must never happen is the opposite: the cleanup must not
@@ -198,9 +209,10 @@ die on its own, and it is handed back to the caller rather than lost.
 Nothing the runner does to the CHILD may push the answer past the deadline.
 The OWNED group may wait a bounded moment for the child it stopped to be
 gone - the group is this invocation's own - but the direct-child strategy
-may not wait at all: a child that did not take the signal is asked, never
-waited for, and one that is still alive when the answer comes is handed back
-to the caller.
+may not wait at all: the child is asked, and the question is asked ONCE,
+without ever blocking. The answer comes at that moment - a child that
+died anyway is gone, and one that is still there is handed back to the
+caller, who ends it with `stop_left_running`.
 
 The CAPTURE has a window of its own, and it may answer a little later. The
 deadline is the budget for the child's own execution; a child that ends on
@@ -281,8 +293,8 @@ The set is closed, and each end is its own type:
 | Outcome | What happened | Return code |
 |---|---|---|
 | `Exited` | the child ran to its own end | the child's own, zero or not |
-| `TimedOut` | the deadline stopped it - or it refused the signal and was handed back | none - it never chose one |
-| `Cancelled` | the caller's flag stopped it - or it refused the signal and was handed back | none |
+| `TimedOut` | the deadline stopped it - a child that was still alive when the answer came is handed back | none - it never chose one |
+| `Cancelled` | the caller's flag stopped it - a child that was still alive when the answer came is handed back | none |
 | `Capped` | the byte cap stopped it, or its output hit the cap | the child's own if it finished on its own, none if the cap stopped it |
 | `CaptureFailed` | the pipe failed under the reader, so the capture is a prefix | the child's own if it had already finished, none if the failure stopped it |
 | `IncompleteCapture` | the child finished, but the capture did not: the pipe never reached EOF, usually because a descendant held it open | the child's own |
@@ -377,7 +389,7 @@ from process_kit import OwnedProcessGroup, capabilities
 
 report = capabilities(OwnedProcessGroup())
 print(report.mechanism)  # 'posix_process_group'
-print(report.stops_descendants)  # True
+print(report.signals_process_group)  # True
 print(report.limits)  # what the mechanism does NOT keep
 ```
 
@@ -388,6 +400,10 @@ one member and not every one, a member that changed its credentials may be
 beyond the caller's rights, and the direct-child strategy signals one
 process, is not waited for after the deadline, and hands a child it could
 not signal back to the caller.
+
+The report says what the strategy DOES and not what it achieves: a group
+signal reaches the members that are still IN the group, and the field is
+named after the signal for that reason.
 
 ## One finalization path
 
@@ -404,6 +420,16 @@ that broke the run is the one that travels to the caller, and a failure of
 the cleanup is reported beside it and never over it. A child that refused
 the signal is not lost behind the error - the handle travels with it, and
 the caller owns the child from then on.
+
+A cleanup that FAILED is a last attempt and not a surrender. The group is
+asked to end once more - hard, and while the leader is still ours - and a
+leader that is gone is not a group that is gone: the descendants of an
+owned group stay in it after the leader left it. So when the group could
+not be reached, the handle comes back with the error, and the leader stays
+UNREAPED: its number is what the group is identified by, and a group that
+outlives the run is a group nobody owns. The caller stops it with
+`stop_left_running`, and the number it stops is the one the library kept
+reserved.
 
 The stops are idempotent: a stop that finds nothing to stop is not a
 failure, so the path that settles the group twice - the deadline and then

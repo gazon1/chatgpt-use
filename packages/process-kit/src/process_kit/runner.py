@@ -50,6 +50,14 @@ poll, which reaps: the package supports Linux only, and a fallback that
 quietly gave the ownership up would put the group back in the hands of a
 number that may belong to somebody else.
 
+THE HOST HAS A PRECONDITION, AND IT IS CHECKED. The proof above rests on
+the leader being waitable as our child, and a process that set SIGCHLD to
+SIG_IGN has its children reaped by the kernel: the leader is not waitable,
+its exit status cannot be taken, and the number of the group may be handed
+to somebody else. Such a host is REFUSED before the child is started, and
+the refusal says why - a group kill that cannot be proven is a group kill
+that may land on a stranger.
+
 THE DEADLINE BOUNDS THE CHILD, AND TWO WINDOWS MAY ANSWER LATER. The
 deadline is the budget for the child's own execution, and nothing the
 runner does to the child may push the answer past it. The CAPTURE is one
@@ -78,6 +86,14 @@ The error that propagates is the one that broke the run - a
 `KeyboardInterrupt` stays a `KeyboardInterrupt` - and a failure of the
 cleanup is reported beside it, never over it.
 
+A CLEANUP THAT FAILED is a last attempt and not a surrender. A leader that
+is gone is not a group that is gone - the descendants of an owned group stay
+in it after the leader left it - so the group is asked to end once more,
+hard, and while the leader is still ours. A group that could not be reached
+comes back with the error, and the leader stays UNREAPED: its number is
+what the group is identified by, and a group that outlives the run is a
+group nobody owns.
+
 THE EXIT STATUS IS THE CHILD'S OWN, OR IT IS NOTHING. The status is taken
 from the operating system with `waitpid`, and not with `Popen.wait()` or
 `Popen.poll()`: when the child has been reaped by somebody else, CPython
@@ -99,6 +115,7 @@ import time
 from typing import Any
 
 from . import backend
+from .backend import UnsupportedHost
 from .budgets import BUDGETS
 from .command import CommandSpec
 from .result import (
@@ -191,6 +208,16 @@ def run(
     traceback are the caller's own - and the child that could not be
     stopped rides along on it: `left_running_of` is how a caller gets it.
     """
+    # A process that set SIGCHLD to SIG_IGN has its children reaped by the
+    # kernel: the leader is not waitable, its exit status cannot be taken,
+    # and the ownership of the group it led cannot be proved. The run is
+    # refused BEFORE the child is started, and the refusal says why.
+    if backend.sigchld_ignored():
+        raise UnsupportedHost(
+            "the process set SIGCHLD to SIG_IGN: the kernel would reap the "
+            "child, and the library could not prove that the child, and the "
+            "group it leads, are still its own"
+        )
     if inherit_stdin and stdin is not None:
         raise ValueError(
             "the payload and the inherited stdin are two different sources "
@@ -539,22 +566,62 @@ def _finalize_on_error(
         left, _complete, _failed = _settle(
             proc, policy, finished=False, selector=selector, out=out, err=err
         )
-        # The leader is reaped here too, so it does not stay behind as a
-        # zombie: a run we stopped carries no exit status, and the leader
-        # is still ours until it is reaped.
-        _reap_leader(proc)
+        if left is None:
+            # The leader is reaped here too, so it does not stay behind as a
+            # zombie: a run we stopped carries no exit status, and the leader
+            # is still ours until it is reaped. A leader that was handed
+            # back is NOT reaped: its number keeps the group it led
+            # reserved, and the group is what the caller still has to stop.
+            _reap_leader(proc)
     except BaseException as failure:
         # The cleanup failed, so the child may still be running - and a live
         # child nobody holds is a process nobody can stop. It is handed back
         # with the error, and the failure of the cleanup is beside it.
-        left = _hand_back(proc, policy.strategy) if _still_running(proc) else None
-        # The leader is reaped even here: a child that is GONE and not
-        # reaped stays behind as a zombie, and a cleanup that failed is not
-        # a reason to leave one behind.
-        with contextlib.suppress(OSError):
-            _reap_leader(proc)
+        left = _recover(proc, policy.strategy)
+        if left is None:
+            # Nothing of this run is left running, so the leader is reaped:
+            # a child that is GONE and not reaped stays behind as a zombie,
+            # and a cleanup that failed is not a reason to leave one behind.
+            with contextlib.suppress(OSError):
+                _reap_leader(proc)
         return left, failure
     return left, None
+
+
+def _recover(proc: subprocess.Popen[Any], strategy: object) -> LeftRunning | None:
+    """What this run still owns, after a cleanup that failed.
+
+    A leader that is GONE is not a group that is gone: the descendants of
+    an owned group stay in it after the leader left it, and a group that
+    outlives the run is a group nobody owns any more. So the group is asked
+    to end ONE more time - hard, and while the leader is still ours - and
+    the handle is handed back when the group could not be reached.
+
+    The handle keeps the leader UNREAPED, and that is the point: an unreaped
+    leader keeps its number, and the number is what the group it led is
+    identified by. So the caller can still stop the group, and the group is
+    not freed for somebody else while the caller holds it.
+
+    The direct-child strategy owns no group: a child that is still running
+    is the caller's, and one that is gone is nobody's.
+    """
+    if isinstance(strategy, OwnedProcessGroup):
+        try:
+            reached = _kill_group(proc, 0.0)
+        except Exception:
+            # The stop itself failed, so the group may still hold
+            # processes - and the handle is the only thing left that can
+            # stop them.
+            reached = False
+        if reached:
+            # The group was reached, so the leader is asked about once
+            # more: a leader that is gone is nobody's, and one that is
+            # still there is the caller's.
+            if _wait_gone(proc, BUDGETS.reap):
+                return None
+            return _hand_back(proc, strategy)
+        return _hand_back(proc, strategy)
+    return _hand_back(proc, strategy) if _still_running(proc) else None
 
 
 def _wait(
@@ -883,7 +950,7 @@ def _stop(proc: subprocess.Popen[Any], strategy: object) -> None:
     backend.stop_child(proc)
 
 
-def _kill_group(proc: subprocess.Popen[Any], grace: float) -> None:
+def _kill_group(proc: subprocess.Popen[Any], grace: float) -> bool:
     """Kill the group this invocation owns, and only that one.
 
     The group is the child's own: it was given a fresh session for exactly
@@ -905,8 +972,13 @@ def _kill_group(proc: subprocess.Popen[Any], grace: float) -> None:
     The grace is the GROUP's window and not the leader's: the whole window
     passes, whatever the leader does, because the descendant that is shutting
     itself down is what the grace is for. A grace of zero is the hard stop.
+
+    It says whether the GROUP was reached: False when the ownership could
+    not be proved or the signal was refused, and the group may still hold
+    processes. The answer is what decides whether the group may be left
+    alone or whether it has to be handed back to the caller.
     """
-    backend.stop_group(proc, grace)
+    return backend.stop_group(proc, grace)
 
 
 def _still_running(proc: subprocess.Popen[Any]) -> bool:
@@ -984,9 +1056,11 @@ def _reap(proc: subprocess.Popen[Any], strategy: object) -> bool:
     that died anyway is gone, and one that did not is left to the caller,
     who still owns it.
     """
-    stop = _now() + (
-        BUDGETS.reap if isinstance(strategy, OwnedProcessGroup) else BUDGETS.reap_slack
-    )
+    if not isinstance(strategy, OwnedProcessGroup):
+        # ASKED, never waited for: one question, and no sleeping. The child
+        # is asked once, and the answer is the answer at that moment.
+        return _gone(proc)
+    stop = _now() + BUDGETS.reap
     while True:
         if _gone(proc):
             return True

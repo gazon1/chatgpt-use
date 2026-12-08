@@ -81,6 +81,14 @@ SPAWNER = (
     "open(sys.argv[1], 'w').write(str(p.pid)); sys.stdout.flush(); time.sleep(30)"
 )
 
+#: A child that starts a descendant, records its pid and EXITS: the leader
+#: is gone, and the descendant is still there - holding the pipe open.
+LEAVES_AND_EXITS = (
+    "import subprocess, sys; "
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+    "open(sys.argv[1], 'w').write(str(p.pid)); sys.stdout.flush()"
+)
+
 
 def group_policy(
     *,
@@ -436,6 +444,10 @@ def test_the_direct_child_strategy_never_signals_a_group(tmp_path: Path) -> None
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGKILL)
+        # The direct child itself is the CALLER's now: it was asked to end
+        # and the answer came before it was gone, so the caller ends it.
+        if result.left_running is not None:
+            stop_left_running(result.left_running)
 
 
 def test_the_readers_are_all_gone_when_the_run_returns() -> None:
@@ -1847,9 +1859,117 @@ def test_a_cleanup_that_fails_does_not_mask_the_error(monkeypatch: pytest.Monkey
     cleanup_error = getattr(failure.value, "cleanup_error", None)
     assert isinstance(cleanup_error, OSError)
     assert str(cleanup_error) == "the cleanup failed too"
-    # The child is still running, and it is the caller's now.
-    handle = left_running_of(failure.value)
-    assert handle is not None
+    # And the child is gone: the last attempt stopped the group the failed
+    # cleanup left behind, so there is nothing left to hand back.
+    assert left_running_of(failure.value) is None
     monkeypatch.undo()
+
+
+def test_a_group_that_could_not_be_stopped_is_handed_back(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A group the library could not stop is the CALLER's, not nobody's.
+
+    The leader is gone, the descendant is still in the group, and the stop
+    of the group failed. A group that outlives the run is a group nobody
+    owns any more, so the handle comes back with the error - and the leader
+    is NOT reaped, because its number is what the group is identified by.
+    """
+    pidfile = tmp_path / "descendant.pid"
+
+    def boom(*args: object, **kwargs: object) -> process_kit.runner._Reason:
+        # Long enough for the child to start its descendant and to end.
+        time.sleep(0.5)
+        raise RuntimeError("the supervisor failed")
+
+    def _refuse(proc: Any, grace: float) -> bool:
+        raise OSError("the group could not be signalled")
+
+    monkeypatch.setattr(process_kit.runner, "_wait", boom)
+    monkeypatch.setattr(process_kit.runner, "_kill_group", _refuse)
+    with pytest.raises(RuntimeError, match="the supervisor failed") as failure:
+        run(python(LEAVES_AND_EXITS, str(pidfile)), group_policy(timeout=30.0))
+    # The error that broke the run is the one that travels.
+    assert str(failure.value) == "the supervisor failed"
+    # And the group is the caller's now.
+    handle = left_running_of(failure.value)
+    assert handle is not None, "the group was lost behind the error"
+    descendant = int(pidfile.read_text())
+    monkeypatch.undo()
+    # The caller stops the group through the handle, and the descendant
+    # dies with it.
     assert stop_left_running(handle) is True
-    assert wait_gone(handle.pid)
+    assert wait_gone(descendant), "the descendant outlived the group"
+
+
+def test_a_failed_capture_leaves_no_descendant_behind(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failure in the middle of the cleanup stops the group all the same.
+
+    The leader ends, the descendant holds the pipe, and the drain fails:
+    the group is still the run's to stop, and the run stops it - the error
+    travels, and nothing of the run is left running behind it.
+    """
+    pidfile = tmp_path / "descendant.pid"
+
+    def _broken(*args: object, **kwargs: object) -> bool:
+        raise RuntimeError("the drain failed")
+
+    monkeypatch.setattr(process_kit.runner, "_drain", _broken)
+    with pytest.raises(RuntimeError, match="the drain failed"):
+        run(python(LEAVES_AND_EXITS, str(pidfile)), group_policy(timeout=30.0))
+    descendant = int(pidfile.read_text())
+    assert wait_gone(descendant), "the descendant outlived the run that started it"
+
+
+def test_a_process_that_ignores_sigchld_is_refused(tmp_path: Path) -> None:
+    """A host that reaps the children for us cannot be supervised.
+
+    The kernel would reap the leader the moment it ends, so the ownership
+    of the group could not be proved and the group could not be stopped
+    safely. The run is REFUSED - before the child is started - and the
+    refusal says why.
+    """
+    helper = tmp_path / "ignore_sigchld.py"
+    helper.write_text(
+        "import signal, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})\n"
+        "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+        "from process_kit import CommandSpec, OwnedProcessGroup, ProcessPolicy, StreamMode\n"
+        "from process_kit.runner import run\n"
+        "run(CommandSpec(sys.executable, ('-c', 'import time; time.sleep(30)')),\n"
+        "    ProcessPolicy(strategy=OwnedProcessGroup(drain_grace=0.5), timeout=30.0,\n"
+        "        streams=StreamMode.CAPTURED))\n"
+    )
+    refused = subprocess.run(
+        [sys.executable, str(helper)], capture_output=True, text=True, timeout=60.0
+    )
+    assert refused.returncode != 0, "the run was not refused"
+    assert "SIGCHLD" in refused.stderr
+
+
+def test_the_direct_child_strategy_asks_once_and_never_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The direct-child strategy may NOT wait: the child is ASKED.
+
+    The deadline ends the waiting, and nothing after it may add a second:
+    the child is asked once, and the answer is the answer at that moment.
+    """
+    asked: list[int] = []
+
+    def _asked(proc: Any) -> bool:
+        asked.append(proc.pid)
+        return False
+
+    monkeypatch.setattr(process_kit.runner, "_gone", _asked)
+    proc = subprocess.Popen([PYTHON, "-c", "import time; time.sleep(30)"])
+    try:
+        assert process_kit.runner._reap(proc, DirectChildOnly()) is False
+    finally:
+        proc.kill()
+        proc.wait(timeout=5.0)
+    assert len(asked) == 1, "the child was asked more than once"

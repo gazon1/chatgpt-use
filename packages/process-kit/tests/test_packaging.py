@@ -126,6 +126,7 @@ def test_the_public_api_is_small() -> None:
         "SpawnFailureKind",
         "StreamMode",
         "TimedOut",
+        "UnsupportedHost",
         "capabilities",
         "left_running_of",
         "run",

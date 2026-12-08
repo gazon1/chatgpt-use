@@ -2,7 +2,8 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-08
-- **Issues:** #95 (the ownership backends), #96 (the bounded lifecycle)
+- **Issues:** #95 (the ownership backends), #96 (the bounded lifecycle) -
+  answered in content, left OPEN as design references
 - **Builds on:** ADR 0006 (the policy), ADR 0007 (the package), ADR 0008 (the backend)
 - **Supersedes:** ADR 0009 (the Linux ownership boundary, and the async supervisor)
 
@@ -123,6 +124,46 @@ answers the questions about the operating system. A separate
 its own budgets - is not ported: two lifecycle layers are two sets of bugs
 and two answers to the same question.
 
+### The direct child is ASKED, and never waited for
+
+The direct-child strategy promises that the deadline ends the WAITING, and
+the implementation keeps the promise literally: the child is asked once,
+without blocking, and the answer comes at that moment. A child that died
+anyway is gone, and one that is still there is handed back to the caller,
+who ends it. There is no second window after the deadline - not even a
+small one. A window that small is still a change to the TIMING contract,
+and the timing contract is the consumers'.
+
+### The host has a PRECONDITION, and it is checked
+
+The ownership of the owned group rests on the leader being waitable as our
+child: while it is, its number - and the group it leads - are ours, and a
+group kill cannot land on a stranger's processes. A process that set
+`SIGCHLD` to `SIG_IGN` - or one that inherited `SA_NOCLDWAIT` - has its
+children reaped by the kernel the moment they end, and nobody may wait for
+them: the leader is not waitable, its exit status cannot be taken, and the
+ownership of the group cannot be proved.
+
+Such a host is NOT supported, and the library says so instead of guessing:
+`run` refuses it with `UnsupportedHost` BEFORE the child is started. The
+alternative - ignoring `ECHILD` and signalling a group id that was saved
+earlier - would throw away the proof that keeps the kill off a stranger,
+and that proof is the reason the mechanism exists. `SA_NOCLDWAIT` is set
+from C and cannot be seen from Python, so it is a documented limit and not
+a checked one.
+
+### A failed cleanup is a LAST ATTEMPT, and not a surrender
+
+An error that breaks the run still ends with the group the invocation
+owns, and a leader that is gone is not a group that is gone: the
+descendants of an owned group stay in it after the leader left it. So a
+cleanup that failed asks the group to end once more - hard, and while the
+leader is still ours - and when the group could not be reached, the handle
+comes back with the error and the leader stays UNREAPED. Its number is
+what the group is identified by, and a group that outlives the run is a
+group nobody owns. The error that travels is still the error that broke
+the run; the failure of the cleanup is reported beside it.
+
 ### The handle to a live child is CLOSED
 
 When the signal does not take - a child that changed its uid refuses the
@@ -154,7 +195,10 @@ SIGTERM and does not stretch the cleanup.
 cannot do. It reports a mechanism it has actually used, and it does not
 advertise a boundary it does not keep: the mechanism is
 `posix_process_group`, the descendants are stopped only while they stay in
-the group, and the limits are in words rather than in a footnote.
+the group, and the limits are in words rather than in a footnote. The
+boolean is named after what the strategy DOES and not after what it
+achieves: `signals_process_group` says that a group is signalled, and
+not that every descendant is stopped.
 
 ## Consequences
 
@@ -162,14 +206,17 @@ the group, and the limits are in words rather than in a footnote.
   dependency, the `pytest-trio` plugin and the asynchronous API are gone,
   and the runtime dependency list of the package is EMPTY - which is what
   `pgroups` issue #4 asks for and what the wheel smoke test proves.
-- **The issues are answered in the shape they were agreed in.** #95 asks
+- **The issues are answered in CONTENT, and they stay OPEN as design
+  references.** #95 asks
   for the ownership backends on THIS contract - two explicit strategies and
   one narrow backend module - and #96 asks for a bounded lifecycle with one
   finalization path. Both are here, in the synchronous shape that #81 and
   `pgroups` #1, #2 and #3 describe, and neither issue needed its contract
-  changed to be answered. A cgroup boundary, if a consumer ever wants one,
-  is a separate decision with its own issue - not an amendment of these
-  two.
+  changed to be answered. Neither is CLOSED by this work: they stay open as
+  the design references they are, and the implementation backlog lives in
+  `gazon1/pgroups` #2 and #3. A cgroup boundary, if a consumer ever wants
+  one, is a separate decision with its own issue - not an amendment of
+  these two.
 - **The strategies keep the names they had.** `OwnedProcessGroup` and
   `DirectChildOnly` are the two strategies of ADR 0008, and they are the two
   strategies of `pgroups` issue #2. The version stays `0.2.0`: the public
@@ -205,6 +252,11 @@ the group, and the limits are in words rather than in a footnote.
   works; a probe that claims a capability must exercise the operation it
   advertises. The library has no such probe to keep, because it has no
   boundary that needs one.
+- **Ignoring `ECHILD` and signalling the group id that was saved
+  earlier.** It would keep the library running in a mode where the
+  ownership of the group cannot be proved, and a group kill that cannot be
+  proven is a group kill that may land on a stranger. The host is refused
+  instead, and the refusal says why.
 
 ## Next
 

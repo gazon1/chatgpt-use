@@ -29,7 +29,7 @@ from typing import Any
 
 from .supervision import DirectChildOnly, OwnedProcessGroup, TerminationStrategy
 
-__all__ = ["Capabilities", "capabilities"]
+__all__ = ["Capabilities", "UnsupportedHost", "capabilities", "sigchld_ignored"]
 
 #: How long the wait of the escalation sleeps between two looks at the clock.
 _TICK = 0.01
@@ -41,8 +41,11 @@ class Capabilities:
 
     - `mechanism` names the mechanism the strategy actually uses - the
       stable, lowercase name of it, so a consumer can log it.
-    - `stops_descendants` says whether the strategy stops the descendants of
-      the child, or only the child itself.
+    - `signals_process_group` says whether the strategy signals a PROCESS
+      GROUP - the group this invocation created - or only the direct child.
+      It is named after what it does and not after what it achieves: a group
+      signal reaches the members that are still IN the group, and it is not
+      a promise about every descendant.
     - `limits` are the promises the mechanism does NOT keep, in words. They
       are part of the report and not a footnote: a caller that needs to know
       whether a descendant that left the group survives has to be told that
@@ -50,14 +53,14 @@ class Capabilities:
     """
 
     mechanism: str
-    stops_descendants: bool
+    signals_process_group: bool
     limits: tuple[str, ...]
 
     def __post_init__(self) -> None:
         if not isinstance(self.mechanism, str) or not self.mechanism:
             raise ValueError("the mechanism is a non-empty string")
-        if not isinstance(self.stops_descendants, bool):
-            raise ValueError("the descendant promise is a yes or a no")
+        if not isinstance(self.signals_process_group, bool):
+            raise ValueError("the group signal is a yes or a no")
         if not isinstance(self.limits, tuple) or not all(
             isinstance(limit, str) for limit in self.limits
         ):
@@ -74,7 +77,7 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
     if isinstance(strategy, OwnedProcessGroup):
         return Capabilities(
             mechanism="posix_process_group",
-            stops_descendants=True,
+            signals_process_group=True,
             limits=(
                 "a descendant that leaves the group on its own is not stopped: "
                 "a group kill is not a containment mechanism",
@@ -84,20 +87,56 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
                 "rights, and the signal does not take",
                 "the group is asked to end with SIGTERM and the survivors are killed "
                 "with SIGKILL after the grace",
+                "the process that calls the library must not set SIGCHLD to SIG_IGN: "
+                "the kernel would reap the leader, and the ownership of the group "
+                "could not be proved",
             ),
         )
     if isinstance(strategy, DirectChildOnly):
         return Capabilities(
             mechanism="direct_child_signal",
-            stops_descendants=False,
+            signals_process_group=False,
             limits=(
                 "only the direct child is signalled: the descendants are not",
                 "the child is not waited for after the deadline",
                 "the signal is best effort: a child this user may not signal - a sudo "
                 "that became root - stays alive and is handed back to the caller",
+                "the process that calls the library must not set SIGCHLD to SIG_IGN: "
+                "the kernel would reap the child, and its exit status could not be "
+                "taken",
             ),
         )
     raise ValueError(f"{strategy!r} is not a termination strategy")
+
+
+class UnsupportedHost(RuntimeError):
+    """The host is in a mode this library cannot support.
+
+    A process that set `SIGCHLD` to `SIG_IGN` - or one that inherited
+    `SA_NOCLDWAIT` - has its children reaped by the KERNEL the moment they
+    end, and nobody may wait for them. The library then cannot ask whether
+    the leader is still its own child, cannot take the exit status of the
+    child, and cannot prove that the group it created is still its own.
+
+    Those three are the promises the package is built on, so a run in that
+    mode is REFUSED instead of made on a guess. The refusal says why, and it
+    comes before the child is started: nothing is left behind.
+    """
+
+
+def sigchld_ignored() -> bool:
+    """Has this process asked the kernel to reap its children for it?
+
+    `SIGCHLD` set to `SIG_IGN` means the kernel reaps a child as soon as it
+    ends, and the child is not waitable any more: there is no zombie to
+    keep its number reserved, and the group it led may be handed to another
+    group. The ownership of a group cannot be proved in that mode, so the
+    group is left alone - and a run is not started in it.
+
+    `SA_NOCLDWAIT` is the same thing set from C, and Python cannot see it:
+    it is a documented limit, not a checked one.
+    """
+    return signal.getsignal(signal.SIGCHLD) is signal.SIG_IGN
 
 
 def spawn_options(strategy: TerminationStrategy) -> dict[str, Any]:
@@ -122,7 +161,7 @@ def stop_child(proc: subprocess.Popen[Any]) -> None:
         proc.kill()
 
 
-def stop_group(proc: subprocess.Popen[Any], grace: float) -> None:
+def stop_group(proc: subprocess.Popen[Any], grace: float) -> bool:
     """Stop the group this invocation owns, and only that group.
 
     The group is the child's own: it was given a fresh session for exactly
@@ -149,15 +188,22 @@ def stop_group(proc: subprocess.Popen[Any], grace: float) -> None:
     and a leader that somebody else reaped in the meantime has a number
     that may be somebody else's now. The group is then left alone rather
     than reached for - a late kill must never land on a stranger.
+
+    It says whether the GROUP was reached: True when the group was
+    signalled - or is empty, and there is nothing left in it - and False
+    when it could not be, because the ownership could not be proved or the
+    signal was refused. The answer is what tells the runner whether the
+    group may be left alone or whether it still has to be handed back.
     """
     if not ours(proc):
-        return
+        return False
     if grace > 0:
-        _signal_group(proc, signal.SIGTERM)
+        if not _signal_group(proc, signal.SIGTERM):
+            return False
         _wait_the_grace(grace)
     if not ours(proc):
-        return
-    _signal_group(proc, signal.SIGKILL)
+        return False
+    return _signal_group(proc, signal.SIGKILL)
 
 
 def ours(proc: subprocess.Popen[Any]) -> bool:
@@ -242,7 +288,7 @@ def gone(proc: subprocess.Popen[Any]) -> bool:
 _WAIT = os.WEXITED | os.WNOWAIT | os.WNOHANG
 
 
-def _signal_group(proc: subprocess.Popen[Any], sig: int) -> None:
+def _signal_group(proc: subprocess.Popen[Any], sig: int) -> bool:
     """Signal the group the child leads, and fall back to the child itself.
 
     The group is gone and the child is not - a group whose members all left
@@ -250,12 +296,30 @@ def _signal_group(proc: subprocess.Popen[Any], sig: int) -> None:
     `os.kill` and not `Popen.kill()`, because the poll that `Popen.kill()`
     does first would REAP the leader - and the exit status the run has to
     report would be taken away from it by the very call that stops it.
+
+    True when the GROUP was reached - the signal went to the group, or the
+    group is empty and there is nothing of ours left in it - and False when
+    it was not: the group may still hold processes, and the caller has to
+    hear about it rather than believe the group is gone.
     """
     try:
         os.killpg(proc.pid, sig)
-    except (ProcessLookupError, PermissionError, OSError):
+    except ProcessLookupError:
+        # The group is EMPTY: there is nothing of ours left in it, so there
+        # is nothing to signal - and nothing left running either. The child
+        # itself is signalled anyway: it costs nothing, and the caller
+        # asked for the child to end.
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.kill(proc.pid, sig)
+        return True
+    except OSError:
+        # The group could not be reached. The child itself is signalled as a
+        # last resort, but the GROUP was not, and the members of the group
+        # may still be there.
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.kill(proc.pid, sig)
+        return False
+    return True
 
 
 def _wait_the_grace(seconds: float) -> None:

@@ -170,11 +170,13 @@ class LeftRunning:
     """The child was still running when the run ended, and it is the caller's now.
 
     The runner stopped the child the way the strategy promised, and the
-    signal did not take: a child that changed its uid - a `sudo` that became
-    root - refuses the signal of the user that started it. The runner cannot
-    wait for it either, because the deadline ended the waiting, and it must
-    not pretend the child is gone: a `TimedOut` that hides a live child is a
-    promise the runner cannot keep.
+    child was still running when the answer came: the signal did not take -
+    a child that changed its uid, a `sudo` that became root, refuses the
+    signal of the user that started it - or the strategy may not wait, and
+    the answer came before the child was gone. The runner cannot wait for it
+    either, because the deadline ended the waiting, and it must not pretend
+    the child is gone: a `TimedOut` that hides a live child is a promise
+    the runner cannot keep.
 
     So the child is HANDED BACK: the process the runner started, and whether
     the group it leads belongs to this invocation. `stop_left_running` stops
@@ -249,9 +251,9 @@ class RawResult:
     child never supplied one (we stopped it, or it never started).
 
     `left_running` is the child that was still running when the run ended:
-    the signal did not take, so the caller owns it now and may stop it with
-    `stop_left_running`. It is `None` for every run that left nothing
-    behind.
+    the signal did not take, or the strategy may not wait, so the caller owns
+    it now and may stop it with `stop_left_running`. It is `None` for
+    every run that left nothing behind.
 
     The combinations the contract does not allow are REFUSED here, where the
     mistake is made, and not in every consumer that reads the result: an

@@ -25,7 +25,7 @@ from process_kit.backend import capabilities
 from process_kit.budgets import BUDGETS
 from process_kit.command import CommandSpec
 from process_kit.result import IncompleteCapture, TimedOut
-from process_kit.runner import run
+from process_kit.runner import run, stop_left_running
 from process_kit.supervision import DirectChildOnly, OwnedProcessGroup, ProcessPolicy, StreamMode
 
 pytestmark = pytest.mark.os
@@ -168,11 +168,11 @@ def stop_the_tree(proc: subprocess.Popen[bytes]) -> None:
 def test_the_report_names_the_mechanism_each_strategy_uses() -> None:
     group = capabilities(OwnedProcessGroup())
     assert group.mechanism == "posix_process_group"
-    assert group.stops_descendants is True
+    assert group.signals_process_group is True
 
     child = capabilities(DirectChildOnly())
     assert child.mechanism == "direct_child_signal"
-    assert child.stops_descendants is False
+    assert child.signals_process_group is False
 
 
 def test_the_report_says_what_the_mechanism_cannot_do() -> None:
@@ -244,6 +244,10 @@ def test_the_direct_child_strategy_never_signals_a_group(
     assert isinstance(result.outcome, TimedOut)
     assert signalled, "the child was never signalled"
     assert all(sig == signal.SIGKILL for _pid, sig in signalled), "the child was asked to end"
+    # The direct child is the caller's now: the answer came before it was
+    # gone, so the caller ends it through the handle.
+    if result.left_running is not None:
+        stop_left_running(result.left_running)
 
 
 def test_the_descendant_gets_the_grace_the_leader_ended_early(tmp_path: Path) -> None:
