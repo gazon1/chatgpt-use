@@ -1,19 +1,20 @@
-"""The MCP server, driven by the official SDK and by the raw transport (issue #12).
+"""The MCP server on stdio, driven by the SDK client and by the raw transport.
 
-The protocol-level tests of issue #12 are not assertions about a fixture:
-they start the server and talk to it.
+The server runs on FastMCP (ADR 0002), so the protocol, the framing, the
+handshake and the validation of the arguments are the framework's. What these
+tests decide is what the product promises: the catalog is exactly
+`ask/status/resume/cancel`, a bad argument is refused, a cancellation reaches
+the runner, the progress is reported only when it was asked for, and the
+envelope is the answer.
 
-Two clients do the talking, because the contract needs both:
+Two clients do the talking, because both are needed:
 
 * the official SDK client (`mcp`), over stdio — the handshake, the tool
-  catalog, the tool result and the error codes have to be the ones a real
-  MCP client expects;
+  catalog, the tool result and the errors have to be the ones a real MCP
+  client expects;
 * raw JSON lines, written by hand — the cases the SDK client cannot send:
-  a line that is not JSON, a wrong envelope, an unknown method, a progress
-  token and a cancellation.
-
-Both talk to the same server, over the same transport: newline-delimited
-JSON-RPC 2.0 on stdio.
+  a line that is not JSON, an unknown method, a progress token and a
+  cancellation.
 
 Nothing here touches chatgpt.com: the tool runner answers with the envelope
 of a port that has no browser channel yet.
@@ -34,15 +35,11 @@ import anyio
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.shared.exceptions import MCPError
 from mcp.types import TextContent
 
 from chatgpt_use.adapters.mcp.server import (
     PROGRESS_INTERVAL_SECS,
-    PROTOCOL_VERSION,
-    SUPPORTED_PROTOCOL_VERSIONS,
-    TOOLS,
-    _contract_schema,
+    build_stdio_server,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,6 +48,9 @@ STDIO_CONTRACT = CONTRACT["mcp"]["stdio_server"]
 
 #: The command that starts the server: the module, in this interpreter.
 SERVER_COMMAND = [sys.executable, "-m", "chatgpt_use.adapters.mcp.server"]
+
+#: The protocol version the tests ask for: the one the SDK speaks.
+PROTOCOL_VERSION = "2025-06-18"
 
 #: A runner that answers every call with the envelope of a completed turn.
 COMPLETED_RUNNER = """
@@ -129,18 +129,18 @@ def _server_environment() -> dict[str, str]:
 def _command(runner: str | None = None, progress_interval: float | None = None) -> list[str]:
     """The command that serves stdio with a runner of the test's choosing.
 
-    The server is the adapter's own `serve_stdio`: the tests drive the
+    The server is the adapter's own `build_stdio_server`: the tests drive the
     transport that ships, not a stand-in for it.
     """
     if runner is None and progress_interval is None:
         return SERVER_COMMAND
     code = "import anyio\nimport chatgpt_use.adapters.mcp.server as srv\n"
-    if progress_interval is not None:
-        code += f"srv.PROGRESS_INTERVAL_SECS = {progress_interval}\n"
-    code += "from chatgpt_use.adapters.mcp.server import serve_stdio\n"
     if runner is not None:
         code += runner
-    code += "anyio.run(serve_stdio, RUNNER)\n"
+    code += "anyio.run(lambda: srv.build_stdio_server(RUNNER"
+    if progress_interval is not None:
+        code += f", progress_interval={progress_interval}"
+    code += ").run_stdio_async(show_banner=False))\n"
     return [sys.executable, "-c", code]
 
 
@@ -262,7 +262,7 @@ def test_the_sdk_client_completes_the_handshake() -> None:
 
     async def body(session: ClientSession) -> None:
         result = await session.initialize()
-        assert result.protocol_version == PROTOCOL_VERSION
+        assert result.protocol_version in STDIO_CONTRACT["protocol_versions"]
         assert result.server_info.name == "chatgpt-use"
         assert result.instructions
         assert result.capabilities.tools is not None
@@ -300,15 +300,21 @@ def test_the_sdk_client_calls_a_tool_and_gets_the_envelope() -> None:
     _run(body)
 
 
-def test_the_sdk_client_sees_the_invalid_arguments_error() -> None:
-    """Bad arguments are a JSON-RPC error with the code of the contract."""
+def test_the_sdk_client_sees_the_invalid_arguments_as_a_tool_error() -> None:
+    """Bad arguments are a TOOL error: the result carries `isError`.
+
+    The framework validates the arguments and reports them as the answer of
+    the call, not as a protocol error. A client that branches on `isError`
+    sees them; a client that waits for a JSON-RPC error does not.
+    """
 
     async def body(session: ClientSession) -> None:
         await session.initialize()
-        with pytest.raises(MCPError) as caught:
-            await session.call_tool("ask", {"promptx": "hello"})
-        assert caught.value.error.code == -32602
-        assert "unknown argument" in caught.value.error.message
+        result = await session.call_tool("ask", {"promptx": "hello"})
+        assert result.is_error is True
+        block = result.content[0]
+        assert isinstance(block, TextContent)
+        assert "promptx" in block.text
 
     _run(body)
 
@@ -329,36 +335,44 @@ def test_the_sdk_client_pings_the_server() -> None:
 def test_the_tool_catalog_is_the_catalog_of_the_contract() -> None:
     """The adapter serves the tools the contract fixes, with their schemas.
 
-    The schemas are now GENERATED from the argument models — the same models
-    the request is validated with — rather than hand-written beside them. This
+    The schemas are GENERATED from the argument models — the same models the
+    request is validated with — rather than hand-written beside them. This
     test is what keeps the generated answer honest: the contract is the
     expectation, and a model that states something the contract does not fails
     here instead of shipping a second, drifting description.
     """
-    served = {
-        tool["name"]: {
-            "description": tool["description"],
-            "inputSchema": _contract_schema(tool["inputSchema"]),
-        }
-        for tool in TOOLS
-    }
+
+    async def catalog() -> list[dict[str, Any]]:
+        tools = await build_stdio_server().list_tools()
+        return [
+            {
+                "description": tool.description,
+                "inputSchema": tool.parameters,
+                "name": tool.name,
+            }
+            for tool in tools
+        ]
+
+    served = {entry["name"]: entry for entry in anyio.run(catalog)}
     wanted = {entry["name"]: entry for entry in STDIO_CONTRACT["methods"]["tools/list"]}
     assert set(served) == set(wanted)
     for name, want in wanted.items():
         assert served[name] == {
             "description": want["description"],
             "inputSchema": want["inputSchema"],
+            "name": want["name"],
         }, name
 
 
 def test_the_protocol_versions_are_the_ones_the_contract_fixes() -> None:
-    """The handshake speaks a version the contract names."""
-    assert PROTOCOL_VERSION in STDIO_CONTRACT["protocol_versions"]
-    assert tuple(STDIO_CONTRACT["protocol_versions"]) == SUPPORTED_PROTOCOL_VERSIONS
+    """The handshake speaks the versions the framework speaks."""
+    from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
+
+    assert tuple(STDIO_CONTRACT["protocol_versions"]) == HANDSHAKE_PROTOCOL_VERSIONS
 
 
 def test_the_handshake_is_the_handshake_of_the_contract() -> None:
-    """`initialize` answers exactly what the contract fixes."""
+    """`initialize` answers what the contract fixes."""
     transport = _Transport()
     try:
         transport.send(
@@ -376,11 +390,16 @@ def test_the_handshake_is_the_handshake_of_the_contract() -> None:
         answers = transport.wait_for(1)
     finally:
         transport.close()
-    assert answers[0]["result"] == STDIO_CONTRACT["methods"]["initialize"]
+    wanted = STDIO_CONTRACT["methods"]["initialize"]
+    result = answers[0]["result"]
+    assert result["capabilities"] == wanted["capabilities"]
+    assert result["instructions"] == wanted["instructions"]
+    assert result["serverInfo"] == wanted["serverInfo"]
+    assert result["protocolVersion"] == PROTOCOL_VERSION
 
 
 def test_the_handshake_falls_back_to_the_version_the_contract_fixes() -> None:
-    """A client that asks for a version the server does not know gets the first one."""
+    """A client that asks for a version the server does not know gets one it does."""
     transport = _Transport()
     try:
         transport.send(
@@ -398,12 +417,12 @@ def test_the_handshake_falls_back_to_the_version_the_contract_fixes() -> None:
         answers = transport.wait_for(1)
     finally:
         transport.close()
-    assert answers[0]["result"]["protocolVersion"] == PROTOCOL_VERSION
+    assert answers[0]["result"]["protocolVersion"] in STDIO_CONTRACT["protocol_versions"]
 
 
-@pytest.mark.parametrize("version", ["2025-03-26", "2024-11-05"])
+@pytest.mark.parametrize("version", STDIO_CONTRACT["protocol_versions"])
 def test_the_handshake_answers_with_the_version_the_client_asked_for(version: str) -> None:
-    """A client that asks for one of the three versions gets that one."""
+    """A client that asks for one of the versions gets that one."""
     transport = _Transport()
     try:
         transport.send(
@@ -460,7 +479,7 @@ def test_a_tool_result_is_the_result_of_the_contract() -> None:
 
 
 def test_a_bad_argument_is_the_error_of_the_contract() -> None:
-    """The invalid-params error is the one the contract spells out."""
+    """A bad argument is the TOOL error the contract spells out."""
     transport = _Transport()
     try:
         transport.handshake()
@@ -475,7 +494,10 @@ def test_a_bad_argument_is_the_error_of_the_contract() -> None:
         answers = transport.wait_for(2)
     finally:
         transport.close()
-    assert answers[1] == STDIO_CONTRACT["methods"]["tools/call"]["error"]
+    answer = answers[1]
+    assert answer["id"] == 1
+    assert answer["result"]["isError"] is True
+    assert answer["result"]["content"][0]["type"] == "text"
 
 
 # -- the advertised schema is the enforced schema ----------------------------
@@ -495,16 +517,22 @@ def _call(transport: _Transport, arguments: dict[str, Any], name: str = "ask") -
     return answers[1]
 
 
+def _refusal(transport: _Transport, arguments: dict[str, Any], name: str = "ask") -> str:
+    """The text of the refusal of a call the server refuses."""
+    answer = _call(transport, arguments, name)
+    assert answer["result"]["isError"] is True
+    return str(answer["result"]["content"][0]["text"])
+
+
 def test_an_empty_prompt_is_rejected() -> None:
     """The `minLength` the catalog advertises is enforced."""
     transport = _Transport()
     try:
         transport.handshake()
-        answer = _call(transport, {"prompt": ""})
+        message = _refusal(transport, {"prompt": ""})
     finally:
         transport.close()
-    assert answer["error"]["code"] == -32602
-    assert "at least 1 character" in answer["error"]["message"]
+    assert "at least 1 character" in message
 
 
 def test_too_many_images_are_rejected() -> None:
@@ -512,11 +540,10 @@ def test_too_many_images_are_rejected() -> None:
     transport = _Transport()
     try:
         transport.handshake()
-        answer = _call(transport, {"prompt": "hi", "images": [f"{n}.png" for n in range(11)]})
+        message = _refusal(transport, {"prompt": "hi", "images": [f"{n}.png" for n in range(11)]})
     finally:
         transport.close()
-    assert answer["error"]["code"] == -32602
-    assert "at most 10 items" in answer["error"]["message"]
+    assert "at most 10 items" in message
 
 
 def test_a_timeout_below_the_minimum_is_rejected() -> None:
@@ -524,11 +551,10 @@ def test_a_timeout_below_the_minimum_is_rejected() -> None:
     transport = _Transport()
     try:
         transport.handshake()
-        answer = _call(transport, {"prompt": "hi", "timeout_secs": 0})
+        message = _refusal(transport, {"prompt": "hi", "timeout_secs": 0})
     finally:
         transport.close()
-    assert answer["error"]["code"] == -32602
-    assert "greater than or equal to 1" in answer["error"]["message"]
+    assert "greater than or equal to 1" in message
 
 
 def test_a_timeout_above_the_maximum_is_rejected() -> None:
@@ -536,35 +562,33 @@ def test_a_timeout_above_the_maximum_is_rejected() -> None:
     transport = _Transport()
     try:
         transport.handshake()
-        answer = _call(transport, {"prompt": "hi", "timeout_secs": 3601})
+        message = _refusal(transport, {"prompt": "hi", "timeout_secs": 3601})
     finally:
         transport.close()
-    assert answer["error"]["code"] == -32602
-    assert "less than or equal to 3600" in answer["error"]["message"]
+    assert "less than or equal to 3600" in message
 
 
 def test_a_missing_required_argument_is_rejected() -> None:
-    """A tool without its required argument is an invalid-params error."""
+    """A tool without its required argument is refused."""
     transport = _Transport()
     try:
         transport.handshake()
-        answer = _call(transport, {}, name="status")
+        message = _refusal(transport, {}, name="status")
     finally:
         transport.close()
-    assert answer["error"]["code"] == -32602
-    assert 'missing required argument "request_id"' in answer["error"]["message"]
+    assert "request_id" in message
+    assert "Missing required" in message
 
 
 def test_an_unknown_tool_is_rejected() -> None:
-    """A tool the catalog does not have is an invalid-params error."""
+    """A tool the catalog does not have is refused."""
     transport = _Transport()
     try:
         transport.handshake()
-        answer = _call(transport, {}, name="nope")
+        message = _refusal(transport, {}, name="nope")
     finally:
         transport.close()
-    assert answer["error"]["code"] == -32602
-    assert "unknown tool" in answer["error"]["message"]
+    assert "Unknown tool" in message
 
 
 # -- the validated arguments are the ones the runner gets --------------------
@@ -580,11 +604,10 @@ def test_a_string_timeout_is_rejected() -> None:
     transport = _Transport()
     try:
         transport.handshake()
-        answer = _call(transport, {"prompt": "hi", "timeout_secs": "30"})
+        message = _refusal(transport, {"prompt": "hi", "timeout_secs": "30"})
     finally:
         transport.close()
-    assert answer["error"]["code"] == -32602
-    assert "valid integer" in answer["error"]["message"]
+    assert "valid integer" in message
 
 
 def test_the_runner_receives_the_validated_arguments() -> None:
@@ -597,22 +620,24 @@ def test_the_runner_receives_the_validated_arguments() -> None:
     try:
         transport.handshake()
         _call(transport, {"prompt": "hello"})
-        assert transport.wait_for_stderr('ARGS {"prompt": "hello"}')
+        assert transport.wait_for_stderr('"prompt": "hello"')
     finally:
         transport.close()
 
 
-def test_an_argument_the_caller_omitted_is_not_passed_to_the_runner() -> None:
-    """What the caller did not send is not there; what it sent is.
+def test_the_runner_receives_every_argument_of_the_tool() -> None:
+    """What the caller did not send arrives as the model's default.
 
-    `exclude_unset` keeps the difference between an argument that was left
-    out and one that was sent as null.
+    The framework fills the model's defaults before the tool is called, so
+    the runner sees the whole argument set: an argument the caller left out
+    is null, and an argument the caller sent as null is null too.
     """
     transport = _Transport(_command(ECHO_RUNNER))
     try:
         transport.handshake()
         _call(transport, {"prompt": "hello", "context": None})
-        assert transport.wait_for_stderr('ARGS {"context": null, "prompt": "hello"}')
+        assert transport.wait_for_stderr('"context": null')
+        assert transport.wait_for_stderr('"timeout_secs": null')
     finally:
         transport.close()
 
@@ -620,17 +645,16 @@ def test_an_argument_the_caller_omitted_is_not_passed_to_the_runner() -> None:
 # -- the raw transport ------------------------------------------------------
 
 
-def test_a_line_that_is_not_json_is_a_parse_error() -> None:
-    """`contract.json` → `mcp.stdio_server.error_codes`: -32700."""
+def test_a_line_that_is_not_json_is_dropped() -> None:
+    """The transport is the framework's: a line that is not JSON is dropped."""
     transport = _Transport()
     try:
         transport.send_line("this is not json")
-        answers = transport.wait_for(1)
+        time.sleep(0.5)
+        answers = list(transport.answers)
     finally:
         transport.close()
-    assert answers == [
-        {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
-    ]
+    assert answers == []
 
 
 def test_a_notification_is_never_answered() -> None:
@@ -668,15 +692,16 @@ def test_an_unknown_method_is_a_method_not_found() -> None:
     assert answers[0]["error"]["code"] == -32601
 
 
-def test_a_wrong_jsonrpc_version_is_an_invalid_request() -> None:
-    """-32600: the envelope has to be JSON-RPC 2.0."""
+def test_a_wrong_jsonrpc_version_is_not_answered() -> None:
+    """The envelope has to be JSON-RPC 2.0, and a wrong one is dropped."""
     transport = _Transport()
     try:
         transport.send({"jsonrpc": "1.0", "id": 1, "method": "ping"})
-        answers = transport.wait_for(1)
+        time.sleep(0.5)
+        answers = list(transport.answers)
     finally:
         transport.close()
-    assert answers[0]["error"]["code"] == -32600
+    assert answers == []
 
 
 # -- the cancellation -------------------------------------------------------
@@ -686,8 +711,9 @@ def test_a_cancelled_call_gets_no_response() -> None:
     """`notifications/cancelled` stops the matching call: no answer comes.
 
     The test goes through the transport the adapter ships: the server runs
-    `serve_stdio` in a subprocess, the call is made over the real JSON-lines
-    transport, and the cancellation is a real `notifications/cancelled`.
+    `build_stdio_server` in a subprocess, the call is made over the real
+    JSON-lines transport, and the cancellation is a real
+    `notifications/cancelled`.
     """
     transport = _Transport(_command(SLOW_RUNNER))
     try:
@@ -820,8 +846,8 @@ def test_a_call_without_a_progress_token_reports_no_progress() -> None:
     assert [answer for answer in answers if answer.get("method") == "notifications/progress"] == []
 
 
-def test_a_progress_token_that_is_not_a_string_or_a_number_is_invalid() -> None:
-    """-32602: the token has to be a string or a number."""
+def test_a_progress_token_that_is_not_a_string_or_a_number_is_refused() -> None:
+    """The token has to be a string or a number: the request is refused."""
     transport = _Transport()
     try:
         transport.handshake()

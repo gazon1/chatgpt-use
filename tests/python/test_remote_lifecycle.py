@@ -3,8 +3,7 @@
 The three things this file decides are the ones a client cannot see from the
 tool surface:
 
-- the contract publishes TWO URLs (`POST /` and `POST /mcp`) and both reach
-  the same server;
+- the contract publishes ONE URL (`POST /mcp`) and it reaches the server;
 - the body slot is taken BEFORE the body is read and given back when the
   request is answered, so a request that waits for a slot holds no body
   memory — eight long calls and a ninth must queue, not be refused;
@@ -125,11 +124,11 @@ async def _serve(catalog: ToolCatalog, active: remote.ActiveCalls | None = None)
 # -- the paths the contract publishes ---------------------------------------
 
 
-def test_the_alias_path_serves_the_same_server_over_a_real_client(tmp_path: Path) -> None:
+def test_the_published_path_serves_the_server_over_a_real_client(tmp_path: Path) -> None:
     """`POST /mcp` is published in the contract, so it has to be served.
 
-    The official SDK client is pointed at the alias: a client that was told
-    `/mcp` has to reach the same tools a client that was told `/` reaches.
+    The official SDK client is pointed at the published path: a client that
+    was told `/mcp` has to reach the tools.
     """
     (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
 
@@ -158,21 +157,19 @@ def test_the_alias_path_serves_the_same_server_over_a_real_client(tmp_path: Path
     asyncio.run(body())
 
 
-def test_both_published_urls_answer_the_same_json_rpc(tmp_path: Path) -> None:
-    """`contract.json` -> `mcp.http_server.endpoints` names `/` and `/mcp`."""
+def test_only_the_published_url_is_served(tmp_path: Path) -> None:
+    """`contract.json` -> `mcp.http_server.endpoints` names `/mcp` and only it."""
     (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
 
     async def body() -> None:
         base, server, task = await _serve(_catalog(tmp_path))
         try:
             async with httpx.AsyncClient(timeout=30) as client:
-                answers = []
-                for path in ("/", "/mcp"):
-                    response = await client.post(base + path, json=_call("read_file"))
-                    assert response.status_code == 200, path
-                    answers.append(response.json())
-            assert answers[0] == answers[1]
-            assert answers[0]["result"]["isError"] is False
+                served = await client.post(base + "/mcp", json=_call("read_file"))
+                assert served.status_code == 200
+                assert served.json()["result"]["isError"] is False
+                elsewhere = await client.post(base + "/", json=_call("read_file"))
+            assert elsewhere.status_code == 404
         finally:
             server.should_exit = True
             await task
@@ -181,7 +178,7 @@ def test_both_published_urls_answer_the_same_json_rpc(tmp_path: Path) -> None:
 
 
 def test_a_call_without_a_name_is_the_contract_error(tmp_path: Path) -> None:
-    """The contract's `-32602` for a missing `name`, over HTTP.
+    """The contract's `-32602` for a request without a `name`, over HTTP.
 
     `contract.json` -> `mcp.http_server.methods.tools/call.missing_name` is
     the whole body, so the answer is compared to it byte for byte.
@@ -192,8 +189,21 @@ def test_a_call_without_a_name_is_the_contract_error(tmp_path: Path) -> None:
         base, server, task = await _serve(_catalog(tmp_path))
         try:
             async with httpx.AsyncClient(timeout=30) as client:
+                absent = await client.post(
+                    base + "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {},
+                    },
+                )
+                assert absent.status_code == 200
+                assert absent.json() == HTTP_SERVER["methods"]["tools/call"]["missing_name"]
+                # A name that is there but is not a tool is a TOOL error: the
+                # framework knows the catalog and says so in the answer.
                 empty = await client.post(
-                    base + "/",
+                    base + "/mcp",
                     json={
                         "jsonrpc": "2.0",
                         "id": 1,
@@ -202,17 +212,7 @@ def test_a_call_without_a_name_is_the_contract_error(tmp_path: Path) -> None:
                     },
                 )
                 assert empty.status_code == 200
-                assert empty.json() == HTTP_SERVER["methods"]["tools/call"]["missing_name"]
-                # A name that is not there at all is refused with the SAME
-                # code. The SDK's own validation answers first, and it says
-                # `Invalid request parameters` — the code is the contract's,
-                # the wording is the SDK's.
-                absent = await client.post(
-                    base + "/",
-                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}},
-                )
-                assert absent.status_code == 200
-                assert absent.json()["error"]["code"] == -32602
+                assert empty.json()["result"]["isError"] is True
         finally:
             server.should_exit = True
             await task
@@ -290,7 +290,7 @@ def test_a_ninth_call_queues_instead_of_being_refused(tmp_path: Path) -> None:
         try:
             async with httpx.AsyncClient(timeout=60) as client:
                 calls = [
-                    asyncio.create_task(client.post(base + "/", json=_call("read_file")))
+                    asyncio.create_task(client.post(base + "/mcp", json=_call("read_file")))
                     for _ in range(9)
                 ]
                 for _ in range(300):
@@ -330,7 +330,7 @@ def test_a_call_that_arrives_after_the_shutdown_is_refused(tmp_path: Path) -> No
             registry.cancel_all()
             async with httpx.AsyncClient(timeout=30) as client:
                 response = await client.post(
-                    base + "/",
+                    base + "/mcp",
                     json={
                         "jsonrpc": "2.0",
                         "id": 1,
@@ -426,7 +426,7 @@ def test_a_signal_stops_the_server_and_leaves_no_child(
         def call() -> None:
             try:
                 response = httpx.post(
-                    f"http://127.0.0.1:{port}/",
+                    f"http://127.0.0.1:{port}{remote.MCP_PATH}",
                     json={
                         "jsonrpc": "2.0",
                         "id": 1,

@@ -129,7 +129,7 @@ def test_the_agent_mcp_server_exposes_only_the_ask_lifecycle() -> None:
     """The hard boundary: no local shell or file tool on stdio."""
     from chatgpt_use.adapters.mcp import server as stdio
 
-    assert {tool["name"] for tool in stdio.TOOLS} == {"ask", "status", "resume", "cancel"}
+    assert set(stdio.ARGUMENTS) == {"ask", "status", "resume", "cancel"}
 
 
 # -- P2-14: the token read is bounded and refuses a non-regular file ---------

@@ -5,35 +5,55 @@ Two servers, deliberately different:
 | Entry point | Called by | Transport | Tools |
 |---|---|---|---|
 | `agent-mcp` | an agent (Codex, Claude Code, …) | stdio, newline-delimited JSON-RPC | `ask`, `status`, `resume`, `cancel` only |
-| `mcp` | ChatGPT, through a tunnel | HTTP, SDK Streamable HTTP | the configured local project tools |
+| `mcp` | ChatGPT, through a tunnel | HTTP, Streamable HTTP (FastMCP) | the configured local project tools |
 
 `agent-mcp` never gains a local shell or filesystem tool. That is the boundary
 issue #18 names, and `tests/python/test_init.py` and
 `tests/python/test_mcp_remote.py` both assert it.
 
-## `mcp`: the SDK's Streamable HTTP transport
+## The transport is FastMCP's
 
-The remote server is built with `mcp` v2's `Server.streamable_http_app`
-(`stateless_http=True`, `json_response=True`). The handshake, capability
-negotiation, session management and JSON-RPC framing are the SDK's; nothing in
-this repository hand-writes them.
+Both servers run on FastMCP 4 (ADR 0002, issues #91 and #92): the protocol,
+the transport, the handshake, the tool registration, the validation of the
+arguments, the progress notifications and the static bearer are the
+framework's. What is ours is the product's own: the tools and their argument
+models, the executor, the read-only refusal, the limits that bound memory, the
+call cap, the OAuth server and the process layer (uvicorn, the signal
+ownership, the shutdown policy).
+
+The hand-written MCP SDK adapter — the stdio framing shim, the catalog
+builder, the schema normaliser, the argument-error mapping, the dispatch and
+its error plumbing, the protocol-version pinning, the token gate, the path
+alias — is gone. `mcp` stays in the dependency graph because FastMCP is a layer
+on top of it: the framework is the protocol implementation UNDER us.
+
+### `mcp`: Streamable HTTP over ONE url
+
+The remote server is FastMCP's `http_app(path="/mcp", json_response=True,
+stateless_http=True, max_request_body_size=MAX_BODY_BYTES)`, served by
+uvicorn. The `/` alias the old SDK app published is gone: a client is told
+one url, and the startup banner prints that one.
 
 ### Documented divergences from the frozen wire
 
 `docs/contract/contract.json` → `mcp.http_server` was transcribed from the Rust
-reference, which speaks a plain one-request-per-POST JSON-RPC 2.0 wire. The
-SDK's Streamable HTTP transport does not reproduce every line of it. The
-divergences are transport behaviour, not tool behaviour, and a compliant MCP
-client tolerates both:
+reference, which speaks a plain one-request-per-POST JSON-RPC 2.0 wire.
+FastMCP's transport does not reproduce every line of it. The divergences are
+transport behaviour, not tool behaviour, and a compliant MCP client tolerates
+both:
 
-| Wire detail | Rust reference | SDK Streamable HTTP | Why it is acceptable |
+| Wire detail | Rust reference | The port, on FastMCP | Why it is acceptable |
 |---|---|---|---|
 | A notification (no `id`) | `204`, no body | `202`, no body | Both are "accepted, no response". 202 is the more literal reading of HTTP. |
-| A body that is not JSON | `200` with a JSON-RPC `-32700` body | `400` | The SDK's request-body validation answers a malformed *HTTP request* as a bad request. A client that cares about JSON-RPC error codes still gets one for a well-formed body with an unknown method. |
-| `initialize` protocol version | always `2024-11-05` | negotiated from the SDK's set | The SDK owns negotiation; the client and server agree on a version both speak. |
-| Endpoint path | `POST /` and `POST /mcp` | `POST /` (mounted) and `POST /mcp` (alias) | The SDK mounts one route (`streamable_http_path="/"`); an ASGI alias rewrites `/mcp` to `/`, so BOTH published URLs reach the same server. |
-| An unknown path | `404` with `{"error":"not found"}` | `404` with the SDK's plain-text `Not Found` | The status is what a client acts on, and that body was never a JSON-RPC one. |
-| A request that does not match the method | `-32600` for a missing `method` | `-32602`; the port's `-32600` is the body-too-large refusal | The SDK validates the message against its own model before a handler sees it, and `-32602` is the code it writes for a request that does not fit. It is a reserved code either way. |
+| A body that is not JSON | `200` with a JSON-RPC `-32700` body | `400` with the same `-32700` code | The framework's request-body validation answers a malformed *HTTP request* as a bad request. The JSON-RPC code is still there. |
+| `initialize` protocol version | always `2024-11-05` | negotiated: the client's own version when the server speaks it, otherwise the server's latest | The framework owns negotiation; the client and server agree on a version both speak. |
+| The initialize capabilities | the contract's fixed set | the framework's (`logging`, `prompts`, `resources`, `tools.listChanged`) | A client must tolerate a server that offers more. |
+| Endpoint path | `POST /` and `POST /mcp` | `POST /mcp` only | The alias existed to serve a second url; one url is published now, and the contract lists it. |
+| An unknown path | `404` with `{"error":"not found"}` | `404` with a plain-text `Not Found` | The status is what a client acts on, and that body was never a JSON-RPC one. |
+| A request that does not match the method | `-32600` for a missing `method` | `-32602`; the port's `-32600` is the body-too-large refusal | The framework validates the message against its own model before a handler sees it, and `-32602` is the code it writes for a request that does not fit. It is a reserved code either way. |
+| Bad arguments to a tool | a JSON-RPC `-32602` | a TOOL error (`isError: true`), with the framework's validation text and no `structuredContent` | The framework validates the arguments and reports them as the answer of the call. A client that branches on `isError` sees them. The refusal never reaches the executor, so the product's two-view envelope is not filled in: the answer is the framework's, and it is text. |
+| A line that is not JSON, on stdio | `-32700 parse error`, and the server keeps reading | the line is dropped | The transport is the framework's; a client that sends garbage is not a consumer we serve. |
+| The `401` body | a JSON-RPC `-32000` envelope | the framework's: an empty body with `WWW-Authenticate: Bearer` when no token was presented, `{"error": "invalid_token", ...}` when one was presented and refused | The framework's is an HTTP answer about HTTP. In OAuth mode the body is still ours, because the gate there is ours. |
 
 The contract now describes the PORT's wire: `contract.json` → `mcp.http_server`
 is what this server answers, and `tests/python/test_mcp_http_contract.py`
@@ -42,75 +62,65 @@ real socket, with no MCP client in between. The table above is the history of
 the difference; `docs/contract/BASELINE.md` records the same difference next
 to the other places where the port is not the reference.
 
-Token mode keeps the contract's gate exactly: a small ASGI `TokenGate` wraps
-the SDK app, accepts `Authorization: Bearer <token>` and `?token=<token>`, and
-otherwise answers `401` with the contract's `-32000` body. The SDK's own bearer
-middleware is the OAuth path and does not know the query form, so it is not the
-token gate.
+Token mode is the framework's gate (`StaticTokenVerifier`): it accepts
+`Authorization: Bearer <token>` and answers `401` itself. The `?token=` form
+is ours and stays: a small ASGI wrapper in front of the framework's app turns
+the query string into the bearer header, because some connectors cannot send a
+header.
+
+The gate is also asked **before** the body is read. The framework's own gate
+lives inside the transport, and the transport is what reads bodies — so a
+request whose token was refused used to have its body read and buffered
+first, and a client with no token could take every body slot and hold it
+with a body that dribbles. The same verifier and the same `401`, one step
+further out (`StaticTokenGate` in `remote.py`), answer in front of the
+reader: a refused request never takes a slot. The framework's gate still
+guards the route behind it.
+
+And only the MCP route has a body to read: a POST to any other path is the
+router's business, so it takes no body slot and its body is never read. A
+client with no token cannot hold the slots of `/mcp` with slow POSTs to a url
+that does not exist.
 
 The **tool surface** is the contract's and is fixture-tested:
 `tests/python/test_mcp_remote.py` drives the server with the official SDK
 client over the real transport and compares the catalog, the descriptions, the
 input schemas, the result shape (`tools.mcp_result`: one text block plus
-`isError`) and the read-only refusal sentence against `contract.json`.
+`isError`) and the read-only refusal sentence against `contract.json`. It also
+pins what the migration changed for a CLIENT: an optional argument the caller
+left out takes its default, an explicit `null` and an argument of the wrong
+type are tool errors, a missing required argument is a tool error, and the
+handshake negotiates a version the contract names.
 
-This decision was taken deliberately (2026-12-02): the issue asks for the
-official SDK transport, and the contract's tool surface is what a ChatGPT
-connector actually depends on. Recorded here rather than silently diverging.
+### `agent-mcp`: the four tools, and nothing else
 
-## Why neither server is built on the declarative tool API
+`adapters/mcp/server.py` is a FastMCP server with exactly four tools — `ask`,
+`status`, `resume`, `cancel` — served on stdio by the framework's own
+transport. The tools are functions, and their arguments are the project's own
+Pydantic models: the schema the caller reads is generated from the model the
+request is validated with, so there is no second description of the arguments
+to drift. `test_mcp_protocol.py` compares that generated catalog with
+`contract.json`.
 
-The SDK ships one (`mcp.server.mcpserver.MCPServer` — renamed from FastMCP in
-`mcp` 2.x), and this project uses the parts of it that fit. It owns the
-transport (`streamable_http_app`), the handshake and session management, the
-bearer middleware and the request-body size (`max_request_body_size`).
-
-It cannot own the **tool registration**, for two reasons measured against
-`contract.json`:
-
-| What the contract needs | What the declarative API does |
-|---|---|
-| `{"code": -32602, "message": "invalid arguments for ask: unknown argument \"promptx\""}` — a JSON-RPC error for bad arguments | raises `ToolError` from its signature validation, which becomes a tool-level `isError` result. A client branching on `-32602` never sees it. |
-| the exact `inputSchema` spelling the contract fixes | publishes the JSON Schema Pydantic derives from the signature, with no supported way to substitute one |
-
-Both are decided by `tests/python/test_mcp_declarative.py`, so the reasoning
-cannot rot into a comment.
-
-What the review DID get, and is done: the schemas are no longer a second,
-hand-written description. `agent-mcp`'s catalog is generated from its Pydantic
-argument models — the same models the request is validated with — and
-`test_mcp_protocol.py` compares that generated catalog with `contract.json`,
-so the contract is the test's expectation rather than a parallel implementation.
-
-## `agent-mcp`: the stdio framing shim
-
-`adapters/mcp/server.py` keeps a small custom framing layer around the SDK's
-`Server`, in `serve_stdio` / `_handle_line`. The SDK's own stdio transport does
-not reproduce the contract's behaviour for:
-
-- **A line that is not JSON.** The contract answers `-32700 parse error` and
-  keeps reading; the SDK transport closes the stream.
-- **A message that is not a valid JSON-RPC message.** The contract answers
-  `-32600 invalid request`; the SDK rejects it at parse time.
-- **The protocol version the server answers with.** The contract fixes three
-  versions and a fallback; the SDK negotiates its own set.
-
-So the shim stays. It is bounded: it parses one line, pins the handshake
-version, and writes the two protocol errors. Everything else — dispatch,
-cancellation, progress, the tool handlers — is the SDK's. That is why it is a
-framing shim and not a second MCP implementation.
-
-If a future SDK release exposes the three behaviours above, the shim can go:
-the tests that decide it are in `tests/python/test_mcp_protocol.py`.
+The runner contract is unchanged: the runner is the browser channel, it
+blocks, and it polls a flag to stop the operation it OWNS. The flag is set in
+the `finally` of the call, when the request's scope is cancelled, so the
+runner's own subprocess dies with it — the framework cancels the request, the
+project's code stops the work.
 
 ## Authentication
 
 - **Token mode (default).** `--token`, else the token `chatgpt-use init` wrote
-  to `~/.chatgpt-use/auth.json`. Compared in constant time
-  (`hmac.compare_digest`): a tunnel puts this on the open internet, and a
-  byte-by-byte early return is a timing oracle. No token configured means the
-  server accepts every request, which is the contract's
-  `auth.no_token_configured` case.
+  to `~/.chatgpt-use/auth.json`. The gate is the framework's
+  (`StaticTokenVerifier`): it looks the token up in a table of the one token
+  the server was started with — a hash lookup over the whole value, not a
+  byte-by-byte early return. The `?token=` form is compared in constant time
+  (`hmac.compare_digest`) by the wrapper that turns it into the bearer header,
+  because a tunnel puts this on the open internet and a byte-by-byte early
+  return is a timing oracle. No token configured means the server accepts every
+  request, which is the contract's `auth.no_token_configured` case. The token
+  is checked **before** the body is read, so a refused request never takes a
+  body slot.
 - **OAuth mode** (`--auth-mode oauth`). The server serves the contract's
   `oauth` section as an OAuth 2.1 authorization server with the
   authorization-code grant and PKCE (S256 only):
@@ -156,11 +166,12 @@ the tests that decide it are in `tests/python/test_mcp_protocol.py`.
   would believe the forwarding headers of every client on the internet.
 
   A **token is bound to a resource** (RFC 8707). This server serves two: its
-  canonical address and the `/mcp` alias of it. The MCP route accepts a token
-  only for one of them, so an authorization request that names any other
-  resource is refused with `invalid_request`, a token that carries no binding
-  at all is refused as well, and a refresh keeps the binding of the token it
-  refreshes.
+  canonical address and the `/mcp` path of it — the tools are served at
+  `/mcp`, and the address without a path is kept for the tokens that were
+  issued for it. The MCP route accepts a token only for one of them, so an
+  authorization request that names any other resource is refused with
+  `invalid_request`, a token that carries no binding at all is refused as
+  well, and a refresh keeps the binding of the token it refreshes.
 
   Every OAuth endpoint refuses a **body over 4 MiB before the body is read** —
   the authorization form included, since it is the one endpoint an
@@ -247,8 +258,8 @@ not claim the token is safe to put in a URL, because it is not.
 
 | Limit | Value | Where |
 |---|---|---|
-| `max_body_bytes` | 1 MB | `BodyLimit`, outermost ASGI layer. Counts bytes as they stream, so a chunked body with no `Content-Length` is caught too. Over the limit: `400` and a JSON-RPC `-32600` body — the request is unparseable as sent. |
-| `max_concurrent_bodies` | 8 | `BodyLimit` as well: the slot is taken **before** the body is read and given back when the response is sent, so a slot exists exactly while its body is alive. A POST that cannot get a slot **waits** for one — and waits with its body unread, so it holds no memory; only a POST that finds the queue of waiting requests full is refused with `429` and a `-32000` body. |
+| `max_body_bytes` | 1 MB | `BodyLimit`, the layer that reads the body. Counts bytes as they stream, so a chunked body with no `Content-Length` is caught too. Over the limit: `400` and a JSON-RPC `-32600` body — the request is unparseable as sent. FastMCP's own `max_request_body_size` carries the same number as a backstop, but it can only see a body that was already buffered, so `BodyLimit` keeps the check that bounds the memory. |
+| `max_concurrent_bodies` | 8 | `BodyLimit` as well: the slot is taken **before** the body is read and given back when the response is sent, so a slot exists exactly while its body is alive. A POST that cannot get a slot **waits** for one — and waits with its body unread, so it holds no memory; only a POST that finds the queue of waiting requests full is refused with `429` and a `-32000` body. The token is checked before the body is read, so a refused request never takes a slot at all. And only the bodies of the MCP route are counted: a POST to any other path goes to the router unread and takes no slot, so an unknown url cannot be used to hold the bodies of the real one. |
 | `max_concurrent_tool_calls` | 8 | One `anyio.CapacityLimiter` per server. A call over the cap **waits** for a slot; it is queued, not refused. |
 | argument size | per tool | `maxLength` in the advertised schema (`catalog.ARG_LIMITS`), enforced by the same table. A string over its ceiling is refused before the tool runs. |
 | `write_file` content | 150 000 chars / 600 000 bytes | `catalog.WRITE_MAX_CHARS` (the schema) and `catalog.WRITE_MAX_BYTES` (the executor, which counts the UTF-8 bytes it writes). `contract.json` → `tools.limits` publishes both. |

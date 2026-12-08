@@ -73,16 +73,21 @@ def test_the_two_servers_agree_on_the_codes_they_share() -> None:
     """A client that talks to both servers reads the same codes the same way."""
     http = {int(code) for code in MCP["http_server"]["error_codes"]}
     stdio = {int(code) for code in MCP["stdio_server"]["error_codes"]}
-    assert http & stdio == {-32700, -32600, -32601, -32602}
+    assert http & stdio == {-32600, -32601, -32602}
 
 
 def test_the_http_server_answers_an_unauthorized_request_with_a_json_rpc_error() -> None:
-    """The 401 body is a JSON-RPC error, not an HTTP error page."""
-    body = MCP["http_server"]["auth"]["unauthorized_body"]
+    """The OAuth mode's 401 body is a JSON-RPC error, not an HTTP error page.
+
+    The token mode's 401 is the framework's, so the contract describes it in
+    prose rather than pinning bytes that are not ours.
+    """
+    body = MCP["http_server"]["auth"]["unauthorized_body"]["oauth"]
     assert body["jsonrpc"] == "2.0"
     assert body["id"] is None
     assert body["error"]["code"] == -32000
     assert body["error"]["message"]
+    assert MCP["http_server"]["auth"]["unauthorized_body"]["token"]
     assert MCP["http_server"]["status_codes"]["unauthorized"] == 401
 
 
@@ -109,18 +114,20 @@ def test_the_initialize_result_carries_the_protocol_version_and_the_server() -> 
     # and the server's own latest otherwise. The stdio server pins one, and
     # the contract fixes it.
     assert result["protocolVersion"].startswith("<")
-    assert result["capabilities"]["tools"] == {"listChanged": False}
+    assert result["capabilities"]["tools"] == {"listChanged": True}
     assert result["serverInfo"]["name"] == CONTRACT["package"]["name"]
     stdio = MCP["stdio_server"]["methods"]["initialize"]
-    assert stdio["protocolVersion"] == "2025-06-18"
-    assert stdio["capabilities"]["tools"]["listChanged"] is False
+    # The stdio server negotiates the version as well: the framework's
+    # handshake is the only handshake.
+    assert stdio["protocolVersion"].startswith("<")
+    assert stdio["capabilities"]["tools"]["listChanged"] is True
     assert stdio["serverInfo"]["name"] == CONTRACT["package"]["name"]
 
 
 def test_a_tool_result_is_text_and_a_flag() -> None:
     """A tool result is a list of content blocks and one error flag."""
     call = MCP["http_server"]["methods"]["tools/call"]
-    for name in ("success", "tool_error", "read_only_refusal"):
+    for name in ("success", "tool_error", "read_only_refusal", "invalid_arguments"):
         result = call[name]["result"]
         assert result["isError"] is (name != "success"), name
         assert result["content"], name
@@ -129,11 +136,24 @@ def test_a_tool_result_is_text_and_a_flag() -> None:
             assert isinstance(block["text"], str)
 
 
+def test_a_refused_call_carries_no_structured_content() -> None:
+    """The framework's refusals are the framework's answer, and it is text.
+
+    A result the executor produced carries the answer twice — as text and as
+    `structuredContent`. A result the framework refused (bad arguments, an
+    unknown tool) carries it once: the framework does not know the product's
+    envelope, so it cannot fill the second view in.
+    """
+    call = MCP["http_server"]["methods"]["tools/call"]
+    assert "structuredContent" in call["success"]["result"]
+    assert "structuredContent" not in call["invalid_arguments"]["result"]
+
+
 def test_a_tool_call_without_a_name_is_an_invalid_params_error() -> None:
     """The missing parameter is reported with the reserved code."""
     error = MCP["http_server"]["methods"]["tools/call"]["missing_name"]["error"]
     assert error["code"] == -32602
-    assert "name" in error["message"]
+    assert error["message"]
 
 
 def test_the_stdio_tool_result_carries_the_structured_content() -> None:
@@ -148,7 +168,7 @@ def test_the_endpoints_are_the_ones_the_contract_lists() -> None:
     """The HTTP server listens on the paths the contract names."""
     endpoints = MCP["http_server"]["endpoints"]
     json_rpc = {entry["path"] for entry in endpoints if entry["note"] == "JSON-RPC"}
-    assert json_rpc == {"/", "/mcp"}
+    assert json_rpc == {"/mcp"}
     for entry in endpoints:
         if entry["path"] in json_rpc:
             assert entry["method"] == "POST"
