@@ -24,7 +24,10 @@ import os
 import signal
 import subprocess
 import time
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .supervision import DirectChildOnly, OwnedProcessGroup, TerminationStrategy
@@ -276,3 +279,289 @@ def _wait_the_grace(seconds: float) -> None:
         if remaining <= 0:
             return
         time.sleep(min(remaining, _TICK))
+
+
+#: The name every boundary this library creates starts with.
+#:
+#: A boundary is a directory under the cgroup this process belongs to, and
+#: its name says who made it: a directory nobody can account for is a
+#: directory nobody can clean up.
+_LABEL = "process-kit"
+
+#: How much of a boundary's name is random.
+#:
+#: Two invocations in the same process must not share a boundary, and a
+#: boundary of a process that is gone must not be picked up by the next
+#: one.
+_RANDOM = 8
+
+
+class OwnershipUnavailable(RuntimeError):
+    """The ownership boundary cannot be created on this host.
+
+    The tree strategy REFUSES the spawn when this is raised. There is no
+    fallback to a process group: a fallback that keeps the promise's words
+    and drops its meaning is worse than a refusal, because the caller
+    cannot see it.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class CgroupSupport:
+    """What this host offers for the ownership boundary.
+
+    - `available` says whether a boundary can be created at all.
+    - `reason` says why it cannot, in words a caller can act on.
+    - `kill_supported` says whether the kernel has `cgroup.kill` - the
+      interface that kills a whole cgroup in one write. It needs Linux
+      5.14 or newer; without it the boundary is still usable, and the
+      survivors are killed one process at a time.
+    - `root` is the directory the boundaries are created under, when there
+      is one.
+    """
+
+    available: bool
+    reason: str
+    kill_supported: bool
+    root: Path | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.available, bool):
+            raise ValueError("the availability is a yes or a no")
+        if not isinstance(self.reason, str):
+            raise ValueError("the reason is a string")
+        if not isinstance(self.kill_supported, bool):
+            raise ValueError("the kill support is a yes or a no")
+
+
+@dataclass(frozen=True, slots=True)
+class Boundary:
+    """One invocation's ownership boundary: a cgroup v2 directory.
+
+    A cgroup is a property of the PROCESS and not of the group it belongs
+    to: every descendant inherits it, and neither `setsid()` nor
+    `setpgid()` moves a process out of it. That is the whole reason this
+    boundary exists - a process group is a group, and a descendant can
+    leave a group.
+    """
+
+    path: Path
+
+    @property
+    def procs(self) -> Path:
+        """The file that lists the processes inside the boundary."""
+        return self.path / "cgroup.procs"
+
+    @property
+    def kill(self) -> Path:
+        """The file that kills everything inside the boundary, when the
+        kernel has it."""
+        return self.path / "cgroup.kill"
+
+    def members(self) -> tuple[int, ...]:
+        """The pids inside the boundary, as the kernel lists them.
+
+        An empty tuple means the boundary holds nothing: either it never
+        held anything, or everything in it is gone.
+        """
+        try:
+            raw = self.procs.read_text()
+        except OSError:
+            # A boundary that was removed under us, or a file we may not
+            # read: the answer is "nothing we can see", and the caller
+            # treats it as the end of the tree rather than as a failure.
+            return ()
+        pids: list[int] = []
+        for line in raw.split():
+            try:
+                pids.append(int(line))
+            except ValueError:
+                continue
+        return tuple(pids)
+
+    def signal(self, sig: int) -> None:
+        """Ask every member of the boundary to end.
+
+        The signal is best effort, and a member that may not be signalled
+        - one that changed its credentials - is left alone: the boundary
+        is stopped as far as this user's rights reach.
+        """
+        for pid in self.members():
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+
+    def kill_all(self) -> None:
+        """Kill every member of the boundary, and everything that joins it.
+
+        The kernel's own `cgroup.kill` is used when it is there: it kills
+        the whole cgroup in ONE write, and it does not miss a process that
+        is on its way in. Without it the members are killed one at a time,
+        which is the older interface and a slightly weaker promise.
+        """
+        if self.kill.exists():
+            try:
+                fd = os.open(self.kill, os.O_WRONLY)
+                try:
+                    os.write(fd, b"1")
+                finally:
+                    os.close(fd)
+                return
+            except OSError:
+                pass
+        for pid in self.members():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+
+    def is_empty(self) -> bool:
+        """Is the boundary empty?"""
+        return not self.members()
+
+    def remove(self) -> None:
+        """Remove the boundary - and only an EMPTY one may be removed.
+
+        The kernel refuses to remove a cgroup that still holds a process,
+        and that refusal is the point: a boundary is not taken away from
+        the processes inside it.
+        """
+        self.path.rmdir()
+
+
+def cgroup_support() -> CgroupSupport:
+    """What this host offers for the ownership boundary.
+
+    The question is asked by TRYING: a mount point that is there, a
+    directory that may be written and a cgroup that may be created are
+    three different things, and the only honest answer is the one the
+    kernel gives. The probe creates a cgroup and removes it again, and
+    leaves nothing behind.
+    """
+    mount = _unified_mount()
+    if mount is None:
+        return CgroupSupport(
+            available=False,
+            reason="the host has no unified cgroup v2 hierarchy",
+            kill_supported=False,
+        )
+    own = _own_cgroup(mount)
+    if own is None:
+        return CgroupSupport(
+            available=False,
+            reason="this process belongs to no cgroup of the unified hierarchy",
+            kill_supported=False,
+            root=mount,
+        )
+    if not os.access(own, os.W_OK | os.X_OK):
+        return CgroupSupport(
+            available=False,
+            reason=f"{own} is not writable by this user",
+            kill_supported=False,
+            root=mount,
+        )
+    probe = own / f"{_LABEL}-probe-{os.getpid()}"
+    try:
+        probe.mkdir()
+    except OSError as error:
+        return CgroupSupport(
+            available=False,
+            reason=f"a cgroup cannot be created under {own}: {error.strerror}",
+            kill_supported=False,
+            root=mount,
+        )
+    # A probe that could not be removed is litter, and it is not a reason
+    # to refuse every spawn.
+    with contextlib.suppress(OSError):
+        probe.rmdir()
+    return CgroupSupport(
+        available=True,
+        reason="",
+        kill_supported=(own / "cgroup.kill").exists(),
+        root=mount,
+    )
+
+
+def create_boundary() -> Boundary:
+    """Create the ownership boundary of ONE invocation.
+
+    The boundary is a cgroup v2 directory under the cgroup this process
+    belongs to, and its name says who made it. The caller owns it from
+    here on: it is removed when the invocation ends, and it is never
+    removed while a process is still inside it.
+    """
+    support = cgroup_support()
+    if not support.available or support.root is None:
+        raise OwnershipUnavailable(support.reason)
+    own = _own_cgroup(support.root)
+    if own is None:
+        raise OwnershipUnavailable("this process belongs to no cgroup of the unified hierarchy")
+    name = f"{_LABEL}-{os.getpid()}-{uuid.uuid4().hex[:_RANDOM]}"
+    path = own / name
+    try:
+        path.mkdir()
+    except OSError as error:
+        raise OwnershipUnavailable(
+            f"the ownership boundary could not be created at {path}: {error.strerror}"
+        ) from error
+    return Boundary(path)
+
+
+def placement(boundary: Boundary) -> Callable[[], None]:
+    """The function that puts the child into the boundary BEFORE it runs.
+
+    The child moves ITSELF: it writes to the boundary's `cgroup.procs`
+    before it executes the command, and the write moves the writer. So
+    there is no window in which the user's command runs outside the
+    boundary - not even a short one - and every descendant the command
+    creates inherits the boundary.
+
+    The function runs in the forked child, between the fork and the
+    exec, so it does the least it can: two system calls and nothing else.
+    """
+    procs = str(boundary.procs)
+
+    def place() -> None:
+        fd = os.open(procs, os.O_WRONLY)
+        try:
+            os.write(fd, b"0")
+        finally:
+            os.close(fd)
+
+    return place
+
+
+def _unified_mount() -> Path | None:
+    """Where the unified cgroup v2 hierarchy is mounted, when it is."""
+    try:
+        raw = Path("/proc/self/mountinfo").read_text()
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        left, _, right = line.partition(" - ")
+        if not right or right.split(" ", 1)[0] != "cgroup2":
+            continue
+        fields = left.split()
+        if len(fields) < 5:
+            continue
+        return Path(fields[4].replace("\\040", " "))
+    return None
+
+
+def _own_cgroup(mount: Path) -> Path | None:
+    """The directory of the unified hierarchy this process belongs to."""
+    try:
+        raw = Path("/proc/self/cgroup").read_text()
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        # An empty controller list is the UNIFIED hierarchy: the others are
+        # the named hierarchies of a hybrid host.
+        if parts[1]:
+            continue
+        return mount / parts[2].lstrip("/")
+    return None
