@@ -37,10 +37,18 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
   and not a second runner.
 - `capabilities(strategy)` and `Capabilities` - what the backend on this host
   does for a strategy, and what it cannot do: the mechanism it uses, whether
-  it stops the descendants, and the limits it has - a descendant that leaves
-  the group on its own is not stopped, a group kill reaches at least one
-  member and not every one, and the direct-child strategy signals one
+  it signals the process group, and the limits it has - a descendant that
+  leaves the group on its own is not stopped, a group kill reaches at least
+  one member and not every one, and the direct-child strategy signals one
   process and is not waited for.
+- `UnsupportedHost` - the host is in a mode the library cannot support, and
+  the run is REFUSED in it instead of made on a guess. A process that set
+  `SIGCHLD` to `SIG_IGN` has its children reaped by the kernel: the leader
+  is not waitable, its exit status cannot be taken, and the ownership of the
+  group cannot be proved - so a group kill could land on a stranger's
+  processes. The refusal comes before the child is started, and it says why.
+  `SA_NOCLDWAIT` is the same thing set from C, and Python cannot see it: it
+  is a documented limit and not a checked one.
 - `process_kit.budgets` - the windows the runner spends on its own - the
   termination window, the reap window, the tail window and the settle
   window - in ONE place, and the BOUND they add up to. The bound is a
@@ -52,6 +60,15 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
 
 ### Changed
 
+- The report says what the strategy DOES and not what it achieves: the
+  boolean is `signals_process_group` now, because a group signal reaches
+  the members that are still IN the group and promises nothing about the
+  descendants that walked out of it.
+- The direct child is ASKED once and never waited for: the deadline ends
+  the waiting, and nothing after it adds a second - not even a small one. A
+  window that small is still a change to the timing contract, and the
+  contract is the consumers'. A child that is still there when the answer
+  comes is handed back, and the caller ends it.
 - The handle to a child that refused the signal is CLOSED. `LeftRunning`
   holds the process and the ownership of the group and does NOT hand them
   out: there is no public `process` and no public `owns_group`. A consumer
@@ -88,6 +105,14 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
 
 ### Fixed
 
+- A cleanup that FAILED now makes a LAST ATTEMPT at the group the
+  invocation owns: the group is asked to end once more - hard, and while
+  the leader is still ours - because a leader that is gone is not a group
+  that is gone, and the descendants of an owned group stay in it after the
+  leader left it. A group that could not be reached comes back with the
+  error, and the leader stays UNREAPED: its number is what the group is
+  identified by, and a group that outlives the run is a group nobody owns.
+  The error that broke the run is still the error that travels.
 - The leader is reaped when the CLEANUP ITSELF failed: a child that is gone
   and not reaped stays behind as a zombie, and a cleanup that stumbled is not
   a reason to leave one behind.
