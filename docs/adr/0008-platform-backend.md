@@ -1,0 +1,163 @@
+# ADR 0008 — the platform backend, the escalation and the one finalization path
+
+- **Status:** accepted
+- **Date:** 2026-12-08
+- **Issues:** #95 (the ownership backends), #96 (the bounded lifecycle)
+- **Builds on:** ADR 0006 (the policy), ADR 0007 (the package)
+- **Supersedes:** nothing.
+
+## Context
+
+ADR 0007 moved the shared mechanics into `packages/process-kit` and settled
+the two strategies, the one thread and the closed outcome vocabulary. Two
+things were still open, and both are about the same thing: the code that
+touches the operating system.
+
+The runner called the operating system directly - `os.killpg`, `os.kill`,
+`waitid(WNOWAIT)` - in the middle of the lifecycle. That is fine for one
+platform and wrong for two: the lifecycle is the same everywhere and the
+signals are not, and a runner that reaches into the operating system cannot
+be pointed at another one without being rewritten.
+
+And the runner said nothing about what its mechanism actually guarantees. A
+caller that wants to know whether a descendant that left the group survives
+has to read the docstrings, and a docstring is not a report.
+
+The stop was also a single hard kill, and the cleanup was spread over three
+helpers: the wait loop stopped the child, the incomplete capture stopped the
+group, and the exit status reaped the leader. Three paths, three orders.
+
+## Decision
+
+### The operating system lives in one narrow module
+
+`process_kit.backend` owns everything that is the platform's: the spawn
+options a strategy needs, the signals that strategy may send, the way a
+group is stopped, and the questions that have to be asked of a leader
+without reaping it (`exited`, `gone`, `ours`). The runner asks the backend
+questions and does not call the operating system itself.
+
+One module, not a package of them: the package supports Linux alone, and a
+second platform is a second module and not a second runner.
+
+### The backend REPORTS what it guarantees
+
+`capabilities(strategy)` returns the mechanism the strategy uses
+(`posix_process_group`, `direct_child_signal`), whether it stops the
+descendants, and the LIMITS it has - in words, and not as a footnote:
+
+- a descendant that leaves the group on its own is not stopped: a group kill
+  is not a containment mechanism;
+- a successful group kill reaches at least one member of the group, not every
+  one of them;
+- a member that changed its credentials may be beyond the caller's rights,
+  and the signal does not take;
+- the direct-child strategy signals one process, is not waited for after the
+  deadline, and hands a child it could not signal back to the caller.
+
+A report that only says what the mechanism DOES would be an advertisement.
+The limits are the point of it.
+
+### The owned group is asked to end before it is killed
+
+The stop is a bounded graceful escalation: SIGTERM to the owned group, the
+`terminate_grace`, then SIGKILL for the survivors. A child that can shut
+itself down cleanly is allowed to; one that cannot is killed, and the grace
+is over either way. A grace of zero is the hard stop the caller asked for.
+
+THE GRACE IS THE GROUP'S, NOT THE LEADER'S. The whole window passes,
+whatever the leader does. A leader that ends the moment it is asked leaves
+a descendant that is shutting itself down cleanly, and the descendant is
+what the grace is for: a wait that ended with the leader would be a wait the
+descendant never had. The same is true of a leader that had already exited
+on its own and left a descendant holding the pipe - the case this library
+cares about most.
+
+The grace is a DELAY, and a delay is where a recycled number comes from: a
+leader that somebody else reaped in the meantime has a pid that may be
+somebody else's now, and the group it led may be another group's. So the
+ownership is PROVED AGAIN before the kill, exactly as it is proved before the
+first signal, and a leader we cannot ask about is left alone. A late kill
+must never land on a stranger.
+
+The leader is NOT reaped to make the wait shorter: an unreaped leader keeps
+its number, and that is what the second ownership proof rests on.
+
+The direct-child strategy does NOT escalate: its promise is that the
+deadline ends the waiting, and a grace would be a second the caller never
+asked for. It signals the direct child, best effort, and never waits.
+
+### ONE finalization path
+
+A normal exit, a timeout, a cancellation, a byte cap that reached the child,
+a pipe that failed under the reader, a capture that never finished and a
+CONTEXT EXIT - an exception on the way out - all end in the same place, and
+they end in the same order:
+
+1. the child is stopped the way the strategy promised - and a child that
+   refused the signal is handed back, not lost;
+2. the group is given its BOUNDED TERMINATION PERIOD - the whole window,
+   whatever the leader does;
+3. the pipes are given their bounded window - the drain grace for a run that
+   finished on its own, nothing for a run that was stopped;
+4. the group that outlived the child is settled, if the capture did not
+   finish - and the second contact is the HARD STOP, because the first one
+   already spent the grace;
+5. the leader is reaped LAST, while its number, and the group it leads, are
+   still ours.
+
+The stops are idempotent: a stop that finds nothing to stop is not a
+failure, so the path that settles the group twice - the deadline and then the
+capture that did not finish - is the same path twice and not a race.
+
+A CONTEXT EXIT IS ONE OF THE ENDINGS, not a way around them. The exception
+that broke the run is the one that travels to the caller, and the cleanup on
+the way out is the same cleanup, in the same order, with the same ownership
+proofs - so a run that blew up leaves no more behind than a run that
+finished. A failure of the cleanup is reported BESIDE the error and never
+over it, and a child that refused the signal is handed back with the error
+instead of being lost behind it.
+
+## Consequences
+
+- **The public API grows.** `capabilities` and `Capabilities` are new, and
+  `OwnedProcessGroup` takes a new field, `terminate_grace`. That is a MINOR
+  release: `0.2.0`. The package is not published yet, so no consumer pins
+  the old shape.
+- **The strategies keep their names.** `OwnedProcessGroup` and
+  `DirectChildOnly` are the two strategies #83 settled, and they are still
+  the two strategies: the owned process group and the direct child. The
+  issues that asked for them call them the owned process TREE and the DIRECT
+  CHILD, and the report says plainly what the tree is: a process group, not
+  a containment mechanism.
+- **The contract suite proves the new behaviour on real processes.** A child
+  that traps SIGTERM records that it was asked and keeps running: only the
+  escalation stops it, and the escalation is bounded. The direct-child
+  strategy is shown to signal one process and never a group. The grace is
+  proved on a real TREE: a leader that ends the moment it is asked, and a
+  descendant that is still working - the descendant keeps working through the
+  window, and a descendant that refuses to end is killed after it and not
+  before. The finalization is recorded at the backend boundary - the
+  ownership checks, the signals and the reaping - and not in a mock of the
+  runner's own helper.
+
+## Rejected
+
+- **A second implementation to compare against** - the fixtures and the
+  contract suite are the comparison, and a Rust or C reference would be a
+  second thing to keep in step.
+- **cgroups, a subreaper or a process reaper** - they are different
+  mechanisms with different guarantees, and this one is a process group. The
+  report says so instead of pretending otherwise.
+- **A graceful escalation for the direct child** - it would add a wait the
+  strategy explicitly does not promise.
+- **A callback for the cleanup** - the cleanup is not the consumer's, and a
+  callback would make the finalization order somebody else's business.
+
+## Next
+
+- #85 — wire `chatgpt-use`'s call sites to the library, and keep every
+  current diagnostic. The escalation is a behaviour change the consumer may
+  want to tune (`terminate_grace=0.0` is the old hard kill).
+- #86, the rest of it — the registry the package is published to, and the
+  repository it is bootstrapped in.

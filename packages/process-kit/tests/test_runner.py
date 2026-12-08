@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+import process_kit.backend
 import process_kit.runner
 from process_kit.command import CommandSpec
 from process_kit.result import (
@@ -302,6 +303,18 @@ def test_empty_output_is_empty_and_complete() -> None:
     assert result.complete is True
 
 
+def test_the_output_is_bytes_and_never_text() -> None:
+    """A byte that is not valid UTF-8 survives the run.
+
+    The library never decodes: the consumer chooses its own error policy,
+    and a path byte that cannot be decoded must not be dropped on the way
+    to a snapshot.
+    """
+    result = run(python("import sys; sys.stdout.buffer.write(b'\\xff\\xfe')"), group_policy())
+    assert result.stdout == b"\xff\xfe"
+    assert isinstance(result.stdout, bytes)
+
+
 def test_the_deadline_stops_the_child_and_ends_the_waiting() -> None:
     started = time.monotonic()
     result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
@@ -493,8 +506,9 @@ def test_the_deadline_is_looked_at_between_the_writes(monkeypatch: pytest.Monkey
     )
     elapsed = time.monotonic() - began
     assert isinstance(result.outcome, TimedOut)
-    # Half a second of deadline, and not the whole transfer on top of it.
-    assert elapsed < 0.9
+    # Half a second of deadline, the group's grace to end by itself on top
+    # of it, and not the whole transfer on top of that.
+    assert elapsed < 1.5
 
 
 def test_the_cancel_flag_is_looked_at_between_the_writes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -511,7 +525,9 @@ def test_the_cancel_flag_is_looked_at_between_the_writes(monkeypatch: pytest.Mon
     )
     elapsed = time.monotonic() - began
     assert isinstance(result.outcome, Cancelled)
-    assert elapsed < 0.9
+    # The flag, the group's grace to end by itself, and not the whole
+    # transfer on top of them.
+    assert elapsed < 1.5
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="no /proc on this system")
@@ -552,6 +568,206 @@ def test_a_read_error_is_not_a_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     # The capture FAILED, and the run says so instead of blaming a limit
     # that was never reached.
     assert isinstance(result.outcome, CaptureFailed)
+
+
+def test_every_stop_goes_through_the_one_finalization_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timeout, a cancellation, a cap and a failed pipe stop the child once.
+
+    The finalization is ONE path, so every way a run can end cleans up the
+    same way: the child is stopped once, and a second stop would be a
+    second signal to a child that may already be gone.
+    """
+    stops: list[int] = []
+    real_stop = process_kit.runner._stop
+
+    def _stop(proc: Any, strategy: object) -> None:
+        stops.append(proc.pid)
+        real_stop(proc, strategy)
+
+    monkeypatch.setattr(process_kit.runner, "_stop", _stop)
+
+    def _broken(fd: int) -> bytes:
+        raise OSError(5, "input/output error")
+
+    flag = threading.Event()
+    threading.Timer(0.2, flag.set).start()
+    cases = (
+        ("the deadline", python("import time; time.sleep(30)"), group_policy(timeout=0.3), None),
+        (
+            "the cancel flag",
+            python("import time; time.sleep(30)"),
+            group_policy(timeout=30.0),
+            flag,
+        ),
+        (
+            "the byte cap",
+            python(
+                "import sys, time; sys.stdout.write('x' * 100000); "
+                "sys.stdout.flush(); time.sleep(30)"
+            ),
+            group_policy(stdout_cap=16),
+            None,
+        ),
+    )
+    for name, command, policy, cancel in cases:
+        stops.clear()
+        run(command, policy, cancelled=cancel)
+        assert len(stops) == 1, f"{name} stopped the child {len(stops)} times"
+
+    stops.clear()
+    monkeypatch.setattr(process_kit.runner, "_read_chunk", _broken)
+    run(python(BOTH), group_policy())
+    assert len(stops) == 1, "the failed pipe stopped the child a number of times"
+
+
+def _record_the_backend(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, object]]:
+    """Record what the backend really does, at the boundary it does it.
+
+    The ownership checks, the signals that go out to the group and the
+    reaping of the leader are the operations the finalization is made of,
+    and they are recorded where they happen - in the operating system,
+    and not in a mock of the runner that would only prove that the runner
+    called itself.
+    """
+    events: list[tuple[str, object]] = []
+    real_ours = process_kit.backend.ours
+    real_killpg = os.killpg
+    real_waitpid = os.waitpid
+
+    def _ours(proc: Any) -> bool:
+        answer = real_ours(proc)
+        events.append(("ours", answer))
+        return answer
+
+    def _killpg(pgid: int, sig: int) -> None:
+        events.append(("signal", sig))
+        real_killpg(pgid, sig)
+
+    def _waitpid(pid: int, opts: int) -> tuple[int, int]:
+        events.append(("waitpid", opts))
+        return real_waitpid(pid, opts)
+
+    monkeypatch.setattr(process_kit.backend, "ours", _ours)
+    monkeypatch.setattr(os, "killpg", _killpg)
+    monkeypatch.setattr(os, "waitpid", _waitpid)
+    return events
+
+
+def test_the_finalization_is_one_ordered_sequence_of_real_operations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The order of the cleanup is the contract, and it is a real one.
+
+    The group is asked to end, the survivors are killed, and the leader is
+    reaped LAST - while its number, and the group it leads, are still ours.
+    Every signal goes out right after the ownership was proved.
+    """
+    events = _record_the_backend(monkeypatch)
+    began = time.monotonic()
+    result = run(python(HOLDER), group_policy(timeout=0.5))
+    elapsed = time.monotonic() - began
+
+    assert isinstance(result.outcome, IncompleteCapture)
+    signals = [sig for name, sig in events if name == "signal"]
+    assert signals == [signal.SIGTERM, signal.SIGKILL]
+    for index, event in enumerate(events):
+        if event[0] == "signal":
+            assert events[index - 1] == ("ours", True), "a signal went out without the ownership"
+    # The leader is reaped last, and a reaping is a wait without WNOHANG.
+    reaped = [index for index, event in enumerate(events) if event == ("waitpid", 0)]
+    assert reaped, "the leader was never reaped"
+    last_signal = max(index for index, event in enumerate(events) if event[0] == "signal")
+    assert reaped[-1] > last_signal, "the leader was reaped before the group was settled"
+    # The cleanup is inside its budget: the drain grace, the terminate
+    # grace and the tail - and not the whole transfer on top of it.
+    assert elapsed < 0.5 + 0.5 + 0.5 + 0.2 + 1.0
+
+
+def test_the_repeated_cleanup_keeps_the_ownership_and_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A group that is settled twice is settled lawfully, and only twice.
+
+    The capture that did not finish settles the group a second time, and
+    the second contact is the hard stop: the first one already gave the
+    group its grace, and the budget is not spent twice. Every signal
+    still goes out while the ownership holds.
+    """
+    events = _record_the_backend(monkeypatch)
+    began = time.monotonic()
+    result = run(python(LEAVES_AND_WAITS), group_policy(timeout=0.5))
+    elapsed = time.monotonic() - began
+
+    assert isinstance(result.outcome, TimedOut)
+    signals = [sig for name, sig in events if name == "signal"]
+    # The group is asked to end, the survivors are killed, and the group is
+    # settled again - the second contact kills what is left and does not
+    # ask again: the grace was already spent.
+    assert signals[0] == signal.SIGTERM
+    assert len(signals) > 1, "the group was settled only once"
+    assert signal.SIGTERM not in signals[1:], "the group was asked to end twice"
+    for index, event in enumerate(events):
+        if event[0] == "signal":
+            assert events[index - 1] == ("ours", True), "a signal went out without the ownership"
+    # The whole cleanup is inside the budget: the deadline, the grace and
+    # the tail.
+    assert elapsed < 0.5 + 0.5 + 0.2 + 1.0
+
+
+def test_the_context_exit_goes_through_the_one_finalization_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run that blew up ends where every other run ends.
+
+    A context exit is one of the endings and not a way around them: the
+    child is stopped once, the same way, and the error that broke the run
+    is the one that travels to the caller.
+    """
+    stops: list[int] = []
+    real_stop = process_kit.runner._stop
+
+    def _stop(proc: Any, strategy: object) -> None:
+        stops.append(proc.pid)
+        real_stop(proc, strategy)
+
+    def boom(*args: object, **kwargs: object) -> process_kit.runner._Reason:
+        raise RuntimeError("the supervisor failed")
+
+    monkeypatch.setattr(process_kit.runner, "_stop", _stop)
+    monkeypatch.setattr(process_kit.runner, "_wait", boom)
+    with pytest.raises(RuntimeError, match="the supervisor failed"):
+        run(python("import time; time.sleep(30)"), group_policy(timeout=30.0))
+    assert len(stops) == 1, f"the context exit stopped the child {len(stops)} times"
+
+
+def test_the_context_exit_leaves_no_zombie_behind(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The leader is reaped on the way out, and not only on the happy path.
+
+    A child that was killed and not reaped stays in the process table as a
+    zombie: it is dead, it holds its number, and nobody is waiting for it.
+    The finalization reaps it, so a run that blew up leaves no more behind
+    than a run that finished.
+    """
+    pidfile = tmp_path / "child.pid"
+
+    def boom(*args: object, **kwargs: object) -> process_kit.runner._Reason:
+        # Long enough for the child to record what it was.
+        time.sleep(0.5)
+        raise RuntimeError("the supervisor failed")
+
+    monkeypatch.setattr(process_kit.runner, "_wait", boom)
+    code = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
+    with pytest.raises(RuntimeError):
+        run(python(code, str(pidfile)), group_policy(timeout=30.0))
+    pid = int(pidfile.read_text())
+    # A reaped child is not in the process table at all - not even as a
+    # zombie, which is a child that was killed and never waited for.
+    assert not Path(f"/proc/{pid}").exists()
 
 
 def test_the_cap_keeps_exactly_the_cap() -> None:
@@ -640,7 +856,7 @@ def test_the_owned_group_hands_back_the_group_it_owns(
     that is the difference between a group the caller may signal and one
     that belongs to somebody else.
     """
-    monkeypatch.setattr(process_kit.runner, "_kill_group", lambda proc: None)
+    monkeypatch.setattr(process_kit.runner, "_kill_group", lambda proc, grace: None)
     result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
     assert isinstance(result.outcome, TimedOut)
     assert result.left_running is not None
@@ -1339,6 +1555,11 @@ def test_the_capture_window_may_answer_after_the_deadline() -> None:
     and the readers are given the drain grace to reach EOF. That window is
     a separate, bounded budget: the answer may come after the deadline -
     by that much, and by no more.
+
+    The window of the CAPTURE is not the only one: the group that outlived
+    the child is settled with the grace it was promised, and that is a
+    window of its own. The answer may come after the deadline by the drain
+    grace, the terminate grace and the tail - and by no more.
     """
     policy = ProcessPolicy(
         strategy=OwnedProcessGroup(drain_grace=1.0),
@@ -1351,7 +1572,7 @@ def test_the_capture_window_may_answer_after_the_deadline() -> None:
     assert isinstance(result.outcome, IncompleteCapture)
     # The child ended on its own, and the capture never did.
     assert elapsed >= 0.5, "the capture window was not used"
-    assert elapsed < 2.0, "the answer came later than the window allows"
+    assert elapsed < 3.0, "the answer came later than the window allows"
     pid = int(result.stdout.strip())
     assert wait_gone(pid), "the descendant outlived the group it belonged to"
 
@@ -1415,7 +1636,10 @@ def test_the_owned_group_is_signalled_while_it_is_still_ours(
     monkeypatch.setattr(os, "killpg", _killpg)
     result = run(python(HOLDER), group_policy())
     assert isinstance(result.outcome, IncompleteCapture)
-    assert ours == [True], "the group was signalled after its leader was reaped"
+    # The group is asked to end and then killed, so it is signalled twice -
+    # and every signal goes out while the leader is still ours.
+    assert ours, "the group was never signalled"
+    assert all(ours), "the group was signalled after its leader was reaped"
 
 
 def test_the_owned_group_is_signalled_while_it_is_still_ours_after_a_timeout(

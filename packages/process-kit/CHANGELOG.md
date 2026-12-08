@@ -14,6 +14,65 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A change that only fixes a bug, or only rewrites what the docs said, is a
   PATCH.
 
+## [0.2.0] - 2026-12-08
+
+The platform backend, the capability report and the one finalization path
+(issues #95 and #96). The public API grows: `capabilities` and
+`Capabilities` are new, and `OwnedProcessGroup` takes a new field.
+
+### Added
+
+- `process_kit.backend` - the platform backend, behind one narrow module:
+  the spawn options a strategy needs, the signals it may send, the way a
+  group is stopped, and the questions that have to be asked of a leader
+  without reaping it. The runner asks the backend questions and does not
+  call the operating system itself, so a second platform is a second module
+  and not a second runner.
+- `capabilities(strategy)` and `Capabilities` - what the backend on this host
+  does for a strategy, and what it cannot do: the mechanism it uses, whether
+  it stops the descendants, and the limits it has - a descendant that leaves
+  the group on its own is not stopped, a group kill reaches at least one
+  member and not every one, and the direct-child strategy signals one
+  process and is not waited for.
+- `OwnedProcessGroup.terminate_grace` - how long the owned group is given to
+  end by itself after it has been asked to with SIGTERM, before the
+  survivors are killed with SIGKILL. Zero is the hard stop the caller asked
+  for. The grace is bounded, so the escalation cannot run for ever.
+
+### Changed
+
+- The owned group is asked to END before it is killed: the stop is a bounded
+  graceful escalation (SIGTERM, the grace, SIGKILL) and not a single hard
+  kill, so a child that can shut itself down cleanly is allowed to. The
+  ownership of the group is PROVED AGAIN before the kill: the grace is a
+  delay, and a leader that somebody else reaped in the meantime has a
+  number that may be somebody else's now.
+- ONE finalization path: a normal exit, a timeout, a cancellation, a byte
+  cap that reached the child, a pipe that failed under the reader, a capture
+  that never finished and a CONTEXT EXIT - an exception on the way out - all
+  end in the same place, and they end in the same order - the child is
+  stopped the way the strategy promised, the pipes are given their bounded
+  window, the group that outlived the child is settled, and the leader is
+  reaped last. The stops are idempotent: a stop that finds nothing to stop
+  is not a failure. A context exit is one of the endings and not a way
+  around them: the error that broke the run is the one that travels, and a
+  failure of the cleanup is reported beside it and never over it.
+
+### Fixed
+
+- The terminate grace is the GROUP's window and not the leader's. The
+  escalation waited for the LEADER to end, and a leader that ends the
+  moment it is asked ended the wait: a descendant that was shutting
+  itself down cleanly was killed in the same breath, and a descendant that
+  outlived a leader which had already exited got no grace at all. The whole
+  window now passes, whatever the leader does - the descendant is what the
+  grace is for. The ownership is still proved before every signal, and the
+  leader is still not reaped before the kill.
+- The group that is settled a second time - after a capture that did not
+  finish - is no longer asked to end again: the first contact already gave
+  it the grace, and the second one is the hard stop, so the cleanup budget
+  is not spent twice.
+
 ## [0.1.0] - 2026-12-07
 
 The first release: the neutral API two consumers agreed on, and the contract

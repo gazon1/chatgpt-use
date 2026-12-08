@@ -1,0 +1,369 @@
+"""The platform backend: the mechanism, its limits and its escalation.
+
+Every case here runs a REAL subprocess: what the backend promises is about
+signals that reach a process and about the processes that survive them, and
+a mock proves neither.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from process_kit import backend
+from process_kit.backend import capabilities
+from process_kit.command import CommandSpec
+from process_kit.result import IncompleteCapture, TimedOut
+from process_kit.runner import run
+from process_kit.supervision import DirectChildOnly, OwnedProcessGroup, ProcessPolicy, StreamMode
+
+pytestmark = pytest.mark.os
+
+PYTHON = sys.executable
+
+#: A child that records its pid and TRAPS SIGTERM: it writes the marker and
+#: keeps running, so only the escalation can stop it.
+TRAPS_TERM = (
+    "import os, signal, sys, time; "
+    "open(sys.argv[1], 'w').write(str(os.getpid())); "
+    "signal.signal(signal.SIGTERM, "
+    "lambda *a: open(sys.argv[1] + '.term', 'w').write('term')); "
+    "time.sleep(30)"
+)
+
+#: A DESCENDANT that records the SIGTERM it was given, works for a while
+#: and only then stops - or never stops, when the mode says so. It is what
+#: the grace is for: it is still working when the leader is already gone.
+DESCENDANT = (
+    "import os, signal, sys, time; "
+    "path, hold, mode = sys.argv[1], float(sys.argv[2]), sys.argv[3]; "
+    "signal.signal(signal.SIGTERM, "
+    "lambda *a: open(path + '.term', 'w').write('term')); "
+    "open(path + '.pid', 'w').write(str(os.getpid())); "
+    "time.sleep(hold); "
+    "open(path + '.worked', 'w').write('worked'); "
+    "sys.exit(0) if mode == 'exit' else time.sleep(30)"
+)
+
+#: The LEADER that ends the moment it is asked, leaving the descendant
+#: behind. It installs the handler BEFORE it records the descendant, so a
+#: test that waited for the record knows the leader can end on its own.
+LEADER = (
+    "import os, signal, subprocess, sys, time; "
+    "path = sys.argv[1]; "
+    "p = subprocess.Popen([sys.executable, '-c', "
+    + repr(DESCENDANT)
+    + ", path, sys.argv[2], sys.argv[3]]); "
+    "signal.signal(signal.SIGTERM, lambda *a: os._exit(0)); "
+    "open(path + '.child', 'w').write(str(p.pid)); "
+    "time.sleep(30)"
+)
+
+#: The LEADER that ends ON ITS OWN, leaving a descendant that holds the
+#: pipe it inherited.
+LEADER_EXITS = (
+    "import os, subprocess, sys, time; "
+    "path = sys.argv[1]; "
+    "p = subprocess.Popen([sys.executable, '-c', "
+    + repr(DESCENDANT)
+    + ", path, sys.argv[2], sys.argv[3]]); "
+    "open(path + '.child', 'w').write(str(p.pid)); "
+    "sys.stdout.write('leader'); sys.stdout.flush(); "
+    "time.sleep(0.2); os._exit(0)"
+)
+
+
+def python(code: str, *args: str) -> CommandSpec:
+    """A command that runs `code` in this interpreter."""
+    return CommandSpec(PYTHON, ("-c", code, *args))
+
+
+def wait_gone(pid: int, timeout: float = 5.0) -> bool:
+    """Wait for a pid to leave the process table."""
+    stop = time.monotonic() + timeout
+    while time.monotonic() < stop:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.02)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def group_policy(timeout: float | None = None, grace: float = 0.5) -> ProcessPolicy:
+    """The owned-group policy, with the grace the escalation uses."""
+    return ProcessPolicy(
+        strategy=OwnedProcessGroup(drain_grace=0.5, terminate_grace=grace),
+        timeout=timeout,
+        streams=StreamMode.CAPTURED,
+    )
+
+
+def marker(base: Path, name: str) -> Path:
+    """The file a process in the tree writes."""
+    return base.with_name(base.name + name)
+
+
+def spawn_tree(code: str, base: Path, hold: float, mode: str) -> subprocess.Popen[bytes]:
+    """Start a leader with a descendant, in a session and a group of its own."""
+    return subprocess.Popen(
+        [PYTHON, "-c", code, str(base), str(hold), mode], start_new_session=True
+    )
+
+
+def wait_for_pid(base: Path, timeout: float = 5.0) -> int:
+    """Wait for the descendant to record its pid, and return it."""
+    stop = time.monotonic() + timeout
+    while time.monotonic() < stop:
+        if marker(base, ".pid").exists():
+            return int(marker(base, ".pid").read_text())
+        time.sleep(0.02)
+    raise AssertionError("the descendant never started")
+
+
+def stop_the_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Leave nothing of the tree behind, whatever the test did."""
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=5)
+
+
+def test_the_report_names_the_mechanism_each_strategy_uses() -> None:
+    group = capabilities(OwnedProcessGroup())
+    assert group.mechanism == "posix_process_group"
+    assert group.stops_descendants is True
+
+    child = capabilities(DirectChildOnly())
+    assert child.mechanism == "direct_child_signal"
+    assert child.stops_descendants is False
+
+
+def test_the_report_says_what_the_mechanism_cannot_do() -> None:
+    """A group kill is not a containment mechanism, and the report says so."""
+    limits = " ".join(capabilities(OwnedProcessGroup()).limits)
+    assert "leaves the group" in limits
+    assert "at least one member" in limits
+
+    child_limits = " ".join(capabilities(DirectChildOnly()).limits)
+    assert "only the direct child is signalled" in child_limits
+
+
+def test_the_report_is_a_value_and_not_a_dictionary() -> None:
+    report = capabilities(OwnedProcessGroup())
+    assert report.limits
+    assert all(isinstance(limit, str) for limit in report.limits)
+    assert capabilities(OwnedProcessGroup()) == report
+
+
+def test_the_owned_group_is_asked_to_end_before_it_is_killed(tmp_path: Path) -> None:
+    """The group is asked to end, and the survivors are killed after it.
+
+    The child traps SIGTERM, so it records that it was asked and keeps
+    running: only the escalation stops it, and the escalation is bounded.
+    """
+    pidfile = tmp_path / "pid"
+    started = time.monotonic()
+    result = run(python(TRAPS_TERM, str(pidfile)), group_policy(timeout=0.3, grace=0.5))
+    elapsed = time.monotonic() - started
+
+    assert isinstance(result.outcome, TimedOut)
+    assert (tmp_path / "pid.term").exists(), "the group was never asked to end"
+    pid = int(pidfile.read_text())
+    assert wait_gone(pid), "the escalation did not stop the child"
+    # The escalation is bounded: the deadline, the grace and a little.
+    assert elapsed < 0.3 + 0.5 + 2.0
+
+
+def test_the_grace_of_zero_is_the_hard_stop(tmp_path: Path) -> None:
+    """A grace of zero is the stop the caller asked for: no asking."""
+    pidfile = tmp_path / "pid"
+    result = run(python(TRAPS_TERM, str(pidfile)), group_policy(timeout=0.3, grace=0.0))
+    assert isinstance(result.outcome, TimedOut)
+    assert not (tmp_path / "pid.term").exists(), "the group was asked to end"
+    pid = int(pidfile.read_text())
+    assert wait_gone(pid), "the child outlived the run that started it"
+
+
+def test_the_direct_child_strategy_never_signals_a_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The direct child is killed, and nothing else is signalled."""
+    signalled: list[tuple[int, int]] = []
+    real_kill = os.kill
+
+    def _kill(pid: int, sig: int) -> None:
+        signalled.append((pid, sig))
+        real_kill(pid, sig)
+
+    def _killpg(pgid: int, sig: int) -> None:
+        pytest.fail("the direct-child strategy signalled a process group")
+
+    monkeypatch.setattr(os, "kill", _kill)
+    monkeypatch.setattr(os, "killpg", _killpg)
+    policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.3, streams=StreamMode.CAPTURED)
+    result = run(python("import time; time.sleep(30)"), policy)
+
+    assert isinstance(result.outcome, TimedOut)
+    assert signalled, "the child was never signalled"
+    assert all(sig == signal.SIGKILL for _pid, sig in signalled), "the child was asked to end"
+
+
+def test_the_terminate_grace_must_be_a_number_of_seconds() -> None:
+    for bad in (-1.0, float("nan"), float("inf"), True, "1"):
+        with pytest.raises(ValueError):
+            OwnedProcessGroup(terminate_grace=bad)  # ty: ignore[invalid-argument-type]
+
+
+def test_the_terminate_grace_of_zero_is_allowed() -> None:
+    assert OwnedProcessGroup(terminate_grace=0.0).terminate_grace == 0.0
+
+
+def test_the_descendant_gets_the_grace_the_leader_ended_early(tmp_path: Path) -> None:
+    """The grace is the GROUP's, and the leader's exit does not shorten it.
+
+    The leader ends the moment it is asked, and the descendant is still
+    working: it has to be given the whole window, or the grace is a grace
+    the descendant never had.
+    """
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 0.3, "stay")
+    try:
+        child = wait_for_pid(base)
+        started = time.monotonic()
+        backend.stop_group(proc, 1.0)
+        elapsed = time.monotonic() - started
+    finally:
+        stop_the_tree(proc)
+
+    assert marker(base, ".term").exists(), "the group was never asked to end"
+    assert marker(base, ".worked").exists(), "the descendant did not get the grace"
+    assert elapsed >= 1.0, "the grace ended with the leader"
+    assert wait_gone(child), "the descendant outlived the group it belonged to"
+
+
+def test_the_descendant_that_outlived_the_leader_gets_the_grace(tmp_path: Path) -> None:
+    """The leader ended on its own, and the descendant is still working.
+
+    The capture is incomplete - the descendant holds the pipe - and the
+    group is settled with the grace the strategy promised: the descendant
+    is asked to end and is given the window to do it in.
+    """
+    base = tmp_path / "tree"
+    result = run(
+        python(LEADER_EXITS, str(base), "0.3", "stay"),
+        group_policy(timeout=5.0, grace=1.0),
+    )
+    assert isinstance(result.outcome, IncompleteCapture)
+    assert marker(base, ".term").exists(), "the group was never asked to end"
+    assert marker(base, ".worked").exists(), "the descendant did not get the grace"
+    child = int(marker(base, ".child").read_text())
+    assert wait_gone(child), "the descendant outlived the group it belonged to"
+
+
+def test_the_descendant_that_ends_during_the_grace_is_not_killed(tmp_path: Path) -> None:
+    """A descendant that ends in the grace ends on its own.
+
+    It is asked to end, it finishes what it was doing and it goes - and
+    the escalation that follows finds nobody to kill.
+    """
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 0.3, "exit")
+    try:
+        child = wait_for_pid(base)
+        backend.stop_group(proc, 1.0)
+    finally:
+        stop_the_tree(proc)
+
+    assert marker(base, ".term").exists(), "the group was never asked to end"
+    assert marker(base, ".worked").exists(), "the descendant was killed before it ended"
+    assert wait_gone(child), "the descendant outlived the group it belonged to"
+
+
+def test_the_descendant_that_refuses_to_end_is_killed_after_the_grace(
+    tmp_path: Path,
+) -> None:
+    """A descendant that does not end is killed - and not before the grace.
+
+    It records the SIGTERM and keeps running, so only the escalation stops
+    it, and the escalation waits the whole window first.
+    """
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        child = wait_for_pid(base)
+        started = time.monotonic()
+        backend.stop_group(proc, 0.5)
+        elapsed = time.monotonic() - started
+    finally:
+        stop_the_tree(proc)
+
+    assert marker(base, ".term").exists(), "the group was never asked to end"
+    assert elapsed >= 0.5, "the descendant was killed before the grace"
+    assert wait_gone(child), "the escalation did not stop the descendant"
+
+
+def test_the_grace_of_zero_asks_nobody(tmp_path: Path) -> None:
+    """A grace of zero is the hard stop: the group is never asked."""
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        child = wait_for_pid(base)
+        started = time.monotonic()
+        backend.stop_group(proc, 0.0)
+        elapsed = time.monotonic() - started
+    finally:
+        stop_the_tree(proc)
+
+    assert not marker(base, ".term").exists(), "the group was asked to end"
+    assert elapsed < 0.5, "the hard stop waited for a grace"
+    assert wait_gone(child), "the child outlived the group it belonged to"
+
+
+def test_every_signal_goes_out_while_the_group_is_still_ours(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The grace is a delay, and a delay is where a number is recycled.
+
+    The leader is not reaped between the two signals - it is a zombie, and
+    a zombie keeps its number - so the group the escalation kills is still
+    the group this invocation owns.
+    """
+    ours: list[bool] = []
+    real_killpg = os.killpg
+
+    def _killpg(pgid: int, sig: int) -> None:
+        try:
+            os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            ours.append(True)
+        except ChildProcessError:
+            ours.append(False)
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", _killpg)
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        wait_for_pid(base)
+        backend.stop_group(proc, 0.5)
+        signalled = list(ours)
+    finally:
+        stop_the_tree(proc)
+
+    # The group is asked to end and then killed, and both signals go out
+    # while the leader is still ours.
+    assert signalled == [True, True], f"the group was signalled {signalled}"

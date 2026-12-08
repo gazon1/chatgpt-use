@@ -1,6 +1,6 @@
 [project]
 name = "process-kit"
-version = "0.1.0"
+version = "0.2.0"
 description = "The synchronous process primitives shared by chatgpt-use and agent-isolation."
 readme = "README.md"
 # The range BOTH consumers actually need and that the package's own CI

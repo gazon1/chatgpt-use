@@ -12,7 +12,7 @@ shells, permission modes, sandboxes, browsers or the applications that use it.
 - **Runtime dependencies:** none. The standard library and nothing else.
 - **Supported range:** Python 3.12 on Linux - the intersection of what both
   consumers actually need and what this package's own CI tests.
-- **Version:** `0.1.0`. The version is immutable: a consumer pins a released
+- **Version:** `0.2.0`. The version is immutable: a consumer pins a released
   version, and a release never depends on a moving branch.
 
 ## The public API
@@ -34,7 +34,7 @@ if result.complete:
     print(result.stdout.decode("utf-8", errors="replace"))
 ```
 
-Six things, and nothing else:
+Seven things, and nothing else:
 
 | Value | What it is |
 |---|---|
@@ -44,6 +44,7 @@ Six things, and nothing else:
 | `RawResult` | what the run produced: bytes, a return code, one typed outcome |
 | `stop_left_running` | how a caller ends a child that refused the signal and was handed back |
 | `left_running_of` | how a caller gets the child a failed run could not stop |
+| `capabilities` | what the platform backend does on this host, and what it cannot do |
 
 `LeftRunning` is the handle the result carries when the child refused the
 signal: the child itself - the process the runner started, not a number that
@@ -191,14 +192,24 @@ may not wait at all: a child that did not take the signal is asked, never
 waited for, and one that is still alive when the answer comes is handed back
 to the caller.
 
-The CAPTURE has a window of its own, and it is the one thing that may
-answer a little later. The deadline is the budget for the child's own
-execution; a child that ends on its own may leave a descendant holding the
-pipe, and the readers are then given the strategy's drain grace to reach
-EOF. That window is a separate, bounded budget - the drain grace, or the
-settle window where the strategy has none - and it can add up to that much
-to the answer. A run that was STOPPED gets no window at all: it has spent
-its budget, so its readers are closed at once.
+The CAPTURE has a window of its own, and it may answer a little later. The
+deadline is the budget for the child's own execution; a child that ends on
+its own may leave a descendant holding the pipe, and the readers are then
+given the strategy's drain grace to reach EOF. That window is a separate,
+bounded budget - the drain grace, or the settle window where the strategy
+has none - and it can add up to that much to the answer. A run that was
+STOPPED gets no window at all: it has spent its budget, so its readers are
+closed at once.
+
+The ESCALATION has a window of its own, and it belongs to the GROUP. The
+owned group is asked to end and is given the terminate grace to do it, and
+the whole window passes whatever the leader does: a leader that ends the
+moment it is asked does not shorten it, because the descendant that is
+shutting itself down cleanly is what the grace is for, and a grace that
+ended with the leader would be a grace the descendant never had. A run that
+was STOPPED gets no second window: the group was already asked to end and
+already waited, so the cleanup that settles the group again is the hard
+stop.
 
 THE DEADLINE IS CHECKED BEFORE AN EXIT IS ACCEPTED. A run that used up its
 budget is not a run that finished inside it, even when the runner notices the
@@ -281,7 +292,7 @@ The strategy says how the child is stopped, and the runner keeps the promise:
 
 | Strategy | How the child is started | What it stops |
 |---|---|---|
-| `OwnedProcessGroup(drain_grace=...)` | in a FRESH session, so it leads a group of its own | the processes that are still IN that owned group |
+| `OwnedProcessGroup(drain_grace=..., terminate_grace=...)` | in a FRESH session, so it leads a group of its own | the processes that are still IN that owned group |
 | `DirectChildOnly()` | in the CALLER'S session and process group, as any plain child | the direct child, best effort; `killpg` is NEVER called |
 
 The owned group is stopped twice over: when the deadline arrives, and when
@@ -301,6 +312,67 @@ on its own is not stopped by it, and a successful `killpg` on Linux means the
 signal reached AT LEAST ONE member of the group. The drain grace belongs to
 the group strategy, because it is the only strategy with a drain to bound: it
 is how long the pipe readers are given to reach EOF after the child is gone.
+
+The owned group is stopped GRACEFULLY FIRST: it is asked to end with SIGTERM,
+and the survivors are killed with SIGKILL once the `terminate_grace` is
+gone. The grace is bounded, so the escalation cannot run for ever, and a
+grace of zero is the hard stop the caller asked for. The grace belongs to the
+GROUP and not to the leader: the whole window passes, whatever the leader
+does, because the descendant that is shutting itself down cleanly is what
+the grace is for - and a leader that ends in the first millisecond does not
+shorten it. The ownership of the group is proved AGAIN before the kill: the
+grace is a delay, and a leader that somebody else reaped in the meantime has
+a number that may be somebody else's now - so the group is left alone rather
+than reached for, and a late kill never lands on a stranger.
+
+## The backend, and what it guarantees
+
+Everything that is the operating system's lives in one module,
+`process_kit.backend`: the spawn options a strategy needs, the signals it may
+send, the way a group is stopped, and the questions that have to be asked of a
+leader without reaping it. The runner asks that module questions and does
+not call the operating system itself, so a second platform is a second
+module and not a second runner.
+
+`capabilities(strategy)` says what the backend on THIS host does, and what it
+cannot do:
+
+```python
+from process_kit import OwnedProcessGroup, capabilities
+
+report = capabilities(OwnedProcessGroup())
+print(report.mechanism)  # 'posix_process_group'
+print(report.stops_descendants)  # True
+print(report.limits)  # what the mechanism does NOT keep
+```
+
+The report is per strategy, because the strategy is what picks the
+mechanism, and the limits are part of it and not a footnote: a descendant
+that left the group on its own is not stopped, a group kill reaches at least
+one member and not every one, a member that changed its credentials may be
+beyond the caller's rights, and the direct-child strategy signals one
+process, is not waited for after the deadline, and hands a child it could
+not signal back to the caller.
+
+## One finalization path
+
+A normal exit, a timeout, a cancellation, a byte cap that reached the child,
+a pipe that failed under the reader, a capture that never finished and a
+CONTEXT EXIT - an exception on the way out - all end in the SAME place, and
+they end in the same order: the child is stopped the way the strategy
+promised, the pipes are given their bounded window, the group that outlived
+the child is settled, and the leader is reaped last - while its number, and
+the group it leads, are still ours.
+
+A context exit is one of the endings and not a way around them: the error
+that broke the run is the one that travels to the caller, and a failure of
+the cleanup is reported beside it and never over it. A child that refused
+the signal is not lost behind the error - the handle travels with it, and
+the caller owns the child from then on.
+
+The stops are idempotent: a stop that finds nothing to stop is not a
+failure, so the path that settles the group twice - the deadline and then
+the capture that did not finish - is the same path twice and not a race.
 
 ## How the two consumers map the outcome
 

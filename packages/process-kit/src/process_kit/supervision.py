@@ -92,12 +92,22 @@ class OwnedProcessGroup:
     "wait for ever" and "use a default" are three different promises, and
     only the first one is a value. chatgpt-use passes the two seconds it
     uses today, so its behaviour is the same one it has now.
+
+    `terminate_grace` is how long the group is given to END BY ITSELF after
+    it has been asked to with SIGTERM, before the survivors are killed with
+    SIGKILL. It is a BOUNDED escalation and not a wait for the group to
+    finish: the grace is over and the survivors are killed, whatever they
+    are doing. Zero means the hard stop straight away - the group is killed
+    and never asked - which is the behaviour a caller that wants no grace at
+    all asks for.
     """
 
     drain_grace: float | None = None
+    terminate_grace: float = 0.5
 
     def __post_init__(self) -> None:
         _positive_seconds(self.drain_grace, "the drain grace")
+        _seconds(self.terminate_grace, "the terminate grace")
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +235,23 @@ def _positive_seconds(value: float | None, name: str) -> None:
         finite = False
     if not finite or value <= 0:
         raise ValueError(f"{name} must be a finite positive number of seconds, or None")
+
+
+def _seconds(value: float, name: str) -> None:
+    """Refuse anything that is not a finite number of seconds.
+
+    Zero is allowed here and only here: a grace of zero is the hard stop,
+    which is a promise a caller may make. The rest is the same refusal the
+    positive grace gets.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number of seconds")
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        finite = False
+    if not finite or value < 0:
+        raise ValueError(f"{name} must be a finite number of seconds")
 
 
 def _cap(value: int | None, name: str) -> None:

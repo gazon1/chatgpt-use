@@ -50,15 +50,25 @@ poll, which reaps: the package supports Linux only, and a fallback that
 quietly gave the ownership up would put the group back in the hands of a
 number that may belong to somebody else.
 
-THE DEADLINE BOUNDS THE CHILD, AND THE CAPTURE HAS A WINDOW OF ITS OWN. The
+THE DEADLINE BOUNDS THE CHILD, AND TWO WINDOWS MAY ANSWER LATER. The
 deadline is the budget for the child's own execution, and nothing the
-runner does to the child may push the answer past it. The CAPTURE is the
-one thing that may answer later: a child that ends on its own may leave a
+runner does to the child may push the answer past it. The CAPTURE is one
+thing that may answer later: a child that ends on its own may leave a
 descendant holding the pipe, and the readers are given the strategy's drain
 grace to reach EOF. That window is a separate, bounded budget - the drain
 grace, or the settle window where the strategy has none - and it is not
 taken away from a run that was STOPPED: a run that spent its budget has
 its readers closed at once.
+
+The ESCALATION has a window of its own, and it belongs to the GROUP: the
+owned group is asked to end and is given the terminate grace to do it, and
+the whole window passes whatever the leader does. A leader that ends the
+moment it is asked does not shorten it - the descendant that is shutting
+itself down cleanly is what the grace is for, and a grace that ended with
+the leader would be a grace the descendant never had. The window is bounded
+too, and a run that was STOPPED gets no second one: the group was already
+asked to end and already waited, so the cleanup that settles the group a
+second time is the hard stop.
 
 AN EXCEPTION DOES NOT LOSE THE CHILD. A run that ends in an exception still
 owns the child it started, and the cleanup stops it the way the strategy
@@ -83,12 +93,12 @@ import contextlib
 import enum
 import os
 import selectors
-import signal
 import subprocess
 import sys
 import time
 from typing import Any
 
+from . import backend
 from .command import CommandSpec
 from .result import (
     Cancelled,
@@ -152,20 +162,6 @@ _TAIL = 0.2
 #: How many bytes one read asks for.
 _CHUNK = 65536
 
-#: The flags that ask the operating system about the leader WITHOUT reaping
-#: it.
-#:
-#: `WNOWAIT` says the child is done and leaves it waitable: it is a zombie
-#: that keeps its pid - and the group it leads - reserved. That is what the
-#: cleanup needs: the group is signalled while the leader is still ours, so
-#: a kill cannot land on a group the operating system handed to somebody else
-#: in the meantime.
-#:
-#: There is no fallback to `Popen.poll()`, which reaps: the package supports
-#: Linux only, and a fallback that quietly gave the ownership up would put
-#: the group back in the hands of a number that may belong to somebody else.
-_WAIT = os.WEXITED | os.WNOWAIT | os.WNOHANG
-
 #: The word CPython uses for a child that is DEAD and whose status is not
 #: known: `Popen.__del__` leaves the status alone when it is set, and warns
 #: about a child that is still running when it is not. A child that somebody
@@ -225,8 +221,9 @@ def run(
     kwargs["stdin"] = subprocess.PIPE if stdin is not None else subprocess.DEVNULL
     # The group strategy owns a fresh session, so the group is the child's own
     # and this invocation owns it. The direct-child strategy inherits the
-    # caller's session and group, exactly as a plain child does.
-    kwargs["start_new_session"] = isinstance(policy.strategy, OwnedProcessGroup)
+    # caller's session and group, exactly as a plain child does. The backend
+    # decides: the spawn options are the platform's, not the runner's.
+    kwargs.update(backend.spawn_options(policy.strategy))
     if command.cwd is not None:
         kwargs["cwd"] = str(command.cwd)
     if command.env is not None:
@@ -242,24 +239,12 @@ def run(
     # From here the child is OURS: it was started, and whoever started it is
     # responsible for it until it is gone. An exception on the way - a
     # descriptor that would not register, a keyboard interrupt - must not
-    # leave it running behind our back, so it is stopped the way the
-    # strategy promised and the exception is passed on to the caller.
+    # leave it running behind our back, so the SUPERVISOR finalizes the run
+    # the same way every other ending does, and the exception is passed on
+    # to the caller. The finalization is not done here: it is the ONE path,
+    # and a second one here would be a second cleanup order to keep in step.
     try:
         return _supervise(proc, policy, cancelled=cancelled, stdin=stdin)
-    except BaseException as error:
-        # The child was started and the run cannot answer for it. The
-        # cleanup stops it the way the strategy promised, and a child that
-        # REFUSED the signal is not lost: the handle travels with the
-        # error, and the caller owns the child from then on. The error
-        # that propagates is the one that broke the run - a
-        # `KeyboardInterrupt` stays a `KeyboardInterrupt` - and a failure
-        # of the cleanup is reported BESIDE it instead of over it.
-        left, cleanup_error = _abandon(proc, policy.strategy)
-        if left is not None:
-            _attach(error, "left_running", left)
-        if cleanup_error is not None:
-            _attach(error, "cleanup_error", cleanup_error)
-        raise
     finally:
         _close(proc)
 
@@ -304,14 +289,15 @@ def stop_left_running(child: LeftRunning) -> bool:
     process = child.process
     if process.returncode is None:
         if child.owns_group:
-            _kill_group(process)
+            # The caller asked for the child to be stopped NOW, so the stop
+            # is the hard one: no grace, no asking.
+            _kill_group(process, 0.0)
         else:
             # `Popen.kill()` asks the process first: a child that died on
             # its own is not signalled again, and its number - which the
             # operating system may have handed to somebody else already -
             # is not touched.
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                process.kill()
+            backend.stop_child(process)
     # The child may be one this user cannot signal at all, and a wait for it
     # would block for ever. So it is waited for a bounded moment, and one
     # that is still alive is left to the caller.
@@ -395,9 +381,20 @@ def _supervise(
     register leaves the child started and the answer unfinished, and the
     caller of `run` has to be able to rely on the child being taken
     down even then.
+
+    A CONTEXT EXIT IS ONE OF THE ENDINGS, not a way around them. An
+    exception on the way out - a descriptor that would not register, a
+    keyboard interrupt, a pipe that failed under the reader - ends the run
+    through the SAME finalization every other ending ends through, while
+    the pipes and the selector are still here: the cleanup is the one
+    cleanup, in the one order, and the exception is what travels to the
+    caller afterwards.
     """
-    selector = selectors.DefaultSelector()
+    selector: selectors.BaseSelector | None = None
+    out: _Pipe | None = None
+    err: _Pipe | None = None
     try:
+        selector = selectors.DefaultSelector()
         out = _Pipe(proc.stdout, policy.stdout_cap) if proc.stdout is not None else None
         err = _Pipe(proc.stderr, policy.stderr_cap) if proc.stderr is not None else None
         pipes = [pipe for pipe in (out, err) if pipe is not None]
@@ -408,31 +405,159 @@ def _supervise(
         )
         if feeder is not None:
             selector.register(feeder.fd, selectors.EVENT_WRITE, feeder)
-        reason, left = _wait(proc, policy, selector, pipes, feeder, cancelled)
-        # The child is gone. A DESCENDANT may still hold the pipe, so the
-        # readers are given a bounded chance to reach EOF.
-        complete = _drain(selector, pipes, _grace(policy, reason))
-        failed = any(pipe.failed for pipe in pipes)
-        if not complete:
-            _stop_the_rest(proc, policy, selector, pipes)
-        # The child's own exit status - and the reaping of the leader. The
-        # reaping happens HERE, after the cleanup: while the leader is
-        # unreaped its pid, and the group it leads, are still ours.
-        code = _exit_status(proc, reason)
-        return RawResult(
-            outcome=_outcome(reason, complete, any(pipe.capped for pipe in pipes), failed),
-            stdout=b"" if out is None else out.data(),
-            stderr=b"" if err is None else err.data(),
-            # A child we stopped did not choose an exit status: the `-9` the
-            # operating system reports for a killed process is not its answer.
-            returncode=code,
-            # A child that refused the signal is still running, and it is the
-            # caller's now - a run that hid it would be a promise the runner
-            # cannot keep.
-            left_running=left,
-        )
+        reason = _wait(proc, policy, selector, pipes, feeder, cancelled)
+        return _finalize(proc, policy, reason, selector, out, err)
+    except BaseException as error:
+        # The child was started and the run cannot answer for it. The run
+        # ends in the ONE finalization, and a child that REFUSED the signal
+        # is not lost: the handle travels with the error, and the caller
+        # owns the child from then on. The error that propagates is the one
+        # that broke the run - a `KeyboardInterrupt` stays a
+        # `KeyboardInterrupt` - and a failure of the cleanup is reported
+        # BESIDE it instead of over it.
+        left, cleanup_error = _finalize_on_error(proc, policy, selector, out, err)
+        if left is not None:
+            _attach(error, "left_running", left)
+        if cleanup_error is not None:
+            _attach(error, "cleanup_error", cleanup_error)
+        raise
     finally:
-        selector.close()
+        if selector is not None:
+            selector.close()
+
+
+def _finalize(
+    proc: subprocess.Popen[Any],
+    policy: ProcessPolicy,
+    reason: _Reason,
+    selector: selectors.BaseSelector | None,
+    out: _Pipe | None,
+    err: _Pipe | None,
+) -> RawResult:
+    """The ONE path every run ends in.
+
+    A normal exit, a timeout, a cancellation, a byte cap that reached the
+    child, a pipe that failed under the reader and a capture that never
+    finished all end HERE, and they end in the same order: the child is
+    stopped the way the strategy promised, the pipes are given their bounded
+    window, the group that outlived the child is settled, and the leader is
+    reaped last - while its number, and the group it leads, are still ours.
+
+    A CONTEXT EXIT - an exception on the way out - ends here too: it is the
+    same cleanup in the same order, and the exception travels to the caller
+    afterwards. `_settle` is that cleanup, and this function is the answer
+    it produces.
+
+    The stops are IDEMPOTENT: a stop that finds nothing to stop is not a
+    failure, so a path that settles the group twice - the deadline and then
+    the capture that did not finish - is the same path twice and not a race.
+    """
+    left, complete, failed = _settle(
+        proc, policy, finished=reason is _Reason.EXITED, selector=selector, out=out, err=err
+    )
+    pipes = [pipe for pipe in (out, err) if pipe is not None]
+    # The child's own exit status - and the reaping of the leader. The
+    # reaping happens HERE, after the cleanup: while the leader is
+    # unreaped its pid, and the group it leads, are still ours.
+    code = _exit_status(proc, reason)
+    return RawResult(
+        outcome=_outcome(reason, complete, any(pipe.capped for pipe in pipes), failed),
+        stdout=b"" if out is None else out.data(),
+        stderr=b"" if err is None else err.data(),
+        # A child we stopped did not choose an exit status: the `-9` the
+        # operating system reports for a killed process is not its answer.
+        returncode=code,
+        # A child that refused the signal is still running, and it is the
+        # caller's now - a run that hid it would be a promise the runner
+        # cannot keep.
+        left_running=left,
+    )
+
+
+def _settle(
+    proc: subprocess.Popen[Any],
+    policy: ProcessPolicy,
+    *,
+    finished: bool,
+    selector: selectors.BaseSelector | None,
+    out: _Pipe | None,
+    err: _Pipe | None,
+) -> tuple[LeftRunning | None, bool, bool]:
+    """The cleanup every run ends with: stop, drain, settle the group.
+
+    `finished` says whether the CHILD ended on its own. A run that finished
+    gets the strategy's drain grace - a descendant may still hold the pipe -
+    and a run that was stopped gets nothing: it spent its budget, and the
+    answer comes back on time.
+
+    The order is the contract, and it is five steps: the child or the group
+    is TERMINATED, the group is given the BOUNDED TERMINATION PERIOD, the
+    captured output is DRAINED, the descendants that outlived the child are
+    SETTLED, and the leader is REAPED - last, while its number, and the
+    group it leads, are still ours.
+
+    The child is stopped FIRST, so the pipes are held by a process that is
+    going away, and the group that outlived the child is settled AFTER the
+    drain, so the last bytes of a pipe that a descendant held are still ours
+    to read.
+
+    It returns the child that is still running (if the signal did not take),
+    whether the capture finished, and whether a pipe failed under the
+    reader.
+    """
+    pipes = [pipe for pipe in (out, err) if pipe is not None]
+    left: LeftRunning | None = None
+    if not finished:
+        # WE stopped it. The child is stopped the way the strategy promised,
+        # and a child that refused the signal is handed back instead of lost.
+        left = _stop_and_reap(proc, policy.strategy)
+    # The child is gone. A DESCENDANT may still hold the pipe, so the
+    # readers are given a bounded chance to reach EOF.
+    complete = _drain(selector, pipes, _grace(policy, finished))
+    failed = any(pipe.failed for pipe in pipes)
+    if not complete:
+        _stop_the_rest(proc, policy, selector, pipes, _rest_grace(policy, finished))
+    return left, complete, failed
+
+
+def _finalize_on_error(
+    proc: subprocess.Popen[Any],
+    policy: ProcessPolicy,
+    selector: selectors.BaseSelector | None,
+    out: _Pipe | None,
+    err: _Pipe | None,
+) -> tuple[LeftRunning | None, BaseException | None]:
+    """The ONE finalization, on the way out through an exception.
+
+    An exception brought us here, and it is NOT swallowed: the caller sees
+    it. But the child was started, and a child left running behind an
+    exception is a process nobody owns any more - so it is stopped the way
+    the strategy promised and reaped the same way, through the same
+    cleanup every other ending uses.
+
+    Two things can go wrong, and neither may hide the error that brought us
+    here:
+
+    - the child may REFUSE the signal, and then it is still running: the
+      handle is the caller's now, and it travels with the error;
+    - the cleanup itself may fail, and then that failure is reported
+      beside the original error instead of over it.
+    """
+    try:
+        left, _complete, _failed = _settle(
+            proc, policy, finished=False, selector=selector, out=out, err=err
+        )
+        # The leader is reaped here too, so it does not stay behind as a
+        # zombie: a run we stopped carries no exit status, and the leader
+        # is still ours until it is reaped.
+        _reap_leader(proc)
+    except BaseException as failure:
+        # The cleanup failed, so the child may still be running - and a live
+        # child nobody holds is a process nobody can stop. It is handed back
+        # with the error, and the failure of the cleanup is beside it.
+        left = _hand_back(proc, policy.strategy) if _still_running(proc) else None
+        return left, failure
+    return left, None
 
 
 def _wait(
@@ -442,14 +567,15 @@ def _wait(
     pipes: list[_Pipe],
     feeder: _Feeder | None,
     cancelled: Cancellation | None,
-) -> tuple[_Reason, LeftRunning | None]:
-    """Wait for the child to end, and stop it when the policy says so.
+) -> _Reason:
+    """Wait for the child to end, and say why the wait ended.
 
-    Returns why the run ended (the runner's own reason) and the child that
-    refused the signal and is still running: it is handed back instead of
-    being lost. The child's own exit status is NOT returned: a run we
-    stopped carries no exit status, and a run that ended with the child has
-    its status taken after the cleanup, when the leader is reaped.
+    Returns why the run ended (the runner's own reason). The child is NOT
+    stopped here: the stop belongs to the ONE finalization path every run
+    ends in, so a timeout, a cancellation, a cap and a failed pipe are
+    cleaned up the same way. The child's own exit status is NOT returned: a
+    run we stopped carries no exit status, and a run that ended with the
+    child has its status taken after the cleanup, when the leader is reaped.
 
     THE ORDER OF THE ANSWERS IS PART OF THE CONTRACT. The cancel flag
     names THIS run, so it wins over the deadline. The deadline wins over
@@ -478,25 +604,25 @@ def _wait(
             # child is ours, its pid is ours too, and the signal goes out
             # while that is still true.
             if cancelled is not None and cancelled.is_set():
-                return _Reason.CANCELLED, _stop_and_reap(proc, policy.strategy)
+                return _Reason.CANCELLED
             if deadline is not None and _now() >= deadline:
-                return _Reason.TIMED_OUT, _stop_and_reap(proc, policy.strategy)
+                return _Reason.TIMED_OUT
             if _exited(proc):
                 # The child is done, and it is NOT reaped: the leader keeps
                 # its pid - and the group it leads - until the cleanup is
                 # over, so the group kill cannot land on a stranger's group.
-                return _Reason.EXITED, None
+                return _Reason.EXITED
             if any(pipe.failed for pipe in pipes):
                 # The pipe FAILED under the reader, so it cannot be read again.
                 # The child may be writing to it right now, and a pipe nobody
                 # reads blocks the writer for ever - so the capture failure
                 # stops the child instead of waiting for a child that may never
                 # finish. It is not a cap and not a timeout: it is its own fact.
-                return _Reason.CAPTURE_FAILED, _stop_and_reap(proc, policy.strategy)
+                return _Reason.CAPTURE_FAILED
             if any(pipe.capped for pipe in pipes):
                 # The cap is the point of this call: stop the child rather than
                 # keep draining output nobody will read.
-                return _Reason.CAPPED, _stop_and_reap(proc, policy.strategy)
+                return _Reason.CAPPED
     finally:
         # The writer goes out of the loop on EVERY way out of it, including
         # the ones that stopped the run: a write end left registered is a
@@ -534,71 +660,40 @@ def _exited(proc: subprocess.Popen[Any]) -> bool:
 
     `Popen.poll()` reaps, and a reaped child's pid may be handed to another
     process - and the group it led may be handed to another group. The
-    cleanup still has to settle that group, so the leader stays ours:
-    `waitid(WNOWAIT)` says the child is done and leaves it waitable, and a
-    zombie keeps its pid reserved.
+    cleanup still has to settle that group, so the leader stays ours.
 
-    A signal that interrupted the question is not an answer: the question
-    is asked again. Any other failure is a failure to ANSWER, and it is
-    passed on to the caller: the run cannot promise an ownership it cannot
-    prove, and the caller has to hear about that rather than get a result
-    that says everything was tidy.
+    The question itself is the operating system's, so the BACKEND asks it:
+    the runner does not call the operating system for the answer to a
+    question about a child.
     """
-    while True:
-        try:
-            return os.waitid(os.P_PID, proc.pid, _WAIT) is not None
-        except InterruptedError:
-            continue
+    return backend.exited(proc)
 
 
 def _gone(proc: subprocess.Popen[Any]) -> bool:
     """Is the child gone? WITHOUT reaping it.
 
     The leader is reaped at the END of the run, after the group is settled:
-    a reaped leader's number may be handed to somebody else, and the group
-    it leads may be handed to another group. So the question is asked without
+    a reaped leader's number may be handed to another process, and the group
+    it led may be handed to another group. So the question is asked without
     reaping, and the leader keeps its number until the cleanup is done.
 
-    A leader that is not waitable any more is gone - somebody reaped it -
-    and a question that failed is not an answer: a child that may be gone
-    is not one that may be stopped, so it is left to the caller.
+    The question itself is the operating system's, so the BACKEND asks it.
     """
-    while True:
-        try:
-            return os.waitid(os.P_PID, proc.pid, _WAIT) is not None
-        except InterruptedError:
-            # The question was interrupted, not answered: ask it again.
-            # The retry is a LOOP and not a recursion - a process that keeps
-            # taking signals must not turn the cleanup into a
-            # `RecursionError`.
-            continue
-        except ChildProcessError:
-            # Not our child any more: it is gone, and somebody reaped it.
-            return True
-        except OSError:
-            return False
+    return backend.gone(proc)
 
 
 def _ours(proc: subprocess.Popen[Any]) -> bool:
     """Is the leader still our child, and does it still hold its number?
 
-    `waitid(WNOWAIT)` answers without reaping: a leader that is still
-    waitable is a leader whose number is still ours, and the group it leads
-    is ours with it. A leader we cannot ask about - one that somebody else
-    reaped, or one whose question failed - is a leader whose number may be
-    somebody else's by now, and the group is left alone: reaching for it
-    could stop a stranger's processes.
+    A leader that is still waitable is a leader whose number is still ours,
+    and the group it leads is ours with it. A leader we cannot ask about -
+    one somebody else reaped, or one whose question failed - is a leader
+    whose number may be somebody else's by now, and the group is left alone:
+    reaching for it could stop a stranger's processes.
+
+    The question itself is the operating system's, so the BACKEND asks it.
     """
-    while True:
-        try:
-            os.waitid(os.P_PID, proc.pid, _WAIT)
-        except InterruptedError:
-            # The question was interrupted, not answered: ask it again, in
-            # a loop and not in a recursion.
-            continue
-        except (ChildProcessError, OSError):
-            return False
-        return True
+    return backend.ours(proc)
 
 
 def _exit_status(proc: subprocess.Popen[Any], reason: _Reason) -> int | None:
@@ -701,13 +796,20 @@ def _reap_leader(proc: subprocess.Popen[Any]) -> None:
         proc.returncode = code
 
 
-def _drain(selector: selectors.BaseSelector, pipes: list[_Pipe], seconds: float) -> bool:
+def _drain(selector: selectors.BaseSelector | None, pipes: list[_Pipe], seconds: float) -> bool:
     """Read the pipes for `seconds`. True when every one of them reached EOF.
 
     A pipe that a descendant holds open never reaches EOF, and the wait has
     to end at some moment: that is what turns "waits for ever" into "waits a
     moment".
+
+    A selector that could not be made is no selector at all: there is no
+    loop to read with, and there are no pipes to read - the pipes are made
+    after the selector - so the capture is empty and there is nothing to
+    wait for.
     """
+    if selector is None:
+        return not pipes
     stop = _now() + seconds
     while True:
         if all(pipe.done for pipe in pipes):
@@ -723,8 +825,9 @@ def _drain(selector: selectors.BaseSelector, pipes: list[_Pipe], seconds: float)
 def _stop_the_rest(
     proc: subprocess.Popen[Any],
     policy: ProcessPolicy,
-    selector: selectors.BaseSelector,
+    selector: selectors.BaseSelector | None,
     pipes: list[_Pipe],
+    grace: float,
 ) -> None:
     """The capture did not finish: stop what this run still owns.
 
@@ -732,12 +835,36 @@ def _stop_the_rest(
     pipe does not outlive the run that started it - the same promise the
     deadline keeps. The direct-child strategy never signals a group: the
     descendant keeps running, and only the read ends are closed here.
+
+    `grace` is what THIS contact with the group is given, and it is not
+    always the strategy's grace: a group that was already asked to end and
+    already waited out its grace is not asked again, and a second window
+    would spend the cleanup budget twice.
     """
     if isinstance(policy.strategy, OwnedProcessGroup):
-        _kill_group(proc)
+        _kill_group(proc, grace)
         _drain(selector, pipes, _TAIL)
         return
     _drain(selector, pipes, 0.0)
+
+
+def _rest_grace(policy: ProcessPolicy, finished: bool) -> float:
+    """The grace the contact with the group that outlived the child gets.
+
+    A run that FINISHED on its own has not touched the group at all: the
+    child ended by itself, and the descendant that outlived it - the one
+    that still holds the pipe - is exactly what the grace is for. So the
+    first contact gets the whole window, and the leader's exit does not
+    shorten it.
+
+    A run that was STOPPED already gave the group its window: the child was
+    asked to end, the grace was waited out, and the survivors were killed.
+    The second contact is therefore the HARD STOP - a second window would
+    push the answer past the budget the run promised.
+    """
+    if not finished or not isinstance(policy.strategy, OwnedProcessGroup):
+        return 0.0
+    return policy.strategy.terminate_grace
 
 
 def _stop(proc: subprocess.Popen[Any], strategy: object) -> None:
@@ -748,15 +875,18 @@ def _stop(proc: subprocess.Popen[Any], strategy: object) -> None:
     the group is already gone. The direct-child strategy signals the direct
     child ONLY: `killpg` is never called, because a group it did not create
     belongs to somebody else.
+
+    The owned group gets the strategy's grace, and the grace is the GROUP's:
+    the window belongs to the members that are still working, and the leader
+    ending in the first millisecond does not shorten it.
     """
     if isinstance(strategy, OwnedProcessGroup):
-        _kill_group(proc)
+        _kill_group(proc, strategy.terminate_grace)
         return
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        proc.kill()
+    backend.stop_child(proc)
 
 
-def _kill_group(proc: subprocess.Popen[Any]) -> None:
+def _kill_group(proc: subprocess.Popen[Any], grace: float) -> None:
     """Kill the group this invocation owns, and only that one.
 
     The group is the child's own: it was given a fresh session for exactly
@@ -770,50 +900,16 @@ def _kill_group(proc: subprocess.Popen[Any]) -> None:
     A descendant that stayed in the group dies with it; one that left it on
     its own is not reached, because a group kill is not a containment
     mechanism.
+
+    The group is asked to END FIRST and killed after the grace, so a child
+    that can shut itself down cleanly is allowed to. The grace is bounded,
+    so the escalation cannot run for ever.
+
+    The grace is the GROUP's window and not the leader's: the whole window
+    passes, whatever the leader does, because the descendant that is shutting
+    itself down is what the grace is for. A grace of zero is the hard stop.
     """
-    if not _ours(proc):
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        # The group is gone and the child is not: the signal goes to the
-        # child itself. It is `os.kill` and not `Popen.kill()`, because the
-        # poll that `Popen.kill()` does first would REAP the leader - and
-        # the exit status the run has to report would be taken away from
-        # it by the very call that stops it.
-        with contextlib.suppress(ProcessLookupError, OSError):
-            os.kill(proc.pid, signal.SIGKILL)
-
-
-def _abandon(
-    proc: subprocess.Popen[Any], strategy: object
-) -> tuple[LeftRunning | None, BaseException | None]:
-    """Stop the child the run cannot answer for, and say who owns it now.
-
-    An exception brought us here, and it is NOT swallowed: the caller sees
-    it. But the child was started, and a child left running behind an
-    exception is a process nobody owns any more - so it is stopped the way
-    the strategy promised and reaped the same way.
-
-    Two things can go wrong, and neither may hide the error that brought
-    us here:
-
-    - the child may REFUSE the signal, and then it is still running: the
-      handle is the caller's now, and it travels with the error;
-    - the cleanup itself may fail, and then that failure is reported
-      beside the original error instead of over it.
-    """
-    cleanup_error: BaseException | None = None
-    try:
-        _stop(proc, strategy)
-        gone = _reap(proc, strategy)
-    except BaseException as failure:
-        cleanup_error = failure
-        gone = not _still_running(proc)
-    if gone:
-        _reap_leader(proc)
-        return None, cleanup_error
-    return _hand_back(proc, strategy), cleanup_error
+    backend.stop_group(proc, grace)
 
 
 def _still_running(proc: subprocess.Popen[Any]) -> bool:
@@ -900,7 +996,7 @@ def _reap(proc: subprocess.Popen[Any], strategy: object) -> bool:
         time.sleep(0.001)
 
 
-def _grace(policy: ProcessPolicy, reason: _Reason) -> float:
+def _grace(policy: ProcessPolicy, finished: bool) -> float:
     """How long the readers may take to reach EOF once the child is gone.
 
     A run we stopped has spent its deadline, so its readers are closed at
@@ -912,7 +1008,7 @@ def _grace(policy: ProcessPolicy, reason: _Reason) -> float:
     answer after the deadline: the deadline bounds the CHILD, and the
     capture is what is left over.
     """
-    if reason is not _Reason.EXITED:
+    if not finished:
         return 0.0
     if isinstance(policy.strategy, OwnedProcessGroup):
         return policy.strategy.drain_grace or 0.0

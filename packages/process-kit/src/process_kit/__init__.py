@@ -5,7 +5,7 @@ start a child, how to supervise it and how to say how it ended, and it knows
 NOTHING about shells, permissions, browsers, sandboxes or the applications
 that use it.
 
-The public API is six things:
+The public API is seven things:
 
 - `CommandSpec` - what to run (argv, cwd, environment, passed descriptors);
 - `ProcessPolicy` - how to supervise it (deadline, streams, byte caps, the
@@ -15,10 +15,13 @@ The public API is six things:
 - `stop_left_running` - how a caller ends a child that refused the signal
   and was handed back;
 - `left_running_of` - how a caller gets the child a failed run could not stop.
+- `capabilities` - what the platform backend does on this host, and what it
+  cannot do.
 """
 
 from __future__ import annotations
 
+from .backend import Capabilities, capabilities
 from .command import CommandSpec
 from .result import (
     Cancelled,
@@ -45,6 +48,7 @@ from .supervision import (
 __all__ = [
     "Cancellation",
     "Cancelled",
+    "Capabilities",
     "Capped",
     "CaptureFailed",
     "CommandSpec",
@@ -60,6 +64,7 @@ __all__ = [
     "SpawnFailureKind",
     "StreamMode",
     "TimedOut",
+    "capabilities",
     "left_running_of",
     "run",
     "stop_left_running",
