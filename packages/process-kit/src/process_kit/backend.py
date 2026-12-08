@@ -31,6 +31,15 @@ descriptor that refers to the PROCESS and not to its number - and the
 process behind the descriptor is checked to be inside the boundary before
 the signal is sent. The number is never the identity.
 
+AND THE WHOLE TREE IS KILLED BY THE KERNEL, NOT BY A SWEEP. The kernel's
+own `cgroup.kill` stops a cgroup in ONE write, and it does not miss a
+process that is on its way in. A sweep of the members, one process at a
+time, is a different mechanism with a different promise, and it is not the
+one this boundary was made for: so a host whose kernel has no `cgroup.kill`
+(Linux 5.14 and newer) is NOT given a weaker tree - the tree strategy is
+REFUSED there, and the direct-child strategy keeps working, because it
+promises nothing about descendants.
+
 THE CHILD IS PLACED BY THE PARENT, NOT BY A CALLBACK AFTER THE FORK. The
 child is a small LAUNCHER that waits on a pipe; the parent moves it into
 the boundary and only then lets it go, and the launcher executes the user's
@@ -148,8 +157,9 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
             limits.insert(0, f"this host cannot provide the boundary: {support.reason}")
         elif not support.kill_supported:
             limits.append(
-                "this kernel has no cgroup.kill, so the survivors are killed one "
-                "at a time and a process that forks during that sweep may survive it"
+                "this kernel has no cgroup.kill (Linux 5.14 and newer), and the tree "
+                "cannot be stopped as a whole without it: the spawn is REFUSED on "
+                "this host, and no weaker mechanism is used instead"
             )
         return Capabilities(
             mechanism="cgroup_v2_ownership_boundary",
@@ -255,8 +265,10 @@ class CgroupSupport:
     - `reason` says why it cannot, in words a caller can act on.
     - `kill_supported` says whether the kernel has `cgroup.kill` - the
       interface that kills a whole cgroup in one write. It needs Linux
-      5.14 or newer; without it the boundary is still usable, and the
-      survivors are killed one process at a time.
+      5.14 or newer, and without it the TREE is not provided on this host:
+      a sweep of the members, one process at a time, is a different
+      mechanism with a different promise, and it is not the one the
+      boundary was made for.
     - `root` is the directory of the cgroup this process belongs to, where
       the boundaries are created.
     - `cgroup_path` is the name the kernel gives that cgroup, the one
@@ -399,7 +411,7 @@ class Boundary:
 
         The capability is asked of the object that is used: every boundary
         is asked, not the cgroup of the caller, and a boundary without the
-        interface is killed one process at a time.
+        interface cannot be killed as a whole - which the kill reports.
         """
         return self.kill.exists()
 
@@ -524,32 +536,37 @@ class Boundary:
     def kill_all(self) -> None:
         """Kill every member of the boundary, and everything that joins it.
 
-        The kernel's own `cgroup.kill` is used when it is there: it kills
-        the whole cgroup in ONE write, and it does not miss a process that
-        is on its way in. When the write FAILS, nothing is done instead - a
-        per-process sweep is a different mechanism with a different promise,
-        and the cleanup reports the failure instead of pretending.
+        The kernel's own `cgroup.kill` is the mechanism: it kills the whole
+        cgroup in ONE write, and it does not miss a process that is on its
+        way in.
 
-        Without the interface the members are killed one at a time, each by
-        its own descriptor. That is safe against a reused number, and it is
-        NOT the same as the atomic kill: a process that forks during the
-        sweep may survive it, and the emptiness of the boundary afterwards
-        is what says so.
+        THERE IS NO OTHER MECHANISM HERE. A sweep of the members, one
+        process at a time, is safe against a reused number and is NOT the
+        same thing: a process that forks during the sweep may survive it,
+        and the boundary would not be the whole tree any more. So when the
+        interface is not there the kill FAILS, and when the write fails the
+        kill fails too: nothing is done instead.
         """
-        if self.supports_kill:
-            try:
-                fd = os.open(self.kill, os.O_WRONLY)
-                try:
-                    os.write(fd, b"1")
-                finally:
-                    os.close(fd)
-            except OSError as error:
-                raise KillFailed(
-                    f"the kernel refused to kill the boundary {self.path}: {error.strerror}"
-                ) from error
+        if not self.path.exists():
+            # The boundary is gone, and a boundary that is gone holds
+            # nothing: there is nothing to kill.
             return
-        for pid in self.members():
-            self.signal_one(pid, signal.SIGKILL)
+        if not self.supports_kill:
+            raise KillFailed(
+                f"the boundary {self.path} has no cgroup.kill (Linux 5.14 and "
+                "newer): the tree cannot be stopped as a whole on this kernel, "
+                "and no weaker mechanism is used instead"
+            )
+        try:
+            fd = os.open(self.kill, os.O_WRONLY)
+            try:
+                os.write(fd, b"1")
+            finally:
+                os.close(fd)
+        except OSError as error:
+            raise KillFailed(
+                f"the kernel refused to kill the boundary {self.path}: {error.strerror}"
+            ) from error
 
     def remove(self) -> None:
         """Remove the boundary - and only an EMPTY one may be removed.
@@ -670,10 +687,21 @@ def create_boundary() -> Boundary:
     belongs to, and its name says who made it. The caller owns it from
     here on: it is removed when the invocation ends, and it is never
     removed while a process is still inside it.
+
+    THE HOST MUST BE ABLE TO STOP THE WHOLE TREE. The kernel's own
+    `cgroup.kill` (Linux 5.14 and newer) is what stops a boundary as a
+    whole, and a host without it is not given a weaker tree: the boundary
+    is refused, and the spawn says why.
     """
     support = cgroup_support()
     if not support.available or support.root is None or support.cgroup_path is None:
         raise OwnershipUnavailable(support.reason)
+    if not support.kill_supported:
+        raise OwnershipUnavailable(
+            "this kernel has no cgroup.kill (Linux 5.14 and newer), and the owned "
+            "tree cannot be stopped as a whole without it: the tree is not provided "
+            "on this host, and no weaker mechanism is used instead"
+        )
     name = f"{_LABEL}-{os.getpid()}-{uuid.uuid4().hex[:_RANDOM]}"
     path = support.root / name
     try:
@@ -768,6 +796,12 @@ class Spawned:
     The boundary is there for the tree strategy and is nothing for the
     direct child: a strategy that owns no boundary has none to report.
 
+    `pidfd` is the descriptor that refers to the CHILD and not to its
+    number. It is opened while the child is certainly ours - it was just
+    started and nothing has reaped it - and every signal to that child
+    goes out through it. A number that was freed and given to somebody
+    else cannot be hit through a descriptor.
+
     `error_fd` is the read end of the pipe the LAUNCHER reports a failed
     execution through. It is there for the tree strategy only: the direct
     child is executed by the spawn itself, and a spawn that cannot execute
@@ -775,6 +809,7 @@ class Spawned:
     """
 
     process: trio.Process
+    pidfd: int
     boundary: Boundary | None = None
     error_fd: int | None = None
 
@@ -889,8 +924,26 @@ async def spawn(
     # child has its own, and the report pipe has to reach its end when the
     # child executes the command.
     _close_fds(gate_read, error_write)
+    try:
+        pidfd = os.pidfd_open(process.pid)
+    except OSError:
+        # THE DESCRIPTOR IS HOW THE CHILD IS SIGNALLED, and a signal BY
+        # NUMBER may land on a stranger: the number of a child that was
+        # reaped is given to somebody else. So the child is ended here and
+        # the spawn fails, rather than a signal that cannot be aimed. The
+        # child was just started and nobody has reaped it, so its number
+        # is still its own.
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(Exception):
+            await process.wait()
+        _close_fds(gate_write, error_read)
+        if boundary is not None:
+            with contextlib.suppress(OSError):
+                boundary.remove()
+        raise
     if boundary is None:
-        return Spawned(process=process)
+        return Spawned(process=process, pidfd=pidfd)
     try:
         place(boundary, process.pid)
     except OSError as error:
@@ -899,7 +952,7 @@ async def spawn(
         # removed again.
         try:
             with contextlib.suppress(OSError):
-                process.kill()
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
             with contextlib.suppress(Exception):
                 await process.wait()
         finally:
@@ -907,6 +960,8 @@ async def spawn(
             with contextlib.suppress(OSError):
                 boundary.remove()
             _close_fds(error_read)
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
         raise OwnershipUnavailable(
             f"the child could not be placed in the ownership boundary "
             f"{boundary.path}: {error.strerror}"
@@ -916,7 +971,7 @@ async def spawn(
     with contextlib.suppress(OSError):
         os.write(gate_write, b"1")
     _close_fds(gate_write)
-    return Spawned(process=process, boundary=boundary, error_fd=error_read)
+    return Spawned(process=process, pidfd=pidfd, boundary=boundary, error_fd=error_read)
 
 
 def _close_fds(*fds: int) -> None:
@@ -1024,15 +1079,32 @@ async def close_boundary(boundary: Boundary, budget: float = CLEANUP_WAIT) -> No
     boundary.remove()
 
 
-def stop_direct_child(process: trio.Process) -> None:
+def stop_direct_child(pidfd: int) -> None:
     """Signal the direct child, and only the direct child.
+
+    THE SIGNAL GOES OUT BY DESCRIPTOR. The descriptor refers to the
+    PROCESS and not to its number, so a number that was freed and given
+    to somebody else cannot be hit by accident: the process behind the
+    descriptor is the child this library started, whatever happened to
+    its number since.
 
     The signal is best effort: a child this user may not be able to signal
     refuses it, and the caller is handed the child rather than a promise
     that cannot be kept. No group and no boundary is ever signalled here.
     """
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        process.kill()
+    with contextlib.suppress(OSError):
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+
+
+def close_pidfd(pidfd: int) -> None:
+    """Close a descriptor that referred to a child.
+
+    The descriptor is the only thing that keeps the child addressable, so
+    it is closed when the child is gone and the caller does not need it
+    any more.
+    """
+    with contextlib.suppress(OSError):
+        os.close(pidfd)
 
 
 def exit_status(process: trio.Process) -> int | None:

@@ -105,6 +105,7 @@ def close_pipes(spawned: backend.Spawned) -> None:
             continue
         with contextlib.suppress(OSError):
             cast(trio.lowlevel.FdStream, stream).close()
+    backend.close_pidfd(spawned.pidfd)
 
 
 def marker(base: Path, name: str) -> Path:
@@ -273,27 +274,37 @@ async def test_the_terminate_grace_of_zero_is_allowed() -> None:
 async def test_the_direct_child_strategy_never_signals_a_group(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The direct child is killed, and nothing else is signalled."""
+    """The direct child is killed BY DESCRIPTOR, and nothing else is signalled.
+
+    The number of a child that was reaped is given to somebody else, so a
+    signal that goes out by number may land on a stranger. The signal of
+    the direct child goes out through the descriptor that refers to the
+    process, and no group is ever signalled.
+    """
     signalled: list[tuple[int, int]] = []
-    real_kill = os.kill
+    real_send = signal.pidfd_send_signal
+
+    def _send(fd: int, sig: int) -> None:
+        signalled.append((fd, sig))
+        real_send(fd, sig)
 
     def _kill(pid: int, sig: int) -> None:
-        signalled.append((pid, sig))
-        real_kill(pid, sig)
+        pytest.fail(f"the direct-child strategy signalled a number: {pid}")
 
     def _killpg(pgid: int, sig: int) -> None:
         pytest.fail("the direct-child strategy signalled a process group")
 
+    monkeypatch.setattr(signal, "pidfd_send_signal", _send)
     monkeypatch.setattr(os, "kill", _kill)
     monkeypatch.setattr(os, "killpg", _killpg)
     spawned = await backend.spawn(python("import time; time.sleep(30)"), child_policy())
     assert spawned.boundary is None, "the direct child was given a boundary"
-    backend.stop_direct_child(spawned.process)
+    backend.stop_direct_child(spawned.pidfd)
     await spawned.process.wait()
     close_pipes(spawned)
 
     assert signalled, "the child was never signalled"
-    assert all(sig == signal.SIGKILL for _pid, sig in signalled), "the child was asked to end"
+    assert all(sig == signal.SIGKILL for _fd, sig in signalled), "the child was asked to end"
 
 
 async def test_the_descendant_gets_the_grace_the_leader_ended_early(tmp_path: Path) -> None:
@@ -519,7 +530,7 @@ async def test_a_boundary_that_is_not_empty_is_not_removed() -> None:
         # The boundary is still ours, and it is still there.
         assert boundary.path.is_dir()
     finally:
-        backend.stop_direct_child(spawned.process)
+        backend.stop_direct_child(spawned.pidfd)
         await spawned.process.wait()
         close_pipes(spawned)
         await backend.close_boundary(boundary)

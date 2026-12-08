@@ -445,7 +445,7 @@ async def test_the_direct_child_strategy_does_not_wait_after_the_deadline(
     handed back instead of being lost: the caller owns it and can stop it.
     """
 
-    def refuse(process: trio.Process) -> None:
+    def refuse(pidfd: int) -> None:
         return None
 
     monkeypatch.setattr(process_kit.backend, "stop_direct_child", refuse)

@@ -187,13 +187,15 @@ class LeftRunning:
     identity: the operating system hands the number to somebody else as
     soon as the process is gone, and a handle that carried only a number
     could stop a stranger's process - or a stranger's whole group. So the
-    handle keeps the process itself, and the process is NOT REAPED while the
-    handle holds it: the pid stays reserved, so there is nothing to reuse
-    and nothing to hit by accident.
+    handle keeps the process itself AND THE DESCRIPTOR that refers to it:
+    the descriptor is what the signal goes out through, and the process
+    behind it is the one the runner started, whatever happened to its
+    number since.
     """
 
     process: trio.Process
     boundary: Boundary | None = None
+    pidfd: int | None = None
 
     def __post_init__(self) -> None:
         """Refuse a handle that does not hold the process it names.
@@ -207,6 +209,10 @@ class LeftRunning:
             raise ValueError("the handle holds the process the runner started")
         if self.boundary is not None and not isinstance(self.boundary, Boundary):
             raise ValueError("the boundary is an ownership boundary or nothing")
+        if self.pidfd is not None and (
+            not isinstance(self.pidfd, int) or isinstance(self.pidfd, bool) or self.pidfd < 0
+        ):
+            raise ValueError("the descriptor is a descriptor or nothing")
 
     @property
     def owns_tree(self) -> bool:

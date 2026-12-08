@@ -111,8 +111,10 @@ stops it with `stop_left_running`.
 The handle holds the PROCESS, not a number that names it. A pid is not an
 identity: the operating system hands it to somebody else as soon as the
 process is gone, and a handle that carried only a number could stop a
-stranger's process. The child is not reaped while the handle holds it, so
-its number stays reserved and there is nothing to hit by accident.
+stranger's process. So the handle keeps the process AND the descriptor
+that refers to it: the signal goes out through the descriptor, and the
+process behind it is the one the runner started, whatever happened to its
+number since.
 
 An EXCEPTION does not lose the child either. A run that breaks somewhere in
 the supervisor still owns the child it started, and the cleanup stops it the
@@ -292,8 +294,8 @@ The stop happens in this order:
 1. every member of the boundary is asked to end with SIGTERM;
 2. the whole terminate grace passes - regardless of the parent's exit;
 3. what is still inside is killed with SIGKILL, through the kernel's own
-   `cgroup.kill` when the kernel has it (Linux 5.14 and newer) and one
-   signal per process when it does not;
+   `cgroup.kill` - the one write that stops the whole cgroup, and the
+   one that does not miss a process that is on its way in;
 4. the boundary is waited for to be empty, and removed only when it is.
 
 The grace is not one look: the boundary is read again and again while the
@@ -305,11 +307,19 @@ numbers, and a number that was read a moment ago may belong to somebody
 else by the time the signal goes out. So every signal is addressed by a
 PIDFD - a descriptor that refers to the PROCESS and not to its number - and
 the process behind the descriptor is checked to be inside the boundary
-before the signal is sent. The force kill is the kernel's own `cgroup.kill`
-when it is there, because one write stops the whole cgroup and does not
-miss a process that is on its way in; when that write FAILS the cleanup
-reports the failure, because a sweep of the members is a different
-mechanism with a different promise and is not the same thing.
+before the signal is sent. The direct child's signal goes out the same
+way: the descriptor is opened while the child is certainly ours, and the
+signal cannot land on whoever was given its number later.
+
+**THE FORCE KILL IS THE KERNEL'S, AND NOTHING ELSE.** The survivors are
+killed by the kernel's own `cgroup.kill`, because one write stops the
+whole cgroup and does not miss a process that is on its way in. A sweep of
+the members, one process at a time, is NOT that: it is safe against a
+reused number and it is a different mechanism with a different promise,
+and a process that forks during the sweep may survive it. So when that
+write FAILS the cleanup reports the failure and does nothing instead, and
+a host whose kernel has no `cgroup.kill` at all is NOT given a weaker
+tree: the tree strategy is refused there.
 
 A grace of zero is the HARD STOP the caller asked for: the tree is killed and
 never asked. A boundary that is not empty in time is a CLEANUP ERROR and not
@@ -329,6 +339,11 @@ past that moment. A descendant is NOT stopped by this strategy - that is the
 promise of that strategy, and not an oversight - and a descendant that holds
 the pipe open keeps it open.
 
+The signal goes out by DESCRIPTOR: the descriptor that refers to the child
+is opened while the child is certainly ours, so a number that was freed and
+given to somebody else cannot be hit by accident. No group is signalled, and
+no number is ever used as an identity.
+
 ## The Linux runtime requirements
 
 The tree strategy needs a Linux host with a **writable unified cgroup v2
@@ -339,8 +354,20 @@ hierarchy**. Concretely:
   a boundary can be created inside it;
 - `cgroup.procs` must be writable in that boundary, so the parent can put
   the child into it;
-- `cgroup.kill` (Linux 5.14 and newer) is used when it is there, and the
-  members are killed one at a time when it is not.
+- `cgroup.kill` (Linux 5.14 and newer) must be there: it is what stops
+  the whole boundary in one write, and a host without it is NOT given a
+  weaker tree.
+
+The signals themselves need `pidfd_open` and `pidfd_send_signal`
+(Linux 5.3 and newer): a descriptor that refers to the PROCESS and not to
+its number is what every signal goes out through. The versions, in one
+place:
+
+| Mechanism | Linux | What it is for |
+|---|---|---|
+| unified cgroup v2 | 5.7 | the ownership boundary itself |
+| `pidfd_open`, `pidfd_send_signal` | 5.3 | addressing a process instead of a number |
+| `cgroup.kill` | 5.14 | stopping the whole boundary in one write |
 
 The emptiness of a boundary is asked of the kernel's own `cgroup.events`,
 and not of the list of its members: the kernel does not list a process that

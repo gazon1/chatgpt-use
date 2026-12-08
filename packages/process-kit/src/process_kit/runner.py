@@ -469,6 +469,12 @@ async def _settle(state: _State, spawned: backend.Spawned, policy: ProcessPolicy
         for scope in state.scopes:
             scope.cancel()
         _close_streams(spawned)
+        if state.exited:
+            # THE CHILD IS GONE, so the descriptor that referred to it is
+            # of no use to anybody: it is closed here. A child that is
+            # STILL RUNNING keeps its descriptor, because the handle the
+            # caller gets is what stops it.
+            backend.close_pidfd(spawned.pidfd)
 
 
 async def _stop(state: _State, spawned: backend.Spawned, policy: ProcessPolicy) -> None:
@@ -481,15 +487,21 @@ async def _stop(state: _State, spawned: backend.Spawned, policy: ProcessPolicy) 
     not waited for.
     """
     boundary = spawned.boundary
-    process = spawned.process
     if boundary is None:
         if not state.exited:
-            backend.stop_direct_child(process)
+            backend.stop_direct_child(spawned.pidfd)
         return
     grace = (
         policy.strategy.terminate_grace if isinstance(policy.strategy, OwnedProcessTree) else 0.0
     )
-    await backend.stop_tree(boundary, grace)
+    try:
+        await backend.stop_tree(boundary, grace)
+    except backend.KillFailed as error:
+        # THE KERNEL REFUSED TO KILL THE WHOLE TREE, and nothing weaker is
+        # done instead: the cleanup failed, and the failure is reported
+        # beside the outcome and never over it.
+        if state.cleanup_error is None:
+            state.cleanup_error = error
 
 
 async def _reap(state: _State, process: trio.Process, policy: ProcessPolicy) -> None:
@@ -620,7 +632,7 @@ def _left_running(state: _State, spawned: backend.Spawned) -> LeftRunning | None
     """The child that is still running, and the caller's now."""
     if state.exited:
         return None
-    return LeftRunning(process=spawned.process, boundary=spawned.boundary)
+    return LeftRunning(process=spawned.process, boundary=spawned.boundary, pidfd=spawned.pidfd)
 
 
 def _result(state: _State, spawned: backend.Spawned) -> RawResult:
@@ -660,14 +672,23 @@ async def stop_left_running(child: LeftRunning) -> bool:
     if backend.is_running(process):
         if child.boundary is not None:
             await backend.stop_tree(child.boundary, 0.0)
+        elif child.pidfd is not None:
+            backend.stop_direct_child(child.pidfd)
         else:
-            backend.stop_direct_child(process)
+            # A handle the library did not build carries no descriptor, and
+            # a signal by number is the only thing left to try.
+            with contextlib.suppress(OSError):
+                process.kill()
     gone = False
     with trio.move_on_after(backend.REAP_WAIT):
         await process.wait()
         gone = True
     if not gone:
         gone = not backend.is_running(process)
+    if gone and child.pidfd is not None:
+        # The child is gone, so the descriptor that referred to it is of no
+        # use to anybody any more.
+        backend.close_pidfd(child.pidfd)
     if gone and child.boundary is not None:
         with contextlib.suppress(backend.BoundaryNotEmpty, OSError):
             await backend.close_boundary(child.boundary)

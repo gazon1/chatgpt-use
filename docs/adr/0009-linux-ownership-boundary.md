@@ -69,10 +69,11 @@ executes the command, so there is no window in which the user's command runs
 outside the boundary. Every descendant inherits it.
 
 If the boundary cannot be created - no unified cgroup v2, no permission, no
-delegation - the tree strategy REFUSES THE SPAWN and says why. It does not
-fall back to `killpg()`: a fallback that keeps the promise's words and drops
-its meaning is worse than a refusal, because the caller cannot see it. The
-direct-child strategy needs no cgroup and keeps working without one.
+delegation, no `cgroup.kill` - the tree strategy REFUSES THE SPAWN and says
+why. It does not fall back to `killpg()`: a fallback that keeps the
+promise's words and drops its meaning is worse than a refusal, because the
+caller cannot see it. The direct-child strategy needs no cgroup and keeps
+working without one.
 
 ### Trio does the orchestration, the backend does the operating system
 
@@ -146,13 +147,25 @@ signal goes out: its number is read before the descriptor is opened and
 again after it, and the two reads must be of the same process or nothing is
 signalled.
 
-The FORCE kill is the kernel's own `cgroup.kill` when the kernel has it:
-one write stops the whole cgroup, and the kernel handles the processes that
-are on their way in. When that write FAILS, the cleanup reports the failure
-and nothing is done instead - a sweep of the members is a different
-mechanism with a different promise, and it is not the same thing. The
-capability is asked of the object that is used: the boundary that is
-created, not the cgroup of the caller.
+The FORCE kill is the kernel's own `cgroup.kill`: one write stops the
+whole cgroup, and the kernel handles the processes that are on their way
+in. When that write FAILS, the cleanup reports the failure and nothing is
+done instead - a sweep of the members is a different mechanism with a
+different promise, and it is not the same thing. The capability is asked
+of the object that is used: the boundary that is created, not the cgroup
+of the caller.
+
+And a kernel that has no `cgroup.kill` at all is NOT given a weaker tree.
+The boundary promises that the WHOLE tree is stopped, and a sweep of the
+members cannot keep that promise: a process that forks during the sweep may
+survive it. So the tree strategy is REFUSED on such a host - Linux 5.14 and
+newer - and the direct-child strategy keeps working there, because it
+promises nothing about descendants in the first place.
+
+The direct child's own signal goes out by descriptor as well. The
+descriptor that refers to it is opened while it is certainly ours - it was
+just started and nobody has reaped it - so a number that was freed and
+given to somebody else cannot be hit by accident.
 
 And the emptiness of a boundary is asked of `cgroup.events`, and not of the
 list of its members: the kernel does not list a process that ended and was
@@ -208,9 +221,10 @@ with a polite name.
 ## Consequences
 
 - **The package needs a Linux runtime with cgroup v2 for the tree strategy.**
-  The requirement is documented, and the refusal to start without the
-  boundary is a feature: a caller that asked for a tree gets a tree, or an
-  error that says why there is none.
+  The requirement is documented - unified cgroup v2 (Linux 5.7), the pidfd
+  calls (Linux 5.3), and the kernel's own `cgroup.kill` (Linux 5.14) - and
+  the refusal to start without them is a feature: a caller that asked for
+  a tree gets a tree, or an error that says why there is none.
 - **The public API is asynchronous.** `run` is awaited,
   `stop_left_running` is awaited, and the cancellation flag of the old API
   is gone: Trio's cancel scopes are the cancellation, and a caller that has a
@@ -255,6 +269,17 @@ with a polite name.
 - **Signalling the members by their numbers.** A number in `cgroup.procs`
   may belong to somebody else by the time the signal goes out, and the
   cgroup does not change that.
+- **A sweep of the members instead of `cgroup.kill`.** The sweep is safe
+  against a reused number, and it is a different mechanism with a
+  different promise: a process that forks while the sweep runs may survive
+  it. A host whose kernel cannot stop a cgroup as a whole does not get a
+  weaker tree - it gets a refusal.
+- **A systemd transient scope instead of a cgroup of our own.** It would
+  delegate the boundary to the system manager, and the boundary would then
+  be as available as the system manager is: it needs systemd, it needs the
+  delegation to be there, and it is not a mechanism every Linux host has.
+  The kernel's own cgroup v2 and the pidfd calls are the mechanisms this
+  decision uses, and they are the ones the target runtime already has.
 - **Keeping the synchronous API.** Two APIs are two contracts, and the old
   one is the one this decision replaces.
 

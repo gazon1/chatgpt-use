@@ -53,6 +53,8 @@ def boundary() -> Generator[Boundary]:
     support = backend.cgroup_support()
     if not support.available:
         pytest.skip(f"the host has no ownership boundary: {support.reason}")
+    if not support.kill_supported:
+        pytest.skip("this kernel has no cgroup.kill, and no tree is provided here")
     made = backend.create_boundary()
     try:
         yield made

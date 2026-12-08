@@ -25,6 +25,7 @@ import trio
 
 from process_kit import backend
 from process_kit.command import CommandSpec
+from process_kit.result import SpawnFailed
 from process_kit.runner import run
 from process_kit.supervision import DirectChild, OwnedProcessTree, ProcessPolicy, StreamMode
 
@@ -78,6 +79,7 @@ def close_pipes(spawned: backend.Spawned) -> None:
             continue
         with contextlib.suppress(OSError):
             cast(trio.lowlevel.FdStream, stream).close()
+    backend.close_pidfd(spawned.pidfd)
 
 
 def boundaries() -> set[str]:
@@ -113,7 +115,7 @@ async def test_a_process_that_is_not_ours_is_not_signalled() -> None:
         assert stranger.process.returncode is None, "the stranger was signalled"
         assert alive(stranger.process.pid), "the stranger was ended"
     finally:
-        backend.stop_direct_child(stranger.process)
+        backend.stop_direct_child(stranger.pidfd)
         await stranger.process.wait()
         close_pipes(stranger)
         await backend.close_boundary(boundary)
@@ -196,6 +198,85 @@ async def test_a_refused_kill_is_not_replaced_by_a_sweep(
         close_pipes(spawned)
         with contextlib.suppress(backend.BoundaryNotEmpty, OSError):
             await backend.close_boundary(boundary)
+
+
+@pytest.mark.trio
+async def test_a_boundary_without_cgroup_kill_is_not_killed_by_hand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A kernel without cgroup.kill does not get a sweep of the members.
+
+    The sweep is safe against a reused number, and it is NOT the same
+    mechanism: a process that forks while the sweep runs may survive it,
+    and the boundary would not be the whole tree any more. So the kill
+    fails and says so, and nothing is killed by hand.
+    """
+    spawned = await backend.spawn(python("import time; time.sleep(30)"), tree_policy())
+    boundary = spawned.boundary
+    assert boundary is not None
+    sent: list[int] = []
+    monkeypatch.setattr(
+        signal, "pidfd_send_signal", lambda _fd, sig, *args, **kwargs: sent.append(sig)
+    )
+    monkeypatch.setattr(backend.Boundary, "supports_kill", property(lambda self: False))
+    try:
+        with pytest.raises(backend.KillFailed):
+            boundary.kill_all()
+        assert sent == [], "the tree was killed by hand"
+    finally:
+        monkeypatch.undo()
+        await backend.stop_tree(boundary, 0.0)
+        await spawned.process.wait()
+        close_pipes(spawned)
+        with contextlib.suppress(backend.BoundaryNotEmpty, OSError):
+            await backend.close_boundary(boundary)
+
+
+@pytest.mark.trio
+async def test_a_host_without_cgroup_kill_is_not_given_a_weaker_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The whole tree is stopped by the kernel, and a host without it is refused.
+
+    The boundary is the promise, and the promise is that the WHOLE tree is
+    stopped. A kernel without cgroup.kill cannot do that, so the tree is
+    not provided there at all - and the refusal says why.
+    """
+    monkeypatch.setattr(
+        backend,
+        "cgroup_support",
+        lambda: backend.CgroupSupport(
+            available=True,
+            reason="",
+            kill_supported=False,
+            root=Path("/sys/fs/cgroup"),
+            cgroup_path="/somewhere",
+        ),
+    )
+    with pytest.raises(backend.OwnershipUnavailable) as caught:
+        backend.create_boundary()
+    assert "cgroup.kill" in str(caught.value)
+
+
+@pytest.mark.trio
+async def test_the_command_does_not_run_on_a_host_that_cannot_stop_a_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused boundary is a spawn failure, and the command never starts."""
+    monkeypatch.setattr(
+        backend,
+        "cgroup_support",
+        lambda: backend.CgroupSupport(
+            available=True,
+            reason="",
+            kill_supported=False,
+            root=Path("/sys/fs/cgroup"),
+            cgroup_path="/somewhere",
+        ),
+    )
+    result = await run(python("print('ran')"), tree_policy())
+    assert isinstance(result.outcome, SpawnFailed)
+    assert result.stdout == b""
 
 
 @pytest.mark.trio

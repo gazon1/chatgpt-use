@@ -79,8 +79,22 @@ contract is fixed before the code moves, and the code that follows it.
 - The emptiness of a boundary is asked of the kernel's own `cgroup.events`:
   the kernel does not list a process that ended and was not reaped, so a
   boundary that holds only a zombie is empty and can be removed.
-- The force kill is the kernel's own `cgroup.kill`, and the capability is
-  asked of the boundary that is used - not of the cgroup of the caller.
+- The force kill is the kernel's own `cgroup.kill` and NOTHING ELSE, and
+  the capability is asked of the boundary that is used - not of the cgroup
+  of the caller. A sweep of the members, one process at a time, is safe
+  against a reused number and is a different mechanism with a different
+  promise: a process
+  that forks during the sweep may survive it. So a host whose kernel has no
+  `cgroup.kill` (Linux 5.14 and newer) is NOT given a weaker tree - the
+  tree strategy is REFUSED there, and the direct-child strategy keeps
+  working, because it promises nothing about descendants.
+- The direct child's signal goes out by DESCRIPTOR too. The descriptor
+  that refers to the child is opened while the child is certainly ours -
+  it was just started and nobody has reaped it - so a number that was
+  freed and given to somebody else cannot be hit by accident.
+- The runtime requirements are spelled out, with the kernel each of them
+  needs: unified cgroup v2 (Linux 5.7), the pidfd calls (Linux 5.3), and
+  the kernel's own cgroup.kill (Linux 5.14).
 
 ### Fixed
 
@@ -110,6 +124,8 @@ contract is fixed before the code moves, and the code that follows it.
 - The mount table is read with the ROOT of the mount as well as its mount
   point, so a subtree that is mounted somewhere else and a cgroup namespace
   are found where they are.
+- A refused `cgroup.kill` is reported as a cleanup failure of the run and
+  not as an exception that replaces the outcome.
 
 ## [0.2.0] - 2026-12-08
 
