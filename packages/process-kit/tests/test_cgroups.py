@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Generator
 from pathlib import Path
 
 import pytest
@@ -46,7 +47,7 @@ LEAVES = (
 
 
 @pytest.fixture
-def boundary() -> Boundary:
+def boundary() -> Generator[Boundary]:
     """A boundary of this invocation, removed when the test is over."""
     support = backend.cgroup_support()
     if not support.available:
@@ -66,15 +67,20 @@ def boundary() -> Boundary:
 
 def spawn(code: str, *args: str, into: Boundary | None = None) -> subprocess.Popen[bytes]:
     """Start a child, and put it into the boundary when there is one."""
-    kwargs: dict[str, object] = {}
+    argv = [PYTHON, "-c", code, *args]
     if into is not None:
-        kwargs["preexec_fn"] = backend.placement(into)
+        return subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            preexec_fn=backend.placement(into),
+        )
     return subprocess.Popen(
-        [PYTHON, "-c", code, *args],
+        argv,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        **kwargs,
     )
 
 
@@ -120,9 +126,11 @@ def test_the_probe_of_the_capability_check_leaves_nothing_behind() -> None:
     support = backend.cgroup_support()
     if not support.available:
         pytest.skip(f"the host has no ownership boundary: {support.reason}")
-    before = {path.name for path in support.root.glob("process-kit-probe-*")}  # type: ignore[union-attr]
+    root = support.root
+    assert root is not None
+    before = {path.name for path in root.glob("process-kit-probe-*")}
     backend.cgroup_support()
-    after = {path.name for path in support.root.glob("process-kit-probe-*")}  # type: ignore[union-attr]
+    after = {path.name for path in root.glob("process-kit-probe-*")}
     assert before == after
 
 

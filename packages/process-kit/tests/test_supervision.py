@@ -3,7 +3,7 @@
 The policy is the reusable half of a synchronous run (issue #83). Two things
 are decided here: the values are immutable and validated, and the two
 termination strategies are EXPLICIT - there is no default, because "kill the
-process group" and "signal the direct child" are different promises, and a
+process tree" and "signal the direct child" are different promises, and a
 default hands one of them to a caller that never asked for it.
 """
 
@@ -14,20 +14,20 @@ from dataclasses import FrozenInstanceError, fields
 import pytest
 
 from process_kit.supervision import (
-    DirectChildOnly,
-    OwnedProcessGroup,
+    DirectChild,
+    OwnedProcessTree,
     ProcessPolicy,
     StreamMode,
     TerminationStrategy,
 )
 
-#: The default strategy of the helper: the group one, with the drain grace
+#: The default strategy of the helper: the tree one, with the drain grace
 #: chatgpt-use uses today (two seconds).
-_GROUP = OwnedProcessGroup(drain_grace=2.0)
+_TREE = OwnedProcessTree(drain_grace=2.0)
 
 
 def _policy(
-    strategy: TerminationStrategy = _GROUP,
+    strategy: TerminationStrategy = _TREE,
     timeout: float | None = 5.0,
     streams: StreamMode = StreamMode.CAPTURED,
     stdout_cap: int | None = None,
@@ -47,24 +47,24 @@ def test_the_strategy_cannot_be_chosen_by_accident() -> None:
     with pytest.raises(TypeError):
         ProcessPolicy(timeout=5.0, streams=StreamMode.CAPTURED)  # ty: ignore[missing-argument]
     with pytest.raises(ValueError, match="not a termination strategy"):
-        _policy(strategy="owned_process_group")  # ty: ignore[invalid-argument-type]
+        _policy(strategy="owned_process_tree")  # ty: ignore[invalid-argument-type]
 
 
 def test_the_two_strategies_are_different_promises() -> None:
-    group = OwnedProcessGroup(drain_grace=2.0)
-    child = DirectChildOnly()
-    assert group != child
-    assert group.drain_grace == 2.0
+    tree = OwnedProcessTree(drain_grace=2.0)
+    child = DirectChild()
+    assert tree != child
+    assert tree.drain_grace == 2.0
     assert not hasattr(child, "drain_grace")
-    assert _policy(strategy=group) != _policy(strategy=child)
+    assert _policy(strategy=tree) != _policy(strategy=child)
 
 
-def test_the_drain_grace_belongs_to_the_group_strategy() -> None:
+def test_the_drain_grace_belongs_to_the_tree_strategy() -> None:
     with pytest.raises(ValueError, match="positive number of seconds"):
-        OwnedProcessGroup(drain_grace=0)
+        OwnedProcessTree(drain_grace=0)
     with pytest.raises(ValueError, match="positive number of seconds"):
-        OwnedProcessGroup(drain_grace=-1.0)
-    assert OwnedProcessGroup().drain_grace is None
+        OwnedProcessTree(drain_grace=-1.0)
+    assert OwnedProcessTree().drain_grace is None
 
 
 def test_a_captured_stream_needs_a_drain_grace() -> None:
@@ -75,16 +75,16 @@ def test_a_captured_stream_needs_a_drain_grace() -> None:
     wait for some number nobody chose. The policy refuses instead.
     """
     with pytest.raises(ValueError, match="needs a drain grace"):
-        _policy(strategy=OwnedProcessGroup(), streams=StreamMode.CAPTURED)
+        _policy(strategy=OwnedProcessTree(), streams=StreamMode.CAPTURED)
     with pytest.raises(ValueError, match="needs a drain grace"):
-        _policy(strategy=OwnedProcessGroup(), streams=StreamMode.MERGED)
-    assert _policy(strategy=OwnedProcessGroup(drain_grace=2.0)).streams is StreamMode.CAPTURED
+        _policy(strategy=OwnedProcessTree(), streams=StreamMode.MERGED)
+    assert _policy(strategy=OwnedProcessTree(drain_grace=2.0)).streams is StreamMode.CAPTURED
 
 
 def test_an_inherited_stream_needs_no_drain_grace() -> None:
     """There are no readers to wait for, so there is no drain to bound."""
-    policy = _policy(strategy=OwnedProcessGroup(), streams=StreamMode.INHERITED)
-    assert policy.strategy == OwnedProcessGroup()
+    policy = _policy(strategy=OwnedProcessTree(), streams=StreamMode.INHERITED)
+    assert policy.strategy == OwnedProcessTree()
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, False])
@@ -97,7 +97,7 @@ def test_a_deadline_that_is_not_a_number_of_seconds_is_refused(value: float) -> 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, False])
 def test_a_drain_grace_that_is_not_a_number_of_seconds_is_refused(value: float) -> None:
     with pytest.raises(ValueError, match="finite positive number of seconds"):
-        OwnedProcessGroup(drain_grace=value)
+        OwnedProcessTree(drain_grace=value)
 
 
 @pytest.mark.parametrize("value", [10**400, -(10**400)])
@@ -106,7 +106,7 @@ def test_an_integer_too_large_to_be_a_float_is_refused(value: int) -> None:
     with pytest.raises(ValueError, match="finite positive number of seconds"):
         _policy(timeout=value)
     with pytest.raises(ValueError, match="finite positive number of seconds"):
-        OwnedProcessGroup(drain_grace=value)
+        OwnedProcessTree(drain_grace=value)
 
 
 def test_a_deadline_is_a_positive_number_of_seconds_or_none() -> None:
@@ -144,7 +144,7 @@ def test_the_policy_is_immutable() -> None:
     with pytest.raises(FrozenInstanceError):
         policy.timeout = 1.0  # ty: ignore[invalid-assignment]
     with pytest.raises(FrozenInstanceError):
-        policy.strategy = DirectChildOnly()  # ty: ignore[invalid-assignment]
+        policy.strategy = DirectChild()  # ty: ignore[invalid-assignment]
 
 
 def test_the_policy_carries_no_command_and_no_cancel_flag() -> None:

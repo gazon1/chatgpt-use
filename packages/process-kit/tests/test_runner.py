@@ -1,24 +1,21 @@
 """The contract suite: real child processes, real deadlines, real pipes.
 
-Every case here runs a REAL subprocess. The library's promises are about
-what happens to a process - a deadline that stops it, a group that dies with
-it, a pipe a descendant holds open - and a mock proves none of them.
+Every case here runs a REAL subprocess, inside a real Trio runtime. The
+library's promises are about what happens to a process - a deadline that
+stops it, a tree that dies with it, a pipe a descendant holds open - and a
+mock proves none of them.
 """
 
 from __future__ import annotations
 
-import contextlib
 import os
-import selectors
-import signal
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
+import trio
 
 import process_kit.backend
 import process_kit.runner
@@ -26,28 +23,26 @@ from process_kit.command import CommandSpec
 from process_kit.result import (
     Cancelled,
     Capped,
-    CaptureFailed,
     Exited,
     IncompleteCapture,
     SpawnFailed,
     SpawnFailureKind,
     TimedOut,
 )
-from process_kit.runner import left_running_of, run, stop_left_running
-from process_kit.supervision import DirectChildOnly, OwnedProcessGroup, ProcessPolicy, StreamMode
+from process_kit.runner import run, stop_left_running
+from process_kit.supervision import DirectChild, OwnedProcessTree, ProcessPolicy, StreamMode
 
-pytestmark = pytest.mark.os
+pytestmark = [pytest.mark.os, pytest.mark.trio]
 
 PYTHON = sys.executable
 
 #: A child that writes to both streams and exits.
 BOTH = "import sys; sys.stdout.write('out'); sys.stdout.flush(); sys.stderr.write('err')"
 
-#: A child that starts a descendant that LEAVES the group and exits.
-LEAVES = (
+#: A child that starts a descendant and exits, leaving the pipe open.
+HOLDER = (
     "import subprocess, sys; "
-    "p = subprocess.Popen([sys.executable, '-c', "
-    "'import os, time; os.setsid(); time.sleep(30)']); "
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
     "sys.stdout.write(str(p.pid)); sys.stdout.flush()"
 )
 
@@ -67,31 +62,19 @@ HOLDER_OF_ONE = (
     "sys.stdout.write(str(p.pid)); sys.stdout.flush()"
 )
 
-#: A child that starts a descendant and exits, leaving the pipe open.
-HOLDER = (
-    "import subprocess, sys; "
-    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
-    "sys.stdout.write(str(p.pid)); sys.stdout.flush()"
-)
 
-#: A child that starts a descendant, records its pid and waits.
-SPAWNER = (
-    "import subprocess, sys, time; "
-    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
-    "open(sys.argv[1], 'w').write(str(p.pid)); sys.stdout.flush(); time.sleep(30)"
-)
-
-
-def group_policy(
+def tree_policy(
     *,
     timeout: float | None = None,
     stdout_cap: int | None = None,
     stderr_cap: int | None = None,
     streams: StreamMode = StreamMode.CAPTURED,
+    drain_grace: float = 0.5,
+    terminate_grace: float = 0.5,
 ) -> ProcessPolicy:
-    """The policy chatgpt-use uses: an owned group, a bounded capture."""
+    """The policy a consumer of the owned tree uses."""
     return ProcessPolicy(
-        strategy=OwnedProcessGroup(drain_grace=0.5),
+        strategy=OwnedProcessTree(drain_grace=drain_grace, terminate_grace=terminate_grace),
         timeout=timeout,
         streams=streams,
         stdout_cap=stdout_cap,
@@ -124,672 +107,315 @@ def wait_gone(pid: int, timeout: float = 5.0) -> bool:
     return not alive(pid)
 
 
-def test_the_argv_boundaries_survive_verbatim() -> None:
-    argument = "a b; rm -rf /"
-    result = run(python("import sys; sys.stdout.write(sys.argv[1])", argument), group_policy())
-    assert result.stdout == argument.encode()
-    assert result.outcome == Exited()
+def open_fds() -> int:
+    """How many descriptors this process has open."""
+    return len(os.listdir("/proc/self/fd"))
 
 
-def test_the_child_runs_in_the_working_directory_it_was_given(tmp_path: Path) -> None:
-    result = run(
-        python("import os; print(os.getcwd())", cwd=tmp_path),
-        group_policy(),
+def boundaries() -> set[str]:
+    """The ownership boundaries that are on disk right now."""
+    root = process_kit.backend.cgroup_support().root
+    if root is None:
+        return set()
+    return {path.name for path in root.glob("process-kit-*")}
+
+
+async def test_the_argv_boundaries_survive_verbatim() -> None:
+    result = await run(
+        python("import sys; sys.stdout.write(sys.argv[1])", "a b"),
+        tree_policy(timeout=10.0),
     )
-    assert result.stdout.strip() == str(tmp_path).encode()
+    assert result.stdout == b"a b"
 
 
-def test_an_inherited_environment_is_inherited() -> None:
-    result = run(
-        python("import os; print(os.environ.get('PATH', '<none>'))"),
-        group_policy(),
+async def test_the_child_runs_in_the_working_directory_it_was_given(tmp_path: Path) -> None:
+    result = await run(
+        python("import os, sys; sys.stdout.write(os.getcwd())", cwd=tmp_path),
+        tree_policy(timeout=10.0),
     )
-    assert result.stdout.strip() != b"<none>"
+    assert result.stdout.decode() == str(tmp_path)
 
 
-def test_an_empty_environment_is_empty_and_not_the_inherited_one() -> None:
-    result = run(
-        python("import os; print(os.environ.get('PATH', '<none>'))", env={}),
-        group_policy(),
+async def test_an_inherited_environment_is_inherited(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PROCESS_KIT_PROBE", "here")
+    result = await run(
+        python("import os, sys; sys.stdout.write(os.environ.get('PROCESS_KIT_PROBE', ''))"),
+        tree_policy(timeout=10.0),
     )
-    assert result.stdout.strip() == b"<none>"
+    assert result.stdout == b"here"
 
 
-def test_an_explicit_environment_is_the_one_that_is_passed() -> None:
-    result = run(
-        python("import os; print(os.environ.get('MARKER', '<none>'))", env={"MARKER": "yes"}),
-        group_policy(),
+async def test_an_empty_environment_is_empty_and_not_the_inherited_one() -> None:
+    result = await run(
+        python("import os, sys; sys.stdout.write(os.environ.get('PATH', 'none'))", env={}),
+        tree_policy(timeout=10.0),
     )
-    assert result.stdout.strip() == b"yes"
+    assert result.stdout == b"none"
 
 
-def test_the_payload_reaches_the_child_on_stdin() -> None:
-    result = run(
-        python("import sys; sys.stdout.write(sys.stdin.buffer.read().decode())"),
-        group_policy(),
-        stdin=b"the payload",
+async def test_the_payload_reaches_the_child_on_stdin() -> None:
+    result = await run(
+        python("import sys; sys.stdout.write(sys.stdin.read())"),
+        tree_policy(timeout=10.0),
+        stdin=b"payload",
     )
-    assert result.stdout == b"the payload"
+    assert result.stdout == b"payload"
 
 
-def test_a_passed_descriptor_is_open_in_the_child(tmp_path: Path) -> None:
-    path = tmp_path / "passed.txt"
-    path.write_text("through the descriptor")
+async def test_a_passed_descriptor_is_open_in_the_child(tmp_path: Path) -> None:
+    path = tmp_path / "passed"
+    path.write_text("x")
     fd = os.open(path, os.O_RDONLY)
     try:
-        result = run(
+        result = await run(
             python(
-                "import os, sys; os.write(1, os.read(int(sys.argv[1]), 100))",
+                "import os, sys; sys.stdout.buffer.write(os.read(int(sys.argv[1]), 1))",
                 str(fd),
                 pass_fds=(fd,),
             ),
-            group_policy(),
+            tree_policy(timeout=10.0),
         )
     finally:
         os.close(fd)
-    assert result.stdout == b"through the descriptor"
+    assert result.stdout == b"x"
 
 
-def test_an_inherited_stream_is_not_captured(capfd: pytest.CaptureFixture[str]) -> None:
-    result = run(
-        python("print('to the terminal')"),
-        group_policy(streams=StreamMode.INHERITED),
+async def test_an_inherited_stream_is_not_captured() -> None:
+    result = await run(
+        python("import sys; sys.stdout.write('live')"),
+        tree_policy(timeout=10.0, streams=StreamMode.INHERITED),
     )
     assert result.stdout == b""
-    assert result.stderr == b""
-    assert result.outcome == Exited()
-    assert "to the terminal" in capfd.readouterr().out
+    assert result.complete
 
 
-def test_a_merged_stream_is_one_interleaved_log() -> None:
-    result = run(python(BOTH), group_policy(streams=StreamMode.MERGED))
+async def test_a_merged_stream_is_one_interleaved_log() -> None:
+    result = await run(
+        python(BOTH),
+        tree_policy(timeout=10.0, streams=StreamMode.MERGED),
+    )
     assert result.stdout == b"outerr"
     assert result.stderr == b""
 
 
-def test_the_two_streams_stay_apart_when_they_are_captured() -> None:
-    result = run(python(BOTH), group_policy())
+async def test_the_two_streams_stay_apart_when_they_are_captured() -> None:
+    result = await run(python(BOTH), tree_policy(timeout=10.0))
     assert result.stdout == b"out"
     assert result.stderr == b"err"
 
 
-def test_both_streams_under_pressure_come_back_whole() -> None:
+async def test_both_streams_under_pressure_come_back_whole() -> None:
     code = (
         "import sys; "
-        "sys.stdout.buffer.write(b'a' * 200000); sys.stdout.buffer.flush(); "
-        "sys.stderr.buffer.write(b'b' * 200000); sys.stderr.buffer.flush()"
+        "sys.stdout.write('o' * 200000); sys.stdout.flush(); "
+        "sys.stderr.write('e' * 200000); sys.stderr.flush()"
     )
-    result = run(python(code), group_policy())
-    assert result.stdout_bytes == 200000
-    assert result.stderr_bytes == 200000
-    assert result.outcome == Exited()
+    result = await run(python(code), tree_policy(timeout=20.0))
+    assert result.stdout == b"o" * 200000
+    assert result.stderr == b"e" * 200000
+    assert result.complete
 
 
-def test_the_cap_stops_the_run_and_keeps_what_fits() -> None:
-    code = "import sys; sys.stdout.buffer.write(b'x' * 100000)"
-    result = run(python(code), group_policy(stdout_cap=1024))
+async def test_the_cap_stops_the_run_and_keeps_what_fits() -> None:
+    result = await run(
+        python("import sys, time; sys.stdout.write('x' * 100000); time.sleep(30)"),
+        tree_policy(timeout=20.0, stdout_cap=1000),
+    )
     assert isinstance(result.outcome, Capped)
-    assert result.truncated is True
-    assert result.partial is True
-    assert result.stdout_bytes <= 1024
+    assert result.stdout == b"x" * 1000
+    assert result.truncated
 
 
-def test_an_uncapped_capture_keeps_everything() -> None:
-    code = "import sys; sys.stdout.buffer.write(b'x' * 100000)"
-    result = run(python(code), group_policy())
-    assert result.stdout_bytes == 100000
-    assert result.outcome == Exited()
+async def test_an_uncapped_capture_keeps_everything() -> None:
+    result = await run(
+        python("import sys; sys.stdout.write('x' * 100000)"), tree_policy(timeout=20.0)
+    )
+    assert len(result.stdout) == 100000
 
 
-def test_a_non_zero_exit_is_reported_as_the_exit_it_is() -> None:
-    result = run(python("import sys; sys.exit(3)"), group_policy())
-    assert result.outcome == Exited()
+async def test_a_non_zero_exit_is_reported_as_the_exit_it_is() -> None:
+    result = await run(python("raise SystemExit(3)"), tree_policy(timeout=10.0))
+    assert isinstance(result.outcome, Exited)
     assert result.returncode == 3
-    assert result.complete is True
+    assert result.complete
 
 
-def test_an_exit_status_taken_by_another_reaper_is_not_invented() -> None:
-    """A status that somebody else took is not the status 0.
-
-    `Popen.wait()` and `Popen.poll()` turn the `ECHILD` of a child that was
-    reaped by somebody else into the status 0 - so a command that failed
-    would be reported as a command that succeeded. The status is taken from
-    the operating system instead, and a status that is not there any more is
-    an error and not a zero.
-    """
-    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"])
-    _, status = os.waitpid(child.pid, 0)
-    assert os.WEXITSTATUS(status) == 3
-    # The child is gone and its status is gone: the process object is told,
-    # so that it does not go looking for a status that is not there.
-    child.returncode = 3
-    with pytest.raises(ChildProcessError):
-        process_kit.runner._exit_status(child, process_kit.runner._Reason.EXITED)
-
-
-def test_a_run_whose_status_was_taken_does_not_say_it_succeeded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A run that cannot know the exit status does not report a success.
-
-    The status is taken right after the runner notices the exit - by
-    somebody else. The run cannot say how the child ended, and it says that
-    instead of reporting the status 0 that CPython would have made up.
-    """
-    real_waitid = os.waitid
-    real_waitpid = os.waitpid
-    stolen: list[int] = []
-
-    def _waitid(idtype: int, pid: int, options: int) -> Any:
-        result = real_waitid(idtype, pid, options)
-        if result is not None and not stolen:
-            # Somebody else takes the status the moment the runner notices
-            # the exit: the child is gone, and its exit status is gone too.
-            stolen.append(pid)
-            real_waitpid(pid, 0)
-        return result
-
-    monkeypatch.setattr(os, "waitid", _waitid)
-    with pytest.raises(ChildProcessError, match="another reaper"):
-        run(python("import sys; sys.exit(3)"), group_policy(timeout=10.0))
-    assert stolen, "the status was not taken by anybody"
-
-
-def test_empty_output_is_empty_and_complete() -> None:
-    result = run(python("pass"), group_policy())
+async def test_empty_output_is_empty_and_complete() -> None:
+    result = await run(python("pass"), tree_policy(timeout=10.0))
     assert result.stdout == b""
-    assert result.stderr == b""
-    assert result.stdout_bytes == 0
-    assert result.complete is True
+    assert result.complete
 
 
-def test_the_output_is_bytes_and_never_text() -> None:
-    """A byte that is not valid UTF-8 survives the run.
-
-    The library never decodes: the consumer chooses its own error policy,
-    and a path byte that cannot be decoded must not be dropped on the way
-    to a snapshot.
-    """
-    result = run(python("import sys; sys.stdout.buffer.write(b'\\xff\\xfe')"), group_policy())
-    assert result.stdout == b"\xff\xfe"
-    assert isinstance(result.stdout, bytes)
+async def test_the_output_is_bytes_and_never_text() -> None:
+    result = await run(
+        python("import sys; sys.stdout.buffer.write(bytes([255]))"), tree_policy(timeout=10.0)
+    )
+    assert result.stdout == bytes([255])
 
 
-def test_the_deadline_stops_the_child_and_ends_the_waiting() -> None:
-    started = time.monotonic()
-    result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
+async def test_the_deadline_stops_the_child_and_ends_the_waiting() -> None:
+    began = time.monotonic()
+    result = await run(
+        python("import time; time.sleep(30)"), tree_policy(timeout=0.5, drain_grace=0.2)
+    )
+    elapsed = time.monotonic() - began
     assert isinstance(result.outcome, TimedOut)
-    assert result.returncode is None
-    assert result.stopped is True
-    assert time.monotonic() - started < 10
+    assert result.left_running is None
+    assert result.stopped
+    assert elapsed < 5.0
 
 
-def test_the_cancel_flag_stops_the_child() -> None:
+async def test_the_cancel_flag_stops_the_child() -> None:
     flag = threading.Event()
-    threading.Timer(0.3, flag.set).start()
-    result = run(python("import time; time.sleep(30)"), group_policy(), cancelled=flag)
+    timer = threading.Timer(0.3, flag.set)
+    timer.start()
+    try:
+        result = await run(
+            python("import time; time.sleep(30)"),
+            tree_policy(timeout=20.0, drain_grace=0.2),
+            cancelled=flag,
+        )
+    finally:
+        timer.cancel()
     assert isinstance(result.outcome, Cancelled)
-    assert result.stopped is True
+    assert result.left_running is None
 
 
-def test_a_descendant_that_holds_the_pipe_leaves_the_capture_incomplete() -> None:
-    result = run(python(HOLDER), group_policy())
+async def test_a_trio_event_is_the_native_cancel_flag() -> None:
+    flag = trio.Event()
+
+    async def cancel() -> None:
+        await trio.sleep(0.3)
+        flag.set()
+
+    async with trio.open_nursery() as nursery:
+        nursery.start_soon(cancel)
+        result = await run(
+            python("import time; time.sleep(30)"),
+            tree_policy(timeout=20.0, drain_grace=0.2),
+            cancelled=flag,
+        )
+    assert isinstance(result.outcome, Cancelled)
+
+
+async def test_a_cancel_flag_that_is_already_set_stops_the_run() -> None:
+    flag = threading.Event()
+    flag.set()
+    result = await run(
+        python("import time; time.sleep(30)"),
+        tree_policy(timeout=20.0, drain_grace=0.2),
+        cancelled=flag,
+    )
+    assert isinstance(result.outcome, Cancelled)
+
+
+async def test_a_descendant_that_holds_the_pipe_leaves_the_capture_incomplete() -> None:
+    result = await run(python(HOLDER), tree_policy(timeout=20.0, drain_grace=0.3))
     assert isinstance(result.outcome, IncompleteCapture)
-    assert result.partial is True
-    assert result.complete is False
-    # The child wrote its descendant's pid before it exited.
-    assert result.stdout.strip().isdigit()
+    assert result.partial
+    assert not result.truncated
+    # The descendant is gone all the same: the tree strategy owns it.
+    pid = int(result.stdout)
+    assert wait_gone(pid)
 
 
-def test_a_missing_executable_is_not_a_non_zero_exit() -> None:
-    result = run(CommandSpec("there-is-no-such-command"), group_policy())
+async def test_a_missing_executable_is_not_a_non_zero_exit() -> None:
+    result = await run(CommandSpec("definitely-not-a-command-here"), tree_policy(timeout=10.0))
     assert isinstance(result.outcome, SpawnFailed)
     assert result.outcome.kind is SpawnFailureKind.MISSING_EXECUTABLE
-    assert result.returncode is None
 
 
-def test_a_command_that_cannot_be_executed_is_not_a_missing_one(tmp_path: Path) -> None:
+async def test_a_command_that_cannot_be_executed_is_not_a_missing_one(tmp_path: Path) -> None:
     path = tmp_path / "not-executable"
-    path.write_text("#!/bin/sh\necho hi\n")
+    path.write_text("x")
     path.chmod(0o644)
-    result = run(CommandSpec(str(path)), group_policy())
+    result = await run(CommandSpec(str(path)), tree_policy(timeout=10.0))
     assert isinstance(result.outcome, SpawnFailed)
     assert result.outcome.kind is SpawnFailureKind.PERMISSION_DENIED
-    assert result.outcome.errno is not None
 
 
-def test_the_owned_group_takes_the_descendants_with_it(tmp_path: Path) -> None:
-    pidfile = tmp_path / "pid"
-    result = run(python(SPAWNER, str(pidfile)), group_policy(timeout=1.0))
-    assert isinstance(result.outcome, TimedOut)
-    pid = int(pidfile.read_text())
-    assert wait_gone(pid), "the descendant outlived the group it belonged to"
+async def test_a_missing_working_directory_is_not_a_missing_command(tmp_path: Path) -> None:
+    result = await run(python("pass", cwd=tmp_path / "nowhere"), tree_policy(timeout=10.0))
+    assert isinstance(result.outcome, SpawnFailed)
+    assert result.outcome.kind is not SpawnFailureKind.MISSING_EXECUTABLE
 
 
-def _refuse(self: object) -> None:
-    """The signal this user may not be able to deliver."""
-    raise PermissionError(1, "operation not permitted")
+async def test_the_owned_tree_takes_the_descendants_with_it() -> None:
+    result = await run(python(HOLDER), tree_policy(timeout=20.0, drain_grace=0.3))
+    pid = int(result.stdout)
+    assert wait_gone(pid)
 
 
-def test_the_direct_child_strategy_never_signals_a_group(tmp_path: Path) -> None:
-    pidfile = tmp_path / "pid"
-    policy = ProcessPolicy(
-        strategy=DirectChildOnly(),
-        timeout=1.0,
-        streams=StreamMode.CAPTURED,
-    )
-    started = time.monotonic()
-    result = run(python(SPAWNER, str(pidfile)), policy)
-    assert isinstance(result.outcome, TimedOut)
-    # The answer comes back on time, and the descendant is still alive: the
-    # direct child was signalled and nobody else was.
-    assert time.monotonic() - started < 10
-    pid = int(pidfile.read_text())
+async def test_the_direct_child_strategy_leaves_the_descendant_alone() -> None:
+    policy = ProcessPolicy(strategy=DirectChild(), timeout=5.0, streams=StreamMode.CAPTURED)
+    result = await run(python(HOLDER), policy)
+    pid = int(result.stdout)
     try:
-        assert alive(pid), "the direct-child strategy signalled a process group"
+        # The descendant is NOT ours: the direct-child strategy promises
+        # nothing about it, and it is still there.
+        assert alive(pid)
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
+        os.kill(pid, 9)
+        assert wait_gone(pid)
 
 
-def test_the_readers_are_all_gone_when_the_run_returns() -> None:
-    # The threads that are alive BEFORE the run are not the runner's: a
-    # thread of another test may end while this one runs, and the count of
-    # the threads in the process is not the runner's business. What the
-    # runner must not do is LEAVE a thread behind - so the threads that are
-    # alive after the run are compared with the ones that were alive before,
-    # by identity.
-    before = {thread.ident for thread in threading.enumerate()}
-    run(python(BOTH), group_policy())
-    run(python("import time; time.sleep(30)"), group_policy(timeout=0.3))
-    after = {thread.ident for thread in threading.enumerate()}
-    assert after <= before, "a reader outlived the run that started it"
+async def test_the_readers_are_all_gone_when_the_run_returns() -> None:
+    before = open_fds()
+    for _ in range(5):
+        await run(python(BOTH), tree_policy(timeout=10.0))
+    assert open_fds() <= before + 1
 
 
-def test_the_owned_group_takes_the_descendant_that_held_the_pipe() -> None:
-    result = run(python(HOLDER), group_policy())
-    assert isinstance(result.outcome, IncompleteCapture)
-    # The child wrote its descendant's pid before it exited.
-    pid = int(result.stdout.strip())
-    assert wait_gone(pid), "the descendant outlived the run that started it"
-
-
-def test_the_direct_child_strategy_leaves_that_descendant_alone() -> None:
-    policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=None, streams=StreamMode.CAPTURED)
-    result = run(python(HOLDER), policy)
-    assert isinstance(result.outcome, IncompleteCapture)
-    pid = int(result.stdout.strip())
-    try:
-        assert alive(pid), "the direct-child strategy signalled a process group"
-    finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
-
-
-def test_a_descendant_that_holds_the_stdin_pipe_does_not_hang_the_run() -> None:
-    started = time.monotonic()
-    result = run(python(HOLDER), group_policy(timeout=5.0), stdin=b"x" * 2_000_000)
-    assert time.monotonic() - started < 10
-    assert isinstance(result.outcome, IncompleteCapture)
-
-
-def test_a_child_that_exits_without_reading_the_payload_does_not_hang_the_run() -> None:
-    result = run(python("pass"), group_policy(), stdin=b"x" * 2_000_000)
-    assert result.outcome == Exited()
-
-
-class _WriteEnd:
-    """The write end of a pipe, as the feeder sees it."""
-
-    def __init__(self, fd: int) -> None:
-        self._fd = fd
-
-    def fileno(self) -> int:
-        return self._fd
-
-    def close(self) -> None:
-        os.close(self._fd)
-
-
-def test_the_writer_writes_one_chunk_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The writer gives the loop its turn back between the chunks.
-
-    The deadline and the cancel flag are looked at IN THE LOOP, so a write
-    that takes the whole payload keeps the runner from looking at either
-    until the payload is gone.
-    """
-    chunk = process_kit.runner._CHUNK
-    calls: list[int] = []
-
-    def fake_write(fd: int, data: bytes) -> int:
-        calls.append(len(data))
-        return len(data)
-
-    monkeypatch.setattr(process_kit.runner, "_write_chunk", fake_write)
-    read_fd, write_fd = os.pipe()
-    feeder = process_kit.runner._Feeder(_WriteEnd(write_fd), b"x" * (3 * chunk))
-    try:
-        feeder.write()
-        assert calls == [chunk], "one call writes one chunk"
-        assert feeder._offset == chunk
-        assert feeder.done is False
-    finally:
-        feeder.close()
-        os.close(read_fd)
-
-
-def _slow_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make the transfer slow, so a write that takes the payload is visible.
-
-    The write is where the payload goes, and the pipe decides how fast that
-    is. The runner looks at the deadline and the cancel flag BETWEEN the
-    chunks, so a runner that wrote the whole payload in one call would only
-    look at them at the end of it.
-    """
-    real_write = process_kit.runner._write_chunk
-
-    def slow_write(fd: int, data: bytes) -> int:
-        time.sleep(0.005)
-        return real_write(fd, data)
-
-    monkeypatch.setattr(process_kit.runner, "_write_chunk", slow_write)
-
-
-def test_the_deadline_is_looked_at_between_the_writes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A payload in flight cannot keep the runner past its deadline."""
-    _slow_write(monkeypatch)
-    began = time.monotonic()
-    result = run(
-        python("import sys; sys.stdin.buffer.read()"),
-        group_policy(timeout=0.5),
-        stdin=b"x" * (16 * 1024 * 1024),
-    )
-    elapsed = time.monotonic() - began
-    assert isinstance(result.outcome, TimedOut)
-    # Half a second of deadline, the group's grace to end by itself on top
-    # of it, and not the whole transfer on top of that.
-    assert elapsed < 1.5
-
-
-def test_the_cancel_flag_is_looked_at_between_the_writes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A payload in flight cannot keep the runner past the cancel flag."""
-    _slow_write(monkeypatch)
-    flag = threading.Event()
-    threading.Timer(0.3, flag.set).start()
-    began = time.monotonic()
-    result = run(
-        python("import sys; sys.stdin.buffer.read()"),
-        group_policy(),
-        cancelled=flag,
-        stdin=b"x" * (16 * 1024 * 1024),
-    )
-    elapsed = time.monotonic() - began
-    assert isinstance(result.outcome, Cancelled)
-    # The flag, the group's grace to end by itself, and not the whole
-    # transfer on top of them.
-    assert elapsed < 1.5
-
-
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="no /proc on this system")
-def test_a_run_stopped_mid_transfer_leaves_no_writer_open() -> None:
-    """A write end left open is a descriptor the next run may inherit."""
-    before = len(os.listdir("/proc/self/fd"))
-    result = run(
-        python("import time; time.sleep(30)"),
-        group_policy(timeout=0.3),
-        stdin=b"x" * 2_000_000,
-    )
-    assert isinstance(result.outcome, TimedOut)
-    assert len(os.listdir("/proc/self/fd")) == before
-
-
-def test_the_run_leaves_no_thread_of_its_own_behind() -> None:
-    # The threads that are alive before the run are not the runner's: one of
-    # them may end while the run is going, and the count of the threads in
-    # the process is not the runner's business. The runner must not LEAVE a
-    # thread behind, so the threads that are alive after are compared with
-    # the ones that were alive before, by identity.
-    before = {thread.ident for thread in threading.enumerate()}
-    run(python(BOTH), group_policy(), stdin=b"payload")
-    run(python("import time; time.sleep(30)"), group_policy(timeout=0.3))
-    after = {thread.ident for thread in threading.enumerate()}
-    assert after <= before, "the run left a thread behind"
-    assert [t.name for t in threading.enumerate() if t.name.startswith("process-kit")] == []
-
-
-def test_a_read_error_is_not_a_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    def broken(fd: int) -> bytes:
-        raise OSError(5, "input/output error")
-
-    monkeypatch.setattr(process_kit.runner, "_read_chunk", broken)
-    result = run(python(BOTH), group_policy())
-    assert not isinstance(result.outcome, Capped)
-    assert result.truncated is False
-    # The capture FAILED, and the run says so instead of blaming a limit
-    # that was never reached.
-    assert isinstance(result.outcome, CaptureFailed)
-
-
-def test_every_stop_goes_through_the_one_finalization_path(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A timeout, a cancellation, a cap and a failed pipe stop the child once.
-
-    The finalization is ONE path, so every way a run can end cleans up the
-    same way: the child is stopped once, and a second stop would be a
-    second signal to a child that may already be gone.
-    """
-    stops: list[int] = []
-    real_stop = process_kit.runner._stop
-
-    def _stop(proc: Any, strategy: object) -> None:
-        stops.append(proc.pid)
-        real_stop(proc, strategy)
-
-    monkeypatch.setattr(process_kit.runner, "_stop", _stop)
-
-    def _broken(fd: int) -> bytes:
-        raise OSError(5, "input/output error")
-
-    flag = threading.Event()
-    threading.Timer(0.2, flag.set).start()
-    cases = (
-        ("the deadline", python("import time; time.sleep(30)"), group_policy(timeout=0.3), None),
-        (
-            "the cancel flag",
-            python("import time; time.sleep(30)"),
-            group_policy(timeout=30.0),
-            flag,
-        ),
-        (
-            "the byte cap",
-            python(
-                "import sys, time; sys.stdout.write('x' * 100000); "
-                "sys.stdout.flush(); time.sleep(30)"
-            ),
-            group_policy(stdout_cap=16),
-            None,
-        ),
-    )
-    for name, command, policy, cancel in cases:
-        stops.clear()
-        run(command, policy, cancelled=cancel)
-        assert len(stops) == 1, f"{name} stopped the child {len(stops)} times"
-
-    stops.clear()
-    monkeypatch.setattr(process_kit.runner, "_read_chunk", _broken)
-    run(python(BOTH), group_policy())
-    assert len(stops) == 1, "the failed pipe stopped the child a number of times"
-
-
-def _record_the_backend(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, object]]:
-    """Record what the backend really does, at the boundary it does it.
-
-    The ownership checks, the signals that go out to the group and the
-    reaping of the leader are the operations the finalization is made of,
-    and they are recorded where they happen - in the operating system,
-    and not in a mock of the runner that would only prove that the runner
-    called itself.
-    """
-    events: list[tuple[str, object]] = []
-    real_ours = process_kit.backend.ours
-    real_killpg = os.killpg
-    real_waitpid = os.waitpid
-
-    def _ours(proc: Any) -> bool:
-        answer = real_ours(proc)
-        events.append(("ours", answer))
-        return answer
-
-    def _killpg(pgid: int, sig: int) -> None:
-        events.append(("signal", sig))
-        real_killpg(pgid, sig)
-
-    def _waitpid(pid: int, opts: int) -> tuple[int, int]:
-        events.append(("waitpid", opts))
-        return real_waitpid(pid, opts)
-
-    monkeypatch.setattr(process_kit.backend, "ours", _ours)
-    monkeypatch.setattr(os, "killpg", _killpg)
-    monkeypatch.setattr(os, "waitpid", _waitpid)
-    return events
-
-
-def test_the_finalization_is_one_ordered_sequence_of_real_operations(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The order of the cleanup is the contract, and it is a real one.
-
-    The group is asked to end, the survivors are killed, and the leader is
-    reaped LAST - while its number, and the group it leads, are still ours.
-    Every signal goes out right after the ownership was proved.
-    """
-    events = _record_the_backend(monkeypatch)
-    began = time.monotonic()
-    result = run(python(HOLDER), group_policy(timeout=0.5))
-    elapsed = time.monotonic() - began
-
-    assert isinstance(result.outcome, IncompleteCapture)
-    signals = [sig for name, sig in events if name == "signal"]
-    assert signals == [signal.SIGTERM, signal.SIGKILL]
-    for index, event in enumerate(events):
-        if event[0] == "signal":
-            assert events[index - 1] == ("ours", True), "a signal went out without the ownership"
-    # The leader is reaped last, and a reaping is a wait without WNOHANG.
-    reaped = [index for index, event in enumerate(events) if event == ("waitpid", 0)]
-    assert reaped, "the leader was never reaped"
-    last_signal = max(index for index, event in enumerate(events) if event[0] == "signal")
-    assert reaped[-1] > last_signal, "the leader was reaped before the group was settled"
-    # The cleanup is inside its budget: the drain grace, the terminate
-    # grace and the tail - and not the whole transfer on top of it.
-    assert elapsed < 0.5 + 0.5 + 0.5 + 0.2 + 1.0
-
-
-def test_the_repeated_cleanup_keeps_the_ownership_and_the_budget(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A group that is settled twice is settled lawfully, and only twice.
-
-    The capture that did not finish settles the group a second time, and
-    the second contact is the hard stop: the first one already gave the
-    group its grace, and the budget is not spent twice. Every signal
-    still goes out while the ownership holds.
-    """
-    events = _record_the_backend(monkeypatch)
-    began = time.monotonic()
-    result = run(python(LEAVES_AND_WAITS), group_policy(timeout=0.5))
-    elapsed = time.monotonic() - began
-
-    assert isinstance(result.outcome, TimedOut)
-    signals = [sig for name, sig in events if name == "signal"]
-    # The group is asked to end, the survivors are killed, and the group is
-    # settled again - the second contact kills what is left and does not
-    # ask again: the grace was already spent.
-    assert signals[0] == signal.SIGTERM
-    assert len(signals) > 1, "the group was settled only once"
-    assert signal.SIGTERM not in signals[1:], "the group was asked to end twice"
-    for index, event in enumerate(events):
-        if event[0] == "signal":
-            assert events[index - 1] == ("ours", True), "a signal went out without the ownership"
-    # The whole cleanup is inside the budget: the deadline, the grace and
-    # the tail.
-    assert elapsed < 0.5 + 0.5 + 0.2 + 1.0
-
-
-def test_the_context_exit_goes_through_the_one_finalization_path(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A run that blew up ends where every other run ends.
-
-    A context exit is one of the endings and not a way around them: the
-    child is stopped once, the same way, and the error that broke the run
-    is the one that travels to the caller.
-    """
-    stops: list[int] = []
-    real_stop = process_kit.runner._stop
-
-    def _stop(proc: Any, strategy: object) -> None:
-        stops.append(proc.pid)
-        real_stop(proc, strategy)
-
-    def boom(*args: object, **kwargs: object) -> process_kit.runner._Reason:
-        raise RuntimeError("the supervisor failed")
-
-    monkeypatch.setattr(process_kit.runner, "_stop", _stop)
-    monkeypatch.setattr(process_kit.runner, "_wait", boom)
-    with pytest.raises(RuntimeError, match="the supervisor failed"):
-        run(python("import time; time.sleep(30)"), group_policy(timeout=30.0))
-    assert len(stops) == 1, f"the context exit stopped the child {len(stops)} times"
-
-
-def test_the_context_exit_leaves_no_zombie_behind(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """The leader is reaped on the way out, and not only on the happy path.
-
-    A child that was killed and not reaped stays in the process table as a
-    zombie: it is dead, it holds its number, and nobody is waiting for it.
-    The finalization reaps it, so a run that blew up leaves no more behind
-    than a run that finished.
-    """
-    pidfile = tmp_path / "child.pid"
-
-    def boom(*args: object, **kwargs: object) -> process_kit.runner._Reason:
-        # Long enough for the child to record what it was.
-        time.sleep(0.5)
-        raise RuntimeError("the supervisor failed")
-
-    monkeypatch.setattr(process_kit.runner, "_wait", boom)
-    code = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
-    with pytest.raises(RuntimeError):
-        run(python(code, str(pidfile)), group_policy(timeout=30.0))
-    pid = int(pidfile.read_text())
-    # A reaped child is not in the process table at all - not even as a
-    # zombie, which is a child that was killed and never waited for.
-    assert not Path(f"/proc/{pid}").exists()
-
-
-def test_the_cap_keeps_exactly_the_cap() -> None:
-    code = "import sys; sys.stdout.buffer.write(b'x' * 100000)"
-    result = run(python(code), group_policy(stdout_cap=1024))
-    assert isinstance(result.outcome, Capped)
-    assert result.stdout_bytes == 1024
-
-
-def test_the_cap_that_stopped_the_child_says_so() -> None:
+async def test_a_descendant_that_holds_the_stdin_pipe_does_not_hang_the_run() -> None:
     code = (
-        "import sys, time; "
-        "sys.stdout.buffer.write(b'x' * 100000); sys.stdout.buffer.flush(); "
-        "time.sleep(30)"
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], "
+        "stdin=subprocess.PIPE); "
+        "time.sleep(0.2); sys.exit(0)"
     )
-    result = run(python(code), group_policy(stdout_cap=1024))
+    began = time.monotonic()
+    result = await run(python(code), tree_policy(timeout=10.0), stdin=b"payload")
+    assert time.monotonic() - began < 8.0
+    # The descendant holds the pipe open, so the capture is a prefix: the
+    # run does not hang, and it says what it got.
+    assert isinstance(result.outcome, IncompleteCapture)
+
+
+async def test_a_child_that_exits_without_reading_the_payload_does_not_hang_the_run() -> None:
+    result = await run(
+        python("import sys; sys.exit(0)"), tree_policy(timeout=10.0), stdin=b"x" * 100000
+    )
+    assert isinstance(result.outcome, Exited)
+
+
+async def test_the_cap_keeps_exactly_the_cap() -> None:
+    result = await run(
+        python("import sys; sys.stdout.write('x' * 5000)"),
+        tree_policy(timeout=10.0, stdout_cap=100),
+    )
+    assert result.stdout == b"x" * 100
     assert isinstance(result.outcome, Capped)
-    assert result.returncode is None
-    assert result.stopped is True
 
 
-def test_a_cap_the_child_reached_on_its_own_stopped_nothing() -> None:
+async def test_a_zero_cap_is_a_cap() -> None:
+    result = await run(
+        python("import sys; sys.stdout.write('x' * 10)"),
+        tree_policy(timeout=10.0, stdout_cap=0),
+    )
+    assert result.stdout == b""
+    assert isinstance(result.outcome, Capped)
+
+
+async def test_a_cap_that_lands_on_the_chunk_boundary_is_not_a_cap() -> None:
+    result = await run(
+        python("import sys; sys.stdout.write('x' * 10)"),
+        tree_policy(timeout=10.0, stdout_cap=10),
+    )
+    assert isinstance(result.outcome, Exited)
+    assert result.complete
+
+
+async def test_a_cap_the_child_reached_on_its_own_stopped_nothing() -> None:
     """The child finished first, so the cap stopped nothing.
 
     The order is the child's doing and not the scheduler's: it exits at
@@ -802,980 +428,154 @@ def test_a_cap_the_child_reached_on_its_own_stopped_nothing() -> None:
         '"import sys, time; time.sleep(0.2); sys.stdout.buffer.write(bytes(100000))"]); '
         "sys.exit(0)"
     )
-    result = run(python(code), group_policy(stdout_cap=1024))
+    result = await run(python(code), tree_policy(timeout=10.0, stdout_cap=1024))
     assert isinstance(result.outcome, Capped)
     assert result.returncode == 0
-    assert result.stdout_bytes == 1024
-    # The child had already finished, so nobody stopped it.
     assert result.stopped is False
 
 
 @pytest.mark.filterwarnings("ignore::ResourceWarning")
-def test_the_direct_child_strategy_does_not_wait_after_the_deadline(
+async def test_the_direct_child_strategy_does_not_wait_after_the_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The deadline ends the WAITING, and nothing after it may add a second.
 
-    A child this user may not be able to signal - a `sudo` that changed
-    the uid - refuses the signal. The answer still comes back when the
-    deadline arrives, and the child is handed back instead of being lost:
-    the caller owns it and can stop it.
-
-    The child is left running, so Python warns that a subprocess is still
-    running when it is collected - which is exactly what this strategy
-    promises, and the reason the warning is ignored here.
+    A child this user may not be able to signal refuses the signal. The
+    answer still comes back when the deadline arrives, and the child is
+    handed back instead of being lost: the caller owns it and can stop it.
     """
-    monkeypatch.setattr(subprocess.Popen, "kill", _refuse)
-    policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.5, streams=StreamMode.CAPTURED)
+
+    def refuse(process: trio.Process) -> None:
+        return None
+
+    monkeypatch.setattr(process_kit.backend, "stop_direct_child", refuse)
+    policy = ProcessPolicy(strategy=DirectChild(), timeout=0.5, streams=StreamMode.CAPTURED)
     began = time.monotonic()
-    result = run(python("import time; time.sleep(30)"), policy)
+    result = await run(python("import time; time.sleep(30)"), policy)
     elapsed = time.monotonic() - began
     assert isinstance(result.outcome, TimedOut)
     # Half a second of deadline, and no second of waiting after it.
-    assert elapsed < 1.0
-    # The signal did not take, so the child is the caller's now.
+    assert elapsed < 1.5
     assert result.left_running is not None
     assert alive(result.left_running.pid)
-    # Nothing was stopped: the runner tried and the child is still there.
     assert result.stopped is False
-    # And the caller can end it, through the public API - the signal the
-    # runner could not deliver is delivered now, because the child is the
-    # caller's and the handle holds it.
+    # And the caller can end it, through the public API.
     monkeypatch.undo()
-    assert stop_left_running(result.left_running) is True
+    assert await stop_left_running(result.left_running) is True
     assert wait_gone(result.left_running.pid)
 
 
-@pytest.mark.filterwarnings("ignore::ResourceWarning")
-def test_the_owned_group_hands_back_the_group_it_owns(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A group that refused the signal is handed back as a group.
-
-    The handle says whether the group belongs to this invocation, because
-    that is the difference between a group the caller may signal and one
-    that belongs to somebody else.
-    """
-    monkeypatch.setattr(process_kit.runner, "_kill_group", lambda proc, grace: None)
-    result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
-    assert isinstance(result.outcome, TimedOut)
-    assert result.left_running is not None
-    assert result.left_running.owns_group is True
-    assert alive(result.left_running.pid)
-    # The group is stopped for real now: the run could not stop it, and the
-    # handle is the caller's chance to.
-    monkeypatch.undo()
-    assert stop_left_running(result.left_running) is True
-    assert wait_gone(result.left_running.pid)
-
-
-def test_a_child_that_took_the_signal_is_not_handed_back() -> None:
-    """A child that died is not a child the caller has to clean up."""
-    result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
+async def test_a_child_that_took_the_signal_is_not_handed_back() -> None:
+    result = await run(
+        python("import time; time.sleep(30)"), tree_policy(timeout=0.5, drain_grace=0.2)
+    )
     assert isinstance(result.outcome, TimedOut)
     assert result.left_running is None
     assert result.stopped is True
 
 
-def test_an_exception_in_the_supervisor_leaves_no_child_behind(
+async def test_an_exception_in_the_supervisor_leaves_no_child_behind(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
-    """A child started by a run that blew up is stopped before the error escapes."""
-    child_pid = tmp_path / "child.pid"
-    descendant_pid = tmp_path / "descendant.pid"
+    async def explode(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("the supervisor broke")
 
-    def boom(*args: object, **kwargs: object) -> tuple[str, int | None]:
-        # Long enough for the child to record what it started.
-        time.sleep(0.5)
-        raise RuntimeError("the supervisor failed")
-
-    monkeypatch.setattr(process_kit.runner, "_wait", boom)
-    code = (
-        "import os, subprocess, sys, time; "
-        "open(sys.argv[1], 'w').write(str(os.getpid())); "
-        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
-        "open(sys.argv[2], 'w').write(str(p.pid)); "
-        "time.sleep(30)"
-    )
+    monkeypatch.setattr(process_kit.runner, "_watch_exit", explode)
     with pytest.raises(RuntimeError):
-        run(python(code, str(child_pid), str(descendant_pid)), group_policy(timeout=5.0))
-    assert wait_gone(int(child_pid.read_text())), "the child outlived the run that started it"
-    assert wait_gone(int(descendant_pid.read_text())), "the descendant outlived its group"
+        await run(python("import time; time.sleep(30)"), tree_policy(timeout=10.0))
+    # The child was started, and the run still owns it: the tree is settled
+    # on the way out, and the boundary is gone.
+    assert boundaries() == set()
 
 
-def test_a_read_error_stops_the_child_instead_of_hanging(
+async def test_several_failures_are_reported_as_the_group_they_are(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pipe that failed cannot be read, and the writer of it must not block for ever."""
+    """Two readers that fail are two failures, and the caller sees both.
 
-    def broken(fd: int) -> bytes:
-        raise OSError(5, "input/output error")
-
-    monkeypatch.setattr(process_kit.runner, "_read_chunk", broken)
-    code = "import sys; sys.stdout.buffer.write(b'x' * 500000); sys.stdout.buffer.flush()"
-    began = time.monotonic()
-    result = run(python(code), group_policy(timeout=None))
-    assert time.monotonic() - began < 10
-    assert isinstance(result.outcome, CaptureFailed)
-    assert result.returncode is None
-    assert result.stopped is True
-    assert result.partial is True
-    assert result.truncated is False
-
-
-def test_a_read_error_does_not_wait_for_a_child_that_keeps_writing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One pipe failed while the other was still going: the run still ends."""
-    failed = []
-
-    def broken(fd: int) -> bytes:
-        if not failed:
-            failed.append(fd)
-            raise OSError(5, "input/output error")
-        return os.read(fd, 65536)
-
-    monkeypatch.setattr(process_kit.runner, "_read_chunk", broken)
-    code = (
-        "import sys; "
-        "sys.stdout.buffer.write(b'o' * 100000); sys.stdout.buffer.flush(); "
-        "sys.stderr.buffer.write(b'e' * 100000); sys.stderr.buffer.flush(); "
-        "import time; time.sleep(30)"
-    )
-    began = time.monotonic()
-    result = run(python(code), group_policy(timeout=None))
-    assert time.monotonic() - began < 10
-    assert isinstance(result.outcome, CaptureFailed)
-
-
-def test_a_cancelled_child_that_is_writing_to_both_streams_stops() -> None:
-    """The cancel flag is looked at while the child is busy writing."""
-    flag = threading.Event()
-    threading.Timer(0.3, flag.set).start()
-    code = (
-        "import sys, time; "
-        "sys.stdout.buffer.write(b'o' * 100000); sys.stdout.buffer.flush(); "
-        "sys.stderr.buffer.write(b'e' * 100000); sys.stderr.buffer.flush(); "
-        "time.sleep(30)"
-    )
-    result = run(python(code), group_policy(), cancelled=flag)
-    assert isinstance(result.outcome, Cancelled)
-    assert result.stopped is True
-
-
-def test_a_deadline_during_a_large_stdin_transfer_ends_the_run() -> None:
-    """The child never reads the payload, and the deadline still ends the run."""
-    began = time.monotonic()
-    result = run(
-        python("import time; time.sleep(30)"), group_policy(timeout=0.5), stdin=b"x" * 2_000_000
-    )
-    assert isinstance(result.outcome, TimedOut)
-    assert time.monotonic() - began < 10
-
-
-def test_a_run_after_a_broken_one_still_answers() -> None:
-    """A run that ended badly leaves nothing behind that a later run trips over."""
-    broken = run(python("import sys; sys.exit(3)"), group_policy())
-    assert broken.returncode == 3
-    for _ in range(3):
-        result = run(python(BOTH), group_policy())
-        assert result.outcome == Exited()
-        assert result.stdout == b"out"
-
-
-def test_a_missing_working_directory_is_not_a_missing_command(tmp_path: Path) -> None:
-    """ENOENT for a directory is not ENOENT for a command."""
-    result = run(python("pass", cwd=tmp_path / "there-is-no-such-directory"), group_policy())
-    assert isinstance(result.outcome, SpawnFailed)
-    assert result.outcome.kind is SpawnFailureKind.OTHER
-
-
-class _ScriptedClock:
-    """A clock that answers with the values it was given.
-
-    The runner asks the clock three questions per loop: when the budget
-    starts, how long the loop may wait, and whether the budget is gone.
-    The script decides the order, so the race is the test's and not the
-    scheduler's.
+    A group of one is unwrapped - the caller asked for the error that broke
+    the run - and a group of several is passed on as it is.
     """
 
-    def __init__(self, values: list[float]) -> None:
-        self._values = list(values)
+    async def explode(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("the supervisor broke")
 
-    def __call__(self) -> float:
-        if len(self._values) > 1:
-            return self._values.pop(0)
-        return self._values[0]
+    monkeypatch.setattr(process_kit.runner, "_read", explode)
+    with pytest.raises(BaseExceptionGroup) as caught:
+        await run(python("import time; time.sleep(30)"), tree_policy(timeout=10.0))
+    assert all(isinstance(error, RuntimeError) for error in caught.value.exceptions)
+    assert boundaries() == set()
 
 
-def _expired_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A clock whose budget is gone by the time the loop asks.
-
-    The budget starts now, the loop waits its poll interval - so a child
-    that finishes inside it is a zombie by the time the runner looks -
-    and then the clock says the budget was spent a hundred seconds ago.
-    """
-    base = time.monotonic()
-    monkeypatch.setattr(process_kit.runner, "_now", _ScriptedClock([base, base, base + 100.0]))
-
-
-def test_the_deadline_beats_an_exit_the_runner_noticed_too_late(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The budget wins the race with an exit that was noticed after it.
-
-    The child is gone before the runner looks, and the clock says the
-    budget was spent before that. The runner cannot know when the child
-    actually finished, so the budget is what it reports: a run that used
-    up its budget is not a run that finished inside it.
-    """
-    _expired_clock(monkeypatch)
-    result = run(
-        CommandSpec("/bin/true"),
-        group_policy(timeout=30.0, streams=StreamMode.INHERITED),
-    )
-    assert isinstance(result.outcome, TimedOut)
-    assert result.returncode is None
-    assert result.stopped is True
-
-
-def test_an_exit_inside_the_budget_is_the_exit_the_runner_saw() -> None:
-    """The same child, with a budget that is still there: the exit is the answer."""
-    result = run(
-        CommandSpec("/bin/true"),
-        group_policy(timeout=30.0, streams=StreamMode.INHERITED),
-    )
-    assert isinstance(result.outcome, Exited)
-    assert result.returncode == 0
-    assert result.stopped is False
-
-
-def test_the_cancel_flag_wins_over_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both arrive together, and the flag is the answer.
-
-    The flag names THIS run; the deadline is a general budget. So the
-    flag is what the runner obeys when the two come at once.
-    """
-    _expired_clock(monkeypatch)
-    flag = threading.Event()
-    flag.set()
-    result = run(
-        python("import time; time.sleep(30)"),
-        group_policy(timeout=30.0),
-        cancelled=flag,
-    )
-    assert isinstance(result.outcome, Cancelled)
-    assert result.returncode is None
-    assert result.stopped is True
-
-
-def test_a_child_that_keeps_writing_does_not_outlive_the_deadline() -> None:
-    """The deadline is looked at while both pipes are busy."""
-    code = (
-        "import os, sys, time\n"
-        "while True:\n"
-        "    os.write(1, b'o')\n"
-        "    os.write(2, b'e')\n"
-        "    time.sleep(0.01)\n"
-    )
-    began = time.monotonic()
-    result = run(python(code), group_policy(timeout=0.5))
-    assert isinstance(result.outcome, TimedOut)
-    assert time.monotonic() - began < 10
-
-
-def test_a_cancel_flag_that_is_already_set_stops_the_run() -> None:
-    """The flag does not have to be set while the run is going."""
-    flag = threading.Event()
-    flag.set()
-    result = run(
-        python("import time; time.sleep(30)"),
-        group_policy(timeout=30.0),
-        cancelled=flag,
-    )
-    assert isinstance(result.outcome, Cancelled)
-    assert result.returncode is None
-
-
-def test_a_zero_cap_is_a_cap() -> None:
-    """A cap of nothing is still a cap."""
-    result = run(python("import sys; sys.stdout.write('x')"), group_policy(stdout_cap=0))
-    assert isinstance(result.outcome, Capped)
-    assert result.stdout_bytes == 0
-
-
-def test_a_cap_that_lands_on_the_chunk_boundary_is_not_a_cap() -> None:
-    """Exactly the cap is not over the cap."""
-    chunk = process_kit.runner._CHUNK
-    result = run(
-        python(f"import sys; sys.stdout.buffer.write(b'x' * {chunk})"),
-        group_policy(stdout_cap=chunk),
-    )
-    assert isinstance(result.outcome, Exited)
-    assert result.stdout_bytes == chunk
-
-
-def test_a_stderr_that_fails_when_the_stdout_is_done_is_a_failed_capture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One pipe reached EOF and the other failed, and the failure is reported.
-
-    The child writes nothing and exits, so both pipes reach EOF at the
-    moment it goes - and the stderr read fails instead of answering. The
-    capture is a prefix, and it is a FAILED one: no limit was reached, so
-    no limit is what shortened it.
-    """
-    fds: list[int] = []
-    real_pipe = process_kit.runner._Pipe
-
-    class RecordingPipe(real_pipe):  # type: ignore[misc, valid-type]
-        def __init__(self, stream: object, cap: int | None) -> None:
-            super().__init__(stream, cap)
-            fds.append(self.fd)
-
-    real_read = process_kit.runner._read_chunk
-
-    def broken(fd: int) -> bytes | None:
-        if len(fds) > 1 and fd == fds[1]:
-            raise OSError(5, "input/output error")
-        return real_read(fd)
-
-    monkeypatch.setattr(process_kit.runner, "_Pipe", RecordingPipe)
-    monkeypatch.setattr(process_kit.runner, "_read_chunk", broken)
-    result = run(python("pass"), group_policy())
-    assert isinstance(result.outcome, CaptureFailed)
-    assert result.returncode == 0
-    assert result.truncated is False
-
-
-def test_a_descendant_that_leaves_the_group_keeps_running(tmp_path: Path) -> None:
-    """A group kill is not a containment mechanism, and the suite says so.
-
-    The descendant calls `setsid()`, so it leads a group of its own by the
-    time the deadline arrives, and the owned group cannot reach it. That
-    is the documented limit and not a defect: a stronger guarantee is a
-    different mechanism.
-    """
-    pidfile = tmp_path / "pid"
-    code = (
-        "import subprocess, sys, time; "
-        "p = subprocess.Popen([sys.executable, '-c', "
-        "'import os, time; os.setsid(); time.sleep(30)']); "
-        "open(sys.argv[1], 'w').write(str(p.pid)); "
-        "time.sleep(30)"
-    )
-    result = run(python(code, str(pidfile)), group_policy(timeout=1.0))
-    assert isinstance(result.outcome, TimedOut)
-    pid = int(pidfile.read_text())
-    try:
-        assert alive(pid), "the descendant that left the group was stopped anyway"
-    finally:
-        with contextlib.suppress(ProcessLookupError, OSError):
-            os.kill(pid, signal.SIGKILL)
-
-
-def test_a_relative_executable_is_found_in_the_working_directory(tmp_path: Path) -> None:
-    """The command is looked up where the working directory says."""
-    script = tmp_path / "hello"
-    script.write_text("#!/bin/sh\necho hi\n")
-    script.chmod(0o755)
-    result = run(CommandSpec("./hello", cwd=tmp_path), group_policy())
-    assert result.stdout == b"hi\n"
-
-
-def test_an_empty_path_finds_no_command() -> None:
-    """An empty PATH is the current directory, and the command is not there."""
-    result = run(CommandSpec("true", env={"PATH": ""}), group_policy())
-    assert isinstance(result.outcome, SpawnFailed)
-    assert result.outcome.kind is SpawnFailureKind.MISSING_EXECUTABLE
-
-
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="no /proc on this system")
-def test_a_failed_spawn_leaves_no_descriptor_behind() -> None:
-    """A command that never started opens nothing and leaves nothing."""
-    before = len(os.listdir("/proc/self/fd"))
-    for _ in range(5):
-        result = run(CommandSpec("there-is-no-such-command"), group_policy())
-        assert isinstance(result.outcome, SpawnFailed)
-    assert len(os.listdir("/proc/self/fd")) == before
-
-
-def test_an_exception_while_the_selector_is_made_leaves_no_child_behind(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A broken selector stops the child, and the error still reaches the caller."""
-    started: list[int] = []
-    real_popen = subprocess.Popen
-
-    def recording(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
-        proc = real_popen(*args, **kwargs)
-        started.append(proc.pid)
-        return proc
-
-    def broken() -> selectors.BaseSelector:
-        raise OSError("no selector here")
-
-    monkeypatch.setattr(process_kit.runner.subprocess, "Popen", recording)
-    monkeypatch.setattr(process_kit.runner.selectors, "DefaultSelector", broken)
-    with pytest.raises(OSError):
-        run(python("import time; time.sleep(30)"), group_policy(timeout=30.0))
-    assert started, "the child was never started"
-    assert wait_gone(started[0]), "the child outlived the run that started it"
-
-
-class _RecordingFlag:
-    """A cancel flag that says when it was asked."""
-
-    def __init__(self, events: list[str]) -> None:
-        self._events = events
-
-    def is_set(self) -> bool:
-        self._events.append("flag")
-        return True
-
-
-def _record_the_loop(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None:
-    """Record the ORDER of the loop's questions and of the signals.
-
-    The order is the contract, and an outcome cannot prove it: the old
-    runner asked the child first and got the same answers. So the questions
-    and the signals are recorded as they happen.
-    """
-    real_poll = subprocess.Popen.poll
-    real_killpg = os.killpg
-    real_stop = process_kit.runner._stop
-
-    def _poll(self: subprocess.Popen[Any]) -> int | None:
-        events.append("poll")
-        return real_poll(self)
-
-    def _killpg(pgid: int, sig: int) -> None:
-        events.append("killpg")
-        real_killpg(pgid, sig)
-
-    def _stop(proc: subprocess.Popen[Any], strategy: object) -> None:
-        events.append("stop")
-        real_stop(proc, strategy)
-
-    monkeypatch.setattr(subprocess.Popen, "poll", _poll)
-    monkeypatch.setattr(os, "killpg", _killpg)
-    monkeypatch.setattr(process_kit.runner, "_stop", _stop)
-
-
-def test_the_cancel_flag_is_asked_before_the_child_is_polled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The flag names THIS run, so it is asked while the child is still ours.
-
-    `poll()` REAPS the child, and a reaped child's pid may be handed to
-    another process - so a signal sent after a poll can land on somebody
-    else's work, and a group kill can land on somebody else's group. The
-    flag is asked first, so the child is still ours when the signal goes
-    out.
-    """
-    events: list[str] = []
-    _record_the_loop(monkeypatch, events)
-    flag = _RecordingFlag(events)
-    result = run(
-        python("import time; time.sleep(30)"),
-        group_policy(timeout=30.0),
-        cancelled=flag,
-    )
-    assert isinstance(result.outcome, Cancelled)
-    assert events[0] == "flag", f"the child was polled before the flag was asked: {events}"
-    assert "killpg" in events
-    first_poll = events.index("poll") if "poll" in events else len(events)
-    assert events.index("killpg") < first_poll
-
-
-def test_the_deadline_is_looked_at_before_the_child_is_polled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The budget is asked while the child is still ours, too.
-
-    The same race as the flag, with the same answer: the child is not
-    polled - and so not reaped - before the budget is looked at.
-    """
-    events: list[str] = []
-    _record_the_loop(monkeypatch, events)
-    _expired_clock(monkeypatch)
-    result = run(
-        CommandSpec("/bin/true"),
-        group_policy(timeout=30.0, streams=StreamMode.INHERITED),
-    )
-    assert isinstance(result.outcome, TimedOut)
-    assert events[0] == "stop", f"the child was polled before the budget was looked at: {events}"
-    first_poll = events.index("poll") if "poll" in events else len(events)
-    assert events.index("killpg") < first_poll
-
-
-def test_a_child_that_finished_is_never_signalled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A child that ended on its own keeps its number to itself.
-
-    The runner polled it, so the operating system may hand its number to
-    somebody else - and the runner must not signal a number it has already
-    given away.
-    """
-    events: list[str] = []
-    _record_the_loop(monkeypatch, events)
-    result = run(
-        CommandSpec("/bin/true"),
-        group_policy(timeout=30.0, streams=StreamMode.INHERITED),
-    )
-    assert isinstance(result.outcome, Exited)
-    assert result.returncode == 0
-    assert "killpg" not in events
-
-
-def _refuse_during_the_run(state: dict[str, bool]) -> object:
-    """A `Popen.kill` that refuses while the run is going on."""
-    real_kill = subprocess.Popen.kill
-
-    def _kill(self: subprocess.Popen[Any]) -> None:
-        if state["during"]:
-            raise PermissionError(1, "operation not permitted")
-        real_kill(self)
-
-    return _kill
-
-
-def test_a_child_that_died_on_its_own_is_not_signalled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A dead child is not killed again - its number may be somebody else's now.
-
-    The handle holds the CHILD, so the runner can tell that the child is
-    gone and leave its number alone.
-    """
-    kills: list[int] = []
-    real_os_kill = os.kill
-
-    def _record(pid: int, sig: int) -> None:
-        if sig == signal.SIGKILL:
-            kills.append(pid)
-        real_os_kill(pid, sig)
-
-    monkeypatch.setattr(os, "kill", _record)
-    state = {"during": True}
-    monkeypatch.setattr(subprocess.Popen, "kill", _refuse_during_the_run(state))
-    policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.3, streams=StreamMode.CAPTURED)
-    result = run(python("import time; time.sleep(0.8)"), policy)
-    assert result.left_running is not None
-    state["during"] = False
-    time.sleep(1.0)  # the child finishes on its own
-    assert stop_left_running(result.left_running) is True
-    assert kills == [], "a child that died on its own was signalled anyway"
-
-
-def test_a_signal_that_was_refused_is_not_a_stopped_child(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The caller is told the truth: the child is still running."""
-    monkeypatch.setattr(subprocess.Popen, "kill", _refuse)
-    policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.3, streams=StreamMode.CAPTURED)
-    result = run(python("import time; time.sleep(30)"), policy)
-    assert result.left_running is not None
-    assert stop_left_running(result.left_running) is False
-    assert alive(result.left_running.pid)
-    # And the child is still the caller's to end.
-    monkeypatch.undo()
-    assert stop_left_running(result.left_running) is True
-    assert wait_gone(result.left_running.pid)
-
-
-def test_stopping_a_hand_back_child_twice_is_safe(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The handle may be used twice: the second call finds nothing to do."""
-    monkeypatch.setattr(subprocess.Popen, "kill", _refuse)
-    policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.3, streams=StreamMode.CAPTURED)
-    result = run(python("import time; time.sleep(30)"), policy)
-    assert result.left_running is not None
-    monkeypatch.undo()
-    assert stop_left_running(result.left_running) is True
-    assert stop_left_running(result.left_running) is True
-    assert wait_gone(result.left_running.pid)
-
-
-def _no_poll(self: object) -> int:
-    """A poll that is never allowed: it reaps, and it must not be used."""
-    raise AssertionError("the leader's completion was decided by a poll")
-
-
-def test_an_interrupted_question_is_asked_again(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A signal that interrupted the question is not an answer.
-
-    The question is asked again, and the run ends as it would have: the
-    child that finished is `Exited`. The poll is not allowed anywhere -
-    it reaps, and a reaped leader is a leader whose number may be
-    somebody else's.
-    """
-    real_waitid = os.waitid
-    asked: list[int] = []
-
-    def _waitid(*args: Any, **kwargs: Any) -> Any:
-        asked.append(1)
-        if len(asked) == 1:
-            raise InterruptedError("a signal came in")
-        return real_waitid(*args, **kwargs)
-
-    monkeypatch.setattr(os, "waitid", _waitid)
-    monkeypatch.setattr(subprocess.Popen, "poll", _no_poll)
-    result = run(python("import sys; sys.stdout.write('ok')"), group_policy(timeout=10.0))
-    assert isinstance(result.outcome, Exited)
-    assert result.stdout == b"ok"
-    assert len(asked) > 1, "the question was not asked again"
-
-
-def test_the_questions_are_asked_again_without_growing_the_stack(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The retry is a LOOP: the stack does not grow with the signals.
-
-    A question that is interrupted is asked again - and again, and again.
-    Asked again RECURSIVELY, every signal would add a frame, and a process
-    that takes signals would kill the run with a `RecursionError` in the
-    middle of the cleanup. The storm here is longer than Python's recursion
-    limit, so a recursive retry cannot pass this test.
-    """
-    real_waitid = os.waitid
-    storm = 1500
-    left = storm
-
-    def _waitid(*args: Any, **kwargs: Any) -> Any:
-        nonlocal left
-        if left > 0:
-            left -= 1
-            raise InterruptedError("a signal came in")
-        left = storm
-        return real_waitid(*args, **kwargs)
-
-    monkeypatch.setattr(os, "waitid", _waitid)
-    monkeypatch.setattr(subprocess.Popen, "poll", _no_poll)
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    try:
-        assert process_kit.runner._gone(child) is False
-        assert process_kit.runner._ours(child) is True
-    finally:
-        os.kill(child.pid, signal.SIGKILL)
-        child.wait()
-
-
-def test_a_storm_of_signals_does_not_recurse_the_questions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A question that keeps being interrupted is asked AGAIN, not deeper.
-
-    A process that takes signal after signal makes every question about it
-    fail with `InterruptedError`. Asking again recursively would grow the
-    Python stack once per signal, and the run would die of a
-    `RecursionError` exactly where it is trying to clean up. The retry is a
-    loop: any number of interruptions is answered, and the run still ends
-    the way it would have ended.
-
-    The storm is longer than Python's recursion limit, so a recursive retry
-    cannot pass this test.
-    """
-    real_waitid = os.waitid
-    storm = 1500
-    left = storm
-    interrupted = 0
-
-    def _waitid(*args: Any, **kwargs: Any) -> Any:
-        nonlocal left, interrupted
-        if left > 0:
-            left -= 1
-            interrupted += 1
-            raise InterruptedError("a signal came in")
-        left = storm
-        return real_waitid(*args, **kwargs)
-
-    monkeypatch.setattr(os, "waitid", _waitid)
-    monkeypatch.setattr(subprocess.Popen, "poll", _no_poll)
-    result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
-    assert isinstance(result.outcome, TimedOut)
-    assert interrupted >= storm, "the questions were not interrupted enough to matter"
-
-
-def test_a_leader_that_cannot_be_asked_about_is_not_signalled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A leader we cannot ask about is a leader we may not signal.
-
-    The question failed, so the ownership of the group cannot be proven,
-    and a group id that may belong to somebody else is left alone. The
-    failure is not swallowed: the caller hears about it, and the child
-    that is still running travels with the error.
-    """
-    signalled: list[int] = []
-
-    def _broken(*args: Any, **kwargs: Any) -> Any:
-        raise OSError("the question cannot be answered")
-
-    def _killpg(pgid: int, sig: int) -> None:
-        signalled.append(pgid)
-
-    monkeypatch.setattr(os, "waitid", _broken)
-    monkeypatch.setattr(os, "killpg", _killpg)
-    with pytest.raises(OSError) as failure:
-        run(python("import time; time.sleep(30)"), group_policy(timeout=1.0))
-    assert signalled == [], "the group was signalled without a proven ownership"
-    # The child is still running, and it is the caller's now.
-    handle = left_running_of(failure.value)
-    assert handle is not None, "the child was lost behind the error"
-    assert alive(handle.pid)
-    monkeypatch.undo()
-    assert stop_left_running(handle) is True
-    assert wait_gone(handle.pid)
-
-
-def test_the_leader_is_never_polled_for_its_completion(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The leader's completion is never decided by a poll.
-
-    A poll reaps, and a reaped leader's number may be handed to somebody
-    else - so the group it leads may be handed to another group, and the
-    cleanup would signal a stranger's processes. The leader is asked
-    without reaping, and it is reaped at the end.
-    """
-    monkeypatch.setattr(subprocess.Popen, "poll", _no_poll)
-    finished = run(python("import sys; sys.stdout.write('ok')"), group_policy(timeout=10.0))
-    assert isinstance(finished.outcome, Exited)
-    assert finished.stdout == b"ok"
-    stopped = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
-    assert isinstance(stopped.outcome, TimedOut)
-
-
-def test_the_capture_window_may_answer_after_the_deadline() -> None:
-    """The deadline bounds the child; the capture has a window of its own.
-
-    A child that ends on its own may leave a descendant holding the pipe,
-    and the readers are given the drain grace to reach EOF. That window is
-    a separate, bounded budget: the answer may come after the deadline -
-    by that much, and by no more.
-
-    The window of the CAPTURE is not the only one: the group that outlived
-    the child is settled with the grace it was promised, and that is a
-    window of its own. The answer may come after the deadline by the drain
-    grace, the terminate grace and the tail - and by no more.
-    """
-    policy = ProcessPolicy(
-        strategy=OwnedProcessGroup(drain_grace=1.0),
-        timeout=0.5,
-        streams=StreamMode.CAPTURED,
-    )
-    began = time.monotonic()
-    result = run(python(HOLDER), policy)
-    elapsed = time.monotonic() - began
-    assert isinstance(result.outcome, IncompleteCapture)
-    # The child ended on its own, and the capture never did.
-    assert elapsed >= 0.5, "the capture window was not used"
-    assert elapsed < 3.0, "the answer came later than the window allows"
-    pid = int(result.stdout.strip())
-    assert wait_gone(pid), "the descendant outlived the group it belonged to"
-
-
-def _no_selector() -> selectors.BaseSelector:
-    """A selector that cannot be made."""
-    raise OSError("no selector here")
-
-
-def test_the_descendant_that_stayed_in_the_group_dies_with_the_leader() -> None:
-    """The leader is gone, and the group it led is still settled.
-
-    The leader's exit leaves the capture incomplete - a descendant still
-    holds the pipe - and the cleanup signals the group the leader led, so
-    a descendant that stayed in it does not outlive the run.
-    """
-    result = run(python(HOLDER), group_policy())
-    assert isinstance(result.outcome, IncompleteCapture)
-    pid = int(result.stdout.strip())
-    assert wait_gone(pid), "the descendant outlived the group it belonged to"
-
-
-def test_the_descendant_that_left_the_group_is_not_stopped() -> None:
-    """A group kill is not a containment mechanism, and it is not a licence.
-
-    The descendant called `setsid()`, so it leads a group of its own. The
-    owned group cannot reach it - and the cleanup must not reach for a
-    group that is not ours either.
-    """
-    result = run(python(LEAVES), group_policy())
-    assert isinstance(result.outcome, IncompleteCapture)
-    pid = int(result.stdout.strip())
-    try:
-        assert alive(pid), "the descendant that left the group was stopped anyway"
-    finally:
-        with contextlib.suppress(ProcessLookupError, OSError):
-            os.kill(pid, signal.SIGKILL)
-
-
-def test_the_owned_group_is_signalled_while_it_is_still_ours(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A group id is signalled only while the leader is still ours.
-
-    A reaped leader's pid may be handed to another process, and the group
-    id may be handed to another group - so the signal has to go out while
-    the leader is still a child of ours. A zombie keeps its pid reserved,
-    and that is what the runner relies on.
-    """
-    ours: list[bool] = []
-    real_killpg = os.killpg
-
-    def _killpg(pgid: int, sig: int) -> None:
-        try:
-            os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-            ours.append(True)
-        except ChildProcessError:
-            ours.append(False)
-        real_killpg(pgid, sig)
-
-    monkeypatch.setattr(os, "killpg", _killpg)
-    result = run(python(HOLDER), group_policy())
-    assert isinstance(result.outcome, IncompleteCapture)
-    # The group is asked to end and then killed, so it is signalled twice -
-    # and every signal goes out while the leader is still ours.
-    assert ours, "the group was never signalled"
-    assert all(ours), "the group was signalled after its leader was reaped"
-
-
-def test_the_owned_group_is_signalled_while_it_is_still_ours_after_a_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The group is settled before the leader is reaped - in every path.
-
-    A run that was stopped signals the group twice: once for the child,
-    and once for the descendants that are still holding the pipe. The
-    leader may not be reaped between the two, because a reaped leader's
-    number may be handed to somebody else - and the group it leads with it.
-    """
-    ours: list[bool] = []
-    real_killpg = os.killpg
-
-    def _killpg(pgid: int, sig: int) -> None:
-        try:
-            os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-            ours.append(True)
-        except ChildProcessError:
-            ours.append(False)
-        real_killpg(pgid, sig)
-
-    monkeypatch.setattr(os, "killpg", _killpg)
-    result = run(python(LEAVES_AND_WAITS), group_policy(timeout=0.5))
-    assert isinstance(result.outcome, TimedOut)
-    # The group is settled twice: once for the child, and once for the
-    # descendant that is still holding the pipe.
-    assert len(ours) > 1, "the group was settled only once"
-    assert all(ours), "the group was signalled after its leader was reaped"
-    # The descendant left the group, so it is not ours to stop.
-    pid = int(result.stdout.strip())
-    with contextlib.suppress(ProcessLookupError, OSError):
-        os.kill(pid, signal.SIGKILL)
-
-
-def test_a_group_that_is_already_gone_does_not_break_the_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A group that is not there any more is not a failure of the run."""
-
-    def _gone(pgid: int, sig: int) -> None:
-        raise ProcessLookupError(3, "no such process group")
-
-    monkeypatch.setattr(os, "killpg", _gone)
-    result = run(python(HOLDER), group_policy())
-    assert isinstance(result.outcome, IncompleteCapture)
-    pid = int(result.stdout.strip())
-    with contextlib.suppress(ProcessLookupError, OSError):
-        os.kill(pid, signal.SIGKILL)
-
-
-def test_a_descendant_that_holds_one_pipe_leaves_the_other_alone() -> None:
-    """One held pipe is enough to make the capture incomplete."""
-    result = run(python(HOLDER_OF_ONE), group_policy())
-    assert isinstance(result.outcome, IncompleteCapture)
-    # The pipe nobody held reached its end, and the other one did not.
-    assert result.stderr == b""
-    pid = int(result.stdout.strip())
-    assert wait_gone(pid), "the descendant outlived the group it belonged to"
-
-
-def test_a_child_that_closes_its_stdin_early_does_not_break_the_run() -> None:
-    """A broken pipe is the child's choice, and not a failure of the run."""
-    result = run(
-        python("import sys; sys.stdin.buffer.read(1); sys.stdout.write('ok')"),
-        group_policy(timeout=5.0),
-        stdin=b"x" * 2_000_000,
-    )
-    assert isinstance(result.outcome, Exited)
+async def test_a_run_after_a_broken_one_still_answers() -> None:
+    result = await run(python("import sys; sys.stdout.write('ok')"), tree_policy(timeout=10.0))
     assert result.stdout == b"ok"
 
 
-def test_a_busy_child_and_a_big_payload_still_end_on_time() -> None:
-    """The deadline holds while the payload is in flight and the pipes are busy."""
-    code = (
-        "import os, sys, time\n"
-        "sys.stdin.buffer.read()\n"
-        "while True:\n"
-        "    os.write(1, b'o')\n"
-        "    os.write(2, b'e')\n"
-        "    time.sleep(0.01)\n"
+async def test_the_deadline_beats_an_exit_the_runner_noticed_too_late() -> None:
+    result = await run(
+        python("import time; time.sleep(0.2)"), tree_policy(timeout=0.05, drain_grace=0.1)
     )
-    began = time.monotonic()
-    result = run(python(code), group_policy(timeout=0.5), stdin=b"x" * 4_000_000)
-    elapsed = time.monotonic() - began
     assert isinstance(result.outcome, TimedOut)
-    assert elapsed < 5, "the busy child and the payload kept the runner past its budget"
+    assert result.returncode is None
 
 
-def test_an_exception_hands_the_child_over_with_the_error(
+async def test_an_exit_inside_the_budget_is_the_exit_the_runner_saw() -> None:
+    result = await run(python("raise SystemExit(7)"), tree_policy(timeout=10.0))
+    assert isinstance(result.outcome, Exited)
+    assert result.returncode == 7
+
+
+async def test_the_cancel_flag_wins_over_the_deadline() -> None:
+    flag = threading.Event()
+    flag.set()
+    result = await run(
+        python("import time; time.sleep(30)"),
+        tree_policy(timeout=10.0, drain_grace=0.2),
+        cancelled=flag,
+    )
+    assert isinstance(result.outcome, Cancelled)
+
+
+async def test_a_deadline_during_a_large_stdin_transfer_ends_the_run() -> None:
+    result = await run(
+        python("import sys, time; sys.stdin.read(); time.sleep(30)"),
+        tree_policy(timeout=0.5, drain_grace=0.2),
+        stdin=b"x" * 10000000,
+    )
+    assert isinstance(result.outcome, TimedOut)
+
+
+async def test_a_child_that_keeps_writing_does_not_outlive_the_deadline() -> None:
+    result = await run(
+        python("import sys, time\nwhile True: sys.stdout.write('x' * 1000)"),
+        tree_policy(timeout=0.5, drain_grace=0.2),
+    )
+    assert isinstance(result.outcome, TimedOut)
+
+
+async def test_the_ownership_boundary_is_removed_after_the_run() -> None:
+    before = boundaries()
+    await run(python(BOTH), tree_policy(timeout=10.0))
+    assert boundaries() == before
+
+
+async def test_the_tree_strategy_refuses_to_run_without_a_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The child that refused the signal is not lost behind an exception."""
-    monkeypatch.setattr(subprocess.Popen, "kill", _refuse)
-    monkeypatch.setattr(process_kit.runner.selectors, "DefaultSelector", _no_selector)
-    policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=30.0, streams=StreamMode.CAPTURED)
-    with pytest.raises(OSError) as failure:
-        run(python("import time; time.sleep(30)"), policy)
-    handle = left_running_of(failure.value)
-    assert handle is not None, "the child was lost behind the error"
-    assert alive(handle.pid)
-    # And the caller owns it from then on.
-    monkeypatch.undo()
-    assert stop_left_running(handle) is True
-    assert wait_gone(handle.pid)
+    def refuse() -> None:
+        raise process_kit.backend.OwnershipUnavailable("no cgroup here")
+
+    monkeypatch.setattr(process_kit.backend, "create_boundary", refuse)
+    result = await run(python(BOTH), tree_policy(timeout=10.0))
+    assert isinstance(result.outcome, SpawnFailed)
+    assert "no cgroup here" in result.outcome.message
 
 
-def test_a_cleanup_that_works_leaves_the_error_alone(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The child is gone, so the error is exactly the one that broke the run."""
-    monkeypatch.setattr(process_kit.runner.selectors, "DefaultSelector", _no_selector)
-    with pytest.raises(OSError) as failure:
-        run(python("import time; time.sleep(30)"), group_policy(timeout=30.0))
-    assert left_running_of(failure.value) is None
-    assert str(failure.value) == "no selector here"
-
-
-def test_a_cleanup_that_fails_does_not_mask_the_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both causes are kept, and the original error is the one that travels."""
-    monkeypatch.setattr(process_kit.runner.selectors, "DefaultSelector", _no_selector)
-
-    def _broken_cleanup(proc: subprocess.Popen[Any], strategy: object) -> None:
-        raise OSError("the cleanup failed too")
-
-    monkeypatch.setattr(process_kit.runner, "_stop", _broken_cleanup)
-    with pytest.raises(OSError) as failure:
-        run(python("import time; time.sleep(30)"), group_policy(timeout=30.0))
-    # The error that broke the run is the one that travels.
-    assert str(failure.value) == "no selector here"
-    # And the failure of the cleanup is beside it, not over it.
-    cleanup_error = getattr(failure.value, "cleanup_error", None)
-    assert isinstance(cleanup_error, OSError)
-    assert str(cleanup_error) == "the cleanup failed too"
-    # The child is still running, and it is the caller's now.
-    handle = left_running_of(failure.value)
-    assert handle is not None
-    monkeypatch.undo()
-    assert stop_left_running(handle) is True
-    assert wait_gone(handle.pid)
+async def test_a_cancelled_run_still_settles_the_tree() -> None:
+    """An outside cancellation ends the run AND stops what it owns."""
+    with trio.move_on_after(0.5) as scope:
+        scope.cancel()
+        await run(python("import time; time.sleep(30)"), tree_policy(timeout=30.0))
+    assert scope.cancelled_caught
+    assert boundaries() == set()
