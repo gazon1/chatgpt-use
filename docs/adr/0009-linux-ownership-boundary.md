@@ -1,10 +1,18 @@
 # ADR 0009 — the Linux ownership boundary, and the async supervisor
 
-- **Status:** accepted
+- **Status:** superseded by ADR 0010 (the synchronous supervisor, the owned
+  process group, and no cgroup)
 - **Date:** 2026-12-08
 - **Builds on:** ADR 0006 (the policy), ADR 0007 (the package), ADR 0008 (the backend)
 - **Supersedes:** the "cgroups, a subreaper or a process reaper" paragraph of
   ADR 0008's *Rejected*, and ADR 0008's "the strategies keep their names".
+
+> **Superseded.** The cgroup v2 boundary and the Trio runtime of this
+> decision are both withdrawn. The library is synchronous and standard
+> library only, the ownership boundary is a POSIX process group, and a
+> group is not a tree - ADR 0010 says what replaced each part of this
+> decision and why. This document is kept as the record of the decision
+> that was tried.
 
 ## Context
 

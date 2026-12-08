@@ -12,12 +12,13 @@ it is caught where it is made.
 from __future__ import annotations
 
 import contextlib
+import subprocess
 import sys
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import Callable, Generator
 from dataclasses import FrozenInstanceError
+from typing import Any
 
 import pytest
-import trio
 
 from process_kit.result import (
     Cancelled,
@@ -201,56 +202,54 @@ def test_a_boolean_is_not_an_exit_status() -> None:
         RawResult(outcome=Exited(), returncode=True)
 
 
-@contextlib.asynccontextmanager
-async def _child() -> AsyncGenerator[trio.Process]:
+@contextlib.contextmanager
+def _child() -> Generator[subprocess.Popen[Any]]:
     """A real child process, to be the thing a handle holds."""
-    process = await trio.lowlevel.open_process(
-        [sys.executable, "-c", "import time; time.sleep(30)"]
-    )
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
-        yield process
+        yield proc
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            process.kill()
-        await process.wait()
+        proc.kill()
+        proc.wait()
 
 
-@pytest.mark.trio
-async def test_a_child_that_refused_the_signal_is_handed_back() -> None:
+def test_a_child_that_refused_the_signal_is_handed_back() -> None:
     """The child is still running, so nothing was stopped."""
-    async with _child() as proc:
-        result = RawResult(outcome=TimedOut(), left_running=LeftRunning(process=proc))
+    with _child() as proc:
+        result = RawResult(outcome=TimedOut(), left_running=LeftRunning(_process=proc))
         assert result.left_running is not None
         assert result.left_running.pid == proc.pid
-        assert result.left_running.owns_tree is False
+        # The handle is CLOSED: the process and the ownership of the group
+        # are not handed out, so a consumer cannot take the ownership away
+        # from the library and disagree with it about what the invocation
+        # owns.
+        assert not hasattr(result.left_running, "process")
+        assert not hasattr(result.left_running, "owns_group")
         # The runner tried to stop it and the child is still there: saying
         # the run was stopped would be a promise the runner cannot keep.
         assert result.stopped is False
         assert result.partial is True
 
 
-@pytest.mark.trio
-async def test_a_finished_run_may_not_carry_a_running_child() -> None:
+def test_a_finished_run_may_not_carry_a_running_child() -> None:
     """A child that chose its exit status is not running."""
-    async with _child() as proc:
+    with _child() as proc:
         with pytest.raises(ValueError):
-            RawResult(outcome=Exited(), returncode=0, left_running=LeftRunning(process=proc))
+            RawResult(outcome=Exited(), returncode=0, left_running=LeftRunning(_process=proc))
         with pytest.raises(ValueError):
             RawResult(
-                outcome=IncompleteCapture(), returncode=0, left_running=LeftRunning(process=proc)
+                outcome=IncompleteCapture(), returncode=0, left_running=LeftRunning(_process=proc)
             )
         with pytest.raises(ValueError):
             RawResult(
                 outcome=SpawnFailed(kind=SpawnFailureKind.OTHER),
-                left_running=LeftRunning(process=proc),
+                left_running=LeftRunning(_process=proc),
             )
 
 
-@pytest.mark.trio
-async def test_a_run_with_an_exit_status_may_not_carry_a_running_child() -> None:
-    async with _child() as proc:
-        with pytest.raises(ValueError):
-            RawResult(outcome=Capped(), returncode=0, left_running=LeftRunning(process=proc))
+def test_a_run_with_an_exit_status_may_not_carry_a_running_child() -> None:
+    with _child() as proc, pytest.raises(ValueError):
+        RawResult(outcome=Capped(), returncode=0, left_running=LeftRunning(_process=proc))
 
 
 def test_a_hand_back_that_is_not_a_hand_back_is_refused() -> None:
@@ -261,9 +260,9 @@ def test_a_hand_back_that_is_not_a_hand_back_is_refused() -> None:
 @pytest.mark.parametrize(
     "bad",
     [
-        lambda: LeftRunning(process="4321"),  # ty: ignore[invalid-argument-type]
-        lambda: LeftRunning(process=4321),  # ty: ignore[invalid-argument-type]
-        lambda: LeftRunning(process=None),  # ty: ignore[invalid-argument-type]
+        lambda: LeftRunning(_process="4321"),  # ty: ignore[invalid-argument-type]
+        lambda: LeftRunning(_process=4321),  # ty: ignore[invalid-argument-type]
+        lambda: LeftRunning(_process=None),  # ty: ignore[invalid-argument-type]
     ],
 )
 def test_a_handle_that_does_not_hold_a_process_is_refused(bad: Callable[[], LeftRunning]) -> None:
@@ -272,8 +271,6 @@ def test_a_handle_that_does_not_hold_a_process_is_refused(bad: Callable[[], Left
         bad()
 
 
-@pytest.mark.trio
-async def test_a_handle_that_could_not_say_who_owns_the_boundary_is_refused() -> None:
-    async with _child() as proc:
-        with pytest.raises(ValueError):
-            LeftRunning(process=proc, boundary="yes")  # ty: ignore[invalid-argument-type]
+def test_a_handle_that_could_not_say_who_owns_the_group_is_refused() -> None:
+    with _child() as proc, pytest.raises(ValueError):
+        LeftRunning(_process=proc, _owns_group="yes")  # ty: ignore[invalid-argument-type]

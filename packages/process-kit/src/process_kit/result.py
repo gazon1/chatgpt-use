@@ -40,11 +40,9 @@ on:
 from __future__ import annotations
 
 import enum
+import subprocess
 from dataclasses import dataclass
-
-import trio
-
-from .backend import Boundary
+from typing import Any
 
 __all__ = [
     "Cancelled",
@@ -178,59 +176,43 @@ class LeftRunning:
     not pretend the child is gone: a `TimedOut` that hides a live child is a
     promise the runner cannot keep.
 
-    So the child is HANDED BACK: the process the runner started, and the
-    ownership boundary it belongs to - the cgroup of the invocation, when
-    the invocation had one. `stop_left_running` stops it and reaps it, and
-    the caller owns the child until it does.
+    So the child is HANDED BACK: the process the runner started, and whether
+    the group it leads belongs to this invocation. `stop_left_running` stops
+    it and reaps it, and the caller owns the child until it does.
 
-    THE HANDLE IS ABOUT THE INVOCATION, AND NOT ABOUT THE LEADER ALONE. A
-    leader that ended is not the end of the tree it started: a descendant
-    may still be inside the boundary, and that descendant belongs to nobody
-    now. So a handle that carries a boundary is about the TREE, and it is
-    handed back even when the leader ended and chose its exit status - the
-    outcome says how the leader ended, and the handle says what is still
-    running.
+    THE HANDLE IS CLOSED. It carries the process and the ownership of the
+    group, and it does NOT hand them out: the process is not a public
+    attribute, and neither is the ownership. A consumer that gets the
+    process can signal it, wait for it, poll it and reap it - four ways to
+    take the ownership away from the library and to disagree with it about
+    what the invocation owns. The ONE operation the handle has is
+    `stop_left_running`, and the one thing it says is the child's own
+    number, for a caller that has to talk about it in a log line.
 
     THE HANDLE IS THE PROCESS, NOT A NUMBER THAT NAMES IT. A pid is not an
     identity: the operating system hands the number to somebody else as
     soon as the process is gone, and a handle that carried only a number
     could stop a stranger's process - or a stranger's whole group. So the
-    handle keeps the process itself AND THE DESCRIPTOR that refers to it:
-    the descriptor is what the signal goes out through, and the process
-    behind it is the one the runner started, whatever happened to its
-    number since.
+    handle keeps the process itself, and the process is NOT REAPED while the
+    handle holds it: the pid stays reserved, so there is nothing to reuse
+    and nothing to hit by accident.
     """
 
-    process: trio.Process
-    boundary: Boundary | None = None
-    pidfd: int | None = None
+    _process: subprocess.Popen[Any]
+    _owns_group: bool = False
 
     def __post_init__(self) -> None:
         """Refuse a handle that does not hold the process it names.
 
         The handle has to hold the very process the runner started - a name
-        or a number is not a process - and the boundary is either this
-        invocation's own or nothing: a caller that has to decide whether it
-        may signal a whole tree decides it on THIS value.
+        or a number is not a process - and the ownership of the group is a
+        yes or a no: a caller that has to decide whether it may signal a
+        group decides it on THIS value.
         """
-        if not isinstance(self.process, trio.Process):
+        if not isinstance(self._process, subprocess.Popen):
             raise ValueError("the handle holds the process the runner started")
-        if self.boundary is not None and not isinstance(self.boundary, Boundary):
-            raise ValueError("the boundary is an ownership boundary or nothing")
-        if self.pidfd is not None and (
-            not isinstance(self.pidfd, int) or isinstance(self.pidfd, bool) or self.pidfd < 0
-        ):
-            raise ValueError("the descriptor is a descriptor or nothing")
-
-    @property
-    def owns_tree(self) -> bool:
-        """Does this handle own a whole tree?
-
-        True when the invocation created the boundary the child is in, and
-        False for the direct-child strategy, which owns no boundary and
-        promises nothing about the descendants.
-        """
-        return self.boundary is not None
+        if not isinstance(self._owns_group, bool):
+            raise ValueError("the ownership of the group is a yes or a no")
 
     @property
     def pid(self) -> int:
@@ -239,7 +221,7 @@ class LeftRunning:
         It is the child's OWN number, read from the process itself, and
         not a copy that could outlive it and be handed to somebody else.
         """
-        return self.process.pid
+        return self._process.pid
 
 
 #: The closed set of ways a supervised run can end. There is no seventh kind
@@ -271,42 +253,18 @@ class RawResult:
     `stop_left_running`. It is `None` for every run that left nothing
     behind.
 
-    `cleanup_error` is a failure of the CLEANUP, and not of the run: the
-    ownership boundary that could not be removed, for instance. It is
-    reported beside the outcome and never over it - a run that timed out
-    does not become a successful run because its cleanup stumbled.
-
-    `cleanup_errors` are ALL the failures of the cleanup, in the order they
-    happened. `cleanup_error` is the FIRST of them - the cause the others
-    follow from - and a later failure never replaces it: the refusal of a
-    kill is the reason the boundary was left behind, and a report that only
-    said "the boundary is still there" would have lost the reason.
-
     The combinations the contract does not allow are REFUSED here, where the
     mistake is made, and not in every consumer that reads the result: an
     exited run always carries the child's own exit status, a run we stopped
     never carries one, a spawn failure carries neither an exit status nor
     any output, and a run that left a child running says so and says nothing
     else about it.
-
-    THE HANDLE IS ABOUT THE INVOCATION. A handle that carries a boundary is
-    about the TREE: the leader of a tree may have ended and chosen its exit
-    status while a descendant of the invocation is still inside the
-    boundary, and the caller owns that descendant from then on. So a tree
-    that is not over may be reported with the outcome of its leader - the
-    two are different facts, and the result carries both.
     """
 
     def __post_init__(self) -> None:
         """Refuse the combinations this contract does not allow."""
         if not isinstance(self.stdout, bytes) or not isinstance(self.stderr, bytes):
             raise ValueError("the captured output is bytes")
-        if self.cleanup_error is not None and not isinstance(self.cleanup_error, BaseException):
-            raise ValueError("the cleanup failure is an exception or nothing")
-        if not isinstance(self.cleanup_errors, tuple) or not all(
-            isinstance(error, BaseException) for error in self.cleanup_errors
-        ):
-            raise ValueError("the cleanup failures are exceptions")
         outcome = self.outcome
         if isinstance(outcome, Exited):
             _exit_status(self.returncode, "an exited run carries the child's own exit status")
@@ -335,29 +293,16 @@ class RawResult:
         if self.left_running is not None:
             if not isinstance(self.left_running, LeftRunning):
                 raise ValueError("the child that is still running is a LeftRunning or nothing")
-            if isinstance(outcome, SpawnFailed):
-                raise ValueError("a spawn that failed leaves no child running")
-            # THE HANDLE IS ABOUT THE INVOCATION, AND NOT ABOUT THE LEADER
-            # ALONE. A handle that carries a boundary is about the TREE: the
-            # leader may have ended and chosen its exit status while a
-            # descendant of the invocation is still inside the boundary, and
-            # that descendant belongs to nobody now. A handle without a
-            # boundary is about the child itself, and the rules of a child
-            # are the rules that have always been here.
-            tree = self.left_running.boundary is not None
-            if not tree:
-                if isinstance(outcome, Exited | IncompleteCapture):
-                    raise ValueError("a finished run leaves no child running")
-                if self.returncode is not None:
-                    raise ValueError("a child that chose its exit status is not running")
+            if isinstance(outcome, Exited | IncompleteCapture | SpawnFailed):
+                raise ValueError("a finished run leaves no child running")
+            if self.returncode is not None:
+                raise ValueError("a child that chose its exit status is not running")
 
     outcome: Outcome
     stdout: bytes = b""
     stderr: bytes = b""
     returncode: int | None = None
     left_running: LeftRunning | None = None
-    cleanup_error: BaseException | None = None
-    cleanup_errors: tuple[BaseException, ...] = ()
 
     @property
     def complete(self) -> bool:

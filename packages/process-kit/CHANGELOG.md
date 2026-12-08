@@ -14,169 +14,13 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A change that only fixes a bug, or only rewrites what the docs said, is a
   PATCH.
 
-## [0.3.0] - 2026-12-08
-
-The Linux ownership boundary and the async supervisor (ADR 0009). The
-contract is fixed before the code moves, and the code that follows it.
-
-### Added
-
-- The ownership boundary is a CGROUP v2, created for the invocation alone.
-  The parent is placed in it BEFORE it executes the command - the child
-  moves itself between the fork and the exec, so there is no window, not
-  even a short one, in which the command runs outside the boundary - and
-  every descendant the command creates inherits it. A descendant that calls
-  `setsid()` or `setpgid()` changes its session and its process group, and
-  it does NOT leave the boundary: a cgroup is a property of the PROCESS,
-  and a process group is a group a descendant can walk out of.
-- `process_kit.backend` asks the operating system the questions the runner
-  needs answered: is a boundary available here, can one be created, is it
-  empty, who is inside it, and how is it removed. The runner does not call
-  the operating system itself.
-- The adversarial process-tree suite: real trees of real processes, on
-  real boundaries - a parent that ends before its child, a child that
-  ignores SIGTERM, a grandchild that outlives both, a descendant that left
-  its session, a descendant that holds a pipe open, two invocations that run
-  side by side - and each case ends with the same check: no descendant, no
-  boundary and no descriptor left behind.
-- Every signal is addressed by a PIDFD - a descriptor that refers to the
-  PROCESS and not to its number - and the process behind the descriptor is
-  checked to be inside the boundary before the signal goes out. A number
-  that was read a moment ago may belong to somebody else by then, and the
-  cgroup does not change that.
-
-### Changed
-
-- The contract is LINUX ONLY, and it says so: one platform, one backend
-  module, no cross-platform abstraction and no backend registry.
-- The two strategies are renamed after what they keep: `DirectChildOnly` is
-  `DirectChild`, and `OwnedProcessGroup` is `OwnedProcessTree`. The owned
-  strategy owns a TREE and not a group: the boundary is a cgroup v2 created
-  for the invocation, the parent is placed in it BEFORE the command runs, and
-  a descendant that calls `setsid()` or `setpgid()` is still inside it.
-- The tree strategy REFUSES the spawn when the boundary cannot be created.
-  There is no fallback to a process group: a fallback that keeps the
-  promise's words and drops its meaning is worse than a refusal, because the
-  caller cannot see it. The direct-child strategy needs no cgroup and keeps
-  working without one.
-- The API is ASYNCHRONOUS: `run` is awaited, and the library never calls
-  `trio.run()` - the consumer owns the runtime. The selector loop, the
-  polling readers, the hand-written timers and the cancellation flag are
-  gone; Trio's readers, cancel scopes and nursery are what the runner uses.
-- The states are separate facts - the parent exited, the parent was reaped,
-  the boundary is empty, stdout reached EOF, stderr reached EOF, the readers
-  stopped - and the budgets are separate too: the execution deadline, the
-  graceful termination, the force termination, the reap, the pipe drain, the
-  reader shutdown and the boundary cleanup each have their own.
-- `RawResult.cleanup_error` - a failure of the CLEANUP, and not of the run:
-  a boundary that could not be removed is reported beside the outcome, and
-  never over it.
-- The child is placed into the boundary by the PARENT, through a gate: the
-  child starts as a small launcher that waits, the parent moves it into the
-  boundary and only then lets it execute the command. The fork runs no
-  Python code, so a callback after the fork cannot hang in a mutex that
-  another thread was holding.
-- The emptiness of a boundary is asked of the kernel's own `cgroup.events`:
-  the kernel does not list a process that ended and was not reaped, so a
-  boundary that holds only a zombie is empty and can be removed.
-- The force kill is the kernel's own `cgroup.kill` and NOTHING ELSE, and
-  the capability is asked of the boundary that is used - not of the cgroup
-  of the caller. A sweep of the members, one process at a time, is safe
-  against a reused number and is a different mechanism with a different
-  promise: a process
-  that forks during the sweep may survive it. So a host whose kernel has no
-  `cgroup.kill` (Linux 5.14 and newer) is NOT given a weaker tree - the
-  tree strategy is REFUSED there, and the direct-child strategy keeps
-  working, because it promises nothing about descendants.
-- The direct child's signal goes out by DESCRIPTOR too. The descriptor
-  that refers to the child is opened while the child is certainly ours -
-  it was just started and nobody has reaped it - so a number that was
-  freed and given to somebody else cannot be hit by accident.
-- The runtime requirements are spelled out, with the kernel each of them
-  needs: unified cgroup v2 (Linux 5.7), the pidfd calls (Linux 5.3), and
-  the kernel's own cgroup.kill (Linux 5.14).
-
-### Fixed
-
-- The terminate grace is the TREE's window and not the parent's. The grace
-  used to end with the leader, and a leader that ended the moment it was
-  asked ended the wait: a descendant that was shutting itself down cleanly
-  was killed in the same breath, and a descendant that outlived a parent
-  which had already exited - the case this library cares about most - got
-  no grace at all. The whole window now passes, whatever the parent does.
-- A reader that was still waiting when the run closed the pipes no longer
-  fails the run: the capture ended because the run said so, and that is not
-  a pipe that failed.
-- A supervisor that fails now leaves no child behind: the tree is settled on
-  the way out, the parent is reaped even when the task that reaps it is the
-  one that failed, and the boundary is removed.
-- The exception that broke the run is the one that travels: a nursery that
-  reports a single failure is unwrapped, and a nursery that reports several
-  is passed on as the group it is.
-- A boundary that cannot be READ is not an empty one: every error but the
-  absence of the boundary is a cleanup failure now, and not a cleanup that
-  reported a success it did not observe.
-- A refused `cgroup.kill` is not replaced by a sweep of the members: the
-  cleanup reports the failure, because a sweep is a different mechanism
-  with a different promise.
-- The capability probe leaves nothing behind, and a probe that could not be
-  removed is a host that says no - and not a check that passed.
-- The mount table is read with the ROOT of the mount as well as its mount
-  point, so a subtree that is mounted somewhere else and a cgroup namespace
-  are found where they are.
-- A refused `cgroup.kill` is reported as a cleanup failure of the run and
-  not as an exception that replaces the outcome.
-- The finalization is not finished before it is finished. The flag that
-  says "this run was settled" is set at the END of the cleanup and not at
-  the beginning, so a cleanup that stumbled half way through can settle
-  again - and the stages that did not run yet are exactly the ones that
-  hold the descriptors, the readers and the boundary. A stage that FAILS
-  does not stop the stages after it either: every stage is guarded, and
-  the failures are collected instead of replacing one another.
-- The cleanup failures are COLLECTED: `RawResult.cleanup_error` is the
-  FIRST of them - the cause the others follow from - and the new
-  `RawResult.cleanup_errors` is every one of them, in the order they
-  happened. The refusal of a kill is the reason a boundary was left
-  behind, and it does not disappear because the boundary was the last
-  thing that failed.
-- The direct child answers AT THE DEADLINE. It used to be waited for
-  after the deadline - up to four hundred milliseconds of a reap and a
-  drain - while the strategy promises that the deadline ends the waiting.
-  A child that refused the signal is not waited for at all now, and a
-  child that took it is looked at for a tenth of a second.
-- `stop_left_running` no longer hides a boundary that could not be
-  removed, and it no longer stops only the leader: the leader may be gone
-  while a descendant is still inside the boundary, and that descendant is
-  what the caller asked to be gone. A boundary that is still there is an
-  ERROR now, and not a child that was stopped.
-- The capability check opens `cgroup.kill` for writing before it promises
-  it: a file that is there and may not be written is not a capability, and
-  the kill would fail with EACCES at the moment it is needed. A host whose
-  kill cannot be written is refused, and it says why.
-- A spawn that fails leaves nothing behind. The boundary is created before
-  the pipes, and the pipes were made outside the cleanup: a pipe that
-  could not be made left the boundary behind, and the first pipe stayed
-  open when the second one failed. Everything after the boundary is made
-  is inside ONE cleanup now.
-- A gate that could not be opened is a spawn that failed, and not a
-  command that chose 126: the launcher writes a marker of its own when it
-  is never released, and the marker is what the runner reports.
-- The mount that is used is the one that EXPOSES the cgroup of this
-  process, and the most specific of those: the first `cgroup2` mount of
-  the table is not necessarily the one this process belongs to.
-- The handle is about the INVOCATION, and not about the leader alone. A
-  leader that ended is not the end of the tree it started: a descendant
-  that is still inside the boundary belongs to nobody now, and the caller
-  has to own it. So a tree that is not over is handed back even when its
-  leader ended and chose its exit status - the handle carries the
-  boundary, and the boundary is what stops it. The outcome says how the
-  leader ended, and the handle says what is still running.
-
 ## [0.2.0] - 2026-12-08
 
 The platform backend, the capability report and the one finalization path
 (issues #95 and #96). The public API grows: `capabilities` and
-`Capabilities` are new, and `OwnedProcessGroup` takes a new field.
+`Capabilities` are new. The library is SYNCHRONOUS and the standard
+library and nothing else, and the ownership boundary of an invocation is a
+POSIX PROCESS GROUP - not a cgroup (ADR 0010).
 
 ### Added
 
@@ -192,13 +36,34 @@ The platform backend, the capability report and the one finalization path
   the group on its own is not stopped, a group kill reaches at least one
   member and not every one, and the direct-child strategy signals one
   process and is not waited for.
-- `OwnedProcessGroup.terminate_grace` - how long the owned group is given to
-  end by itself after it has been asked to with SIGTERM, before the
-  survivors are killed with SIGKILL. Zero is the hard stop the caller asked
-  for. The grace is bounded, so the escalation cannot run for ever.
+- `process_kit.budgets` - the windows the runner spends on its own - the
+  termination window, the reap window, the tail window and the settle
+  window - in ONE place, and the BOUND they add up to. The bound is a
+  number the library computes and a test checks on a real child that
+  ignores SIGTERM, so the cleanup of a run is never open ended. The windows
+  are the runner's own and are not part of the public contract: a caller
+  names the deadline and the drain grace it already had, and the cleanup it
+  gets is the cleanup the library promises.
 
 ### Changed
 
+- The handle to a child that refused the signal is CLOSED. `LeftRunning`
+  holds the process and the ownership of the group and does NOT hand them
+  out: there is no public `process` and no public `owns_group`. A consumer
+  that got the process could signal it, wait for it, poll it and reap it -
+  four ways to take the ownership away from the library and to disagree with
+  it about what the invocation owns. The one operation the handle has is
+  `stop_left_running`, and the one thing it says is the child's own number.
+- The termination grace is the RUNNER's window and not a parameter of a
+  command: it is a stage of the cleanup, and the runner keeps it. The one
+  window a caller names is the drain grace, because that one changes what
+  the caller SEES.
+- There is NO cgroup, no namespace and no service manager. The boundary of
+  an invocation is the process group it created, and the group is
+  identified by the leader's own number - so a supervisor that is killed
+  leaves nothing behind but its children, and no directory for a later run
+  to guess about. A group is not a tree: a descendant that leaves the group
+  is not stopped, and the report says so.
 - The owned group is asked to END before it is killed: the stop is a bounded
   graceful escalation (SIGTERM, the grace, SIGKILL) and not a single hard
   kill, so a child that can shut itself down cleanly is allowed to. The

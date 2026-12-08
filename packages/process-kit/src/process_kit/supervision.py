@@ -16,15 +16,12 @@ Two things are deliberately NOT here:
   consumers, not to a neutral library.
 
 The termination strategy is a small CLOSED set of two, and it has no default:
-"own the whole tree" and "signal the direct child" are different promises
-with different consequences, and a default would hand one of them to a caller
-that never asked for it. A strategy says BOTH how the child is started and how
-it is stopped, because the two cannot be chosen apart: a tree can only be
-stopped if the invocation created the boundary that holds it, and a child
-that was put in a boundary must be put there on purpose.
-
-The package supports Linux alone, and the tree strategy uses the mechanism
-Linux has for it: a cgroup v2 boundary (ADR 0009).
+"kill the process group" and "signal the direct child" are different
+promises with different consequences, and a default would hand one of them to
+a caller that never asked for it. A strategy says BOTH how the child is
+started and how it is stopped, because the two cannot be chosen apart: a
+group can only be killed if the invocation created it, and a child that was
+put in a fresh group must be put there on purpose.
 """
 
 from __future__ import annotations
@@ -36,8 +33,8 @@ from typing import Protocol
 
 __all__ = [
     "Cancellation",
-    "DirectChild",
-    "OwnedProcessTree",
+    "DirectChildOnly",
+    "OwnedProcessGroup",
     "ProcessPolicy",
     "StreamMode",
     "TerminationStrategy",
@@ -61,80 +58,66 @@ class StreamMode(enum.Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class OwnedProcessTree:
-    """Stop the child AND every descendant that belongs to the boundary.
+class OwnedProcessGroup:
+    """Stop the child AND the descendants that stay in its group.
 
-    THE BOUNDARY IS A CGROUP v2, CREATED FOR THIS INVOCATION ALONE. The
-    parent is placed in it BEFORE it executes the command - so there is no
-    window, not even a short one, in which the command runs outside the
-    boundary - and every descendant the command creates inherits it. A
-    cgroup is a property of the PROCESS: a descendant that calls
-    `setsid()` or `setpgid()` changes its session and its process group,
-    and it does NOT leave the boundary. That is the whole difference
-    between a tree and a group, and it is why the strategy is named after
-    the tree.
+    THE CHILD IS STARTED IN A FRESH SESSION by the runner that acts on this
+    strategy (`start_new_session=True`): the group is then the child's own,
+    and this invocation owns it. A group this invocation did not create
+    belongs to somebody else, and signalling it kills somebody else's work.
 
-    WHAT IT GUARANTEES: the processes that are inside the boundary when the
-    stop arrives are asked to END, and the ones that are still there when
-    the grace is over are KILLED - as far as the caller's rights allow. A
-    signal is BEST EFFORT: it reaches the members the caller may signal,
-    and one that changed its credentials - a `sudo` that became root - may
-    be beyond them. WHAT IT DOES NOT: it does not promise anything about a
-    process a PRIVILEGED helper moved into another cgroup, and it does not
-    remove the boundary while a process is still inside it.
-
-    WHEN THE BOUNDARY CANNOT BE CREATED, THE SPAWN IS REFUSED. There is no
-    fallback to a process group: a fallback that keeps the promise's words
-    and drops its meaning is worse than a refusal, because the caller
-    cannot see it. The direct-child strategy needs no boundary and keeps
-    working without one.
+    WHAT IT GUARANTEES: the processes that are still IN that owned group when
+    the deadline arrives are stopped - AS FAR AS THE CALLER'S RIGHTS ALLOW.
+    A signal to a group is BEST EFFORT: it reaches the members the caller
+    may signal, and one that changed its credentials - a `sudo` that became
+    root - may be beyond them. On Linux a successful `killpg` means the
+    signal was delivered to AT LEAST ONE member of the group, not to every
+    one of them. WHAT IT DOES NOT: a descendant that left the group on its
+    own - it called `setsid()`, or changed its process group - is not in the
+    group any more and is NOT stopped. This is a group kill, not a
+    containment mechanism: nothing here contains a tree that walks away from
+    it. Stronger containment (cgroups, a subreaper) is a different mechanism
+    and is not this one.
 
     `drain_grace` is how long the readers of the pipes are given to reach
     EOF after the child is gone, in seconds: a descendant that inherited
     stdout keeps it open, and the read has to end at some moment. The grace
-    belongs to THIS strategy and to no other - a strategy that does not own
-    a tree has no drain to bound.
+    belongs to THIS strategy and to no other - a strategy that does not kill
+    a group has no drain to bound.
 
     `None` means NO drain wait at all, and it is legal only when there are no
     readers to wait for. A captured or merged stream HAS readers, so the
     policy refuses that combination instead of letting the next
     implementation decide what an unbounded wait means: "do not wait",
     "wait for ever" and "use a default" are three different promises, and
-    only the first one is a value.
+    only the first one is a value. chatgpt-use passes the two seconds it
+    uses today, so its behaviour is the same one it has now.
 
-    `terminate_grace` is how long the TREE is given to end by itself after
-    it has been asked to with SIGTERM, before the survivors are killed with
-    SIGKILL. It is a BOUNDED escalation and not a wait for the tree to
-    finish: the grace is over and the survivors are killed, whatever they
-    are doing. Zero means the hard stop straight away - the tree is killed
-    and never asked - which is the behaviour a caller that wants no grace at
-    all asks for.
-
-    THE GRACE IS THE TREE'S, NOT THE PARENT'S. The whole window passes,
-    whatever the parent does: a parent that ends the moment it is asked
-    leaves a descendant that is shutting itself down cleanly, and the
-    descendant is what the grace is for.
+    THE TERMINATION GRACE IS NOT HERE. How long the group is given to end by
+    itself after it has been asked to with SIGTERM is a stage of the
+    CLEANUP, and a stage of the cleanup is not a parameter of a command: it
+    is the runner's own window, and the runner keeps it. The one window the
+    caller names is the drain grace, because that one changes what the
+    caller SEES: how long a descendant may hold the captured output open.
     """
 
     drain_grace: float | None = None
-    terminate_grace: float = 0.5
 
     def __post_init__(self) -> None:
         _positive_seconds(self.drain_grace, "the drain grace")
-        _seconds(self.terminate_grace, "the terminate grace")
 
 
 @dataclass(frozen=True, slots=True)
-class DirectChild:
+class DirectChildOnly:
     """Signal the direct child only, and never wait for it afterwards.
 
     THE CHILD INHERITS THE CALLER'S SESSION AND PROCESS GROUP, exactly as a
-    plain child does. This strategy never takes a new session for the child,
-    never creates a boundary, and never signals a group or a cgroup: a
-    boundary it did not ask for is a promise it does not make. In full:
+    plain child does: `start_new_session=False`. This strategy never takes a
+    new session for the child, because a fresh group it did not ask for is a
+    promise it does not make. In full:
 
     - the child inherits the caller's session and process group;
-    - no ownership boundary is created, and none is needed;
+    - `start_new_session=False`;
     - the signal goes to the DIRECT CHILD only, and never to a group;
     - `killpg` is NEVER called;
     - when the signal does not take, the WAITING still ends at the deadline:
@@ -146,28 +129,22 @@ class DirectChild:
     back ON TIME: the deadline ends the WAITING, and nothing after it may
     push the answer past that moment.
 
-    This strategy never signals a group and never signals a tree.
+    This strategy never signals a process group.
     """
 
 
 #: The closed set of supervision strategies. There is no third one, and no
 #: callback: an open set would let a caller invent a termination rule the
 #: library cannot reason about.
-TerminationStrategy = OwnedProcessTree | DirectChild
+TerminationStrategy = OwnedProcessGroup | DirectChildOnly
 
 
 class Cancellation(Protocol):
     """A per-invocation cancel flag.
 
-    `trio.Event` satisfies it, and so does `threading.Event`, and so does
-    anything else with an `is_set()`. It is not part of the policy: a cancel
-    flag belongs to ONE call, and a policy that carried one would be reused
-    with a stale flag.
-
-    A `trio.Event` is the NATIVE one: the runner WAITS for it, and the
-    cancellation arrives the moment it is set. A flag of another kind is
-    ASKED for, at a bounded interval, because a flag in another thread
-    cannot be waited on from here.
+    `threading.Event` satisfies it, and so does anything else with an
+    `is_set()`. It is not part of the policy: a cancel flag belongs to ONE
+    call, and a policy that carried one would be reused with a stale flag.
     """
 
     def is_set(self) -> bool: ...
@@ -192,7 +169,7 @@ class ProcessPolicy:
     - `stdout_cap`/`stderr_cap` are limits in BYTES, applied while the pipe
       is read, and `None` means NO cap. A cap on an inherited stream is
       refused: nothing is captured, so there is nothing to cap.
-    - a CAPTURED or MERGED stream under the tree strategy needs the drain
+    - a CAPTURED or MERGED stream under the group strategy needs the drain
       grace: the readers have to be told how long they may wait for an EOF
       that a descendant can hold open for ever. Without it the policy is
       refused, rather than left to an implementation that would have to
@@ -207,7 +184,7 @@ class ProcessPolicy:
     stderr_cap: int | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.strategy, (OwnedProcessTree, DirectChild)):
+        if not isinstance(self.strategy, (OwnedProcessGroup, DirectChildOnly)):
             raise ValueError(f"{self.strategy!r} is not a termination strategy")
         if not isinstance(self.streams, StreamMode):
             raise ValueError(f"{self.streams!r} is not a stream mode")
@@ -215,7 +192,7 @@ class ProcessPolicy:
         _cap(self.stdout_cap, "stdout_cap")
         _cap(self.stderr_cap, "stderr_cap")
         if (
-            isinstance(self.strategy, OwnedProcessTree)
+            isinstance(self.strategy, OwnedProcessGroup)
             and self.strategy.drain_grace is None
             and self.streams is not StreamMode.INHERITED
         ):
@@ -224,7 +201,7 @@ class ProcessPolicy:
             # prevent. The grace is where that wait is bounded, so a captured
             # or merged stream cannot go without one.
             raise ValueError(
-                "a captured or merged stream needs a drain grace: the tree "
+                "a captured or merged stream needs a drain grace: the group "
                 "strategy must say how long the pipe readers wait for EOF"
             )
         if self.streams is StreamMode.INHERITED and (
@@ -255,23 +232,6 @@ def _positive_seconds(value: float | None, name: str) -> None:
         finite = False
     if not finite or value <= 0:
         raise ValueError(f"{name} must be a finite positive number of seconds, or None")
-
-
-def _seconds(value: float, name: str) -> None:
-    """Refuse anything that is not a finite number of seconds.
-
-    Zero is allowed here and only here: a grace of zero is the hard stop,
-    which is a promise a caller may make. The rest is the same refusal the
-    positive grace gets.
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite number of seconds")
-    try:
-        finite = math.isfinite(value)
-    except OverflowError:
-        finite = False
-    if not finite or value < 0:
-        raise ValueError(f"{name} must be a finite number of seconds")
 
 
 def _cap(value: int | None, name: str) -> None:
