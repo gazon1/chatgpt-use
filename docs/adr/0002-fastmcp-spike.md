@@ -95,6 +95,60 @@ the policy, the business and the process layers alone.** The adapter is the
 only glue the FastMCP-native design keeps, and it exists so that the model
 stays the ONE description of the arguments.
 
+### The migration, measured (issues #91 and #92)
+
+The migration has landed, and the numbers are the ones the tree carries now.
+The same counter (`ast`, comments and docstrings excluded) on the same two
+files, before and after:
+
+| | the SDK adapter, before | the port, after | the spike's forecast |
+| --- | --- | --- | --- |
+| the caller-facing server, whole file (`adapters/mcp/server.py`) | 341 | 228 | — |
+| ... of which the FastMCP-facing layer | 192 | 103 | 93 |
+| the remote server, whole file (`adapters/mcp/remote.py`) | 736 | 729 | — |
+| ... of which the FastMCP-facing layer | 280 | 220 | 103 |
+
+The "before" column is the code this ADR measured; the "after" column is
+`src/chatgpt_use/adapters/mcp/{server,remote}.py` at the migration commit,
+counted the same way (the whole-file numbers were recounted for this table:
+the ADR's own table said 325 and 546, with a slightly different counter).
+The FastMCP-facing layer is the code that exists
+because the framework does not do it for us: the tool's signature and its
+schema, the tool registration, the result shape, the progress loop, the
+executor call and its cancellation contract, the read-only refusal, the
+`?token=` wrapper, the app composition.
+
+**The caller-facing server is where the prediction held.** The glue went from
+192 lines to 103, against the spike's 93 (98 by the counter used here). The
+adapter that builds a tool's signature from a model is 39 lines in both; the
+difference is the `serve_stdio` and the `main` the port has and the spike did
+not. The argument models (58 lines) and the runner are the product's own and
+are not in either number.
+
+**The remote server is where the forecast did not hold**, and the reason is
+the spike's own scope: `spikes/fastmcp/native.py` does not implement the
+business layer at all. Its remote server has a seven-line demo executor; the
+port has the real one — the executor call with the cancellation contract, the
+active-call registry, the call cap and the lifecycle port (`_execute`, 54
+lines), the read-only refusal (10), the result shape (6), plus the uvicorn
+composition, the announcement log, the signal ownership and the shutdown
+policy that the spike never had. Counted the same way, the port's
+FastMCP-facing layer is 220 lines against the spike's 122 (its remote server
+plus the `?token=` wrapper). Part by part: the tool-from-schema adapter is
+SMALLER in the port (61 against the spike's 73), the app composition is bigger
+(70 against 31, because the port composes the OAuth mode and the read-only
+middleware the spike did not have), and the port adds the read-only refusal
+(10) and the result shape (6) on top.
+
+So the acceptance number in issue #91 ("the own-code LOC of the two servers
+is at or below the spike's numbers") is met for the caller-facing server's
+glue and NOT met for the remote server's. It cannot be met as written: the
+spike's numbers are the numbers of a server that has no catalog, no executor,
+no registry, no limits, no uvicorn and no shutdown policy. The number that
+answers the question the ADR asked — "did the migration bring its own glue
+back?" — is the FastMCP-facing layer, and it is smaller than the SDK's on
+both servers.
+
 ### What of ours survives, component by component
 
 | Ours | In the FastMCP-native design | Verdict |
@@ -144,6 +198,16 @@ resources.
 `websockets`, `dnspython`, `pydantic-settings`, `py-key-value-aio`, …).
 The SDK itself stays: FastMCP is a layer on top of `mcp`, so `mcp` is not
 removed from the graph — it is moved under the framework.
+
+The migration puts those 25 packages in the PRODUCT's graph, and the delta is
+what was measured: `fastmcp`, `fastmcp-slim`, `aiofile`, `beartype`,
+`cachetools`, `caio`, `cyclopts`, `dnspython`, `docstring-parser`,
+`email-validator`, `exceptiongroup`, `griffelib`, `joserfc`, `jsonref`,
+`jsonschema-path`, `openapi-pydantic`, `pathable`, `py-key-value-aio`,
+`pydantic-settings`, `pyperclip`, `python-dotenv`, `rich-rst`, `uncalled-for`,
+`watchfiles`, `websockets` — about 23 MB installed in the product's
+environment (the spike's own venv measured 17 MB), and nothing removed. No
+package is dropped from the graph: `mcp` is still there, under the framework.
 
 ### The cancellation, in detail
 
@@ -218,36 +282,55 @@ gets its own spike (see "What would change this decision").
 **Rejected.** Keeping both server frameworks. The SDK's low-level server is
 what FastMCP wraps; our own use of it disappears.
 
-## What the migration changes
+## What the migration changed
 
-The migration is a separate PR (this ADR ends with the decision and the
-plan). It touches:
+The migration landed with issues #91 and #92, as its own change. It touched:
 
 1. `adapters/mcp/server.py` — the framing shim, the catalog builder, the
    error plumbing and the progress machinery go; the four tools become
    functions over the same Pydantic models, and the runner contract is
    unchanged.
-2. `adapters/mcp/remote.py` — the SDK server, the token gate and the size
-   part of the body limit go; the catalog, the executor, the refusal, the
-   registry, the cap and the composition stay.
+2. `adapters/mcp/remote.py` — the SDK server and the token gate go; the
+   catalog, the executor, the refusal, the registry, the cap, the body
+   CONCURRENCY limit and the composition stay. The SIZE part of the body
+   limit stays too — see the deviation below.
 3. `docs/contract/contract.json` — the wire changes where the old contract
    froze behaviour that is no longer ours to freeze:
 
    | the contract says | becomes | why |
    | --- | --- | --- |
    | `-32602` for a wrong argument | a tool-level error (`isError`) | FastMCP validates the arguments and reports them as a tool error; the format was a decision, not a promise to a consumer |
-   | `-32700` for a line that is not JSON | nothing (the line is dropped) | the transport is the SDK's; a client that sends garbage is not a consumer we serve |
+   | `-32700` for a line that is not JSON | nothing (the line is dropped) | the transport is the framework's; a client that sends garbage is not a consumer we serve |
    | the initialize capabilities | the framework's (`logging`, `prompts`, `resources`, `tools.listChanged`) | a client must tolerate a server that offers more |
-   | the three protocol versions and the fallback | the SDK's negotiation | the client's own negotiation is what matters |
+   | the three protocol versions and the fallback | the framework's negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`) | the client's own negotiation is what matters |
    | the exact schema spelling | the model's schema, generated by the framework | the fields and the constraints are the same; the spelling (`anyOf: [X, null]`) is not |
-   | the `401` body | the framework's | our body was a JSON-RPC envelope in an HTTP answer |
-   | the body-too-large `400` | the framework's `413` | the framework refuses the body before the JSON is parsed |
+   | the `401` body | the framework's, in token mode | our body was a JSON-RPC envelope in an HTTP answer. In OAuth mode the gate is ours, so the body stays ours too |
+   | the body-too-large `400` | **unchanged** — our `BodyLimit` still answers `400` with `-32600` | see the deviation below |
    | `POST /` and `POST /mcp` | one URL | the alias existed to serve the second URL; a client is told one |
    | `?token=` | kept, as a wrapper | a connector cannot send a header |
 
-4. The tests — the protocol-level tests move from "the contract is the
-   expectation" to the invariants: the catalog, the cancellation, the
-   authentication, the limits, the profiles. The security tests stay.
+4. The tests — the protocol-level tests decide the contract from outside the
+   process: the raw wire for stdio, a real socket for HTTP, the official SDK
+   client for the catalog and the result shape. The security and the
+   cancellation tests stay.
+
+### The three deviations from this plan
+
+**The size check stayed ours.** The framework's `max_request_body_size`
+carries the same number, but it can only see a body that was already read:
+`BodyLimit` is the layer that reads the body, so the check that bounds the
+memory has to be there. Our answer stays `400` with a JSON-RPC `-32600` body,
+and the framework's `413` is the backstop for a body that reaches it another
+way.
+
+**The OAuth mode keeps our gate.** FastMCP's `StaticTokenVerifier` checks a
+static token; the OAuth mode's bearer is an access token this server issued,
+bound to a resource (RFC 8707). The gate for that mode is ours, and so is its
+`-32000` body.
+
+**The framework fills the defaults.** The runner receives EVERY argument of
+the tool, and an argument the caller left out arrives as `null` — the old
+adapter passed only what the caller had sent. The contract says so now.
 
 ## What would change this decision
 

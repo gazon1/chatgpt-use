@@ -1,30 +1,20 @@
-"""The remote MCP server: local project tools for ChatGPT (issue #18).
+"""The remote MCP server: local project tools for ChatGPT (issues #18, #91).
 
 `docs/contract/contract.json` → `mcp.http_server` and → `tools` are the
 arbiter: the tool catalog, the argument shapes, the result shape and the
 authentication modes.
 
-This server is the one a *regular* GPT talks to through a tunnel. ChatGPT
-supports native MCP tool-calling, so this is the no-role-play path: the tools
-are real MCP tools, and the model calls them server-side.
+The server runs on FastMCP (ADR 0002): the protocol, the transport, the
+tool registration, the validation of the arguments and the static bearer are
+the framework's. What stays here is the product's own: the catalog (the tools
+the profile allows), the executor, the read-only refusal, the registry of the
+calls in flight, the limit on the bodies in flight, the read deadline, the
+`?token=` form, the call cap, and the uvicorn composition with this
+process's signal ownership.
 
-The transport is the official SDK's Streamable HTTP (`mcp` v2, `streamable_http_app`),
-as ADR 0001 asks: the handshake, capability negotiation, session management and
-JSON-RPC framing are the SDK's, never hand-written here. Two documented
-divergences from the frozen wire are recorded in `docs/mcp-http.md`:
+The OAuth server (`oauth.py`) is untouched: it gets its own spike.
 
-- the SDK answers a notification with `202` where the Rust reference answers
-  `204`, and rejects an unparseable body with `400` where the reference answers
-  `200` plus a JSON-RPC `-32700` body;
-- the handshake negotiates the SDK's own protocol versions.
-
-Both are transport behaviour a compliant client must tolerate; the *tool*
-surface — names, descriptions, schemas, results and `structuredContent` — is
-the contract's, and is what this module decides.
-
-`agent-mcp` (the caller-facing stdio server) is a different server on purpose:
-it exposes only `ask/status/resume/cancel` and never local shell or filesystem
-tools. Nothing in this module is reachable from it.
+Nothing here talks to chatgpt.com.
 """
 
 from __future__ import annotations
@@ -32,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import inspect
 import json
 import signal
 import sys
@@ -40,23 +31,24 @@ import time
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Protocol
+from typing import Annotated, Any, ClassVar, Protocol
+from urllib.parse import parse_qs
 
 import anyio
-from mcp.server.auth.provider import AccessToken, TokenVerifier
-from mcp.server.lowlevel import Server
-from mcp.shared.exceptions import MCPError
-from mcp.types import (
-    CallToolResult,
-    ListToolsResult,
-    RequestParams,
-    TextContent,
-    Tool,
-)
+from fastmcp import FastMCP
+from fastmcp.server.auth.middleware import RequireAuthMiddleware
+from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+from fastmcp.server.middleware import Middleware, MiddlewareContext
+from fastmcp.tools import Tool, ToolResult
+from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend
+from mcp.types import TextContent
+from pydantic import Field
+from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ...domain.enums import PermissionMode
-from ...domain.packets import ToolResult, ToolSpec
+from ...domain.packets import ToolResult as ExecutorResult
+from ...domain.packets import ToolSpec
 from .oauth import OAuthApp, OAuthServer, OAuthTokenVerifier
 
 __all__ = [
@@ -65,11 +57,13 @@ __all__ = [
     "READ_ONLY_REFUSAL",
     "SHUTDOWN_REFUSAL",
     "ActiveCalls",
-    "BearerVerifier",
     "BodyLimit",
     "CallRegistryPort",
-    "PathAlias",
+    "QueryToken",
+    "StaticTokenGate",
+    "TokenGate",
     "ToolCatalog",
+    "ToolExecutorPort",
     "build_app",
     "build_server",
     "create_server",
@@ -106,9 +100,6 @@ MAX_CONCURRENT_TOOL_CALLS = 8
 #: has not read its body yet, so it holds no memory: a slot exists exactly
 #: while its body is alive, and the number of bodies in the server is the
 #: number of slots — not the number of requests that happen to be waiting.
-#: (The slot used to be released as soon as the body was read, while the body
-#: stayed alive until the request was answered: the bound was then the number
-#: of WAITING requests, which is not a bound at all.)
 #:
 #: A request that cannot get a slot waits for one rather than being refused:
 #: it asked for real work, and a short wait is better than an error it cannot
@@ -156,27 +147,16 @@ READ_ONLY_REFUSAL = (
 #: formed, and the server is telling the client that it is going away.
 SHUTDOWN_REFUSAL = "tools/call: the server is shutting down"
 
+#: The path the MCP route is served on. ONE url: the alias that served the
+#: same route twice is gone (ADR 0002).
+MCP_PATH = "/mcp"
+
 
 class _ServerStopping(Exception):
     """Raised in the tool thread when the shutdown beat the call.
 
     The call is REFUSED, not failed: nothing ran, so nothing has to be undone.
     """
-
-
-class ToolCallParams(RequestParams):
-    """The params of a `tools/call` request.
-
-    Both fields are optional here on purpose: a request without a name is the
-    contract's `-32602`-style refusal, and that answer is ours to write.
-    """
-
-    name: str | None = None
-    arguments: dict[str, Any] | None = None
-
-
-class ListToolsParams(RequestParams):
-    """`tools/list` carries no required params of ours."""
 
 
 class ToolExecutorPort(Protocol):
@@ -197,7 +177,7 @@ class ToolExecutorPort(Protocol):
         *,
         call_id: str = "",
         cancelled: threading.Event | None = None,
-    ) -> ToolResult:
+    ) -> ExecutorResult:
         """Run one tool. `cancelled` is set when the caller stops waiting."""
         ...
 
@@ -312,35 +292,6 @@ class ActiveCalls:
             await asyncio.sleep(0.02)
 
 
-#: What this module keeps, and why the declarative server does not replace it.
-#:
-#: The review proposed moving both servers onto the SDK's declarative API
-#: (FastMCP, renamed `MCPServer` in `mcp` 2.x). That was tried and rejected
-#: for TWO reasons, each measured against the frozen contract rather than
-#: argued:
-#:
-#: 1. **The tool CATALOG cannot be declared this way.** A declarative tool
-#:    publishes the JSON Schema Pydantic derives from its signature, and there
-#:    is no supported way to substitute one. The contract fixes the exact
-#:    spelling, so the published schema would have to become a generated one and
-#:    `contract.json` rewritten to match — a change to the frozen wire for no
-#:    behaviour. (The stdio server's catalog IS now generated from its argument
-#:    models, with the contract as the test's expectation; see `server.py`.)
-#: 2. **It cannot answer `-32602` for invalid arguments.** The declarative
-#:    path raises `ToolError` from its signature validation, which becomes a
-#:    TOOL-level error rather than a JSON-RPC `invalid params` error
-#:    (`contract.json` → `mcp.stdio_server.methods.tools/call.error`,
-#:    `invalid arguments for ask: unknown argument "promptx"`). Measured: the
-#:    declarative server answers with a result, not with the contract's error.
-#:
-#: What the SDK DOES own here is already the SDK's: the transport
-#: (`streamable_http_app`), the handshake and session management, the bearer
-#: middleware, and now the request-body size (`max_request_body_size`). The
-#: pieces below are the ones no SDK hook covers: the contract's token gate
-#: (including its `?token=` form), the concurrency of BODY buffering, the read
-#: deadline, and the contract's result shape.
-
-
 @dataclass(frozen=True, slots=True)
 class ToolCatalog:
     """The tools this server exposes, and the executor behind them.
@@ -364,6 +315,167 @@ class ToolCatalog:
     all_tool_names: frozenset[str] = frozenset()
 
 
+# -- the tools ---------------------------------------------------------------
+
+
+def _annotation(schema: Mapping[str, Any]) -> Any:
+    """A JSON schema property as the annotation a tool's signature carries."""
+    kind = schema.get("type")
+    annotation: Any = {
+        "string": str,
+        "integer": int,
+        "number": float,
+        "boolean": bool,
+        "array": list[str],
+        "object": dict[str, Any],
+    }.get(kind, Any)
+    extras: dict[str, Any] = {"strict": True}
+    if schema.get("description"):
+        extras["description"] = schema["description"]
+    if kind == "string" and schema.get("maxLength") is not None:
+        extras["max_length"] = schema["maxLength"]
+    # `Annotated` is built at runtime: the metadata is not known statically,
+    # so the type checker cannot read it as a type expression.
+    return Annotated[tuple([annotation, Field(**extras)])]  # ty: ignore[invalid-type-form]
+
+
+def _result(text: str, *, is_error: bool) -> ToolResult:
+    """`contract.json` → `tools.mcp_result`: one text block and `isError`."""
+    return ToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content={"content": text, "isError": is_error},
+        is_error=is_error,
+    )
+
+
+async def _execute(
+    spec: ToolSpec,
+    catalog: ToolCatalog,
+    registry: ActiveCalls,
+    limiter: anyio.CapacityLimiter,
+    lifecycle: CallRegistryPort | None,
+    arguments: Mapping[str, Any],
+) -> ToolResult:
+    """Run one local tool, in a thread, with the cancellation contract."""
+    cancelled = threading.Event()
+    # The task that runs this call. The lifecycle cancels it when the
+    # process is asked to stop, and the registry holds it so the shutdown
+    # can reach the call itself.
+    task = asyncio.current_task()
+    if lifecycle is not None and task is not None:
+        lifecycle.register(task)
+    try:
+
+        def _run() -> ExecutorResult:
+            key = registry.add(cancelled, task)
+            if key is None:
+                # A shutdown is under way: this call must not start a
+                # child, so the tool does not run at all.
+                raise _ServerStopping
+            try:
+                return catalog.executor.execute(spec.name, dict(arguments), cancelled=cancelled)
+            finally:
+                # Removed from the tool THREAD: the child is reaped by
+                # then, so a drain that waits for the registry waits for
+                # the children, not for the requests.
+                registry.remove(key)
+
+        result = await anyio.to_thread.run_sync(
+            _run,
+            limiter=limiter,
+            abandon_on_cancel=True,
+        )
+    except _ServerStopping:
+        # The server is stopping and this call arrived too late: it is
+        # refused, and nothing ran, so there is nothing to undo.
+        return _result(SHUTDOWN_REFUSAL, is_error=True)
+    except BaseException:
+        # Cancelled, or the executor raised. Setting the flag turns "stop
+        # waiting" into "stop the child": the shell, git and grep poll it
+        # and kill their process groups. The client gets no result, which
+        # is what a cancelled request is.
+        cancelled.set()
+        raise
+    finally:
+        # The lifecycle is told in the frame that OWNS the request: this
+        # one runs in the main thread, and the coordinator's shutdown
+        # must not re-enter the signal handler from anywhere else.
+        if lifecycle is not None and task is not None:
+            lifecycle.unregister(task)
+    return _result(result.content, is_error=not result.ok)
+
+
+def _local_tool(
+    spec: ToolSpec,
+    catalog: ToolCatalog,
+    registry: ActiveCalls,
+    limiter: anyio.CapacityLimiter,
+    lifecycle: CallRegistryPort | None,
+) -> Tool:
+    """One of the local project tools, as a FastMCP tool.
+
+    The local catalog is a JSON schema, not a Pydantic model: the executor
+    validates the arguments with `jsonschema` against exactly that schema,
+    and the schema is what the catalog advertises. So the tool PUBLISHES that
+    schema — the one the executor enforces — and its signature only carries
+    what the framework needs to hand the arguments over.
+    """
+    schema = spec.input_schema
+    properties: Mapping[str, Any] = schema.get("properties", {})
+    required = set(schema.get("required", []))
+    parameters = [
+        inspect.Parameter(
+            name,
+            inspect.Parameter.KEYWORD_ONLY,
+            annotation=_annotation(prop),
+            default=(inspect.Parameter.empty if name in required else None),
+        )
+        for name, prop in properties.items()
+    ]
+
+    async def run_tool(**kwargs: Any) -> ToolResult:
+        # An optional argument the caller did not send arrives as the
+        # signature's default (None). The catalog's schema says what an
+        # optional argument is, and None is not it, so the absent ones are
+        # dropped here rather than handed to the executor as an explicit
+        # null the schema would refuse.
+        sent = {
+            name: value for name, value in kwargs.items() if value is not None or name in required
+        }
+        return await _execute(spec, catalog, registry, limiter, lifecycle, sent)
+
+    run_tool.__signature__ = inspect.Signature(parameters)  # ty: ignore[missing-attribute]
+    run_tool.__annotations__ = {
+        "return": ToolResult,
+        **{name: _annotation(prop) for name, prop in properties.items()},
+    }
+    run_tool.__name__ = spec.name
+    run_tool.__doc__ = spec.description
+    tool = Tool.from_function(run_tool, name=spec.name, description=spec.description)
+    # The published schema is the catalog's, byte for byte: the schema the
+    # caller reads is the schema the executor refuses a call against.
+    tool.parameters = spec.input_schema
+    return tool
+
+
+class _ReadOnlyGate(Middleware):
+    """The read-only refusal, for the tools the profile withholds.
+
+    A tool the read-only profile withholds answers with the contract's
+    refusal rather than "unknown tool": the model asked for something real
+    that this server is configured not to offer.
+    """
+
+    def __init__(self, withheld: frozenset[str]) -> None:
+        self.withheld = withheld
+
+    async def on_call_tool(self, context: MiddlewareContext[Any], call_next: Any) -> ToolResult:
+        name = getattr(context.message, "name", "")
+        if name in self.withheld:
+            return _result(READ_ONLY_REFUSAL.format(name=name), is_error=True)
+        return await call_next(context)
+
+
 def create_server(
     catalog: ToolCatalog,
     *,
@@ -372,413 +484,38 @@ def create_server(
     max_concurrent_calls: int = MAX_CONCURRENT_TOOL_CALLS,
     active: ActiveCalls | None = None,
     lifecycle: CallRegistryPort | None = None,
-) -> Server[Any]:
-    """The SDK server, with the contract's tool surface.
+    token: str | None = None,
+) -> FastMCP:
+    """The MCP server, with the catalog's tool surface.
 
-    The SDK owns the protocol; the catalog, the read-only refusal and the shape
-    of a result are the contract's.
+    The framework owns the protocol; the catalog, the executor, the read-only
+    refusal and the shape of a result are the product's own.
 
     `active` is the registry of the calls in flight and `lifecycle` the port
     that tells the process lifecycle about them; both are optional, so a server
     that is not part of a process with a lifecycle (a test, an embedding) works
     without them.
     """
-    exposed = {spec.name for spec in catalog.specs}
+    registry = active if active is not None else ActiveCalls()
     # One limiter for the whole server: the cap is on the machine's work, not
     # on one client's share of it. Created here rather than per call so two
     # concurrent calls actually see each other.
     limiter = anyio.CapacityLimiter(max_concurrent_calls)
-    registry = active if active is not None else ActiveCalls()
-
-    async def list_tools(_ctx: Any, _params: ListToolsParams) -> ListToolsResult:
-        return ListToolsResult(
-            tools=[
-                Tool(
-                    name=spec.name,
-                    description=spec.description,
-                    input_schema=spec.input_schema,
-                )
-                for spec in catalog.specs
-            ]
-        )
-
-    async def call_tool(_ctx: Any, params: ToolCallParams) -> CallToolResult:
-        name = params.name
-        if not isinstance(name, str) or not name:
-            # The contract's `-32602`: the request is wrong, not the server.
-            # A plain exception would become `-32603`, which says the server
-            # broke — and the SDK is what turns one into the other.
-            raise MCPError(-32602, "tools/call: missing required param 'name'")
-        if name not in exposed:
-            # A tool the read-only profile withholds answers with the
-            # contract's refusal rather than "unknown tool": the model asked
-            # for something real that this server is configured not to offer.
-            if catalog.read_only and name in catalog.all_tool_names:
-                return _result(READ_ONLY_REFUSAL.format(name=name), is_error=True)
-            return _result(f"tools/call: unknown tool '{name}'", is_error=True)
-        arguments = params.arguments or {}
-        # NO execution evidence is recorded here, and none can be: this server
-        # sees a call, but not WHICH REQUEST it belongs to, so anything it wrote
-        # would be global — raised by a concurrent client and by a call the
-        # executor rejected. That hook existed and was removed (see the note on
-        # `ToolCatalog`); `work` reports `incomplete` for the same reason.
-        #
-        # The flag this call hands to the executor. A client that cancels a
-        # long `bash` must stop the child, not merely stop the server waiting
-        # for it (review P1.3): the thread cannot be killed, so the executor
-        # polls this and kills its own process group.
-        cancelled = threading.Event()
-        # The task that runs this call. The lifecycle cancels it when the
-        # process is asked to stop, and the registry holds it so the shutdown
-        # can reach the call itself.
-        task = asyncio.current_task()
-        if lifecycle is not None and task is not None:
-            lifecycle.register(task)
-        try:
-            # The limiter waits instead of raising: a call over the cap is
-            # queued, and the caller reads a result a little later rather than
-            # an error it cannot act on.
-            #
-            # `abandon_on_cancel=True` is what makes the cancellation reach
-            # THIS frame at once, so the flag below is set while the child is
-            # still running. With the wait held (the default), the flag would
-            # be set only after the tool had already finished — the defect the
-            # local agent loop had, in the same shape.
-            def _run() -> ToolResult:
-                key = registry.add(cancelled, task)
-                if key is None:
-                    # A shutdown is under way: this call must not start a
-                    # child, so the tool does not run at all.
-                    raise _ServerStopping
-                try:
-                    return catalog.executor.execute(name, dict(arguments), cancelled=cancelled)
-                finally:
-                    # Removed from the tool THREAD: the child is reaped by
-                    # then, so a drain that waits for the registry waits for
-                    # the children, not for the requests.
-                    registry.remove(key)
-
-            result = await anyio.to_thread.run_sync(
-                _run,
-                limiter=limiter,
-                abandon_on_cancel=True,
-            )
-        except _ServerStopping:
-            # The server is stopping and this call arrived too late: it is
-            # refused, and nothing ran, so there is nothing to undo.
-            return _result(SHUTDOWN_REFUSAL, is_error=True)
-        except BaseException:
-            # Cancelled, or the executor raised. Setting the flag turns "stop
-            # waiting" into "stop the child": the shell, git and grep poll it
-            # and kill their process groups. The client gets no result, which
-            # is what a cancelled request is.
-            cancelled.set()
-            raise
-        finally:
-            # The lifecycle is told in the frame that OWNS the request: this
-            # one runs in the main thread, and the coordinator's shutdown
-            # must not re-enter the signal handler from anywhere else.
-            if lifecycle is not None and task is not None:
-                lifecycle.unregister(task)
-        return _result(result.content, is_error=not result.ok)
-
-    server: Server[Any] = Server(name, version=version)
-    server.add_request_handler("tools/list", ListToolsParams, list_tools)
-    server.add_request_handler("tools/call", ToolCallParams, call_tool)
-    return server
-
-
-def _result(text: str, *, is_error: bool) -> CallToolResult:
-    """`contract.json` → `tools.mcp_result`: one text block and `isError`."""
-    return CallToolResult(
-        content=[TextContent(type="text", text=text)],
-        structured_content={"content": text, "isError": is_error},
-        is_error=is_error,
-    )
-
-
-class BearerVerifier:
-    """Token mode: one shared secret, from `--token` or the `init` file.
-
-    Constant-time comparison, because a tunnel puts this on the open internet
-    and a byte-by-byte early return is a timing oracle. `None` means no token
-    is configured, and the contract says such a server accepts every request.
-    """
-
-    def __init__(self, token: str | None) -> None:
-        self.token = token
-
-    def accepts(self, presented: str | None, scope: Mapping[str, Any] | None = None) -> bool:
-        if self.token is None:
-            return True
-        return presented is not None and hmac.compare_digest(presented, self.token)
-
-
-class StaticTokenVerifier:
-    """The SDK's `TokenVerifier` over the shared secret.
-
-    The SDK's bearer middleware calls this for every request, so token mode and
-    OAuth mode share one gate: what differs is what `verify_token` accepts.
-    """
-
-    def __init__(self, accepted: Mapping[str, AccessToken]) -> None:
-        self._accepted = dict(accepted)
-
-    async def verify_token(self, token: str) -> AccessToken | None:
-        for candidate, access in self._accepted.items():
-            if hmac.compare_digest(token, candidate):
-                return access
-        return None
-
-
-@contextlib.contextmanager
-def _no_signal_handling() -> Generator[None]:
-    """Uvicorn's signal handling, turned off.
-
-    Uvicorn installs a handler for SIGINT and one for SIGTERM when it serves,
-    and it does it with `signal.signal` — which only works in the main
-    thread. This server runs in the main thread but does NOT own the signals:
-    SIGTERM belongs to the lifecycle coordinator, which cancels the runs that
-    own children and then lets the process die of the signal; SIGINT belongs
-    to the server itself. Two owners for one signal means the other one is
-    never heard.
-    """
-    yield
-
-
-class PathAlias:
-    """One ASGI app, served under a second URL as well.
-
-    The SDK's Streamable HTTP app mounts ONE route, and the contract
-    publishes two URLs for it: `POST /` and `POST /mcp`. The alias rewrites
-    the second path to the first, so a client that was told `/mcp` reaches
-    the same server a client that was told `/` reaches — instead of the
-    contract promising an endpoint nothing serves.
-    """
-
-    def __init__(self, app: ASGIApp, alias: str = "/mcp", target: str = "/") -> None:
-        self.app = app
-        self.alias = alias
-        self.target = target
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get("type") == "http" and scope.get("path") == self.alias:
-            scope = {**scope, "path": self.target, "raw_path": self.target.encode()}
-        await self.app(scope, receive, send)
-
-
-def build_app(
-    catalog: ToolCatalog,
-    *,
-    host: str = "127.0.0.1",
-    port: int = 0,
-    verifier: TokenVerifier | None = None,
-    resource_url: str | None = None,
-    issuer_url: str | None = None,
-    token: str | None = None,
-    oauth: OAuthServer | None = None,
-    active: ActiveCalls | None = None,
-    lifecycle: CallRegistryPort | None = None,
-) -> ASGIApp:
-    """The ASGI app the server serves: the SDK's transport behind the contract.
-
-    Split out of `serve_http` so the app can be served — and driven by a real
-    MCP client — without the process-level half of the server.
-    """
-    from mcp.server.auth.settings import AuthSettings
-
-    registry = active if active is not None else ActiveCalls()
-    server = create_server(catalog, active=registry, lifecycle=lifecycle)
     auth = None
-    if verifier is not None and resource_url is not None and issuer_url is not None:
-        from pydantic import AnyHttpUrl
-
-        auth = AuthSettings(
-            issuer_url=AnyHttpUrl(issuer_url),
-            resource_server_url=AnyHttpUrl(resource_url),
-        )
-    app: ASGIApp = server.streamable_http_app(
-        streamable_http_path="/",
-        json_response=True,
-        stateless_http=True,
-        # The SDK's own request-body limit, in bytes. `BodyLimit` below still
-        # exists, but not for this: the SDK has the size, and has no hook for
-        # the CONCURRENCY of buffering or for the read deadline — which is what
-        # the rest of this middleware is about.
-        max_request_body_size=MAX_BODY_BYTES,
-        auth=auth,
-        token_verifier=verifier,
-        host=host,
-    )
-    # BodyLimit is INNER and TokenGate is OUTER, which is the only order that
-    # makes the token a gate rather than a filter. Wrapping the other way round
-    # meant an unauthenticated POST had its body read and buffered first — so a
-    # client with no token could hold every body slot and block legitimate
-    # callers, and the "unauthenticated bodies are never buffered" comment
-    # beside this code described something the code did not do.
-    #
-    # The token check reads a header, so nothing about it needs the body.
-    app = BodyLimit(app)
-    if oauth is not None:
-        # OAuth mode: the bearer is an access token this server issued. The
-        # SDK's own bearer middleware stays out of it — its 401 is not the
-        # contract's body, and the contract's gate answers both modes the
-        # same way.
-        app = TokenGate(app, OAuthTokenVerifier(oauth.provider, oauth.policy), allow_query=False)
-    elif token is not None:
-        # Token mode: the contract's own gate. The SDK's bearer middleware is
-        # the OAuth path (`?token=` is not part of it), and the contract fixes
-        # both the header and the query form plus the -32000 body.
-        app = TokenGate(app, BearerVerifier(token))
-    # The contract publishes two URLs for the one route the SDK mounts. The
-    # alias is OUTERMOST, so both of them reach the same server — and the
-    # token gate still sees the request before any body is read.
-    app = PathAlias(app)
-    if oauth is not None:
-        # The OAuth endpoints are OUTERMOST: they are how a client GETS a
-        # token, so they must not sit behind the gate that asks for one.
-        app = OAuthApp(app, oauth.routes)
-    return app
-
-
-def build_server(app: ASGIApp, *, host: str, port: int) -> Any:
-    """The uvicorn server for `app`, with this process's signal ownership.
-
-    Uvicorn installs handlers for SIGINT and SIGTERM in `capture_signals`. This
-    process has its own owners — SIGTERM belongs to the lifecycle coordinator,
-    SIGINT to the server — and two owners for one signal means one of them
-    never fires.
-    """
-    import uvicorn
-
-    config = uvicorn.Config(
-        app,
-        host=host,
-        port=port,
-        log_level="warning",
-        # No uvicorn access log: every line of it is a request, and a request
-        # may carry `?token=` from a connector that cannot send a header.
-        #
-        # This is NOT protection for the query form — the tunnel in front of
-        # this server logs the URI too, and nothing here can reach that log.
-        # `docs/mcp-http.md` states the risk plainly: prefer the bearer header,
-        # and scrub the query string in the tunnel's own log.
-        access_log=False,
-        # Uvicorn's own default is to wait forever for the responses in
-        # flight, which turns one client that keeps a connection open into a
-        # shutdown that never finishes.
-        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT,
-        # Uvicorn's own proxy-header middleware is OFF. It rewrites the
-        # peer address into the one the client claims, and this server
-        # decides for itself whether a forwarding header is believed: the
-        # peer has to be on `CHATGPT_USE_TRUSTED_PROXIES` first
-        # (`oauth._forwarded_issuer`). Uvicorn's default trusts every
-        # loopback peer, which would make that decision for it — and
-        # `forwarded-allow-ips="*"` would trust every client on earth.
-        proxy_headers=False,
-    )
-    server = uvicorn.Server(config)
-    server.capture_signals = _no_signal_handling
+    if token is not None:
+        # FastMCP's own static bearer: the token is a token, and the 401 is
+        # the framework's.
+        auth = StaticTokenVerifier({token: {"client_id": "chatgpt-use", "scopes": []}})
+    server = FastMCP(name, version=version, auth=auth)
+    for spec in catalog.specs:
+        server.add_tool(_local_tool(spec, catalog, registry, limiter, lifecycle))
+    withheld = catalog.all_tool_names - {spec.name for spec in catalog.specs}
+    if withheld:
+        server.add_middleware(_ReadOnlyGate(frozenset(withheld)))
     return server
 
 
-async def serve_http(
-    catalog: ToolCatalog,
-    *,
-    host: str,
-    port: int,
-    verifier: TokenVerifier | None = None,
-    resource_url: str | None = None,
-    issuer_url: str | None = None,
-    token: str | None = None,
-    oauth: OAuthServer | None = None,
-    lifecycle: CallRegistryPort | None = None,
-) -> None:
-    """Serve the tools over the SDK's Streamable HTTP transport.
-
-    Without `verifier`, the server is open (the contract's "no token
-    configured" case). With one, the SDK's bearer middleware gates every
-    request, including the OAuth-issued access tokens.
-
-    Async on purpose: the server runs INSIDE the CLI's event loop, so the
-    lifecycle that owns the process's SIGTERM also owns this server's task,
-    and a signal that arrives cancels the calls in flight before the process
-    goes away. A blocking server in a worker thread could do neither.
-    """
-    active = ActiveCalls()
-    app = build_app(
-        catalog,
-        host=host,
-        port=port,
-        verifier=verifier,
-        resource_url=resource_url,
-        issuer_url=issuer_url,
-        token=token,
-        oauth=oauth,
-        active=active,
-        lifecycle=lifecycle,
-    )
-    _install_token_redaction(token)
-    server = build_server(app, host=host, port=port)
-
-    def _on_sigint() -> None:
-        """SIGINT: stop the calls in flight, then let uvicorn shut down."""
-        active.cancel_all()
-        server.should_exit = True
-
-    loop = asyncio.get_running_loop()
-    try:
-        loop.add_signal_handler(signal.SIGINT, _on_sigint)
-    except NotImplementedError:
-        # Windows has no `add_signal_handler`: the handler runs in the main
-        # thread between bytecodes instead.
-        signal.signal(signal.SIGINT, lambda *_: _on_sigint())
-
-    task = asyncio.current_task()
-    if lifecycle is not None and task is not None:
-        # The server task is registered with the lifecycle, so a SIGTERM
-        # reaches it: the coordinator cancels it, and the cleanup below runs.
-        lifecycle.register(task)
-    try:
-        await server.serve()
-    finally:
-        # Whatever stopped the server, the calls in flight stop with it: the
-        # flag kills their children, and the drain waits for the children to
-        # be reaped before the process is allowed to go.
-        active.cancel_all()
-        with contextlib.suppress(asyncio.CancelledError):
-            await active.drain(CALL_DRAIN_TIMEOUT)
-        if lifecycle is not None and task is not None:
-            lifecycle.unregister(task)
-
-
-def _install_token_redaction(token: str | None) -> None:
-    """Make sure the token cannot surface through an IN-PROCESS logger.
-
-    `access_log=False` covers uvicorn's own logging, but a 401 from the gate, an
-    error traceback or a third-party logger could still quote a URL. Redacting
-    the literal secret at the logging filter is the belt to that brace.
-
-    The scope is exactly this process. A reverse proxy in front of the server
-    writes its own access log, in another process, before the request gets
-    here — nothing in this module can reach it. `docs/mcp-http.md` says so,
-    and asks the operator to scrub the query string there instead of reading
-    this filter as full protection.
-    """
-    if not token:
-        return
-    import logging
-
-    class _Redact(logging.Filter):
-        def filter(self, record: logging.LogRecord) -> bool:
-            if token in record.getMessage():
-                record.msg = str(record.getMessage()).replace(token, "<redacted>")
-                record.args = ()
-            return True
-
-    redact = _Redact()
-    for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "mcp", "starlette"):
-        logging.getLogger(name).addFilter(redact)
+# -- the HTTP app ------------------------------------------------------------
 
 
 class BodyLimit:
@@ -801,11 +538,18 @@ class BodyLimit:
     request that waits for a slot has not read its body yet: it holds no
     memory while it waits.
 
-    The refusal is the contract's `limits.body_too_large`: `400` and a JSON-RPC
-    `-32600` body — the request is unparseable as sent, not forbidden.
+    The refusal is the contract's `limits.body_too_large`: `400` and a
+    JSON-RPC `-32600` body — the request is unparseable as sent, not
+    forbidden.
 
     Only `POST` carries a body on this transport; `GET` opens the SSE stream
     and `DELETE` tears a session down, so both pass through unmeasured.
+
+    And only the bodies of the MCP ROUTE are measured: `path` names the one
+    path this server publishes, and a POST to any other path goes to the
+    router without being read and without taking a slot. A request nobody
+    serves holds nothing, so it must not be able to spend what the real one
+    needs.
     """
 
     #: The refusal body: `contract.json` → `error_codes["-32600"]`.
@@ -848,11 +592,21 @@ class BodyLimit:
         max_bytes: int = MAX_BODY_BYTES,
         max_concurrent: int = MAX_CONCURRENT_BODIES,
         read_timeout: float = BODY_READ_TIMEOUT,
+        path: str | None = None,
     ) -> None:
         self.app = app
         self.max_bytes = max_bytes
         self.max_concurrent = max_concurrent
         self.read_timeout = read_timeout
+        #: The path this middleware measures. `None` measures every POST.
+        #:
+        #: The server publishes ONE route (`/mcp`), and a request to any
+        #: other path is nobody's answer: the router refuses it. Buffering
+        #: such a body would spend a body slot on a request that holds
+        #: nothing — and a client with no token could take every slot with
+        #: slow POSTs to a path that does not exist. So the limit is on the
+        #: bodies of the MCP route, and the others go to the router unread.
+        self.path = path
         # A capacity limiter, not a counter: a request that cannot get a slot
         # waits for one, in the order it asked. `borrowed_tokens` is how the
         # tests see whether a slot came back.
@@ -865,6 +619,13 @@ class BodyLimit:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http" or scope.get("method") != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        if self.path is not None and scope.get("path") != self.path:
+            # Not the MCP route: the body is the router's business. No slot
+            # is taken and no byte is read, so an unknown path cannot be used
+            # to hold the bodies of the real one.
             await self.app(scope, receive, send)
             return
 
@@ -959,12 +720,13 @@ class TokenGateVerifier(Protocol):
 
 
 class TokenGate:
-    """The contract's token gate, around whatever ASGI app serves the tools.
+    """The token gate of the OAUTH mode, around whatever app serves the tools.
 
-    `contract.json` → `mcp.http_server.auth`: `Authorization: Bearer <token>`
-    or `?token=<token>`, answered with `401` and a JSON-RPC `-32000` body
-    otherwise. A bearer of the right token is accepted even when the SDK's own
-    middleware is in place, so the two gates cannot disagree.
+    In token mode the gate is the framework's (`StaticTokenVerifier`), and only
+    the `?token=` form is ours. In oauth mode the bearer is an access token
+    this server issued, and the gate below is what checks it: the token is
+    bound to a resource (RFC 8707), and only the request knows which resources
+    this server serves for it.
     """
 
     #: The unauthorized body, byte for byte from the contract.
@@ -1011,10 +773,81 @@ class TokenGate:
         await self.app(scope, receive, send)
 
 
+class QueryToken:
+    """The `?token=` form, as a wrapper around the framework's gate.
+
+    The framework's gate reads the `Authorization` header. A client that can
+    only put the token in the query string is answered by turning it into that
+    header here — in front of the framework's app, so the gate sees a bearer
+    and not a query string.
+    """
+
+    def __init__(self, app: ASGIApp, token: str) -> None:
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") == "http":
+            query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+            presented = query.get("token", [""])[0]
+            if hmac.compare_digest(presented.encode(), self.token.encode()):
+                headers = [
+                    (key, value)
+                    for key, value in scope.get("headers", [])
+                    if key != b"authorization"
+                ]
+                headers.append((b"authorization", f"Bearer {self.token}".encode()))
+                scope = {**scope, "headers": headers}
+        await self.app(scope, receive, send)
+
+
+class StaticTokenGate:
+    """The framework's own bearer check, in front of the body reader.
+
+    FastMCP's gate lives INSIDE the transport, and `BodyLimit` wraps the
+    transport: so the body of a POST was read and buffered before the token
+    was looked at. A client with no token could therefore take every body
+    slot and hold it with a body that dribbles, and keep legitimate callers
+    out — a request that is refused still spent a slot.
+
+    This is the same check, the same verifier and the same 401, one step
+    further out. The framework's gate still guards the route behind it: this
+    one answers earlier, it does not replace it.
+
+    Only the POSTs of the MCP route are gated here: they are the ones that
+    carry a body, and a body is what a body slot is spent on. Every other
+    request is the transport's business.
+    """
+
+    def __init__(self, app: ASGIApp, verifier: StaticTokenVerifier) -> None:
+        self.app = app
+        #: The framework's own chain: the bearer is verified by the verifier
+        #: the transport uses, and the 401 is the framework's — an empty body
+        #: and a `WWW-Authenticate: Bearer` when no token was presented, and
+        #: an `invalid_token` body when one was presented and refused.
+        self.gate = AuthenticationMiddleware(
+            RequireAuthMiddleware(
+                app,
+                verifier.required_scopes,
+                None,
+                verifier.challenge_scopes,
+            ),
+            backend=BearerAuthBackend(verifier),
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope.get("type") == "http"
+            and scope.get("method") == "POST"
+            and scope.get("path") == MCP_PATH
+        ):
+            await self.gate(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 def _presented(scope: Mapping[str, Any], allow_query: bool = True) -> str | None:
     """The token the request presents: the bearer header, else `?token=`."""
-    from urllib.parse import parse_qs
-
     for name, value in scope.get("headers") or ():
         if name.lower() == b"authorization":
             text = value.decode("latin-1")
@@ -1026,6 +859,218 @@ def _presented(scope: Mapping[str, Any], allow_query: bool = True) -> str | None
     query = scope.get("query_string") or b""
     values = parse_qs(query.decode("latin-1")).get("token")
     return values[0] if values else None
+
+
+def build_app(
+    catalog: ToolCatalog,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    token: str | None = None,
+    oauth: OAuthServer | None = None,
+    active: ActiveCalls | None = None,
+    lifecycle: CallRegistryPort | None = None,
+) -> ASGIApp:
+    """The ASGI app the server serves: the framework's transport behind ours.
+
+    Split out of `serve_http` so the app can be served — and driven by a real
+    MCP client — without the process-level half of the server.
+    """
+    registry = active if active is not None else ActiveCalls()
+    server = create_server(catalog, active=registry, lifecycle=lifecycle, token=token)
+    app: ASGIApp = server.http_app(
+        path=MCP_PATH,
+        json_response=True,
+        stateless_http=True,
+        # The framework's own request-body limit, in bytes. `BodyLimit` below
+        # exists, but not for this: the framework has the size, and has no
+        # hook for the CONCURRENCY of buffering or for the read deadline —
+        # which is what the rest of this middleware is about.
+        max_request_body_size=MAX_BODY_BYTES,
+    )
+    # BodyLimit is INNER and the gate is OUTER, which is the only order that
+    # makes the token a gate rather than a filter. Wrapping the other way round
+    # meant an unauthenticated POST had its body read and buffered first — so a
+    # client with no token could hold every body slot and block legitimate
+    # callers.
+    #
+    # The limit is on the bodies of the MCP route only: a POST to any other
+    # path is nobody's answer, and reading it would spend a body slot on a
+    # request that holds nothing — a client with no token could then take
+    # every slot with slow POSTs to a path that does not exist.
+    app = BodyLimit(app, path=MCP_PATH)
+    if oauth is not None:
+        # OAuth mode: the bearer is an access token this server issued, and
+        # the framework's gate does not know about it. The gate below answers
+        # both modes the same way.
+        app = TokenGate(app, OAuthTokenVerifier(oauth.provider, oauth.policy), allow_query=False)
+    elif token is not None:
+        # Token mode: the framework's gate, with the query form in front of
+        # it — a connector that cannot send a header can only put the token
+        # in the query string.
+        #
+        # The framework's gate is INSIDE the transport, so `BodyLimit` used to
+        # read the body of a POST whose token was refused — and a refused
+        # request still took a body slot. The same verifier and the same 401,
+        # one step further out: `StaticTokenGate` answers before the body is
+        # touched, and the framework's gate still guards the route behind it.
+        verifier = server.auth
+        if not isinstance(verifier, StaticTokenVerifier):
+            raise RuntimeError("the token mode needs the static verifier")
+        app = QueryToken(StaticTokenGate(app, verifier), token)
+    if oauth is not None:
+        # The OAuth endpoints are OUTERMOST: they are how a client GETS a
+        # token, so they must not sit behind the gate that asks for one.
+        app = OAuthApp(app, oauth.routes)
+    return app
+
+
+@contextlib.contextmanager
+def _no_signal_handling() -> Generator[None]:
+    """Uvicorn's signal handling, turned off.
+
+    Uvicorn installs a handler for SIGINT and one for SIGTERM when it serves,
+    and it does it with `signal.signal` — which only works in the main
+    thread. This server runs in the main thread but does NOT own the signals:
+    SIGTERM belongs to the lifecycle coordinator, which cancels the runs that
+    own children and then lets the process die of the signal; SIGINT belongs
+    to the server itself. Two owners for one signal means the other one is
+    never heard.
+    """
+    yield
+
+
+def build_server(app: ASGIApp, *, host: str, port: int) -> Any:
+    """The uvicorn server for `app`, with this process's signal ownership.
+
+    Uvicorn installs handlers for SIGINT and SIGTERM in `capture_signals`. This
+    process has its own owners — SIGTERM belongs to the lifecycle coordinator,
+    SIGINT to the server — and two owners for one signal means one of them
+    never fires.
+    """
+    import uvicorn
+
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        # No uvicorn access log: every line of it is a request, and a request
+        # may carry `?token=` from a connector that cannot send a header.
+        #
+        # This is NOT protection for the query form — the tunnel in front of
+        # this server logs the URI too, and nothing here can reach that log.
+        # `docs/mcp-http.md` states the risk plainly: prefer the bearer header,
+        # and scrub the query string in the tunnel's own log.
+        access_log=False,
+        # Uvicorn's own default is to wait forever for the responses in
+        # flight, which turns one client that keeps a connection open into a
+        # shutdown that never finishes.
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT,
+        # Uvicorn's own proxy-header middleware is OFF. It rewrites the
+        # peer address into the one the client claims, and this server
+        # decides for itself whether a forwarding header is believed: the
+        # peer has to be on `CHATGPT_USE_TRUSTED_PROXIES` first
+        # (`oauth._forwarded_issuer`). Uvicorn's default trusts every
+        # loopback peer, which would make that decision for it — and
+        # `forwarded-allow-ips="*"` would trust every client on earth.
+        proxy_headers=False,
+    )
+    server = uvicorn.Server(config)
+    server.capture_signals = _no_signal_handling
+    return server
+
+
+async def serve_http(
+    catalog: ToolCatalog,
+    *,
+    host: str,
+    port: int,
+    token: str | None = None,
+    oauth: OAuthServer | None = None,
+    lifecycle: CallRegistryPort | None = None,
+) -> None:
+    """Serve the tools over the framework's Streamable HTTP transport.
+
+    Without a token, the server is open (the contract's "no token configured"
+    case). With one, the framework's bearer gate answers every request.
+
+    Async on purpose: the server runs INSIDE the CLI's event loop, so the
+    lifecycle that owns the process's SIGTERM also owns this server's task,
+    and a signal that arrives cancels the calls in flight before the process
+    goes away. A blocking server in a worker thread could do neither.
+    """
+    active = ActiveCalls()
+    app = build_app(
+        catalog,
+        host=host,
+        port=port,
+        token=token,
+        oauth=oauth,
+        active=active,
+        lifecycle=lifecycle,
+    )
+    _install_token_redaction(token)
+    server = build_server(app, host=host, port=port)
+
+    def _on_sigint() -> None:
+        """SIGINT: stop the calls in flight, then let uvicorn shut down."""
+        active.cancel_all()
+        server.should_exit = True
+
+    loop = asyncio.get_running_loop()
+    try:
+        loop.add_signal_handler(signal.SIGINT, _on_sigint)
+    except NotImplementedError:
+        # Windows has no `add_signal_handler`: the handler runs in the main
+        # thread between bytecodes instead.
+        signal.signal(signal.SIGINT, lambda *_: _on_sigint())
+
+    task = asyncio.current_task()
+    if lifecycle is not None and task is not None:
+        # The server task is registered with the lifecycle, so a SIGTERM
+        # reaches it: the coordinator cancels it, and the cleanup below runs.
+        lifecycle.register(task)
+    try:
+        await server.serve()
+    finally:
+        # Whatever stopped the server, the calls in flight stop with it: the
+        # flag kills their children, and the drain waits for the children to
+        # be reaped before the process is allowed to go.
+        active.cancel_all()
+        with contextlib.suppress(asyncio.CancelledError):
+            await active.drain(CALL_DRAIN_TIMEOUT)
+        if lifecycle is not None and task is not None:
+            lifecycle.unregister(task)
+
+
+def _install_token_redaction(token: str | None) -> None:
+    """Make sure the token cannot surface through an IN-PROCESS logger.
+
+    `access_log=False` covers uvicorn's own logging, but a 401 from the gate, an
+    error traceback or a third-party logger could still quote a URL. Redacting
+    the literal secret at the logging filter is the belt to that brace.
+
+    The scope is exactly this process. A reverse proxy in front of the server
+    writes its own access log, in another process, before the request gets
+    here — nothing in this module can reach it. `docs/mcp-http.md` says so,
+    and asks the operator to scrub the query string there instead of reading
+    this filter as full protection.
+    """
+    if not token:
+        return
+    import logging
+
+    class _Redact(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            if token in record.getMessage():
+                record.msg = str(record.getMessage()).replace(token, "<redacted>")
+                record.args = ()
+            return True
+
+    redact = _Redact()
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "mcp", "starlette", "fastmcp"):
+        logging.getLogger(name).addFilter(redact)
 
 
 async def run(
@@ -1065,7 +1110,7 @@ def _announce(
     def line(text: str) -> None:
         print(text, file=sys.stderr)
 
-    line(f"[mcp] listening on http://{host}:{port}")
+    line(f"[mcp] listening on http://{host}:{port}{MCP_PATH}")
     line(f"[mcp] cwd: {cwd}")
     summary = (
         "ALL tools incl. write_file + bash — trusted/local only"

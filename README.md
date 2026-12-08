@@ -791,6 +791,7 @@ is in the cloud, expose the local server through a public HTTPS tunnel, then reg
 ```bash
 chatgpt-use mcp --port 8788 --token "$(openssl rand -hex 16)" --cwd /path/to/project
 cloudflared tunnel --url http://127.0.0.1:8788     # → paste the https URL into ChatGPT
+#   connector URL:            https://<your-tunnel>/mcp
 #   connector auth header:  Authorization: Bearer <your token>
 ```
 

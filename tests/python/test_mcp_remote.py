@@ -16,7 +16,8 @@ import asyncio
 import json
 import time
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
+from urllib.parse import urlsplit
 
 import anyio
 import pytest
@@ -27,10 +28,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from chatgpt_use.adapters.mcp import remote
 from chatgpt_use.adapters.mcp.remote import (
     READ_ONLY_REFUSAL,
-    BearerVerifier,
-    StaticTokenVerifier,
     ToolCatalog,
-    create_server,
 )
 from chatgpt_use.adapters.tools import catalog
 from chatgpt_use.adapters.tools.catalog import catalog_for_profile
@@ -68,11 +66,8 @@ def _text(result: object) -> str:
 
 
 def _serve(catalog: ToolCatalog) -> ASGIApp:
-    """The SDK's Streamable HTTP app, backed by `catalog`."""
-    server = create_server(catalog)
-    return server.streamable_http_app(
-        streamable_http_path="/", json_response=True, stateless_http=True
-    )
+    """The remote server's ASGI app, backed by `catalog`."""
+    return remote.build_app(catalog, host="127.0.0.1", port=0)
 
 
 class _Host:
@@ -117,7 +112,7 @@ async def _with_client(catalog: ToolCatalog, body) -> None:
     """Serve `catalog` on a loopback port and hand a session to `body`."""
     async with (
         _Host(_serve(catalog)) as url,
-        streamable_http_client(url) as (read, write),
+        streamable_http_client(f"{url.rstrip('/')}{remote.MCP_PATH}") as (read, write),
         ClientSession(read, write) as session,
     ):
         await session.initialize()
@@ -192,7 +187,7 @@ def test_an_unknown_tool_is_reported_as_unknown(workspace: Path) -> None:
     async def body(session: ClientSession) -> None:
         result = await session.call_tool("nope", {})
         assert result.is_error is True
-        assert "unknown tool 'nope'" in _text(result)
+        assert "Unknown tool" in _text(result)
 
     anyio.run(_with_client, _catalog(workspace, "full"), body)
 
@@ -200,25 +195,37 @@ def test_an_unknown_tool_is_reported_as_unknown(workspace: Path) -> None:
 # -- authentication ----------------------------------------------------------
 
 
-def test_the_token_verifier_accepts_only_the_shared_secret() -> None:
-    verifier = BearerVerifier("s3cret")
-    assert verifier.accepts("s3cret") is True
-    assert verifier.accepts("wrong") is False
-    assert verifier.accepts(None) is False
+class _StubVerifier:
+    """A verifier for the OAuth-mode gate: it knows one token."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+    def accepts(self, presented: str | None, scope: Any = None) -> bool:
+        del scope
+        return presented == self.token
 
 
-def test_no_token_configured_accepts_everything() -> None:
+def test_no_token_configured_accepts_everything(workspace: Path) -> None:
     """`contract.json` → `mcp.http_server.auth.no_token_configured`."""
-    assert BearerVerifier(None).accepts(None) is True
-    assert BearerVerifier(None).accepts("anything") is True
+
+    async def body(session: ClientSession) -> None:
+        listed = await session.list_tools()
+        assert listed.tools
+
+    anyio.run(_with_client, _catalog(workspace), body)
 
 
 async def _no_message() -> Message:
     return {}
 
 
-def test_the_token_gate_refuses_an_unauthenticated_post() -> None:
-    """`contract.json` → `mcp.http_server.auth`: 401 plus the -32000 body."""
+def test_the_oauth_gate_refuses_an_unauthenticated_post() -> None:
+    """`contract.json` → `mcp.http_server.auth`: 401 plus the -32000 body.
+
+    The gate below is the OAUTH mode's: the bearer is an access token this
+    server issued. The token mode uses the framework's own gate.
+    """
     from chatgpt_use.adapters.mcp.remote import TokenGate
 
     reached: list[str] = []
@@ -231,7 +238,7 @@ def test_the_token_gate_refuses_an_unauthenticated_post() -> None:
     async def send(message: Message) -> None:
         sent.append(message)
 
-    gate = TokenGate(body, BearerVerifier("sekret"))
+    gate = TokenGate(body, _StubVerifier("sekret"))
     scope = {"type": "http", "method": "POST", "headers": [], "query_string": b""}
     anyio.run(gate, scope, _no_message, send)
 
@@ -240,7 +247,13 @@ def test_the_token_gate_refuses_an_unauthenticated_post() -> None:
     assert json.loads(sent[1]["body"]) == TokenGate.UNAUTHORIZED
 
 
-def test_the_token_gate_accepts_the_bearer_header_and_the_query() -> None:
+def test_the_oauth_gate_accepts_the_bearer_and_refuses_the_query() -> None:
+    """In OAuth mode the bearer is an access token; `?token=` is not one.
+
+    `build_app` builds this gate with `allow_query=False`, and this test
+    builds it the same way. The query form belongs to the TOKEN mode, and
+    it is `QueryToken` that turns it into a header.
+    """
     from chatgpt_use.adapters.mcp.remote import TokenGate
 
     reached: list[str] = []
@@ -252,20 +265,18 @@ def test_the_token_gate_accepts_the_bearer_header_and_the_query() -> None:
     async def send(message: Message) -> None:
         del message
 
-    gate = TokenGate(body, BearerVerifier("sekret"))
+    gate = TokenGate(body, _StubVerifier("sekret"), allow_query=False)
     scope = {"type": "http", "method": "POST", "headers": [], "query_string": b""}
     anyio.run(gate, {**scope, "headers": [(b"authorization", b"Bearer sekret")]}, _no_message, send)
     anyio.run(gate, {**scope, "query_string": b"token=sekret"}, _no_message, send)
-    assert reached == ["served", "served"]
+    assert reached == ["served"], "the query form is the token mode's, not the oauth one"
 
 
 def test_the_sdk_verifier_answers_only_for_a_known_token() -> None:
-    from mcp.server.auth.provider import AccessToken
+    from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
     async def run() -> None:
-        verifier = StaticTokenVerifier(
-            {"good": AccessToken(token="good", client_id="cgu", scopes=["mcp"])}
-        )
+        verifier = StaticTokenVerifier({"good": {"client_id": "cgu", "scopes": ["mcp"]}})
         accepted = await verifier.verify_token("good")
         assert accepted is not None
         assert accepted.client_id == "cgu"
@@ -279,7 +290,7 @@ def test_the_stdio_server_is_a_separate_tool_set() -> None:
     """`agent-mcp` must never gain the local tools (issue #18's hard boundary)."""
     from chatgpt_use.adapters.mcp import server as stdio
 
-    names = {tool["name"] for tool in stdio.TOOLS}
+    names = set(stdio.ARGUMENTS)
     assert names == {"ask", "status", "resume", "cancel"}
     assert not names & {tool.name for tool in catalog_for_profile("full")}
 
@@ -288,7 +299,7 @@ def test_the_stdio_server_is_a_separate_tool_set() -> None:
 
 
 @pytest.mark.parametrize("method", ["POST", "GET", "DELETE"])
-def test_the_token_gate_guards_every_stateful_method(method: str) -> None:
+def test_the_oauth_gate_guards_every_stateful_method(method: str) -> None:
     from chatgpt_use.adapters.mcp.remote import TokenGate
 
     reached: list[str] = []
@@ -301,14 +312,14 @@ def test_the_token_gate_guards_every_stateful_method(method: str) -> None:
     async def send(message: Message) -> None:
         sent.append(message)
 
-    gate = TokenGate(body, BearerVerifier("sekret"))
+    gate = TokenGate(body, _StubVerifier("sekret"))
     scope = {"type": "http", "method": method, "headers": [], "query_string": b""}
     anyio.run(gate, scope, _no_message, send)
     assert reached == [], method
     assert sent[0]["status"] == 401
 
 
-def test_the_token_gate_lets_a_cors_preflight_through() -> None:
+def test_the_oauth_gate_lets_a_cors_preflight_through() -> None:
     """`OPTIONS` carries no data; blocking it breaks clients for nothing."""
     from chatgpt_use.adapters.mcp.remote import TokenGate
 
@@ -321,26 +332,30 @@ def test_the_token_gate_lets_a_cors_preflight_through() -> None:
     async def send(message: Message) -> None:
         del message
 
-    gate = TokenGate(body, BearerVerifier("sekret"))
+    gate = TokenGate(body, _StubVerifier("sekret"))
     scope = {"type": "http", "method": "OPTIONS", "headers": [], "query_string": b""}
     anyio.run(gate, scope, _no_message, send)
     assert reached == ["served"]
 
 
-def test_the_token_gate_reads_a_percent_encoded_query_token() -> None:
-    """A connector URL-encodes the token; the gate has to undo that."""
-    from chatgpt_use.adapters.mcp.remote import TokenGate
+def test_the_query_token_form_is_read_through_a_percent_encoded_url() -> None:
+    """A connector URL-encodes the token; the query form has to undo that.
 
-    reached: list[str] = []
+    This is the TOKEN mode's form, and `QueryToken` is the piece that turns
+    it into the bearer header the framework's gate reads.
+    """
+    from chatgpt_use.adapters.mcp.remote import QueryToken
+
+    reached: list[list[tuple[bytes, bytes]]] = []
 
     async def body(scope: Scope, receive: Receive, send: Send) -> None:
-        del scope, receive, send
-        reached.append("served")
+        del receive, send
+        reached.append(scope["headers"])
 
     async def send(message: Message) -> None:
         del message
 
-    gate = TokenGate(body, BearerVerifier("a b+c"))
+    gate = QueryToken(body, "a b+c")
     scope = {
         "type": "http",
         "method": "POST",
@@ -348,7 +363,8 @@ def test_the_token_gate_reads_a_percent_encoded_query_token() -> None:
         "query_string": b"token=a%20b%2Bc",
     }
     anyio.run(gate, scope, _no_message, send)
-    assert reached == ["served"]
+    # The query token became the bearer header the framework's gate reads.
+    assert reached == [[(b"authorization", b"Bearer a b+c")]]
 
 
 def test_an_error_result_carries_the_text_in_both_views() -> None:
@@ -572,26 +588,16 @@ def test_the_concurrent_calls_are_capped_and_queue_rather_than_fail(tmp_path: Pa
         read_only=True,
     )
     created = remote.create_server(server_catalog, max_concurrent_calls=cap)
-    handler = _call_tool_of(created)
-
-    class _Params:
-        name: str = "read_file"
-        arguments: ClassVar[dict[str, Any]] = {"path": "a.txt"}
 
     async def run() -> list[Any]:
-        return await asyncio.gather(*(handler(None, _Params()) for _ in range(10)))
+        return await asyncio.gather(
+            *(created.call_tool("read_file", {"path": "a.txt"}) for _ in range(10))
+        )
 
     results = asyncio.run(run())
     assert len(results) == 10
     assert all(result.is_error is False for result in results)
     assert peak[0] == cap, f"the cap was {cap}, the peak was {peak[0]}"
-
-
-def _call_tool_of(server: Any) -> Any:
-    """The `tools/call` handler the SDK will dispatch to."""
-    entry = server.get_request_handler("tools/call")
-    assert entry is not None, "tools/call is not registered"
-    return entry.handler
 
 
 # -- P2-18: the query-token risk is documented, not hidden -------------------
@@ -788,16 +794,18 @@ def test_the_two_limits_are_separate_numbers() -> None:
     assert remote.MAX_CONCURRENT_BODIES >= remote.MAX_CONCURRENT_TOOL_CALLS
 
 
-# -- fifth review: the gate is OUTSIDE the body reader (P1-2) --------------
+# -- fifth review: the OAUTH gate is OUTSIDE the body reader (P1-2) ---------
 #
 # Wrapping the other way round meant an unauthenticated POST had its body read
 # and buffered BEFORE the token was checked, so a client with no token could
 # hold every body slot and keep legitimate callers out. These tests decide the
-# order and the ASGI request lifecycle around it.
+# order and the ASGI request lifecycle around it — in OAUTH mode, which is the
+# mode whose gate is ours. The TOKEN mode's gate is the framework's, and it is
+# decided by the real stack further down (see the P1 section).
 
 
-def _gate_stack(served: list[str]) -> Any:
-    """TokenGate outside BodyLimit, as `serve_http` builds it."""
+def _oauth_gate_stack(served: list[str]) -> Any:
+    """TokenGate outside BodyLimit, as the OAUTH mode builds it."""
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         del scope, send
@@ -809,16 +817,16 @@ def _gate_stack(served: list[str]) -> Any:
                 break
         served.append(body.decode())
 
-    return remote.TokenGate(remote.BodyLimit(app), remote.BearerVerifier("ok"))
+    return remote.TokenGate(remote.BodyLimit(app), _StubVerifier("ok"))
 
 
-def test_an_unauthenticated_post_never_has_its_body_read() -> None:
-    """The finding: the body was buffered before the token was checked."""
+def test_the_oauth_gate_refuses_an_unauthenticated_post_without_reading_its_body() -> None:
+    """The finding, in OAUTH mode: the body was buffered before the token."""
     served: list[str] = []
     sent: list[Message] = []
     reads: list[int] = []
 
-    stack = _gate_stack(served)
+    stack = _oauth_gate_stack(served)
 
     async def receive() -> Message:
         reads.append(1)
@@ -833,10 +841,11 @@ def test_an_unauthenticated_post_never_has_its_body_read() -> None:
     assert reads == [], "an unauthorised body was read"
 
 
-def test_an_authenticated_post_still_reaches_the_tool() -> None:
+def test_the_oauth_gate_lets_an_authenticated_post_reach_the_tool() -> None:
+    """The gate is in front of the body reader, not in the way of the client."""
     served: list[str] = []
     sent: list[Message] = []
-    stack = _gate_stack(served)
+    stack = _oauth_gate_stack(served)
     pending = [{"type": "http.request", "body": b'{"a":1}', "more_body": False}]
 
     async def receive() -> Message:
@@ -939,3 +948,393 @@ def test_a_replayed_body_reports_a_later_disconnect_rather_than_ending() -> None
     anyio.run(limit, {"type": "http", "method": "POST"}, receive, send)
     assert seen == ["http.request", "http.disconnect"]
     assert limit._slots.borrowed_tokens == 0
+
+
+# -- P1: the REAL token stack checks the token BEFORE the body reader -------
+#
+# The OAuth mode's gate is ours and sits in front of BodyLimit. The token
+# mode's gate is the framework's, and it lives INSIDE the transport — so
+# BodyLimit, which wraps the transport, read the body of a POST before the
+# token was looked at. A client with no token could then take every body slot
+# and hold it with a body that dribbles, and keep legitimate callers out: a
+# request that is refused still spent a slot. These tests drive the real
+# build_app, not a hand-built stack.
+
+
+def _post_scope(headers: list[tuple[bytes, bytes]] | None = None, query: bytes = b"") -> Scope:
+    """The scope of a POST to the MCP route."""
+    return {
+        "type": "http",
+        "method": "POST",
+        "path": remote.MCP_PATH,
+        "headers": headers or [],
+        "query_string": query,
+    }
+
+
+def _answered_without_a_body_read(app: ASGIApp, scope: Scope) -> list[Message]:
+    """Drive the app with a body it must not read, and return what it said."""
+    reads: list[int] = []
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        reads.append(1)
+        return {"type": "http.request", "body": b"x" * 4096, "more_body": True}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    anyio.run(app, scope, receive, send)
+    assert reads == [], "the body of an answered request was read"
+    return sent
+
+
+def test_the_token_mode_refuses_a_post_without_reading_its_body(tmp_path: Path) -> None:
+    """The finding, on the real stack: the body was read before the token."""
+    app = remote.build_app(_catalog(tmp_path), token="s3cret")
+
+    sent = _answered_without_a_body_read(app, _post_scope())
+
+    assert sent[0]["status"] == 401
+    # The framework's answer for a missing token: an empty body and a
+    # challenge (contract.json -> mcp.http_server.auth.unauthorized_body).
+    assert sent[1]["body"] == b""
+    assert dict(sent[0]["headers"])[b"www-authenticate"] == b"Bearer"
+
+
+def test_the_token_mode_refuses_a_wrong_bearer_without_reading_its_body(
+    tmp_path: Path,
+) -> None:
+    """A token that is presented and refused is refused before the body."""
+    app = remote.build_app(_catalog(tmp_path), token="s3cret")
+
+    sent = _answered_without_a_body_read(app, _post_scope([(b"authorization", b"Bearer nope")]))
+
+    assert sent[0]["status"] == 401
+    assert json.loads(sent[1]["body"])["error"] == "invalid_token"
+
+
+def test_the_token_mode_refuses_a_wrong_query_token_without_reading_its_body(
+    tmp_path: Path,
+) -> None:
+    """The query form of the token is the gate's business too."""
+    app = remote.build_app(_catalog(tmp_path), token="s3cret")
+
+    sent = _answered_without_a_body_read(app, _post_scope(query=b"token=nope"))
+
+    assert sent[0]["status"] == 401
+
+
+#: The headers an MCP client sends, and the handshake it sends first.
+HEADERS = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
+INITIALIZE = json.dumps(
+    {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "contract-probe", "version": "1"},
+        },
+    }
+).encode()
+
+
+async def _answer(stream: Any) -> tuple[int, dict[str, str], bytes]:
+    """Read one HTTP answer off a socket."""
+    raw = b""
+    while b"\r\n\r\n" not in raw:
+        chunk = await stream.receive(4096)
+        if not chunk:
+            break
+        raw += chunk
+    head, _, rest = raw.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split()[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    length = headers.get("content-length")
+    while length is None or len(rest) < int(length):
+        chunk = await stream.receive(4096)
+        if not chunk:
+            break
+        rest += chunk
+    return status, headers, rest[: int(length)] if length is not None else rest
+
+
+async def _post(
+    url: str, path: str, body: bytes, headers: dict[str, str]
+) -> tuple[int, dict[str, str], bytes]:
+    """One POST, over a real socket."""
+    parsed = urlsplit(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    stream = await anyio.connect_tcp(host, port)
+    try:
+        request = f"POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: {len(body)}\r\n"
+        request += "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+        await stream.send((request + "\r\n").encode("latin-1") + body)
+        with anyio.fail_after(10):
+            return await _answer(stream)
+    finally:
+        await stream.aclose()
+
+
+async def _post_without_its_body(
+    url: str, headers: dict[str, str], path: str = remote.MCP_PATH
+) -> int:
+    """The head of a POST, and no body at all.
+
+    The server answers only if it never waits for the body: a body that never
+    arrives cannot be waited for, so the answer proves the body was not read.
+    """
+    parsed = urlsplit(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    stream = await anyio.connect_tcp(host, port)
+    try:
+        request = f"POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: 4096\r\n"
+        request += "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+        await stream.send((request + "\r\n").encode("latin-1"))
+        with anyio.fail_after(10):
+            status, _, _ = await _answer(stream)
+        return status
+    finally:
+        await stream.aclose()
+
+
+def test_the_token_mode_lets_the_right_bearer_through(tmp_path: Path) -> None:
+    """The gate is in front of the body reader, not in the way of the client."""
+    app = remote.build_app(_catalog(tmp_path), token="s3cret")
+
+    async def run() -> None:
+        async with _Host(app) as url:
+            status, _, _ = await _post(
+                url,
+                remote.MCP_PATH,
+                INITIALIZE,
+                {"authorization": "Bearer s3cret", **HEADERS},
+            )
+            assert status == 200
+
+    anyio.run(run)
+
+
+def test_the_token_mode_lets_the_right_query_token_through(tmp_path: Path) -> None:
+    """The query form of the token is turned into the bearer and accepted."""
+    app = remote.build_app(_catalog(tmp_path), token="s3cret")
+
+    async def run() -> None:
+        async with _Host(app) as url:
+            status, _, _ = await _post(
+                url, f"{remote.MCP_PATH}?token=s3cret", INITIALIZE, dict(HEADERS)
+            )
+            assert status == 200
+
+    anyio.run(run)
+
+
+def test_unauthorised_posts_do_not_take_the_body_slots(tmp_path: Path) -> None:
+    """A refused token must not spend a body slot: the slots are the DoS."""
+    app = remote.build_app(_catalog(tmp_path), token="s3cret")
+
+    async def run() -> None:
+        async with _Host(app) as url:
+            answers: list[int] = []
+
+            async def slow_post() -> None:
+                answers.append(await _post_without_its_body(url, {}))
+
+            async with anyio.create_task_group() as group:
+                for _ in range(remote.MAX_CONCURRENT_BODIES):
+                    group.start_soon(slow_post)
+                # Let them arrive: the point is that they are IN FLIGHT while a
+                # legitimate client asks for a slot.
+                await anyio.sleep(0.3)
+                status, _, _ = await _post(
+                    url,
+                    remote.MCP_PATH,
+                    INITIALIZE,
+                    {"authorization": "Bearer s3cret", **HEADERS},
+                )
+                assert status == 200
+            assert answers == [401] * remote.MAX_CONCURRENT_BODIES
+
+    anyio.run(run)
+
+
+# -- P1 (round two): the body slots are the MCP route's, not every path's --
+#
+# The token gate answers for `/mcp` only, and `BodyLimit` measured EVERY
+# POST. So a POST to any other path skipped the gate, took a body slot and
+# read its body: a client with no token could hold every slot with slow POSTs
+# to a path that does not exist, and keep legitimate callers out of `/mcp`.
+# The limit is now on the bodies of the MCP route — another path goes to the
+# router unread, and takes no slot.
+
+
+def test_a_post_to_an_unknown_path_is_answered_without_reading_its_body(
+    tmp_path: Path,
+) -> None:
+    """The body of a path nobody serves is the router's business."""
+    app = remote.build_app(_catalog(tmp_path), token="s3cret")
+
+    sent = _answered_without_a_body_read(app, {**_post_scope(), "path": "/anything"})
+
+    # The router's answer: the plain-text Not Found of the contract.
+    assert sent[0]["status"] == 404
+
+
+def test_slow_posts_to_an_unknown_path_do_not_hold_the_mcp_route(tmp_path: Path) -> None:
+    """The DoS, closed: the slots of `/mcp` are not reachable by another url."""
+    app = remote.build_app(_catalog(tmp_path), token="s3cret")
+
+    async def run() -> None:
+        async with _Host(app) as url:
+            answers: list[int] = []
+
+            async def slow_post() -> None:
+                answers.append(await _post_without_its_body(url, {}, path="/anything"))
+
+            async with anyio.create_task_group() as group:
+                for _ in range(remote.MAX_CONCURRENT_BODIES):
+                    group.start_soon(slow_post)
+                # Let them arrive: the point is that they are IN FLIGHT while a
+                # legitimate client asks for a slot.
+                await anyio.sleep(0.3)
+                started = time.monotonic()
+                status, _, _ = await _post(
+                    url,
+                    remote.MCP_PATH,
+                    INITIALIZE,
+                    {"authorization": "Bearer s3cret", **HEADERS},
+                )
+                assert status == 200
+                # It did not wait for a slot: the slots were never taken.
+                assert time.monotonic() - started < 5.0
+            assert answers == [404] * remote.MAX_CONCURRENT_BODIES
+
+    anyio.run(run)
+
+
+def test_the_oauth_mode_answers_an_unauthenticated_post_with_its_own_401(
+    tmp_path: Path,
+) -> None:
+    """OAuth mode is untouched: its gate is outside, and its answer is its.
+
+    The gate refuses a POST without a token on every path — that is the OAuth
+    mode's behaviour, and the body-limit change does not touch it.
+    """
+    app = remote.build_app(_catalog(tmp_path), oauth=remote.OAuthServer("sekret"))
+
+    sent = _answered_without_a_body_read(app, {**_post_scope(), "path": "/anything"})
+
+    assert sent[0]["status"] == 401
+    assert json.loads(sent[1]["body"]) == remote.TokenGate.UNAUTHORIZED
+
+
+# -- P2: the MCP contract, pinned through a real MCP client ----------------
+#
+# The move to FastMCP changed what a client SEES: what an optional argument
+# the caller left out is answered with, what an explicit null does, what an
+# argument of the wrong type does, and what the answer to a call the
+# framework refused looks like. The wire tests decide the bytes; these decide
+# the contract as a CLIENT reads it, through the SDK's own client.
+
+
+async def _with_handshake(catalog: ToolCatalog, body) -> None:
+    """Serve `catalog` and hand the session AND the handshake to `body`."""
+    async with (
+        _Host(_serve(catalog)) as url,
+        streamable_http_client(f"{url.rstrip('/')}{remote.MCP_PATH}") as (read, write),
+        ClientSession(read, write) as session,
+    ):
+        handshake = await session.initialize()
+        await body(session, handshake)
+
+
+def test_the_handshake_is_the_contract_handshake(workspace: Path) -> None:
+    """`mcp.http_server.methods.initialize`: the server, the capabilities
+    and the negotiated version, as a client reads them."""
+    expected = CONTRACT["mcp"]["http_server"]["methods"]["initialize"]["result"]
+    versions = CONTRACT["mcp"]["stdio_server"]["protocol_versions"]
+
+    async def body(session: ClientSession, handshake: Any) -> None:
+        del session
+        assert handshake.server_info.name == expected["serverInfo"]["name"]
+        assert handshake.server_info.version == expected["serverInfo"]["version"]
+        # The version is negotiated: the client's when the server speaks it,
+        # the server's own latest otherwise. Either way it is one the
+        # contract names.
+        assert handshake.protocol_version in versions
+        assert handshake.capabilities.tools.list_changed is True
+        assert handshake.capabilities.prompts.list_changed is True
+        assert handshake.capabilities.resources.list_changed is True
+        assert handshake.capabilities.resources.subscribe is False
+
+    anyio.run(_with_handshake, _catalog(workspace), body)
+
+
+def test_an_optional_argument_the_caller_left_out_takes_its_default(workspace: Path) -> None:
+    """A missing optional argument is not a null: the default is used."""
+
+    async def body(session: ClientSession) -> None:
+        result = await session.call_tool("read_file", {"path": "a.txt"})
+        assert result.is_error is False
+        assert _text(result) == "alpha\nbeta\n"
+        assert result.structured_content == {"content": "alpha\nbeta\n", "isError": False}
+
+    anyio.run(_with_client, _catalog(workspace), body)
+
+
+def test_an_explicit_null_optional_argument_is_a_tool_error(workspace: Path) -> None:
+    """`mcp.http_server.methods.tools/call.invalid_arguments`: the framework
+    validates the arguments, and its answer is a TOOL error — with no
+    `structuredContent`, because the answer is the framework's."""
+
+    async def body(session: ClientSession) -> None:
+        result = await session.call_tool("read_file", {"path": "a.txt", "limit": None})
+        assert result.is_error is True
+        assert "limit" in _text(result)
+        assert result.structured_content is None
+
+    anyio.run(_with_client, _catalog(workspace), body)
+
+
+def test_an_argument_of_the_wrong_type_is_a_tool_error(workspace: Path) -> None:
+    """A string where the schema says an integer is a tool error too."""
+
+    async def body(session: ClientSession) -> None:
+        result = await session.call_tool("read_file", {"path": "a.txt", "limit": "many"})
+        assert result.is_error is True
+        assert "limit" in _text(result)
+        assert result.structured_content is None
+
+    anyio.run(_with_client, _catalog(workspace), body)
+
+
+def test_a_missing_required_argument_is_a_tool_error(workspace: Path) -> None:
+    """The required argument is required: the call is refused, not run."""
+
+    async def body(session: ClientSession) -> None:
+        result = await session.call_tool("read_file", {})
+        assert result.is_error is True
+        assert "path" in _text(result)
+        assert result.structured_content is None
+
+    anyio.run(_with_client, _catalog(workspace), body)
+
+
+def test_an_unknown_tool_is_a_tool_error_without_the_structured_view(workspace: Path) -> None:
+    """The framework's answer to a tool nobody serves: a tool error."""
+
+    async def body(session: ClientSession) -> None:
+        result = await session.call_tool("nope", {})
+        assert result.is_error is True
+        assert "Unknown tool" in _text(result)
+        assert result.structured_content is None
+
+    anyio.run(_with_client, _catalog(workspace), body)
