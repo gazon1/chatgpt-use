@@ -1,4 +1,4 @@
-"""process-kit: the synchronous process primitives two consumers share.
+"""process-kit: the async process primitives two consumers share.
 
 The package is deliberately small and deliberately neutral: it knows how to
 start a child, how to supervise it and how to say how it ended, and it knows
@@ -39,8 +39,8 @@ from .result import (
 from .runner import left_running_of, run, stop_left_running
 from .supervision import (
     Cancellation,
-    DirectChildOnly,
-    OwnedProcessGroup,
+    DirectChild,
+    OwnedProcessTree,
     ProcessPolicy,
     StreamMode,
 )
@@ -52,12 +52,12 @@ __all__ = [
     "Capped",
     "CaptureFailed",
     "CommandSpec",
-    "DirectChildOnly",
+    "DirectChild",
     "Exited",
     "IncompleteCapture",
     "LeftRunning",
     "Outcome",
-    "OwnedProcessGroup",
+    "OwnedProcessTree",
     "ProcessPolicy",
     "RawResult",
     "SpawnFailed",
