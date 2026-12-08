@@ -1,0 +1,356 @@
+# process-kit
+
+The synchronous process primitives that `chatgpt-use` and `agent-isolation`
+have in common: what to run, how to supervise it, and how to say how it
+ended.
+
+The package is deliberately small and deliberately neutral. It knows how to
+start a child process, how to keep it inside a deadline, how to bound its
+output, how to stop it, and how to report the result. It knows nothing about
+shells, permission modes, sandboxes, browsers or the applications that use it.
+
+- **Runtime dependencies:** none. The standard library and nothing else.
+- **Supported range:** Python 3.12 on Linux - the intersection of what both
+  consumers actually need and what this package's own CI tests.
+- **Version:** `0.1.0`. The version is immutable: a consumer pins a released
+  version, and a release never depends on a moving branch.
+
+## The public API
+
+```python
+from process_kit import CommandSpec, ProcessPolicy, OwnedProcessGroup, StreamMode, run
+
+result = run(
+    CommandSpec("git", ("diff", "--stat")),
+    ProcessPolicy(
+        strategy=OwnedProcessGroup(drain_grace=2.0),
+        timeout=30.0,
+        streams=StreamMode.CAPTURED,
+        stdout_cap=1_000_000,
+    ),
+)
+
+if result.complete:
+    print(result.stdout.decode("utf-8", errors="replace"))
+```
+
+Six things, and nothing else:
+
+| Value | What it is |
+|---|---|
+| `CommandSpec` | the identity of a command: argv, cwd, environment, passed descriptors |
+| `ProcessPolicy` | how to supervise it: deadline, streams, byte caps, termination strategy |
+| `run` | the one entry point that starts the child and owns its lifecycle |
+| `RawResult` | what the run produced: bytes, a return code, one typed outcome |
+| `stop_left_running` | how a caller ends a child that refused the signal and was handed back |
+| `left_running_of` | how a caller gets the child a failed run could not stop |
+
+`LeftRunning` is the handle the result carries when the child refused the
+signal: the child itself - the process the runner started, not a number that
+names it - and whether the group it leads belongs to this invocation.
+
+## The rules
+
+### The library owns the child
+
+`run` creates the process and owns its whole lifecycle: the streams, the
+deadline, the cancellation, the byte caps and the cleanup. There is no second
+entry point that waits on a child somebody else started, because two owners of
+one child is the failure mode this package exists to prevent: the one that
+starts it and the one that cleans it up can disagree about the deadline, the
+caps or the strategy, and the disagreement shows up as a hang. The one
+exception is a child the runner could not stop: the ownership moves to the
+caller EXPLICITLY, in the result, and the caller ends it.
+
+### One thread owns every descriptor
+
+The runner multiplexes the child's pipes with `selectors.DefaultSelector`: one
+loop reads stdout and stderr, writes stdin, watches the deadline and the
+cancel flag, and takes the child down when the policy says so. There is no
+reader thread and no writer thread, so there is no thread to leak and no
+descriptor to outlive the call: when `run` returns, every pipe is closed
+and no thread of the package is still alive.
+
+A thread per pipe is the obvious way to write this, and it is why a
+thread-based runner needs a watchdog for its own watchdog: a writer blocked
+on a pipe nobody reads cannot be stopped, only waited for, and a reader
+blocked on a pipe a descendant holds open cannot be joined either.
+
+### The child is owned from the moment it starts
+
+Every way out of the runner ends with the child stopped the way the
+strategy promised and the descriptors closed: the deadline, the cancel
+flag, the byte cap, a pipe that failed under the reader, and an exception.
+An exception is PASSED ON to the caller, never swallowed into a result - a
+child left running behind an exception is a process nobody owns any more.
+
+### A child that refused the signal is handed back, not lost
+
+The runner stops the child the way the strategy promised, and sometimes the
+signal does not take: a child that changed its uid - a `sudo` that became
+root - refuses the signal of the user that started it. The deadline ended
+the waiting, so the runner may not wait for it either.
+
+A live child nobody holds is a process nobody can stop. So the result
+carries it: `RawResult.left_running` is a `LeftRunning` - the child itself,
+and whether the group it leads belongs to this invocation - and the caller
+owns the child until it stops it with `stop_left_running`, which signals the
+child (or ITS group, and never anybody else's) and reaps it.
+
+The handle holds the PROCESS, not a number that names it. A pid is not an
+identity: the operating system hands it to somebody else as soon as the
+process is gone, and a handle that carried only a number could stop a
+stranger's process - or a stranger's whole group. The child is not reaped
+while the handle holds it, so its number stays reserved and there is nothing
+to hit by accident. A child that died on its own is not signalled again,
+and `stop_left_running` says whether the child is really gone: `True` when
+it is, `False` when the signal was refused and the child is still running.
+
+So a `TimedOut` never hides a live child, and `stopped` says the truth: a
+run whose child refused the signal stopped nothing, and the result says so.
+
+An EXCEPTION does not lose the child either. A run that breaks somewhere in
+the supervisor still owns the child it started, and the cleanup stops it the
+way the strategy promised. The error that propagates is the one that broke
+the run - a `KeyboardInterrupt` stays a `KeyboardInterrupt` - and it is
+never replaced by a result. A child that REFUSED the signal travels WITH
+the error: `left_running_of(error)` is the handle, and the caller owns the
+child from then on. A cleanup that failed itself is reported beside the
+original error (`cleanup_error`), never over it.
+
+### The leader is not reaped until the cleanup is done
+
+The exit of the child is noticed WITHOUT reaping it, and the leader is
+reaped after the pipes are drained and the group is settled. A reaped
+leader's pid may be handed to another process, and the group it led may be
+handed to another group - so a group kill sent after the reap can land on a
+stranger's group, and the check that the leader is gone would not save it:
+the pid is gone and the group is not the same group. While the leader is
+ours - a zombie keeps its pid - the group id is ours too, so the owned
+group is stopped while it is still this invocation's.
+
+The ownership is PROVED before the signal goes out: the leader has to be
+waitable as our child, and a leader we cannot ask about - one somebody else
+reaped, or one whose question failed - is a leader whose number may be
+somebody else's by now. The group is then left alone, because reaching for
+it could stop a stranger's processes, and the run says so rather than
+reaching. There is no fallback to the poll, which reaps: the package
+supports Linux only, and a fallback that quietly gave the ownership up
+would put the group back in the hands of a number that may belong to
+somebody else.
+
+A descendant that LEFT the group on its own is not stopped by the group
+kill, and that is the documented limit of a group, not a containment
+mechanism. What must never happen is the opposite: the cleanup must not
+reach out of its own group.
+
+### The payload is written in chunks, and the loop keeps its turn
+
+The runner writes one chunk of the payload per turn and comes back to the
+loop, where the deadline and the cancel flag are looked at. A write that
+took the whole payload would keep the runner inside the write, and a run
+that used up its budget has to be able to end it: the deadline and the
+flag are limits on the RUN, not on the write.
+
+### The output is bytes
+
+`RawResult.stdout` and `.stderr` are the bytes the child wrote. The package
+never decodes them: a consumer decodes with its OWN error policy. That is why
+`chatgpt-use` replaces undecodable bytes while `agent-isolation` keeps them
+with `surrogateescape` - a library that decoded would pick one consumer's
+policy for the other, and a path byte that is not valid UTF-8 must not be
+dropped on the way to a snapshot.
+
+### The cap is in bytes, and it is applied while reading
+
+`stdout_cap` and `stderr_cap` are limits in BYTES, counted on the wire. `None`
+means NO cap. The cap is applied while the pipe is read: a child that writes
+more than the cap is not blocked on a full pipe - the reader keeps draining
+and keeps what fits - so the memory a run costs is the cap and not the output.
+A cap on an inherited stream is refused: nothing is captured, so there is
+nothing to cap.
+
+### The timeout is a deadline in seconds
+
+`timeout` is a FINITE POSITIVE number of seconds, or `None` for no deadline.
+Zero is not a deadline - it is a run that must end before it starts - so it is
+refused, and so are NaN, infinity and booleans. A consumer whose own callers
+pass a legacy zero (`chatgpt-use`'s `--bash-timeout 0` means "unlimited")
+translates it at its own boundary, before a policy is built: the library stays
+strict and the consumer keeps its own meaning.
+
+The deadline ENDS THE WAITING. The child is stopped when it can be, and the
+answer comes back on time whether or not the signal was refused: a child this
+user may not be able to signal - a `sudo` that changed the uid - is left to
+die on its own, and it is handed back to the caller rather than lost.
+
+Nothing the runner does to the CHILD may push the answer past the deadline.
+The OWNED group may wait a bounded moment for the child it stopped to be
+gone - the group is this invocation's own - but the direct-child strategy
+may not wait at all: a child that did not take the signal is asked, never
+waited for, and one that is still alive when the answer comes is handed back
+to the caller.
+
+The CAPTURE has a window of its own, and it is the one thing that may
+answer a little later. The deadline is the budget for the child's own
+execution; a child that ends on its own may leave a descendant holding the
+pipe, and the readers are then given the strategy's drain grace to reach
+EOF. That window is a separate, bounded budget - the drain grace, or the
+settle window where the strategy has none - and it can add up to that much
+to the answer. A run that was STOPPED gets no window at all: it has spent
+its budget, so its readers are closed at once.
+
+THE DEADLINE IS CHECKED BEFORE AN EXIT IS ACCEPTED. A run that used up its
+budget is not a run that finished inside it, even when the runner notices the
+exit in the same breath: the runner cannot know when the child actually
+finished, so it reports the budget - and a run that reports the budget
+carries no exit status, because the child never chose one.
+
+The cancel flag names ONE run, and it wins over the deadline: when the flag
+and the budget arrive together, the flag is the answer. The flag is the
+caller's own instruction about this call; the deadline is a general budget.
+The flag is checked FIRST of all, so a run whose flag was set is a cancelled
+run even when the child happened to be finishing at the same moment - and a
+cancelled run carries no exit status either, because the runner does not
+claim an exit status for a run the caller ended.
+
+### The environment has three states
+
+`env=None` inherits the caller's environment, `env={}` is intentionally
+empty, and an explicit mapping is that mapping. The two empty ones are never
+collapsed: an empty environment is a choice and inheritance is another one.
+The package never mutates `os.environ`.
+
+### Capture completeness has one definition
+
+| Word | Meaning |
+|---|---|
+| `complete` | the captured bytes are the WHOLE output |
+| `partial` | the captured bytes are a PREFIX of the output, for any reason |
+| `truncated` | the BYTE CAP is why |
+| `stopped` | WE stopped the child - the deadline, the flag, or a cap that reached it while it was still running. A child that REFUSED the signal stopped nothing, and the result says so in `left_running` |
+
+A spawn failure has no output at all, so it is neither complete nor partial.
+A capture that FAILED - a pipe that could not be read - is partial and is
+not a truncation: no limit was reached, so no limit is what shortened it.
+
+A cap the child reached ON ITS OWN - it wrote more than the cap and finished
+a moment later - stopped nothing, so the run is not stopped even though the
+output is a prefix. The return code is what says which of the two happened:
+no return code means we stopped the child.
+
+## The outcomes
+
+The set is closed, and each end is its own type:
+
+| Outcome | What happened | Return code |
+|---|---|---|
+| `Exited` | the child ran to its own end | the child's own, zero or not |
+| `TimedOut` | the deadline stopped it - or it refused the signal and was handed back | none - it never chose one |
+| `Cancelled` | the caller's flag stopped it - or it refused the signal and was handed back | none |
+| `Capped` | the byte cap stopped it, or its output hit the cap | the child's own if it finished on its own, none if the cap stopped it |
+| `CaptureFailed` | the pipe failed under the reader, so the capture is a prefix | the child's own if it had already finished, none if the failure stopped it |
+| `IncompleteCapture` | the child finished, but the capture did not: the pipe never reached EOF, usually because a descendant held it open | the child's own |
+| `SpawnFailed` | it never started | none |
+
+### The result refuses the combinations it does not allow
+
+`RawResult` validates itself: an exited run always carries the child's own
+exit status, a run we stopped never carries one, a spawn failure carries
+neither an exit status nor any output, and the captured output is bytes. A
+value that could not come out of a run is refused where it is built, and not
+in every consumer that reads it.
+
+A spawn failure is NOT a non-zero exit, and it says why: `SpawnFailureKind`
+separates a missing executable (a name that does not exist) from a permission
+failure (a command that exists and cannot be run) from any other operating
+system refusal, and carries the `errno` and the message.
+
+### The exit status is the child's own, or it is nothing
+
+The exit status is taken from the operating system with `waitpid`, and NOT
+with `Popen.wait()` or `Popen.poll()`: when the child has been reaped by
+somebody else, CPython turns the `ECHILD` into the status 0 - so a command
+that failed would be reported as a command that succeeded. A run that cannot
+know the status says so: it raises `ChildProcessError` instead of reporting a
+status that was made up. The runner never reports a zero it did not get.
+
+## The two strategies
+
+The strategy says how the child is stopped, and the runner keeps the promise:
+
+| Strategy | How the child is started | What it stops |
+|---|---|---|
+| `OwnedProcessGroup(drain_grace=...)` | in a FRESH session, so it leads a group of its own | the processes that are still IN that owned group |
+| `DirectChildOnly()` | in the CALLER'S session and process group, as any plain child | the direct child, best effort; `killpg` is NEVER called |
+
+The owned group is stopped twice over: when the deadline arrives, and when
+the capture did not finish after the drain grace. A descendant that held the
+pipe open does not outlive the run that started it. The direct-child
+strategy never signals a group, so a descendant that holds the pipe open
+keeps running there - that is the promise of that strategy, and not an
+oversight.
+
+A pipe that FAILS under the reader stops the child too, in both strategies: a
+pipe nobody reads blocks the child that writes to it, so waiting for that
+child would be waiting for ever. The failure is its own outcome, and not a
+cap and not a timeout.
+
+A group kill is not a containment mechanism: a descendant that left the group
+on its own is not stopped by it, and a successful `killpg` on Linux means the
+signal reached AT LEAST ONE member of the group. The drain grace belongs to
+the group strategy, because it is the only strategy with a drain to bound: it
+is how long the pipe readers are given to reach EOF after the child is gone.
+
+## How the two consumers map the outcome
+
+The mapping is the CONSUMER's, and it is the consumer's own contract. It is
+recorded here so the two are not confused with each other.
+
+`chatgpt-use` keeps its own vocabulary (`End`: `exited`, `timed_out`,
+`cancelled`, `capped`, `pipe_held`) and its own port (`ProcessOutcome`, with
+`end` as a string and `missing` as a flag). Its bounded capture decodes the
+bytes with `errors="replace"`.
+
+`agent-isolation` keeps its own result (`Result(rc, out, err)`) and its own
+mapping:
+
+| Outcome | `agent-isolation` | `chatgpt-use` |
+|---|---|---|
+| `Exited` | the child's own return code | `exited` |
+| `TimedOut` | 124, with the timeout diagnostic and NO captured output | `timed_out` |
+| `Cancelled` | the caller's own contract | `cancelled` |
+| `Capped` | the caller's own contract | `capped` |
+| `IncompleteCapture` | the caller's own contract | `pipe_held` |
+| `CaptureFailed` | the caller's own contract | the caller's own contract |
+| `SpawnFailed`, missing | 127, `command not found` | `missing=True` |
+| `SpawnFailed`, other | 126, the operating system's reason | `missing=True` |
+
+A timeout in `agent-isolation` returns NO captured output today, and the
+library's partial bytes must not turn that into one: the consumer maps the
+outcome, and it keeps its own promise.
+
+## Development
+
+While the package lives in the `chatgpt-use` repository, its development
+environment is that repository's: the pinned tools and the locked
+dependencies come from the root `pyproject.toml` and `uv.lock`, and the
+contract suite runs with the repository gate (`mise run check`). The package
+is deliberately NOT a dependency of `chatgpt-use`: it is not published, and
+a published wheel must not depend on an unpublished one.
+
+The package gets its own repository, its own lock and its own CI matrix when
+its name and its owner are confirmed; until then it is developed, gated and
+built here, and the wheel smoke test proves that it works without this
+repository.
+
+## Licence
+
+MIT - the same licence, and the same copyright holder, as the repository this
+package lives in: `Copyright (c) 2026 leeguooooo`. The package is developed
+inside that repository, so it carries its licence unchanged (see `LICENSE`),
+and the repository's own test keeps the two from drifting apart.
+
+The standalone repository has an owner of its own, and the holder changes
+with it: until that owner is confirmed, the licence and the holder are the
+repository's.

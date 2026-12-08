@@ -114,7 +114,7 @@ modules import NOTHING of either consumer and NOTHING but the standard
 library: they are the parts that move to the standalone package in #86
 unchanged.
 
-### `CommandSpec` (`adapters/process/command.py`, issue #82)
+### `CommandSpec` (`process_kit/command.py`, issue #82)
 
 ```python
 CommandSpec(
@@ -145,7 +145,7 @@ CommandSpec(
   command when it was reused. The stdin payload stays out too — it is data
   for one call, not the identity of the command.
 
-### `ProcessPolicy` (`adapters/process/supervision.py`, issue #83)
+### `ProcessPolicy` (`process_kit/supervision.py`, issue #83)
 
 ```python
 ProcessPolicy(
@@ -313,13 +313,12 @@ chatgpt-use it is `adapters/tools/shell.py`'s `_deadline()`, and it is applied
 before the wait, so the old behaviour is kept exactly. The same boundary is
 where #85 builds the shell's policy.
 
-### Where the code lives, for now
+### Where the code lives
 
-In this repository, as two leaves under `adapters/process/`, next to the
-bounded capture they are meant to sit beside: `command.py` and
-`supervision.py`. They import nothing of the project, so #86 can move them
-into the standalone package unchanged, together with `output.py`'s
-mechanics, and this repository can pin an immutable version of it.
+They started here, as two leaves under `adapters/process/` next to the
+bounded capture they were meant to sit beside, and #86 moved them into the
+standalone package unchanged: `packages/process-kit` (ADR 0007). They import
+nothing of this project, and the package's own tests are now their tests.
 
 They are not wired into any call site yet. #85 builds chatgpt-use's shell
 facade over them, #84 gives the library its one typed result, and #86 owns

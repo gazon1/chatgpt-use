@@ -43,3 +43,16 @@ deviations the port deliberately makes) and by the checked-in page probes in
 `scripts/probe-js`. Do not reintroduce a second implementation to "compare
 against": the fixtures are the comparison.
 
+## The shared process library
+
+`packages/process-kit` is a SEPARATE project (ADR 0007): the synchronous
+process primitives `chatgpt-use` and `agent-isolation` share. It has its own
+`pyproject.toml`, its own contract suite and its own wheel, it imports nothing
+of this project, and it is not a dependency of this package — it is not
+published yet, and a published wheel must not depend on an unpublished one.
+
+Its suite runs with the repository gate (`mise run check`), and its wheel is
+built and installed outside the checkout by the `process-kit-wheel` step. When
+you change it, keep it neutral: no shell, no permission mode, no consumer's
+vocabulary, no decoding of the captured bytes.
+

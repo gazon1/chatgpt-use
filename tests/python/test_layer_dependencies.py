@@ -102,14 +102,13 @@ TARGETS: frozenset[str] = frozenset(
 #: — so treating it as a layer would force a dependency direction that does not
 #: exist. A leaf may be imported by anyone; `test_a_leaf_imports_nothing_of_the_project`
 #: keeps the name honest.
+#:
+#: The shared process library (the command identity, the supervision policy
+#: and the typed result) is NOT here: it is its own project under
+#: `packages/process-kit` (ADR 0007), and its own tests keep it neutral.
 LEAVES: frozenset[str] = frozenset(
     {
         "adapters.process.output",
-        # The shared library's neutral contracts (ADR 0006): the command
-        # identity and the supervision policy. They import nothing of the
-        # project either, so #86 can lift them into the standalone package.
-        "adapters.process.command",
-        "adapters.process.supervision",
     }
 )
 
