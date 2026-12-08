@@ -39,6 +39,11 @@ contract is fixed before the code moves, and the code that follows it.
   its session, a descendant that holds a pipe open, two invocations that run
   side by side - and each case ends with the same check: no descendant, no
   boundary and no descriptor left behind.
+- Every signal is addressed by a PIDFD - a descriptor that refers to the
+  PROCESS and not to its number - and the process behind the descriptor is
+  checked to be inside the boundary before the signal goes out. A number
+  that was read a moment ago may belong to somebody else by then, and the
+  cgroup does not change that.
 
 ### Changed
 
@@ -66,6 +71,16 @@ contract is fixed before the code moves, and the code that follows it.
 - `RawResult.cleanup_error` - a failure of the CLEANUP, and not of the run:
   a boundary that could not be removed is reported beside the outcome, and
   never over it.
+- The child is placed into the boundary by the PARENT, through a gate: the
+  child starts as a small launcher that waits, the parent moves it into the
+  boundary and only then lets it execute the command. The fork runs no
+  Python code, so a callback after the fork cannot hang in a mutex that
+  another thread was holding.
+- The emptiness of a boundary is asked of the kernel's own `cgroup.events`:
+  the kernel does not list a process that ended and was not reaped, so a
+  boundary that holds only a zombie is empty and can be removed.
+- The force kill is the kernel's own `cgroup.kill`, and the capability is
+  asked of the boundary that is used - not of the cgroup of the caller.
 
 ### Fixed
 
@@ -84,6 +99,17 @@ contract is fixed before the code moves, and the code that follows it.
 - The exception that broke the run is the one that travels: a nursery that
   reports a single failure is unwrapped, and a nursery that reports several
   is passed on as the group it is.
+- A boundary that cannot be READ is not an empty one: every error but the
+  absence of the boundary is a cleanup failure now, and not a cleanup that
+  reported a success it did not observe.
+- A refused `cgroup.kill` is not replaced by a sweep of the members: the
+  cleanup reports the failure, because a sweep is a different mechanism
+  with a different promise.
+- The capability probe leaves nothing behind, and a probe that could not be
+  removed is a host that says no - and not a check that passed.
+- The mount table is read with the ROOT of the mount as well as its mount
+  point, so a subtree that is mounted somewhere else and a cgroup namespace
+  are found where they are.
 
 ## [0.2.0] - 2026-12-08
 

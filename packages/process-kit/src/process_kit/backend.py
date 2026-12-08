@@ -22,16 +22,32 @@ owns neither: it signals one process and promises nothing about the rest.
 THERE IS NO FALLBACK. When the boundary cannot be created the spawn is
 REFUSED, because a weaker mechanism wearing the promise's words is worse
 than a refusal the caller can see.
+
+AND THE BOUNDARY IS NOT A LICENSE TO SIGNAL BY NUMBER. A cgroup identifies
+a SET of processes, and the numbers in `cgroup.procs` are numbers: a number
+that was read a moment ago may belong to another process by the time the
+signal goes out. So every signal here is addressed by a PIDFD - a
+descriptor that refers to the PROCESS and not to its number - and the
+process behind the descriptor is checked to be inside the boundary before
+the signal is sent. The number is never the identity.
+
+THE CHILD IS PLACED BY THE PARENT, NOT BY A CALLBACK AFTER THE FORK. The
+child is a small LAUNCHER that waits on a pipe; the parent moves it into
+the boundary and only then lets it go, and the launcher executes the user's
+command. So the user's command never runs outside the boundary, and the
+fork itself runs no Python code at all - which is what a library that is
+called from a threaded server needs.
 """
 
 from __future__ import annotations
 
 import contextlib
 import os
+import re
 import signal
 import subprocess
+import sys
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -49,14 +65,16 @@ from .supervision import (
 
 __all__ = [
     "Boundary",
+    "BoundaryNotEmpty",
+    "BoundaryUnreadable",
     "Capabilities",
     "CgroupSupport",
+    "KillFailed",
     "OwnershipUnavailable",
     "Spawned",
     "capabilities",
     "cgroup_support",
     "create_boundary",
-    "placement",
 ]
 
 #: How long the survivors of the force kill are given to be gone.
@@ -111,22 +129,32 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
 
     The report is per STRATEGY, because the strategy is what picks the
     mechanism: the owned tree is a cgroup v2 boundary and the direct child
-    is a single process, and the two make different promises.
+    is a single process, and the two make different promises. For the tree
+    the report also says what THIS host offers - whether a boundary can be
+    created here at all, and whether the kernel has `cgroup.kill`.
     """
     if isinstance(strategy, OwnedProcessTree):
+        support = cgroup_support()
+        limits = [
+            "the boundary needs a Linux runtime with a writable cgroup v2 "
+            "hierarchy: without one the spawn is REFUSED, and there is no "
+            "weaker fallback",
+            "a member that changed its credentials may be beyond the caller's "
+            "rights, and the signal does not take",
+            "a process that a privileged helper moved into another cgroup has left the boundary",
+            "the boundary is removed only when it is empty",
+        ]
+        if not support.available:
+            limits.insert(0, f"this host cannot provide the boundary: {support.reason}")
+        elif not support.kill_supported:
+            limits.append(
+                "this kernel has no cgroup.kill, so the survivors are killed one "
+                "at a time and a process that forks during that sweep may survive it"
+            )
         return Capabilities(
             mechanism="cgroup_v2_ownership_boundary",
             stops_descendants=True,
-            limits=(
-                "the boundary needs a Linux runtime with a writable cgroup v2 "
-                "hierarchy: without one the spawn is REFUSED, and there is no "
-                "weaker fallback",
-                "a member that changed its credentials may be beyond the caller's "
-                "rights, and the signal does not take",
-                "a process that a privileged helper moved into another cgroup has "
-                "left the boundary",
-                "the boundary is removed only when it is empty",
-            ),
+            limits=tuple(limits),
         )
     if isinstance(strategy, DirectChild):
         return Capabilities(
@@ -156,6 +184,19 @@ _LABEL = "process-kit"
 #: one.
 _RANDOM = 8
 
+#: The escapes the kernel uses in the mount table and in the cgroup names.
+#:
+#: A space is written as `\040`, a tab as `\011`, a newline as `\012` and a
+#: backslash as `\134`. They are decoded in ONE pass, so a path that really
+#: contains the four characters `\040` is not decoded twice.
+_ESCAPES = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
+_ESCAPE_RE = re.compile(r"\\([0-9]{3})")
+
+
+def _unescape(text: str) -> str:
+    """Decode the escapes the kernel writes into the paths it reports."""
+    return _ESCAPE_RE.sub(lambda match: _ESCAPES.get(match.group(1), match.group(0)), text)
+
 
 class OwnershipUnavailable(RuntimeError):
     """The ownership boundary cannot be created on this host.
@@ -164,6 +205,16 @@ class OwnershipUnavailable(RuntimeError):
     fallback to a process group: a fallback that keeps the promise's words
     and drops its meaning is worse than a refusal, because the caller
     cannot see it.
+    """
+
+
+class BoundaryUnreadable(RuntimeError):
+    """The boundary could not be read, and that is not the same as empty.
+
+    A boundary that cannot be read is a boundary whose contents are UNKNOWN,
+    and an unknown boundary is not an empty one: a cleanup that reported an
+    empty boundary it never read would be reporting a success it did not
+    observe. So the read fails loudly, and the failure is a cleanup error.
     """
 
 
@@ -185,6 +236,17 @@ class BoundaryNotEmpty(RuntimeError):
         self.pids = pids
 
 
+class KillFailed(RuntimeError):
+    """The kernel refused to kill the boundary, and nothing was done instead.
+
+    The kernel's own `cgroup.kill` is the mechanism that kills a whole
+    cgroup in ONE write, and it handles the processes that are on their way
+    in. When that write FAILS, the tree is not killed by hand: a per-process
+    sweep is not the same mechanism, and pretending it is would be the exact
+    promise the boundary was made to keep. So the cleanup fails, and says so.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class CgroupSupport:
     """What this host offers for the ownership boundary.
@@ -195,14 +257,17 @@ class CgroupSupport:
       interface that kills a whole cgroup in one write. It needs Linux
       5.14 or newer; without it the boundary is still usable, and the
       survivors are killed one process at a time.
-    - `root` is the directory the boundaries are created under, when there
-      is one.
+    - `root` is the directory of the cgroup this process belongs to, where
+      the boundaries are created.
+    - `cgroup_path` is the name the kernel gives that cgroup, the one
+      `/proc/<pid>/cgroup` shows for a process in it.
     """
 
     available: bool
     reason: str
     kill_supported: bool
     root: Path | None = None
+    cgroup_path: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.available, bool):
@@ -211,6 +276,77 @@ class CgroupSupport:
             raise ValueError("the reason is a string")
         if not isinstance(self.kill_supported, bool):
             raise ValueError("the kill support is a yes or a no")
+
+
+@dataclass(frozen=True, slots=True)
+class Mount:
+    """Where the unified hierarchy is mounted, and what of it is exposed.
+
+    - `root` is the part of the hierarchy the mount exposes: the ROOT of the
+      mount, in the hierarchy's own terms.
+    - `mountpoint` is where it is mounted in this namespace.
+
+    The two are not the same path, and the difference matters: a subtree
+    that is mounted somewhere else, or a cgroup namespace that shows only a
+    part of the hierarchy, has a root that is not `/`. A cgroup path from
+    `/proc/<pid>/cgroup` is relative to the ROOT of the hierarchy, so it
+    has to be made relative to the mount's root before it can be joined to
+    the mount point.
+    """
+
+    root: str
+    mountpoint: Path
+
+    def directory_of(self, cgroup_path: str) -> Path | None:
+        """Where the cgroup of this name is inside the mount.
+
+        `cgroup_path` is the name the kernel gives the cgroup - the one in
+        `/proc/<pid>/cgroup`. It is relative to the root of the hierarchy,
+        and the mount may expose only a part of the hierarchy, so the part
+        the mount does not expose is cut off before the name is joined to
+        the mount point.
+        """
+        relative = cgroup_path
+        root = self.root.rstrip("/")
+        if root:
+            if relative == root:
+                relative = ""
+            elif relative.startswith(root + "/"):
+                relative = relative[len(root) :]
+            else:
+                # The mount exposes a PART of the hierarchy, and this cgroup
+                # is not in that part: it is not visible here, and there is
+                # no honest path to it.
+                return None
+        return self.mountpoint / relative.lstrip("/")
+
+
+def parse_mountinfo(text: str) -> Mount | None:
+    """The unified cgroup v2 mount of this host, if it has one.
+
+    The mount table has two fields that matter here and the parser keeps
+    BOTH: the ROOT of the mount - the part of the hierarchy it exposes - and
+    the MOUNT POINT, where that part is visible in this namespace. A parser
+    that keeps only the mount point gets the bind-mounted and the namespaced
+    cases wrong.
+
+    The field separator is the standalone `-` between the optional fields
+    and the filesystem type; the optional fields never are one.
+    """
+    for line in text.splitlines():
+        fields = line.split(" ")
+        if len(fields) < 7:
+            continue
+        try:
+            separator = fields.index("-")
+        except ValueError:
+            continue
+        if separator + 1 >= len(fields) or fields[separator + 1] != "cgroup2":
+            continue
+        # (1) id (2) parent (3) major:minor (4) root (5) mount point
+        # (6) options (7) optional fields... - (8) type (9) source (10) options
+        return Mount(root=_unescape(fields[3]), mountpoint=Path(_unescape(fields[4])))
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,14 +359,23 @@ class Boundary:
     boundary exists - a process group is a group, and a descendant can
     leave a group.
 
-    The boundary is also an IDENTITY that cannot be reused: the operating
-    system hands a pid to somebody else as soon as the process is gone, but
-    a directory this invocation created stays this invocation's until it is
-    removed. So the signals below cannot land on a stranger, and no pid
-    reuse can turn them into an accident.
+    The boundary is also a PLACE that stays this invocation's: a directory
+    this invocation created is not taken away until it is removed, and it
+    is not removed while a process is inside it. That is not a shield
+    against the reuse of a NUMBER - the operating system hands a pid to
+    somebody else as soon as the process is gone - so the signals below do
+    not use numbers as identities: they use descriptors, and the process
+    behind a descriptor is checked against this boundary first.
+
+    `cgroup_path` is the name the KERNEL gives this cgroup - the one
+    `/proc/<pid>/cgroup` shows for a process inside it. It is what a
+    process is checked against before it is signalled: a number in
+    `cgroup.procs` is a number, and the number may belong to somebody else
+    by the time the signal goes out.
     """
 
     path: Path
+    cgroup_path: str
 
     @property
     def procs(self) -> Path:
@@ -238,27 +383,49 @@ class Boundary:
         return self.path / "cgroup.procs"
 
     @property
+    def events(self) -> Path:
+        """The file that says whether the boundary is populated."""
+        return self.path / "cgroup.events"
+
+    @property
     def kill(self) -> Path:
         """The file that kills everything inside the boundary, when the
         kernel has it."""
         return self.path / "cgroup.kill"
 
+    @property
+    def supports_kill(self) -> bool:
+        """Does THIS boundary have the kernel's own kill interface?
+
+        The capability is asked of the object that is used: every boundary
+        is asked, not the cgroup of the caller, and a boundary without the
+        interface is killed one process at a time.
+        """
+        return self.kill.exists()
+
     def members(self) -> tuple[int, ...]:
-        """The pids inside the boundary, as the kernel lists them.
+        """The live processes inside the boundary, as the kernel lists them.
 
-        An empty tuple means the boundary holds nothing: either it never
-        held anything, or everything in it is gone.
+        A ZOMBIE IS NOT A MEMBER. The kernel does not list a process that
+        ended and was not reaped: it is still in the cgroup, but it holds no
+        resources and it is not running, and the boundary is empty of it as
+        far as the kernel is concerned. So this list is the list of the
+        processes that are ALIVE in the boundary, and the emptiness of the
+        boundary is asked of `cgroup.events` instead.
 
-        A ZOMBIE is still a member: it is a process that ended and was not
-        reaped, and it is inside the boundary until the reaping happens.
+        A boundary that cannot be READ is not an empty one: the answer is
+        unknown, and an unknown answer is a failure, not a fact.
         """
         try:
             raw = self.procs.read_text()
-        except OSError:
-            # A boundary that was removed under us, or a file we may not
-            # read: the answer is "nothing we can see", and the caller
-            # treats it as the end of the tree rather than as a failure.
+        except FileNotFoundError:
+            # The boundary is gone. That IS an established fact: nothing can
+            # be inside a boundary that does not exist.
             return ()
+        except OSError as error:
+            raise BoundaryUnreadable(
+                f"the ownership boundary {self.path} could not be read: {error.strerror}"
+            ) from error
         pids: list[int] = []
         for line in raw.split():
             try:
@@ -267,181 +434,149 @@ class Boundary:
                 continue
         return tuple(pids)
 
+    def is_populated(self) -> bool:
+        """Does the boundary hold a live process?
+
+        The kernel's own answer, from `cgroup.events`: a cgroup with only a
+        zombie in it is NOT populated, and can be removed.
+        """
+        try:
+            raw = self.events.read_text()
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise BoundaryUnreadable(
+                f"the ownership boundary {self.path} could not be read: {error.strerror}"
+            ) from error
+        for line in raw.splitlines():
+            key, _, value = line.partition(" ")
+            if key == "populated":
+                return value.strip() == "1"
+        raise BoundaryUnreadable(
+            f"the boundary {self.path} does not report whether it is populated"
+        )
+
+    def is_empty(self) -> bool:
+        """Is the boundary empty of live processes?"""
+        return not self.is_populated()
+
+    def holds(self, pid: int) -> bool:
+        """Is the process with this number inside the boundary?
+
+        The question is asked of the PROCESS, through `/proc`, and not of a
+        list the boundary kept: the list is a snapshot, and the process is
+        the fact.
+        """
+        return _cgroup_of(pid) == self.cgroup_path
+
     def signal(self, sig: int) -> None:
         """Ask every member of the boundary to end.
 
-        The signal is best effort, and a member that may not be signalled
-        - one that changed its credentials - is left alone: the boundary
-        is stopped as far as this user's rights reach.
+        Every signal is addressed by a PIDFD: the descriptor refers to the
+        process, and the process behind it is checked to be inside the
+        boundary before the signal goes out. A number that was read a
+        moment ago and given to somebody else is not signalled, because the
+        descriptor and the check are about the process and not about the
+        number.
+
+        The signal is best effort, and a member that may not be signalled -
+        one that changed its credentials - is left alone: the boundary is
+        stopped as far as this user's rights reach.
         """
         for pid in self.members():
-            try:
-                os.kill(pid, sig)
-            except (ProcessLookupError, PermissionError, OSError):
-                continue
+            self.signal_one(pid, sig)
+
+    def signal_one(self, pid: int, sig: int) -> bool:
+        """Signal ONE process, if it is still the one inside the boundary.
+
+        The number is checked twice and the descriptor is the thing that
+        carries the identity: the process is read before the descriptor is
+        opened, and read again after it was opened. A number that was
+        reused in between gives two different answers, and the signal is
+        not sent. A process that ended after the descriptor was opened is
+        pinned by it, so the signal goes to the process it was opened for
+        and to nobody else.
+        """
+        before = _identity(pid)
+        if before is None or before.cgroup != self.cgroup_path:
+            return False
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            # The process is gone, or it may not be opened. Either way it is
+            # not something this boundary can signal.
+            return False
+        try:
+            after = _identity(pid)
+            if after is None or after.starttime != before.starttime:
+                # The number was given to somebody else while the descriptor
+                # was opened: the descriptor is not the process that was
+                # checked, so nothing is signalled.
+                return False
+            signal.pidfd_send_signal(fd, sig)
+            return True
+        except OSError:
+            return False
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def kill_all(self) -> None:
         """Kill every member of the boundary, and everything that joins it.
 
         The kernel's own `cgroup.kill` is used when it is there: it kills
         the whole cgroup in ONE write, and it does not miss a process that
-        is on its way in. Without it the members are killed one at a time,
-        which is the older interface and a slightly weaker promise.
+        is on its way in. When the write FAILS, nothing is done instead - a
+        per-process sweep is a different mechanism with a different promise,
+        and the cleanup reports the failure instead of pretending.
+
+        Without the interface the members are killed one at a time, each by
+        its own descriptor. That is safe against a reused number, and it is
+        NOT the same as the atomic kill: a process that forks during the
+        sweep may survive it, and the emptiness of the boundary afterwards
+        is what says so.
         """
-        if self.kill.exists():
+        if self.supports_kill:
             try:
                 fd = os.open(self.kill, os.O_WRONLY)
                 try:
                     os.write(fd, b"1")
                 finally:
                     os.close(fd)
-                return
-            except OSError:
-                pass
+            except OSError as error:
+                raise KillFailed(
+                    f"the kernel refused to kill the boundary {self.path}: {error.strerror}"
+                ) from error
+            return
         for pid in self.members():
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                continue
-
-    def is_empty(self) -> bool:
-        """Is the boundary empty?"""
-        return not self.members()
+            self.signal_one(pid, signal.SIGKILL)
 
     def remove(self) -> None:
         """Remove the boundary - and only an EMPTY one may be removed.
 
         The kernel refuses to remove a cgroup that still holds a process,
-        and that refusal is the point: a boundary is not taken away from
-        the processes inside it.
+        and that refusal is the point: a boundary is not taken away from the
+        processes inside it.
         """
-        self.path.rmdir()
-
-
-def cgroup_support() -> CgroupSupport:
-    """What this host offers for the ownership boundary.
-
-    The question is asked by TRYING: a mount point that is there, a
-    directory that may be written and a cgroup that may be created are
-    three different things, and the only honest answer is the one the
-    kernel gives. The probe creates a cgroup and removes it again, and
-    leaves nothing behind.
-    """
-    mount = _unified_mount()
-    if mount is None:
-        return CgroupSupport(
-            available=False,
-            reason="the host has no unified cgroup v2 hierarchy",
-            kill_supported=False,
-        )
-    own = _own_cgroup(mount)
-    if own is None:
-        return CgroupSupport(
-            available=False,
-            reason="this process belongs to no cgroup of the unified hierarchy",
-            kill_supported=False,
-            root=mount,
-        )
-    if not os.access(own, os.W_OK | os.X_OK):
-        return CgroupSupport(
-            available=False,
-            reason=f"{own} is not writable by this user",
-            kill_supported=False,
-            root=mount,
-        )
-    probe = own / f"{_LABEL}-probe-{os.getpid()}-{uuid.uuid4().hex[:_RANDOM]}"
-    try:
-        probe.mkdir()
-    except OSError as error:
-        return CgroupSupport(
-            available=False,
-            reason=f"a cgroup cannot be created under {own}: {error.strerror}",
-            kill_supported=False,
-            root=mount,
-        )
-    # A probe that could not be removed is litter, and it is not a reason
-    # to refuse every spawn.
-    with contextlib.suppress(OSError):
-        probe.rmdir()
-    return CgroupSupport(
-        available=True,
-        reason="",
-        kill_supported=(own / "cgroup.kill").exists(),
-        root=mount,
-    )
-
-
-def create_boundary() -> Boundary:
-    """Create the ownership boundary of ONE invocation.
-
-    The boundary is a cgroup v2 directory under the cgroup this process
-    belongs to, and its name says who made it. The caller owns it from
-    here on: it is removed when the invocation ends, and it is never
-    removed while a process is still inside it.
-    """
-    support = cgroup_support()
-    if not support.available or support.root is None:
-        raise OwnershipUnavailable(support.reason)
-    own = _own_cgroup(support.root)
-    if own is None:
-        raise OwnershipUnavailable("this process belongs to no cgroup of the unified hierarchy")
-    name = f"{_LABEL}-{os.getpid()}-{uuid.uuid4().hex[:_RANDOM]}"
-    path = own / name
-    try:
-        path.mkdir()
-    except OSError as error:
-        raise OwnershipUnavailable(
-            f"the ownership boundary could not be created at {path}: {error.strerror}"
-        ) from error
-    return Boundary(path)
-
-
-def placement(boundary: Boundary) -> Callable[[], None]:
-    """The function that puts the child into the boundary BEFORE it runs.
-
-    The child moves ITSELF: it writes to the boundary's `cgroup.procs`
-    before it executes the command, and the write moves the writer. So
-    there is no window in which the user's command runs outside the
-    boundary - not even a short one - and every descendant the command
-    creates inherits the boundary.
-
-    The function runs in the forked child, between the fork and the
-    exec, so it does the least it can: two system calls and nothing else.
-    It opens its OWN descriptor and writes to it, so the write cannot land
-    at the wrong offset of a shared file description - and the descriptor
-    is closed again, so the command does not inherit it.
-    """
-    procs = str(boundary.procs)
-
-    def place() -> None:
-        fd = os.open(procs, os.O_WRONLY)
         try:
-            os.write(fd, b"0")
-        finally:
-            os.close(fd)
+            self.path.rmdir()
+        except FileNotFoundError:
+            # Somebody removed it already. The boundary is gone, which is
+            # what the removal was for.
+            return
 
-    return place
 
-
-def _unified_mount() -> Path | None:
+def _unified_mount() -> Mount | None:
     """Where the unified cgroup v2 hierarchy is mounted, when it is."""
     try:
         raw = Path("/proc/self/mountinfo").read_text()
     except OSError:
         return None
-    for line in raw.splitlines():
-        left, _, right = line.partition(" - ")
-        if not right or right.split(" ", 1)[0] != "cgroup2":
-            continue
-        fields = left.split()
-        if len(fields) < 5:
-            continue
-        return Path(fields[4].replace("\\040", " "))
-    return None
+    return parse_mountinfo(raw)
 
 
-def _own_cgroup(mount: Path) -> Path | None:
-    """The directory of the unified hierarchy this process belongs to."""
+def _own_cgroup_path() -> str | None:
+    """The name the kernel gives the cgroup this process belongs to."""
     try:
         raw = Path("/proc/self/cgroup").read_text()
     except OSError:
@@ -454,20 +589,248 @@ def _own_cgroup(mount: Path) -> Path | None:
         # the named hierarchies of a hybrid host.
         if parts[1]:
             continue
-        return mount / parts[2].lstrip("/")
+        return parts[2]
     return None
 
 
+def cgroup_support() -> CgroupSupport:
+    """What this host offers for the ownership boundary.
+
+    The question is asked by TRYING: a mount point that is there, a
+    directory that may be written and a cgroup that may be created are
+    three different things, and the only honest answer is the one the
+    kernel gives. The probe creates a cgroup and removes it again, and it
+    leaves nothing behind: a probe that could not be removed is litter,
+    and a check that leaves litter behind is not a check that passed.
+    """
+    mount = _unified_mount()
+    if mount is None:
+        return CgroupSupport(
+            available=False,
+            reason="the host has no unified cgroup v2 hierarchy",
+            kill_supported=False,
+        )
+    own_path = _own_cgroup_path()
+    if own_path is None:
+        return CgroupSupport(
+            available=False,
+            reason="this process belongs to no cgroup of the unified hierarchy",
+            kill_supported=False,
+        )
+    own = mount.directory_of(own_path)
+    if own is None or not own.is_dir():
+        return CgroupSupport(
+            available=False,
+            reason=f"the cgroup of this process ({own_path}) is not visible at {own}",
+            kill_supported=False,
+        )
+    if not os.access(own, os.W_OK | os.X_OK):
+        return CgroupSupport(
+            available=False,
+            reason=f"{own} is not writable by this user",
+            kill_supported=False,
+        )
+    probe = own / f"{_LABEL}-probe-{os.getpid()}-{uuid.uuid4().hex[:_RANDOM]}"
+    try:
+        probe.mkdir()
+    except OSError as error:
+        return CgroupSupport(
+            available=False,
+            reason=f"a cgroup cannot be created under {own}: {error.strerror}",
+            kill_supported=False,
+        )
+    # The capability is asked of a REAL cgroup - the probe is one - and not
+    # of the cgroup of the caller: the file that is used is the one inside
+    # the boundary that is created.
+    kill_supported = (probe / "cgroup.kill").exists()
+    try:
+        probe.rmdir()
+    except OSError as error:
+        return CgroupSupport(
+            available=False,
+            reason=(
+                f"the probe cgroup {probe} could not be removed ({error.strerror}): "
+                "a check that leaves litter behind is not a check that passed"
+            ),
+            kill_supported=kill_supported,
+        )
+    return CgroupSupport(
+        available=True,
+        reason="",
+        kill_supported=kill_supported,
+        root=own,
+        cgroup_path=own_path,
+    )
+
+
+def create_boundary() -> Boundary:
+    """Create the ownership boundary of ONE invocation.
+
+    The boundary is a cgroup v2 directory under the cgroup this process
+    belongs to, and its name says who made it. The caller owns it from
+    here on: it is removed when the invocation ends, and it is never
+    removed while a process is still inside it.
+    """
+    support = cgroup_support()
+    if not support.available or support.root is None or support.cgroup_path is None:
+        raise OwnershipUnavailable(support.reason)
+    name = f"{_LABEL}-{os.getpid()}-{uuid.uuid4().hex[:_RANDOM]}"
+    path = support.root / name
+    try:
+        path.mkdir()
+    except OSError as error:
+        raise OwnershipUnavailable(
+            f"the ownership boundary could not be created at {path}: {error.strerror}"
+        ) from error
+    cgroup_path = f"{support.cgroup_path.rstrip('/')}/{name}"
+    return Boundary(path=path, cgroup_path=cgroup_path)
+
+
+def place(boundary: Boundary, pid: int) -> None:
+    """Move the process with this number into the boundary.
+
+    The write moves the WRITER, so the parent moves the child by writing
+    the child's number into the boundary's `cgroup.procs`. The child is
+    alive and blocked on the gate at this moment, so the number is still
+    its own: there is nothing to reuse it for.
+    """
+    with boundary.procs.open("w") as handle:
+        handle.write(str(pid))
+
+
 @dataclass(frozen=True, slots=True)
+class _Identity:
+    """What tells one process apart from another that had the same number.
+
+    - `starttime` is the moment the process started, in clock ticks since
+      the boot: a number and a start time together name ONE process, and
+      the kernel never gives the same pair twice.
+    - `cgroup` is the name of the cgroup the process is in, or `None` when
+      it is in none of the unified hierarchy.
+    """
+
+    starttime: int
+    cgroup: str | None
+
+
+def _identity(pid: int) -> _Identity | None:
+    """The identity of the process with this number, or `None`.
+
+    `None` means the number belongs to no process right now, or to one the
+    kernel will not describe.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    starttime = _starttime(raw)
+    if starttime is None:
+        return None
+    return _Identity(starttime=starttime, cgroup=_cgroup_of(pid))
+
+
+def _starttime(stat_line: str) -> int | None:
+    """The start time out of a `/proc/<pid>/stat` line.
+
+    The second field is the command, and it is enclosed in brackets and may
+    contain spaces and brackets of its own, so the fields are counted from
+    the LAST closing bracket: what follows is the state, and the start time
+    is the twentieth field after it.
+    """
+    _, _, rest = stat_line.rpartition(")")
+    fields = rest.split()
+    if len(fields) < 20:
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
+def _cgroup_of(pid: int) -> str | None:
+    """The name of the cgroup the process with this number is in."""
+    try:
+        raw = Path(f"/proc/{pid}/cgroup").read_text()
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3 or parts[1]:
+            continue
+        return parts[2]
+    return None
+
+
+@dataclass(slots=True)
 class Spawned:
     """A child that was started, and the boundary it belongs to.
 
     The boundary is there for the tree strategy and is nothing for the
     direct child: a strategy that owns no boundary has none to report.
+
+    `error_fd` is the read end of the pipe the LAUNCHER reports a failed
+    execution through. It is there for the tree strategy only: the direct
+    child is executed by the spawn itself, and a spawn that cannot execute
+    the command says so there and then.
     """
 
     process: trio.Process
     boundary: Boundary | None = None
+    error_fd: int | None = None
+
+
+#: The launcher that waits for the gate and then executes the command.
+#:
+#: It is a program of its own, and it runs BETWEEN the fork and the exec of
+#: the user's command - not between a fork and a Python callback. A
+#: `preexec_fn` would run Python code in a child that may have inherited a
+#: locked mutex from another thread, and it may hang there for ever. This
+#: launcher does a few system calls and nothing else, and it does them in a
+#: process that has one thread.
+#:
+#: The gate is a pipe: the launcher waits for a byte on it, and the parent
+#: writes that byte only after the launcher is inside the boundary. If the
+#: parent never writes it - or dies before it does - the pipe is closed and
+#: the launcher exits without executing anything: the user's command must
+#: not run outside the boundary, and a command that never runs is better
+#: than a command that runs unowned.
+#:
+#: The report pipe carries the errno of a failed execution back to the
+#: parent, so that a command that cannot be executed is still the spawn
+#: failure it has always been, with its errno and its message.
+_LAUNCHER = (
+    "import os,sys\n"
+    "gate=int(sys.argv[1]); report=int(sys.argv[2])\n"
+    "try:\n"
+    "    released=os.read(gate,1)\n"
+    "except OSError:\n"
+    "    released=b''\n"
+    "if released!=b'1':\n"
+    "    os._exit(126)\n"
+    "os.set_inheritable(gate,False)\n"
+    "os.set_inheritable(report,False)\n"
+    "try:\n"
+    "    os.execvp(sys.argv[3],sys.argv[3:])\n"
+    "except OSError as error:\n"
+    "    try:\n"
+    "        os.write(report,('%d\\n'%error.errno).encode())\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    os._exit(126)\n"
+)
+
+
+def _launcher_argv(command: CommandSpec, gate: int, report: int) -> list[str]:
+    """The command line of the launcher: the gate, the report, the command."""
+    python = sys.executable or "python3"
+    return [
+        python,
+        "-c",
+        _LAUNCHER,
+        str(gate),
+        str(report),
+        *[os.fspath(part) for part in command.argv],
+    ]
 
 
 async def spawn(
@@ -475,21 +838,33 @@ async def spawn(
 ) -> Spawned:
     """Start the child the way the strategy promised.
 
-    THE TREE STRATEGY CREATES THE BOUNDARY FIRST and hands the placement
-    to the spawn: the child moves itself into the boundary between the
-    fork and the exec, so the command never runs outside it - not even
-    for the moment between the two. The direct-child strategy creates no
-    boundary and takes no new session: a boundary it did not ask for is a
-    promise it does not make.
+    THE TREE STRATEGY CREATES THE BOUNDARY FIRST, and the child is placed
+    in it BEFORE it executes the command: the child is a launcher that
+    waits on a gate, the parent moves it into the boundary, and only then
+    does the gate open. So the user's command never runs outside the
+    boundary - not even for the moment between the two - and every
+    descendant the command creates inherits it.
+
+    The direct-child strategy creates no boundary, takes no new session and
+    executes the command itself: a boundary it did not ask for is a promise
+    it does not make.
 
     A spawn that fails leaves nothing behind: the boundary is removed
     again, and an empty boundary is removed by anyone.
     """
     boundary: Boundary | None = None
+    gate_read = -1
+    gate_write = -1
+    error_read = -1
+    error_write = -1
     options: dict[str, Any] = {}
+    argv: list[str] = [os.fspath(part) for part in command.argv]
     if isinstance(policy.strategy, OwnedProcessTree):
         boundary = create_boundary()
-        options["preexec_fn"] = placement(boundary)
+        gate_read, gate_write = os.pipe()
+        error_read, error_write = os.pipe()
+        argv = _launcher_argv(command, gate_read, error_write)
+        options["pass_fds"] = [*command.pass_fds, gate_read, error_write]
         options["start_new_session"] = True
     kwargs: dict[str, Any] = {
         "stdin": subprocess.PIPE if want_stdin else subprocess.DEVNULL,
@@ -500,16 +875,76 @@ async def spawn(
         kwargs["cwd"] = str(command.cwd)
     if command.env is not None:
         kwargs["env"] = dict(command.env)
-    if command.pass_fds:
-        kwargs["pass_fds"] = command.pass_fds
+    if command.pass_fds and boundary is None:
+        kwargs["pass_fds"] = [*command.pass_fds]
     try:
-        process = await trio.lowlevel.open_process(list(command.argv), **kwargs)
+        process = await trio.lowlevel.open_process(argv, **kwargs)
     except BaseException:
+        _close_fds(gate_read, gate_write, error_read, error_write)
         if boundary is not None:
             with contextlib.suppress(OSError):
                 boundary.remove()
         raise
-    return Spawned(process=process, boundary=boundary)
+    # The parent's copies of the gate and of the report pipe are closed: the
+    # child has its own, and the report pipe has to reach its end when the
+    # child executes the command.
+    _close_fds(gate_read, error_write)
+    if boundary is None:
+        return Spawned(process=process)
+    try:
+        place(boundary, process.pid)
+    except OSError as error:
+        # The child could not be placed, so the command must not run: the
+        # launcher is killed, the gate is never opened, and the boundary is
+        # removed again.
+        try:
+            with contextlib.suppress(OSError):
+                process.kill()
+            with contextlib.suppress(Exception):
+                await process.wait()
+        finally:
+            _close_fds(gate_write)
+            with contextlib.suppress(OSError):
+                boundary.remove()
+            _close_fds(error_read)
+        raise OwnershipUnavailable(
+            f"the child could not be placed in the ownership boundary "
+            f"{boundary.path}: {error.strerror}"
+        ) from error
+    # The gate opens: the launcher executes the command now, and the command
+    # is inside the boundary.
+    with contextlib.suppress(OSError):
+        os.write(gate_write, b"1")
+    _close_fds(gate_write)
+    return Spawned(process=process, boundary=boundary, error_fd=error_read)
+
+
+def _close_fds(*fds: int) -> None:
+    """Close the descriptors that are there, and say nothing about them."""
+    for fd in fds:
+        if fd < 0:
+            continue
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def read_spawn_error(fd: int) -> int | None:
+    """The errno the launcher reported, if the command could not be executed.
+
+    The pipe carries nothing at all when the command was executed: the
+    launcher closes its end before it executes, so the read ends at EOF.
+    """
+    try:
+        raw = os.read(fd, 4096)
+    except OSError:
+        return None
+    text = raw.decode("ascii", "replace").strip()
+    if not text:
+        return None
+    try:
+        return int(text.splitlines()[0])
+    except ValueError:
+        return None
 
 
 def _streams(streams: StreamMode) -> dict[str, Any]:
@@ -527,9 +962,7 @@ def _streams(streams: StreamMode) -> dict[str, Any]:
     return {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
 
 
-async def stop_tree(
-    boundary: Boundary, grace: float, leader: int, *, leader_running: bool = True
-) -> None:
+async def stop_tree(boundary: Boundary, grace: float) -> None:
     """Ask the whole tree to end, wait the grace, and kill what is left.
 
     THE GRACE IS THE TREE'S. The whole window passes, whatever the parent
@@ -539,38 +972,39 @@ async def stop_tree(
     descendant holding the pipe - is the case this library cares about
     most, and the grace is what it gets.
 
+    THE SWEEP IS CONTINUED. The boundary is looked at again and again while
+    the grace passes, and a process that appeared after the first look is
+    asked to end as well: a descendant that forks while the tree is being
+    stopped is a descendant of the tree, and it is stopped with it.
+
     A grace of zero is the HARD STOP the caller asked for: the tree is
     killed and never asked.
 
-    `leader_running` says whether the parent is still alive. A boundary
-    that holds nothing but a parent that has already ended is a tree that
-    is over: there is nobody to ask and nobody to kill, and the grace is
-    not spent on an empty boundary.
-
-    The parent is not reaped here: a parent that ended is a zombie until
-    it is reaped, and a zombie is still in the boundary. It is waited for
-    as the leader it is, and everything else in the boundary is a
-    descendant that is still working.
+    The parent is not reaped here: a parent that ended is a zombie until it
+    is reaped, and the kernel does not list a zombie as a member of the
+    boundary. The reaping is the runner's, and it is a separate fact.
     """
-    if not leader_running and not _others(boundary, leader):
-        return
-    if grace > 0:
-        boundary.signal(signal.SIGTERM)
-        await trio.sleep(grace)
+    if grace > 0 and not boundary.is_empty():
+        deadline = trio.current_time() + grace
+        asked: set[tuple[int, int]] = set()
+        while True:
+            for pid in boundary.members():
+                identity = _identity(pid)
+                if identity is None:
+                    continue
+                key = (pid, identity.starttime)
+                if key in asked:
+                    continue
+                asked.add(key)
+                boundary.signal_one(pid, signal.SIGTERM)
+            remaining = deadline - trio.current_time()
+            if remaining <= 0:
+                break
+            await trio.sleep(min(_TICK, remaining))
     boundary.kill_all()
     with trio.move_on_after(FORCE_WAIT):
-        while _others(boundary, leader):
+        while not boundary.is_empty():
             await trio.sleep(_TICK)
-
-
-def _others(boundary: Boundary, leader: int) -> tuple[int, ...]:
-    """The members of the boundary that are not the leader we are waiting for.
-
-    The leader that ended is a ZOMBIE until it is reaped, and a zombie is
-    still in the boundary: it is the parent the run has not reaped yet,
-    and it is not a descendant that is still working.
-    """
-    return tuple(pid for pid in boundary.members() if pid != leader)
 
 
 async def close_boundary(boundary: Boundary, budget: float = CLEANUP_WAIT) -> None:
@@ -579,14 +1013,14 @@ async def close_boundary(boundary: Boundary, budget: float = CLEANUP_WAIT) -> No
     The boundary is removed only when it is empty: the kernel refuses to
     take a cgroup away from the processes inside it, and that refusal is
     the point. A boundary that is not empty in time is a CLEANUP ERROR,
-    and not a tree that was stopped.
+    and not a tree that was stopped - and a boundary that could not be READ
+    is a cleanup error too, because an unread boundary is not an empty one.
     """
     with trio.move_on_after(budget):
-        while boundary.members():
+        while not boundary.is_empty():
             await trio.sleep(_TICK)
-    pids = boundary.members()
-    if pids:
-        raise BoundaryNotEmpty(boundary, pids)
+    if not boundary.is_empty():
+        raise BoundaryNotEmpty(boundary, boundary.members())
     boundary.remove()
 
 
@@ -604,8 +1038,8 @@ def stop_direct_child(process: trio.Process) -> None:
 def exit_status(process: trio.Process) -> int | None:
     """The child's own exit status, or `None` while it is still running.
 
-    The status is the child's own: a child that was reaped by somebody
-    else has no status this process may report, and a child that is still
+    The status is the child's own: a child that was reaped by somebody else
+    has no status this process may report, and a child that is still
     running has not chosen one.
     """
     return process.returncode

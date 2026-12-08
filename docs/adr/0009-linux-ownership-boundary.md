@@ -97,13 +97,20 @@ the library from another runtime owns a Trio runtime of its own and hands the
 work to it - that is the consumer's business, and the library's contract is
 that it does not create a runtime behind its callers' backs.
 
-### The spawn is TRIO's, with a placement handshake
+### The spawn is TRIO's, and the PLACEMENT is the parent's
 
-Trio's own `trio.lowlevel.open_process()` starts the child, and the
-placement is handed to it as the `preexec_fn` of the spawn: the child
-writes itself into the boundary between the fork and the exec. So the
-spawn is the runtime's, and the library adds nothing to it but the two
-system calls that put the child inside its boundary.
+Trio's own `trio.lowlevel.open_process()` starts the child. The child that
+it starts is a small LAUNCHER that waits on a gate, and the PARENT puts it
+into the boundary before it opens the gate: the launcher executes the
+command only after it is inside. So there is no window in which the user's
+command runs outside the boundary, and the fork runs no Python code at all.
+
+The placement is NOT a `preexec_fn`. Python's own documentation says that a
+callback after the fork is not safe in a threaded application: the child
+may have inherited a locked mutex from another thread, and it may hang in
+there for ever. A library that is called from a server cannot put that at
+the bottom of its spawn. The launcher does a few system calls and nothing
+else, in a process that has one thread, and the parent does the placement.
 
 Why not a spawn of the library's own:
 
@@ -114,8 +121,8 @@ Why not a spawn of the library's own:
   package exists to prevent.
 - Trio's streams are Trio's streams: the readers are tasks in a nursery,
   and there is no descriptor that a task has to share with a loop.
-- The placement is a PUBLIC option of the spawn (`preexec_fn`), not a
-  private corner of the runtime. The library reaches into nothing.
+- The placement is a PUBLIC option of the spawn (`pass_fds`), not a private
+  corner of the runtime. The library reaches into nothing.
 
 The one thing the runtime does that the library does not like is worth
 saying out loud: CPython's `subprocess` may reap a child that ended on
@@ -123,6 +130,35 @@ its own before anybody waited for it. With a process group that was
 fatal - a reaped leader's number may be handed to somebody else, and the
 group it led with it. With a cgroup it is not: the boundary belongs to
 the invocation, and it does not depend on the leader being alive.
+
+### A NUMBER IS NOT AN IDENTITY, and the cgroup does not change that
+
+The members of a boundary are read as NUMBERS, and the kernel says plainly
+that a number in `cgroup.procs` may be repeated, including by the reuse of
+a number that was freed. A cgroup identifies a SET of processes; it does
+not make a number an identity, and reading the list and then signalling by
+number can land on a stranger.
+
+So the signals do not use numbers as identities. Every signal is addressed
+by a PIDFD - a descriptor that refers to the PROCESS - and the process
+behind the descriptor is checked to be inside the boundary before the
+signal goes out: its number is read before the descriptor is opened and
+again after it, and the two reads must be of the same process or nothing is
+signalled.
+
+The FORCE kill is the kernel's own `cgroup.kill` when the kernel has it:
+one write stops the whole cgroup, and the kernel handles the processes that
+are on their way in. When that write FAILS, the cleanup reports the failure
+and nothing is done instead - a sweep of the members is a different
+mechanism with a different promise, and it is not the same thing. The
+capability is asked of the object that is used: the boundary that is
+created, not the cgroup of the caller.
+
+And the emptiness of a boundary is asked of `cgroup.events`, and not of the
+list of its members: the kernel does not list a process that ended and was
+not reaped, so a boundary that holds only a zombie is empty and can be
+removed. A boundary that cannot be READ is not an empty one: an unknown
+boundary is a cleanup failure, and not a success nobody observed.
 
 The reaping is the runtime's too: `Process.wait()` takes the status, and
 the library's own reap budget is what bounds the wait for it.
@@ -211,6 +247,14 @@ with a polite name.
   runtime there is.
 - **A spawn of the library's own.** A second child watcher is a second
   supervisor of the same child, and the runtime already has one.
+- **A `preexec_fn` placement.** Python's own documentation says that a
+  callback after the fork is not safe in a threaded application: the child
+  may have inherited a locked mutex and hang in there for ever. The gate
+  launcher does the same placement with a few system calls and no Python in
+  the child.
+- **Signalling the members by their numbers.** A number in `cgroup.procs`
+  may belong to somebody else by the time the signal goes out, and the
+  cgroup does not change that.
 - **Keeping the synchronous API.** Two APIs are two contracts, and the old
   one is the one this decision replaces.
 

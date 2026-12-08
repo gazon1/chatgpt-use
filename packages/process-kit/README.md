@@ -260,11 +260,15 @@ longer holds the tree cannot end it. A cgroup is a property of the PROCESS:
 every descendant inherits it, and neither of those calls moves a process out
 of it. So the tree strategy owns a cgroup, and not a group.
 
-The boundary is created BEFORE the child is started, and the child moves
-ITSELF into it between the fork and the exec: it writes its own pid to the
-boundary's `cgroup.procs`, and the write moves the writer. There is no
-window, not even a short one, in which the command runs outside the
-boundary, and every descendant the command creates inherits it.
+The boundary is created BEFORE the child is started, and the child is put
+into it by the PARENT before it executes the command. The child starts as a
+small LAUNCHER that waits on a gate; the parent moves it into the boundary
+and only then opens the gate, and the launcher executes the command. There
+is no window, not even a short one, in which the command runs outside the
+boundary, and every descendant the command creates inherits it. The launcher
+runs no Python code between the fork and the exec: a callback there would
+run in a child that inherited the state of every other thread, and a mutex
+that was locked at that moment would never be unlocked.
 
 What it guarantees: the processes that are inside the boundary when the
 stop arrives are asked to END, and the ones that are still there when the
@@ -292,6 +296,21 @@ The stop happens in this order:
    signal per process when it does not;
 4. the boundary is waited for to be empty, and removed only when it is.
 
+The grace is not one look: the boundary is read again and again while the
+window passes, so a descendant that is forked while the tree is being
+stopped is asked to end as well.
+
+**A NUMBER IS NOT AN IDENTITY.** The members of a boundary are read as
+numbers, and a number that was read a moment ago may belong to somebody
+else by the time the signal goes out. So every signal is addressed by a
+PIDFD - a descriptor that refers to the PROCESS and not to its number - and
+the process behind the descriptor is checked to be inside the boundary
+before the signal is sent. The force kill is the kernel's own `cgroup.kill`
+when it is there, because one write stops the whole cgroup and does not
+miss a process that is on its way in; when that write FAILS the cleanup
+reports the failure, because a sweep of the members is a different
+mechanism with a different promise and is not the same thing.
+
 A grace of zero is the HARD STOP the caller asked for: the tree is killed and
 never asked. A boundary that is not empty in time is a CLEANUP ERROR and not
 a tree that was stopped: the kernel refuses to take a cgroup away from the
@@ -318,10 +337,16 @@ hierarchy**. Concretely:
 - cgroup v2 must be mounted (`cgroup2` in `/proc/self/mountinfo`);
 - the cgroup this process belongs to must be writable by this user, so that
   a boundary can be created inside it;
-- `cgroup.procs` must be writable in that boundary, so the child can place
-  itself into it;
+- `cgroup.procs` must be writable in that boundary, so the parent can put
+  the child into it;
 - `cgroup.kill` (Linux 5.14 and newer) is used when it is there, and the
   members are killed one at a time when it is not.
+
+The emptiness of a boundary is asked of the kernel's own `cgroup.events`,
+and not of the list of its members: the kernel does not list a process that
+ended and was not reaped, so a boundary that holds only a zombie is empty,
+and it can be removed. A boundary that cannot be READ is not an empty one:
+an unknown boundary is a cleanup failure and not a success.
 
 **THERE IS NO FALLBACK.** When the boundary cannot be created, the spawn is
 REFUSED and the command does not run. A weaker mechanism wearing the

@@ -8,6 +8,7 @@ that calls `setsid()`.
 from __future__ import annotations
 
 import contextlib
+import os
 import signal
 import subprocess
 import sys
@@ -65,23 +66,41 @@ def boundary() -> Generator[Boundary]:
             made.remove()
 
 
+#: A launcher that waits for the gate before it runs the command.
+#:
+#: The child is PLACED in the boundary while it waits, and the gate opens
+#: afterwards: the command never runs outside the boundary, not even for
+#: the moment between the two. This is the order the backend itself uses,
+#: and it is here because a callback after the fork would run Python code
+#: in a child that may have inherited a locked mutex from another thread.
+GATE = "import os, sys\nos.read(int(sys.argv[1]), 1)\nos.execv(sys.argv[2], sys.argv[2:])\n"
+
+
 def spawn(code: str, *args: str, into: Boundary | None = None) -> subprocess.Popen[bytes]:
     """Start a child, and put it into the boundary when there is one."""
     argv = [PYTHON, "-c", code, *args]
-    if into is not None:
+    if into is None:
         return subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            preexec_fn=backend.placement(into),
         )
-    return subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    gate_read, gate_write = os.pipe()
+    try:
+        child = subprocess.Popen(
+            [PYTHON, "-c", GATE, str(gate_read), *argv],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(gate_read,),
+        )
+    finally:
+        os.close(gate_read)
+    backend.place(into, child.pid)
+    os.write(gate_write, b"1")
+    os.close(gate_write)
+    return child
 
 
 def read(path: Path) -> str:
@@ -116,7 +135,10 @@ def test_a_boundary_is_created_under_the_cgroup_of_this_process() -> None:
         # process belongs to - not at the root of the mount, where the
         # processes of the whole machine live.
         assert str(made.path).startswith(str(support.root))
-        assert made.path.parent != support.root
+        assert made.path.parent == support.root
+        mount = backend._unified_mount()
+        assert mount is not None
+        assert made.path.parent != mount.mountpoint
         assert made.path.name.startswith("process-kit-")
     finally:
         made.remove()
@@ -174,7 +196,7 @@ def test_the_boundary_is_emptied_by_the_kill(boundary: Boundary, tmp_path: Path)
     assert boundary.members()
     boundary.kill_all()
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and boundary.members():
+    while time.monotonic() < deadline and not boundary.is_empty():
         time.sleep(0.02)
     assert boundary.is_empty()
     child.wait(timeout=10)
@@ -356,6 +378,71 @@ def test_a_descendant_that_holds_the_pipe_is_inside_the_boundary(
     finally:
         boundary.kill_all()
         child.wait(timeout=10)
+
+
+#: A parent that makes a child that ends at once, and does NOT reap it.
+#: The child is a ZOMBIE: it is still in the cgroup, and it is not
+#: running, and the kernel does not list it.
+MAKES_A_ZOMBIE = (
+    "import subprocess, sys, time; "
+    "p = subprocess.Popen([sys.executable, '-c', 'pass']); "
+    "open(sys.argv[1], 'w').write(str(p.pid)); "
+    "time.sleep(30)"
+)
+
+
+def state_of(pid: int) -> str:
+    """The state the kernel reports for this process."""
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+
+
+def test_a_zombie_is_not_a_member_of_the_boundary(boundary: Boundary, tmp_path: Path) -> None:
+    """A process that ended and was not reaped is not a member.
+
+    The kernel does not list a zombie in `cgroup.procs`: it holds no
+    resources and it is not running, and the boundary is empty of it as
+    far as the kernel is concerned. So the list of members is the list of
+    the processes that are ALIVE, and the emptiness of the boundary is
+    asked of `cgroup.events` instead.
+    """
+    record = tmp_path / "child"
+    maker = spawn(MAKES_A_ZOMBIE, str(record), into=boundary)
+    try:
+        zombie = int(read(record))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and state_of(zombie) != "Z":
+            time.sleep(0.02)
+        assert state_of(zombie) == "Z", "the child never became a zombie"
+        assert zombie not in boundary.members(), "a zombie was listed as a member"
+        assert boundary.members() == (maker.pid,), "the members are not the living ones"
+    finally:
+        boundary.kill_all()
+        maker.wait(timeout=10)
+
+
+def test_a_boundary_with_only_a_zombie_in_it_is_empty(boundary: Boundary, tmp_path: Path) -> None:
+    """A cgroup that holds only a zombie is empty, and can be removed.
+
+    The kernel counts the processes that are alive, so a cgroup whose only
+    task is a corpse is not populated - and the boundary can be taken
+    away, because there is nothing running in it.
+    """
+    record = tmp_path / "child"
+    maker = spawn(MAKES_A_ZOMBIE, str(record), into=boundary)
+    zombie = int(read(record))
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and state_of(zombie) != "Z":
+        time.sleep(0.02)
+    assert state_of(zombie) == "Z"
+    os.kill(maker.pid, signal.SIGKILL)
+    maker.wait(timeout=10)
+    try:
+        assert boundary.is_empty(), "a corpse kept the boundary populated"
+        boundary.remove()
+        assert not boundary.path.exists()
+    finally:
+        with contextlib.suppress(OSError):
+            boundary.remove()
 
 
 def test_two_boundaries_do_not_see_each_other(tmp_path: Path) -> None:

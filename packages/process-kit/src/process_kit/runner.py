@@ -46,6 +46,8 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import errno
+import os
 from typing import cast
 
 import trio
@@ -142,6 +144,8 @@ class _State:
         self.done = trio.Event()
         self.exited_event = trio.Event()
         self.cleanup_error: BaseException | None = None
+        self.spawn_error: int | None = None
+        self.command: CommandSpec | None = None
         self.capture_complete: bool | None = None
         self.settled = False
         self.scopes: list[trio.CancelScope] = []
@@ -224,12 +228,13 @@ async def run(
         return RawResult(outcome=SpawnFailed(kind=SpawnFailureKind.OTHER, message=str(error)))
     except OSError as error:
         return RawResult(outcome=_spawn_failure(error, command))
-    return await _supervise(spawned, policy, cancelled=cancelled, stdin=stdin)
+    return await _supervise(spawned, policy, command, cancelled=cancelled, stdin=stdin)
 
 
 async def _supervise(
     spawned: backend.Spawned,
     policy: ProcessPolicy,
+    command: CommandSpec,
     *,
     cancelled: Cancellation | None,
     stdin: bytes | None,
@@ -237,6 +242,7 @@ async def _supervise(
     """Own the child from its start to the end of the answer."""
     process = spawned.process
     state = _State()
+    state.command = command
     if policy.streams is not StreamMode.INHERITED:
         state.stdout = _Capture(policy.stdout_cap)
         state.stderr = _Capture(policy.stderr_cap)
@@ -247,7 +253,7 @@ async def _supervise(
             state.stderr = _Capture(None, active=False)
     try:
         async with trio.open_nursery() as nursery:
-            nursery.start_soon(_watch_exit, process, state)
+            nursery.start_soon(_watch_exit, process, state, spawned.error_fd)
             nursery.start_soon(_watch_cancel, cancelled, state)
             if stdin is not None and process.stdin is not None:
                 nursery.start_soon(
@@ -324,12 +330,17 @@ def _decide(state: _State, cancelled: Cancellation | None, timed_out: bool) -> N
         state.reason = _Reason.TIMED_OUT
 
 
-async def _watch_exit(process: trio.Process, state: _State) -> None:
+async def _watch_exit(process: trio.Process, state: _State, error_fd: int | None = None) -> None:
     """Wait for the child to end, and take its status.
 
     The wait is Trio's, and the reaping is its side effect: the parent is
     reaped HERE, by the one task that waits for it. Nobody else waits for
     the same child, so there is no race over its status.
+
+    The LAUNCHER reports a command it could not execute through a pipe,
+    and the pipe is read HERE - after the child ended, so the read is at
+    its end and never waits. A command that could not be executed is the
+    spawn failure it has always been, and not an exit status of 126.
     """
     with state.scope():
         try:
@@ -340,6 +351,8 @@ async def _watch_exit(process: trio.Process, state: _State) -> None:
             # status.
             state.status_error = error
             code = None
+        if error_fd is not None:
+            state.spawn_error = backend.read_spawn_error(error_fd)
         state.exited = True
         state.returncode = code
         state.exited_event.set()
@@ -476,12 +489,7 @@ async def _stop(state: _State, spawned: backend.Spawned, policy: ProcessPolicy) 
     grace = (
         policy.strategy.terminate_grace if isinstance(policy.strategy, OwnedProcessTree) else 0.0
     )
-    await backend.stop_tree(
-        boundary,
-        grace,
-        process.pid,
-        leader_running=not state.exited,
-    )
+    await backend.stop_tree(boundary, grace)
 
 
 async def _reap(state: _State, process: trio.Process, policy: ProcessPolicy) -> None:
@@ -532,12 +540,21 @@ async def _close_boundary(state: _State, spawned: backend.Spawned) -> None:
         return
     try:
         await backend.close_boundary(boundary)
-    except (backend.BoundaryNotEmpty, OSError) as error:
+    except (
+        backend.BoundaryNotEmpty,
+        backend.BoundaryUnreadable,
+        backend.KillFailed,
+        OSError,
+    ) as error:
         state.cleanup_error = error
 
 
 def _close_streams(spawned: backend.Spawned) -> None:
     """Close the pipes of the child, whatever the run ended with."""
+    if spawned.error_fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(spawned.error_fd)
+        spawned.error_fd = None
     process = spawned.process
     for stream in (process.stdin, process.stdout, process.stderr):
         if stream is None:
@@ -576,6 +593,8 @@ def _outcome(state: _State) -> Outcome:
         return TimedOut()
     if state.failed:
         return CaptureFailed()
+    if state.spawn_error is not None:
+        return _spawn_failure_of(state.spawn_error, state.command)
     if state.capped:
         return Capped()
     if not state.settled_complete:
@@ -590,7 +609,7 @@ def _status(state: _State, outcome: Outcome) -> int | None:
     A run that ended with the child carries its own status, and a capped or
     a failed capture carries it only when the child had already finished.
     """
-    if isinstance(outcome, TimedOut | Cancelled):
+    if isinstance(outcome, TimedOut | Cancelled | SpawnFailed):
         return None
     if state.exited and state.returncode is not None:
         return state.returncode
@@ -640,7 +659,7 @@ async def stop_left_running(child: LeftRunning) -> bool:
     process = child.process
     if backend.is_running(process):
         if child.boundary is not None:
-            await backend.stop_tree(child.boundary, 0.0, process.pid)
+            await backend.stop_tree(child.boundary, 0.0)
         else:
             backend.stop_direct_child(process)
     gone = False
@@ -685,6 +704,24 @@ def _attach(error: BaseException, name: str, value: object) -> None:
         setattr(error, name, value)
     except AttributeError:
         error.add_note(f"{name}: {value!r}")
+
+
+def _spawn_failure_of(number: int, command: CommandSpec | None) -> SpawnFailed:
+    """Classify a command the launcher could not execute.
+
+    The launcher reports the errno of the failed execution, and the errno is
+    what tells the three facts apart: a command that is not there, a command
+    that may not be run, and any other refusal of the operating system.
+    """
+    if number == errno.ENOENT:
+        kind = SpawnFailureKind.MISSING_EXECUTABLE
+    elif number in (errno.EACCES, errno.EPERM):
+        kind = SpawnFailureKind.PERMISSION_DENIED
+    else:
+        kind = SpawnFailureKind.OTHER
+    name = command.executable if command is not None else "the command"
+    message = f"[Errno {number}] {os.strerror(number)}: '{name}'"
+    return SpawnFailed(kind=kind, errno=number, message=message)
 
 
 def _spawn_failure(error: OSError, command: CommandSpec) -> SpawnFailed:

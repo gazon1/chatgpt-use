@@ -12,6 +12,7 @@ boundary is empty and gone, and no descendant of the tree is left running.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import time
@@ -532,6 +533,7 @@ async def test_the_cleanup_failure_is_reported_beside_the_outcome(
         raise OSError("the boundary would not go")
 
     monkeypatch.setattr(backend, "close_boundary", refuse)
+    before = boundaries()
     result = await run(
         python(PARENT, str(tmp_path / "tree"), "0.2", "kid:1:worker"),
         tree_policy(timeout=10.0, drain_grace=0.3),
@@ -539,6 +541,13 @@ async def test_the_cleanup_failure_is_reported_beside_the_outcome(
     assert isinstance(result.outcome, IncompleteCapture)
     assert result.cleanup_error is not None
     assert "would not go" in str(result.cleanup_error)
+    # The cleanup failed on purpose, so the boundary is still there - and
+    # the test takes it away itself, so that it leaves nothing behind.
+    support = backend.cgroup_support()
+    assert support.root is not None
+    for name in boundaries() - before:
+        with contextlib.suppress(OSError):
+            (support.root / name).rmdir()
 
 
 async def test_no_descriptors_are_left_behind_after_a_tree(tmp_path: Path) -> None:

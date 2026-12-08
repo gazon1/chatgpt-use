@@ -146,29 +146,42 @@ class _Operations:
     Every signal is recorded, so a test can say not only that a signal went
     out but WHEN it went out - and the order of the operations is what the
     promise is about.
+
+    The signals go out by DESCRIPTOR and not by number: the backend opens a
+    pidfd for the process it checked and sends the signal through that
+    descriptor. So the recorder watches the two calls, and it turns the
+    descriptor back into the number it was opened for.
     """
 
     def __init__(self) -> None:
-        self.events: list[tuple[str, tuple[int, int] | str]] = []
-        self._real_kill = os.kill
-        self._real_open = os.open
+        self.events: list[tuple[str, object]] = []
+        self._pids: dict[int, int] = {}
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Watch the operating system's calls without changing them."""
-        real_kill = self._real_kill
-        real_open = self._real_open
+        real_pidfd_open = os.pidfd_open
+        real_send = signal.pidfd_send_signal
+        real_open = os.open
         events = self.events
+        pids = self._pids
 
-        def kill(pid: int, sig: int) -> None:
-            events.append(("signal", (pid, sig)))
-            real_kill(pid, sig)
+        def pidfd_open(pid: int, flags: int = 0) -> int:
+            fd = real_pidfd_open(pid, flags)
+            pids[fd] = pid
+            events.append(("pidfd", pid))
+            return fd
+
+        def send(fd: int, sig: int) -> None:
+            events.append(("signal", (pids.get(fd, -1), sig)))
+            real_send(fd, sig)
 
         def open_(path: object, flags: int, *args: object) -> int:
             if isinstance(path, (str, os.PathLike)) and str(path).endswith("cgroup.kill"):
                 events.append(("cgroup-kill", str(path)))
             return real_open(path, flags, *args)  # ty: ignore[invalid-argument-type]
 
-        monkeypatch.setattr(os, "kill", kill)
+        monkeypatch.setattr(os, "pidfd_open", pidfd_open)
+        monkeypatch.setattr(signal, "pidfd_send_signal", send)
         monkeypatch.setattr(os, "open", open_)
 
     def signals(self) -> list[int]:
@@ -178,6 +191,10 @@ class _Operations:
     def targets(self) -> list[int]:
         """The pids that were signalled, in order."""
         return [pid for _kind, (pid, _sig) in self._signals()]
+
+    def kinds(self) -> list[str]:
+        """The kinds of the recorded operations, in order."""
+        return [kind for kind, _payload in self.events]
 
     def _signals(self) -> list[tuple[str, tuple[int, int]]]:
         """The signals of the recording, with their pids."""
@@ -293,7 +310,7 @@ async def test_the_descendant_gets_the_grace_the_leader_ended_early(tmp_path: Pa
     try:
         child = wait_for_pid(base)
         started = time.monotonic()
-        await backend.stop_tree(boundary, 1.0, spawned.process.pid)
+        await backend.stop_tree(boundary, 1.0)
         elapsed = time.monotonic() - started
     finally:
         await spawned.process.wait()
@@ -325,7 +342,7 @@ async def test_the_descendant_that_outlived_the_leader_gets_the_grace(
         await spawned.process.wait()
         close_pipes(spawned)
         started = time.monotonic()
-        await backend.stop_tree(boundary, 1.0, spawned.process.pid, leader_running=False)
+        await backend.stop_tree(boundary, 1.0)
         elapsed = time.monotonic() - started
     finally:
         with contextlib.suppress(backend.BoundaryNotEmpty, OSError):
@@ -351,7 +368,7 @@ async def test_the_descendant_that_ends_during_the_grace_is_not_killed(
     assert boundary is not None
     try:
         child = wait_for_pid(base)
-        await backend.stop_tree(boundary, 1.0, spawned.process.pid)
+        await backend.stop_tree(boundary, 1.0)
     finally:
         await spawned.process.wait()
         close_pipes(spawned)
@@ -378,7 +395,7 @@ async def test_the_descendant_that_refuses_to_end_is_killed_after_the_grace(
     try:
         child = wait_for_pid(base)
         started = time.monotonic()
-        await backend.stop_tree(boundary, 0.5, spawned.process.pid)
+        await backend.stop_tree(boundary, 0.5)
         elapsed = time.monotonic() - started
     finally:
         await spawned.process.wait()
@@ -400,7 +417,7 @@ async def test_the_grace_of_zero_asks_nobody(tmp_path: Path) -> None:
     try:
         child = wait_for_pid(base)
         started = time.monotonic()
-        await backend.stop_tree(boundary, 0.0, spawned.process.pid)
+        await backend.stop_tree(boundary, 0.0)
         elapsed = time.monotonic() - started
     finally:
         await spawned.process.wait()
@@ -434,7 +451,7 @@ async def test_every_signal_goes_out_while_the_boundary_is_still_ours(
     try:
         wait_for_pid(base)
         members = set(boundary.members())
-        await backend.stop_tree(boundary, 0.5, spawned.process.pid)
+        await backend.stop_tree(boundary, 0.5)
     finally:
         await spawned.process.wait()
         close_pipes(spawned)
@@ -468,7 +485,7 @@ async def test_the_cleanup_is_bounded_and_ordered(
     try:
         wait_for_pid(base)
         started = time.monotonic()
-        await backend.stop_tree(boundary, 0.5, spawned.process.pid)
+        await backend.stop_tree(boundary, 0.5)
         elapsed = time.monotonic() - started
     finally:
         await spawned.process.wait()
@@ -476,7 +493,7 @@ async def test_the_cleanup_is_bounded_and_ordered(
         with contextlib.suppress(backend.BoundaryNotEmpty, OSError):
             await backend.close_boundary(boundary)
 
-    kinds = [kind for kind, _payload in operations.events]
+    kinds = operations.kinds()
     assert kinds.count("cgroup-kill") == 1, "the tree was not killed as a whole"
     assert signal.SIGTERM in operations.signals(), "the tree was never asked to end"
     # The grace was waited out before the hard stop, and the whole cleanup
