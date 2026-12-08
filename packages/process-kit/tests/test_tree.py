@@ -23,8 +23,8 @@ import trio
 
 from process_kit import backend
 from process_kit.command import CommandSpec
-from process_kit.result import Capped, IncompleteCapture, TimedOut
-from process_kit.runner import run
+from process_kit.result import Capped, IncompleteCapture, LeftRunning, TimedOut
+from process_kit.runner import run, stop_left_running
 from process_kit.supervision import OwnedProcessTree, ProcessPolicy, StreamMode
 
 pytestmark = [pytest.mark.os, pytest.mark.trio]
@@ -559,3 +559,46 @@ async def test_no_descriptors_are_left_behind_after_a_tree(tmp_path: Path) -> No
             tree_policy(timeout=10.0, drain_grace=0.3),
         )
     assert open_fds() <= before + 1
+
+
+async def test_a_boundary_that_could_not_be_removed_is_not_a_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The child is gone AND the boundary is clean: both are facts.
+
+    A child that ended does not prove that the boundary is empty - a
+    descendant may be inside it - and a boundary that is still there is not
+    a cleanup that happened. So the failure is reported instead of being
+    dressed up as a success.
+    """
+    spawned = await backend.spawn(python("import time; time.sleep(30)"), tree_policy())
+    boundary = spawned.boundary
+    assert boundary is not None
+    handle = LeftRunning(process=spawned.process, boundary=boundary, pidfd=spawned.pidfd)
+
+    def refuse(boundary: backend.Boundary, budget: float = 1.0) -> None:
+        raise backend.BoundaryNotEmpty(boundary, (1,))
+
+    monkeypatch.setattr(backend, "close_boundary", refuse)
+    try:
+        with pytest.raises(backend.BoundaryNotEmpty):
+            await stop_left_running(handle)
+    finally:
+        monkeypatch.undo()
+    # The tree is really gone - the child was stopped - and the boundary is
+    # still there, because the removal was refused on purpose. The test
+    # takes it away itself, so that it leaves nothing behind.
+    assert not backend.is_running(spawned.process)
+    await backend.close_boundary(boundary)
+    assert not boundary.path.exists(), "the boundary of the test was left behind"
+
+
+async def test_the_tree_that_was_handed_back_is_stopped_and_its_boundary_removed() -> None:
+    """The other end of the promise: the caller's stop ends the tree too."""
+    spawned = await backend.spawn(python("import time; time.sleep(30)"), tree_policy())
+    boundary = spawned.boundary
+    assert boundary is not None
+    handle = LeftRunning(process=spawned.process, boundary=boundary, pidfd=spawned.pidfd)
+    assert await stop_left_running(handle) is True
+    assert not backend.is_running(spawned.process)
+    assert not boundary.path.exists(), "the boundary of the stopped tree was left behind"

@@ -183,6 +183,14 @@ class LeftRunning:
     the invocation had one. `stop_left_running` stops it and reaps it, and
     the caller owns the child until it does.
 
+    THE HANDLE IS ABOUT THE INVOCATION, AND NOT ABOUT THE LEADER ALONE. A
+    leader that ended is not the end of the tree it started: a descendant
+    may still be inside the boundary, and that descendant belongs to nobody
+    now. So a handle that carries a boundary is about the TREE, and it is
+    handed back even when the leader ended and chose its exit status - the
+    outcome says how the leader ended, and the handle says what is still
+    running.
+
     THE HANDLE IS THE PROCESS, NOT A NUMBER THAT NAMES IT. A pid is not an
     identity: the operating system hands the number to somebody else as
     soon as the process is gone, and a handle that carried only a number
@@ -268,18 +276,37 @@ class RawResult:
     reported beside the outcome and never over it - a run that timed out
     does not become a successful run because its cleanup stumbled.
 
+    `cleanup_errors` are ALL the failures of the cleanup, in the order they
+    happened. `cleanup_error` is the FIRST of them - the cause the others
+    follow from - and a later failure never replaces it: the refusal of a
+    kill is the reason the boundary was left behind, and a report that only
+    said "the boundary is still there" would have lost the reason.
+
     The combinations the contract does not allow are REFUSED here, where the
     mistake is made, and not in every consumer that reads the result: an
     exited run always carries the child's own exit status, a run we stopped
     never carries one, a spawn failure carries neither an exit status nor
     any output, and a run that left a child running says so and says nothing
     else about it.
+
+    THE HANDLE IS ABOUT THE INVOCATION. A handle that carries a boundary is
+    about the TREE: the leader of a tree may have ended and chosen its exit
+    status while a descendant of the invocation is still inside the
+    boundary, and the caller owns that descendant from then on. So a tree
+    that is not over may be reported with the outcome of its leader - the
+    two are different facts, and the result carries both.
     """
 
     def __post_init__(self) -> None:
         """Refuse the combinations this contract does not allow."""
         if not isinstance(self.stdout, bytes) or not isinstance(self.stderr, bytes):
             raise ValueError("the captured output is bytes")
+        if self.cleanup_error is not None and not isinstance(self.cleanup_error, BaseException):
+            raise ValueError("the cleanup failure is an exception or nothing")
+        if not isinstance(self.cleanup_errors, tuple) or not all(
+            isinstance(error, BaseException) for error in self.cleanup_errors
+        ):
+            raise ValueError("the cleanup failures are exceptions")
         outcome = self.outcome
         if isinstance(outcome, Exited):
             _exit_status(self.returncode, "an exited run carries the child's own exit status")
@@ -308,10 +335,21 @@ class RawResult:
         if self.left_running is not None:
             if not isinstance(self.left_running, LeftRunning):
                 raise ValueError("the child that is still running is a LeftRunning or nothing")
-            if isinstance(outcome, Exited | IncompleteCapture | SpawnFailed):
-                raise ValueError("a finished run leaves no child running")
-            if self.returncode is not None:
-                raise ValueError("a child that chose its exit status is not running")
+            if isinstance(outcome, SpawnFailed):
+                raise ValueError("a spawn that failed leaves no child running")
+            # THE HANDLE IS ABOUT THE INVOCATION, AND NOT ABOUT THE LEADER
+            # ALONE. A handle that carries a boundary is about the TREE: the
+            # leader may have ended and chosen its exit status while a
+            # descendant of the invocation is still inside the boundary, and
+            # that descendant belongs to nobody now. A handle without a
+            # boundary is about the child itself, and the rules of a child
+            # are the rules that have always been here.
+            tree = self.left_running.boundary is not None
+            if not tree:
+                if isinstance(outcome, Exited | IncompleteCapture):
+                    raise ValueError("a finished run leaves no child running")
+                if self.returncode is not None:
+                    raise ValueError("a child that chose its exit status is not running")
 
     outcome: Outcome
     stdout: bytes = b""
@@ -319,6 +357,7 @@ class RawResult:
     returncode: int | None = None
     left_running: LeftRunning | None = None
     cleanup_error: BaseException | None = None
+    cleanup_errors: tuple[BaseException, ...] = ()
 
     @property
     def complete(self) -> bool:

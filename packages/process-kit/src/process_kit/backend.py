@@ -51,8 +51,10 @@ called from a threaded server needs.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -80,10 +82,14 @@ __all__ = [
     "CgroupSupport",
     "KillFailed",
     "OwnershipUnavailable",
+    "SpawnReport",
     "Spawned",
     "capabilities",
     "cgroup_support",
     "create_boundary",
+    "has_exited",
+    "parse_mounts",
+    "read_spawn_report",
 ]
 
 #: How long the survivors of the force kill are given to be gone.
@@ -156,10 +162,12 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
         if not support.available:
             limits.insert(0, f"this host cannot provide the boundary: {support.reason}")
         elif not support.kill_supported:
+            reason = support.kill_reason or (
+                "this kernel has no cgroup.kill (Linux 5.14 and newer)"
+            )
             limits.append(
-                "this kernel has no cgroup.kill (Linux 5.14 and newer), and the tree "
-                "cannot be stopped as a whole without it: the spawn is REFUSED on "
-                "this host, and no weaker mechanism is used instead"
+                f"the tree cannot be stopped as a whole on this host: {reason}: the "
+                "spawn is REFUSED here, and no weaker mechanism is used instead"
             )
         return Capabilities(
             mechanism="cgroup_v2_ownership_boundary",
@@ -269,6 +277,10 @@ class CgroupSupport:
       a sweep of the members, one process at a time, is a different
       mechanism with a different promise, and it is not the one the
       boundary was made for.
+    - `kill_reason` says why the kill is not available, in words: the file
+      may be missing, and it may be there and not writable. The second is
+      the dangerous one, because a check that only looks at the file would
+      say yes to a kill that cannot be written at the moment it is needed.
     - `root` is the directory of the cgroup this process belongs to, where
       the boundaries are created.
     - `cgroup_path` is the name the kernel gives that cgroup, the one
@@ -280,6 +292,7 @@ class CgroupSupport:
     kill_supported: bool
     root: Path | None = None
     cgroup_path: str | None = None
+    kill_reason: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.available, bool):
@@ -333,8 +346,8 @@ class Mount:
         return self.mountpoint / relative.lstrip("/")
 
 
-def parse_mountinfo(text: str) -> Mount | None:
-    """The unified cgroup v2 mount of this host, if it has one.
+def parse_mounts(text: str) -> tuple[Mount, ...]:
+    """Every unified cgroup v2 mount of the mount table, in the order of it.
 
     The mount table has two fields that matter here and the parser keeps
     BOTH: the ROOT of the mount - the part of the hierarchy it exposes - and
@@ -345,6 +358,7 @@ def parse_mountinfo(text: str) -> Mount | None:
     The field separator is the standalone `-` between the optional fields
     and the filesystem type; the optional fields never are one.
     """
+    mounts: list[Mount] = []
     for line in text.splitlines():
         fields = line.split(" ")
         if len(fields) < 7:
@@ -357,8 +371,38 @@ def parse_mountinfo(text: str) -> Mount | None:
             continue
         # (1) id (2) parent (3) major:minor (4) root (5) mount point
         # (6) options (7) optional fields... - (8) type (9) source (10) options
-        return Mount(root=_unescape(fields[3]), mountpoint=Path(_unescape(fields[4])))
-    return None
+        mounts.append(Mount(root=_unescape(fields[3]), mountpoint=Path(_unescape(fields[4]))))
+    return tuple(mounts)
+
+
+def parse_mountinfo(text: str, cgroup_path: str | None = None) -> Mount | None:
+    """The unified cgroup v2 mount to use, if this host has one.
+
+    A host may mount the unified hierarchy more than once - a bind of a
+    subtree next to the whole thing, a namespace that shows a part of it -
+    and the FIRST one is not necessarily the one this process belongs to.
+    When the cgroup of this process is known, the mount that is used is the
+    one that EXPOSES it, and the most specific of those: the mount with the
+    longest root, because the root is how much of the hierarchy the mount
+    shows, and the more of it the mount shows the less of the path has to be
+    guessed.
+
+    Without the cgroup of this process there is nothing to choose by, and
+    the first mount of the table is the answer - the caller that has no
+    membership to place is asking a different question.
+    """
+    mounts = parse_mounts(text)
+    if not mounts:
+        return None
+    if cgroup_path is None:
+        return mounts[0]
+    best: Mount | None = None
+    for mount in mounts:
+        if mount.directory_of(cgroup_path) is None:
+            continue
+        if best is None or len(mount.root) > len(best.root):
+            best = mount
+    return best
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,13 +627,19 @@ class Boundary:
             return
 
 
-def _unified_mount() -> Mount | None:
-    """Where the unified cgroup v2 hierarchy is mounted, when it is."""
+def _unified_mount(cgroup_path: str | None = None) -> Mount | None:
+    """Where the unified cgroup v2 hierarchy is mounted, when it is.
+
+    The mount that is used is the one that exposes the cgroup of this
+    process, and not simply the first one in the table: a host may mount
+    the hierarchy twice, and the first one may be a bind of a subtree that
+    does not hold us at all.
+    """
     try:
         raw = Path("/proc/self/mountinfo").read_text()
     except OSError:
         return None
-    return parse_mountinfo(raw)
+    return parse_mountinfo(raw, cgroup_path)
 
 
 def _own_cgroup_path() -> str | None:
@@ -620,18 +670,18 @@ def cgroup_support() -> CgroupSupport:
     leaves nothing behind: a probe that could not be removed is litter,
     and a check that leaves litter behind is not a check that passed.
     """
-    mount = _unified_mount()
-    if mount is None:
-        return CgroupSupport(
-            available=False,
-            reason="the host has no unified cgroup v2 hierarchy",
-            kill_supported=False,
-        )
     own_path = _own_cgroup_path()
     if own_path is None:
         return CgroupSupport(
             available=False,
             reason="this process belongs to no cgroup of the unified hierarchy",
+            kill_supported=False,
+        )
+    mount = _unified_mount(own_path)
+    if mount is None:
+        return CgroupSupport(
+            available=False,
+            reason="the host has no unified cgroup v2 hierarchy",
             kill_supported=False,
         )
     own = mount.directory_of(own_path)
@@ -659,7 +709,28 @@ def cgroup_support() -> CgroupSupport:
     # The capability is asked of a REAL cgroup - the probe is one - and not
     # of the cgroup of the caller: the file that is used is the one inside
     # the boundary that is created.
-    kill_supported = (probe / "cgroup.kill").exists()
+    #
+    # AND THE FILE IS OPENED FOR WRITING. A file that is there and may not
+    # be written is not a capability: the kill would fail with EACCES at
+    # the moment it is needed, and the preflight would have promised the
+    # opposite. The probe opens it and closes it again - the write is what
+    # kills, and the open is not a kill.
+    kill_reason = ""
+    kill_file = probe / "cgroup.kill"
+    if not kill_file.exists():
+        kill_reason = "this kernel has no cgroup.kill (Linux 5.14 and newer)"
+        kill_supported = False
+    else:
+        try:
+            handle = os.open(kill_file, os.O_WRONLY)
+        except OSError as error:
+            kill_reason = (
+                f"the cgroup.kill of a new boundary cannot be opened for writing ({error.strerror})"
+            )
+            kill_supported = False
+        else:
+            os.close(handle)
+            kill_supported = True
     try:
         probe.rmdir()
     except OSError as error:
@@ -670,6 +741,7 @@ def cgroup_support() -> CgroupSupport:
                 "a check that leaves litter behind is not a check that passed"
             ),
             kill_supported=kill_supported,
+            kill_reason=kill_reason,
         )
     return CgroupSupport(
         available=True,
@@ -677,6 +749,7 @@ def cgroup_support() -> CgroupSupport:
         kill_supported=kill_supported,
         root=own,
         cgroup_path=own_path,
+        kill_reason=kill_reason,
     )
 
 
@@ -698,9 +771,9 @@ def create_boundary() -> Boundary:
         raise OwnershipUnavailable(support.reason)
     if not support.kill_supported:
         raise OwnershipUnavailable(
-            "this kernel has no cgroup.kill (Linux 5.14 and newer), and the owned "
-            "tree cannot be stopped as a whole without it: the tree is not provided "
-            "on this host, and no weaker mechanism is used instead"
+            "the owned tree cannot be stopped as a whole on this host: "
+            f"{support.kill_reason or 'this kernel has no cgroup.kill'}: the tree is "
+            "not provided here, and no weaker mechanism is used instead"
         )
     name = f"{_LABEL}-{os.getpid()}-{uuid.uuid4().hex[:_RANDOM]}"
     path = support.root / name
@@ -841,6 +914,10 @@ _LAUNCHER = (
     "except OSError:\n"
     "    released=b''\n"
     "if released!=b'1':\n"
+    "    try:\n"
+    "        os.write(report,b'gate')\n"
+    "    except OSError:\n"
+    "        pass\n"
     "    os._exit(126)\n"
     "os.set_inheritable(gate,False)\n"
     "os.set_inheritable(report,False)\n"
@@ -853,6 +930,16 @@ _LAUNCHER = (
     "        pass\n"
     "    os._exit(126)\n"
 )
+
+#: What the launcher writes into the report pipe when the GATE was closed
+#: before it was released.
+#:
+#: The launcher ends with 126 when the gate closes, and 126 is also what it
+#: ends with when the command could not be executed. Without a marker the
+#: two would be one fact, and a spawn that never ran the command would be
+#: reported as a command that chose 126 - an exit status the caller would
+#: believe the command had picked.
+_GATE_CLOSED = "gate"
 
 
 def _launcher_argv(command: CommandSpec, gate: int, report: int) -> list[str]:
@@ -885,7 +972,10 @@ async def spawn(
     it does not make.
 
     A spawn that fails leaves nothing behind: the boundary is removed
-    again, and an empty boundary is removed by anyone.
+    again, and an empty boundary is removed by anyone. EVERYTHING after
+    the boundary was created is inside ONE cleanup: a pipe that could not
+    be made leaves the boundary behind when the setup is not, and a
+    boundary left behind is a directory nobody owns any more.
     """
     boundary: Boundary | None = None
     gate_read = -1
@@ -894,25 +984,28 @@ async def spawn(
     error_write = -1
     options: dict[str, Any] = {}
     argv: list[str] = [os.fspath(part) for part in command.argv]
-    if isinstance(policy.strategy, OwnedProcessTree):
-        boundary = create_boundary()
-        gate_read, gate_write = os.pipe()
-        error_read, error_write = os.pipe()
-        argv = _launcher_argv(command, gate_read, error_write)
-        options["pass_fds"] = [*command.pass_fds, gate_read, error_write]
-        options["start_new_session"] = True
-    kwargs: dict[str, Any] = {
-        "stdin": subprocess.PIPE if want_stdin else subprocess.DEVNULL,
-        **_streams(policy.streams),
-    }
-    kwargs.update(options)
-    if command.cwd is not None:
-        kwargs["cwd"] = str(command.cwd)
-    if command.env is not None:
-        kwargs["env"] = dict(command.env)
-    if command.pass_fds and boundary is None:
-        kwargs["pass_fds"] = [*command.pass_fds]
     try:
+        if isinstance(policy.strategy, OwnedProcessTree):
+            boundary = create_boundary()
+            # The pipes are made ONE at a time, so that a failure of the
+            # second one still knows about the first: the descriptors of the
+            # first are closed by the cleanup below.
+            gate_read, gate_write = _pipe()
+            error_read, error_write = _pipe()
+            argv = _launcher_argv(command, gate_read, error_write)
+            options["pass_fds"] = [*command.pass_fds, gate_read, error_write]
+            options["start_new_session"] = True
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE if want_stdin else subprocess.DEVNULL,
+            **_streams(policy.streams),
+        }
+        kwargs.update(options)
+        if command.cwd is not None:
+            kwargs["cwd"] = str(command.cwd)
+        if command.env is not None:
+            kwargs["env"] = dict(command.env)
+        if command.pass_fds and boundary is None:
+            kwargs["pass_fds"] = [*command.pass_fds]
         process = await trio.lowlevel.open_process(argv, **kwargs)
     except BaseException:
         _close_fds(gate_read, gate_write, error_read, error_write)
@@ -968,10 +1061,47 @@ async def spawn(
         ) from error
     # The gate opens: the launcher executes the command now, and the command
     # is inside the boundary.
-    with contextlib.suppress(OSError):
+    #
+    # A GATE THAT CANNOT BE OPENED IS A SPAWN THAT FAILED. The write fails
+    # when the launcher is gone - it died, or it was stopped - and a
+    # launcher that is gone will never execute the command. The failure is
+    # NOT hidden: a spawn that reports a child that nobody started is a
+    # lie the caller cannot see through.
+    try:
         os.write(gate_write, b"1")
+    except OSError as error:
+        await _abort_spawn(process, pidfd, boundary, gate_write, error_read)
+        raise OSError(
+            error.errno or errno.EIO,
+            f"the launcher of {command.executable} could not be released: {error.strerror}",
+        ) from error
     _close_fds(gate_write)
     return Spawned(process=process, pidfd=pidfd, boundary=boundary, error_fd=error_read)
+
+
+async def _abort_spawn(
+    process: trio.Process,
+    pidfd: int,
+    boundary: Boundary | None,
+    *fds: int,
+) -> None:
+    """End a spawn that failed, and leave nothing behind.
+
+    The child is killed by the descriptor that refers to it, the boundary
+    is removed again, and every descriptor of the setup is closed. An empty
+    boundary is removed by anybody, so removing it here leaves nothing that
+    a later run would have to guess about.
+    """
+    with contextlib.suppress(OSError):
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+    with contextlib.suppress(Exception):
+        await process.wait()
+    _close_fds(*fds)
+    with contextlib.suppress(OSError):
+        os.close(pidfd)
+    if boundary is not None:
+        with contextlib.suppress(OSError):
+            boundary.remove()
 
 
 def _close_fds(*fds: int) -> None:
@@ -983,23 +1113,55 @@ def _close_fds(*fds: int) -> None:
             os.close(fd)
 
 
-def read_spawn_error(fd: int) -> int | None:
-    """The errno the launcher reported, if the command could not be executed.
+def _pipe() -> tuple[int, int]:
+    """A pipe for the gate or for the report.
+
+    The seam exists so that a failure of the SECOND pipe can be tested: the
+    first one is already open when the second one is made, and the cleanup
+    has to know about it. The pipe is made HERE and not in the middle of
+    the setup, because a setup that cannot be tested is a setup that is
+    not checked.
+    """
+    return os.pipe()
+
+
+@dataclass(frozen=True, slots=True)
+class SpawnReport:
+    """What the launcher reported about the command it was asked to run.
+
+    - `errno` is the number the operating system gave for a command that
+      could not be executed at all.
+    - `gate_closed` says the launcher was NEVER RELEASED: the gate was
+      closed before the parent opened it, so the command never ran. That is
+      a spawn that failed and not a command that chose an exit status, and
+      the two must not be reported as one fact.
+    """
+
+    errno: int | None = None
+    gate_closed: bool = False
+
+
+def read_spawn_report(fd: int) -> SpawnReport:
+    """What the launcher reported, if it reported anything.
 
     The pipe carries nothing at all when the command was executed: the
     launcher closes its end before it executes, so the read ends at EOF.
+    It carries the errno of a failed execution, and it carries the marker
+    of a launcher that was never released.
     """
     try:
         raw = os.read(fd, 4096)
     except OSError:
-        return None
+        return SpawnReport()
     text = raw.decode("ascii", "replace").strip()
     if not text:
-        return None
+        return SpawnReport()
+    if text == _GATE_CLOSED:
+        return SpawnReport(gate_closed=True)
     try:
-        return int(text.splitlines()[0])
+        return SpawnReport(errno=int(text.splitlines()[0]))
     except ValueError:
-        return None
+        return SpawnReport()
 
 
 def _streams(streams: StreamMode) -> dict[str, Any]:
@@ -1079,7 +1241,7 @@ async def close_boundary(boundary: Boundary, budget: float = CLEANUP_WAIT) -> No
     boundary.remove()
 
 
-def stop_direct_child(pidfd: int) -> None:
+def stop_direct_child(pidfd: int) -> bool:
     """Signal the direct child, and only the direct child.
 
     THE SIGNAL GOES OUT BY DESCRIPTOR. The descriptor refers to the
@@ -1091,9 +1253,33 @@ def stop_direct_child(pidfd: int) -> None:
     The signal is best effort: a child this user may not be able to signal
     refuses it, and the caller is handed the child rather than a promise
     that cannot be kept. No group and no boundary is ever signalled here.
+
+    True when the signal went out, False when it did not: a child that
+    refused the signal is STILL RUNNING, and the runner must not wait for
+    it - the deadline ended the waiting.
     """
-    with contextlib.suppress(OSError):
+    try:
         signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+    except OSError:
+        return False
+    return True
+
+
+def has_exited(pidfd: int) -> bool:
+    """Has the process the descriptor refers to ended?
+
+    The descriptor is POLLABLE: it becomes readable when the process it
+    refers to ends. That is a fact about the PROCESS and not about its
+    number, and it can be asked without waiting for anything - which is
+    what the direct-child strategy needs: the deadline ends the waiting,
+    and a child that took the signal is looked at, not waited for.
+    """
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    try:
+        return bool(poller.poll(0))
+    except OSError:
+        return False
 
 
 def close_pidfd(pidfd: int) -> None:

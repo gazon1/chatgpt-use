@@ -8,7 +8,9 @@ mock proves none of them.
 
 from __future__ import annotations
 
+import errno
 import os
+import signal
 import sys
 import threading
 import time
@@ -579,3 +581,156 @@ async def test_a_cancelled_run_still_settles_the_tree() -> None:
         await run(python("import time; time.sleep(30)"), tree_policy(timeout=30.0))
     assert scope.cancelled_caught
     assert boundaries() == set()
+
+
+async def test_a_cleanup_stage_that_fails_does_not_stop_the_stages_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stage that failed does not take the stages after it with it.
+
+    The cleanup releases five things: the tree, the parent, the readers, the
+    boundary and the descriptors. A stage that failed must not leave the
+    others behind - and the failures are all kept, with the FIRST one as
+    the cause: the refusal of the kill is the reason the boundary was
+    still there, and a report that only said "the boundary is still
+    there" would have lost the reason.
+    """
+
+    async def refuse_kill(boundary: process_kit.backend.Boundary, grace: float) -> None:
+        raise process_kit.backend.KillFailed("the kernel refused to kill the tree")
+
+    def refuse_removal(boundary: process_kit.backend.Boundary, budget: float = 1.0) -> None:
+        raise process_kit.backend.BoundaryNotEmpty(boundary, (4242,))
+
+    monkeypatch.setattr(process_kit.backend, "stop_tree", refuse_kill)
+    monkeypatch.setattr(process_kit.backend, "close_boundary", refuse_removal)
+    before_fds = open_fds()
+    result = await run(python(BOTH), tree_policy(timeout=10.0))
+
+    assert isinstance(result.cleanup_error, process_kit.backend.KillFailed), (
+        "the first failure of the cleanup was not the one that was kept"
+    )
+    assert len(result.cleanup_errors) == 2, "a failure of the cleanup was lost"
+    assert isinstance(result.cleanup_errors[1], process_kit.backend.BoundaryNotEmpty)
+    # The stages after the failed one still ran: the readers are gone and
+    # the descriptors are closed.
+    assert open_fds() <= before_fds + 1
+    # And the boundary that could not be removed is still there - the test
+    # takes it away itself, so that it leaves nothing behind.
+    monkeypatch.undo()
+    support = process_kit.backend.cgroup_support()
+    assert support.root is not None
+    for name in boundaries():
+        boundary = process_kit.backend.Boundary(support.root / name, name)
+        await process_kit.backend.stop_tree(boundary, 0.0)
+        await process_kit.backend.close_boundary(boundary)
+
+
+async def test_the_direct_child_answers_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deadline ends the waiting, and NOTHING after it adds a second.
+
+    A child that refuses the signal is still running, and waiting for it
+    would push the answer past the deadline for a process that is not
+    going to end. So the answer comes back AT the deadline.
+    """
+
+    def refuse(pidfd: int) -> bool:
+        return False
+
+    monkeypatch.setattr(process_kit.backend, "stop_direct_child", refuse)
+    policy = ProcessPolicy(strategy=DirectChild(), timeout=0.5, streams=StreamMode.CAPTURED)
+    began = time.monotonic()
+    result = await run(python("import time; time.sleep(30)"), policy)
+    elapsed = time.monotonic() - began
+    assert isinstance(result.outcome, TimedOut)
+    assert elapsed < 0.7, f"the answer came {elapsed:.2f}s after the deadline"
+    assert result.left_running is not None
+    assert alive(result.left_running.pid)
+    monkeypatch.undo()
+    assert await stop_left_running(result.left_running) is True
+    assert wait_gone(result.left_running.pid)
+
+
+async def test_the_direct_child_does_not_wait_for_the_eof_after_the_deadline() -> None:
+    """The EOF of a DESCENDANT is not waited for by the direct child.
+
+    This strategy owns no descendants, so a descendant that holds the pipe
+    open is not this run's business - and waiting for it would push the
+    answer past the deadline for a pipe this strategy does not own.
+    """
+    code = (
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        "sys.stdout.write(str(p.pid)); sys.stdout.flush(); time.sleep(30)"
+    )
+    policy = ProcessPolicy(strategy=DirectChild(), timeout=0.5, streams=StreamMode.CAPTURED)
+    began = time.monotonic()
+    result = await run(python(code), policy)
+    elapsed = time.monotonic() - began
+    assert isinstance(result.outcome, TimedOut)
+    assert elapsed < 0.8, f"the answer came {elapsed:.2f}s after the deadline"
+    # The descendant is not ours - it is killed by the test, so that it does
+    # not stay behind.
+    descendant = int(result.stdout)
+    os.kill(descendant, signal.SIGKILL)
+    assert wait_gone(descendant)
+
+
+async def test_a_direct_child_that_took_the_signal_is_not_handed_back() -> None:
+    """A child that was killed is not handed back as if it were running."""
+    policy = ProcessPolicy(strategy=DirectChild(), timeout=0.5, streams=StreamMode.CAPTURED)
+    result = await run(python("import time; time.sleep(30)"), policy)
+    assert isinstance(result.outcome, TimedOut)
+    assert result.left_running is None, "a child that was killed was handed back"
+    assert result.stopped is True
+
+
+async def test_a_gate_that_cannot_be_opened_is_a_spawn_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A launcher that cannot be released is a spawn that failed.
+
+    The write fails when the launcher is gone, and a launcher that is gone
+    will never execute the command. So the command does not run, and the
+    run says that it did not start.
+    """
+    real_write = os.write
+
+    def refuse(fd: int, data: bytes) -> int:
+        if data == b"1":
+            raise OSError(errno.EPIPE, "the launcher is gone")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", refuse)
+    before = boundaries()
+    result = await run(python("import time; time.sleep(30)"), tree_policy(timeout=10.0))
+    assert isinstance(result.outcome, SpawnFailed), "a spawn that failed was reported as a run"
+    assert boundaries() == before, "the boundary of a failed spawn was left behind"
+
+
+async def test_a_tree_that_outlived_its_leader_is_handed_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The leader is not the invocation, and the handle says so.
+
+    The leader ended and chose its exit status, and the descendant it left
+    behind is still inside the boundary: the kill was refused, so the tree
+    was not stopped. The caller has to own that descendant - it is a
+    process that belongs to nobody now - and the handle is how it gets it.
+    """
+
+    async def refuse(boundary: process_kit.backend.Boundary, grace: float) -> None:
+        raise process_kit.backend.KillFailed("the kernel refused to kill the tree")
+
+    monkeypatch.setattr(process_kit.backend, "stop_tree", refuse)
+    result = await run(python(HOLDER), tree_policy(timeout=10.0))
+    assert result.returncode == 0, "the leader's own end was not reported"
+    assert result.left_running is not None, "a descendant that was left behind was lost"
+    assert result.left_running.boundary is not None, "the handle does not carry the boundary"
+    assert result.cleanup_error is not None, "the refused kill was not reported"
+    # The caller owns it now, and it can end it.
+    monkeypatch.undo()
+    assert await stop_left_running(result.left_running) is True
+    assert boundaries() == set(), "the boundary of the stopped tree was left behind"

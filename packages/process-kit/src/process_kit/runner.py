@@ -48,6 +48,7 @@ import contextlib
 import enum
 import errno
 import os
+from collections.abc import Awaitable
 from typing import cast
 
 import trio
@@ -67,7 +68,7 @@ from .result import (
     SpawnFailureKind,
     TimedOut,
 )
-from .supervision import Cancellation, OwnedProcessTree, ProcessPolicy, StreamMode
+from .supervision import Cancellation, DirectChild, OwnedProcessTree, ProcessPolicy, StreamMode
 
 __all__ = ["left_running_of", "run", "stop_left_running"]
 
@@ -93,12 +94,25 @@ _TAIL = 0.2
 #: bounds the wait for an EOF a descendant may hold open.
 _SETTLE = 2.0
 
-#: How long the direct child is given to be reaped after it was stopped.
+#: How long the direct child is given to be OBSERVED gone after it was
+#: stopped.
 #:
 #: The direct-child strategy may NOT wait: its promise is that the deadline
 #: ends the WAITING and that nothing after it pushes the answer past that
-#: moment. A child that did not take the signal is handed back instead.
-_REAP_SLACK = 0.2
+#: moment. A child that REFUSED the signal is not waited for at all - it is
+#: still running, and it is handed back instead. A child that TOOK the
+#: signal is dying, and it is LOOKED AT for this window only: long enough
+#: for the kernel to report the death, short enough that the answer is not
+#: pushed a whole budget past the deadline.
+_DIRECT_STOP_WAIT = 0.1
+
+#: How long the readers of a stopped direct child are given to take the last
+#: bytes of it.
+#:
+#: A descendant that holds the pipe open is NOT waited for: this strategy
+#: promises nothing about descendants, and a pipe nobody waits for is closed
+#: rather than read to the end.
+_DIRECT_TAIL = 0.05
 
 
 class _Reason(enum.Enum):
@@ -143,12 +157,29 @@ class _State:
         self.stderr = _Capture(None, active=False)
         self.done = trio.Event()
         self.exited_event = trio.Event()
-        self.cleanup_error: BaseException | None = None
+        self.cleanup_errors: list[BaseException] = []
+        self.signal_delivered = False
         self.spawn_error: int | None = None
+        self.gate_closed = False
         self.command: CommandSpec | None = None
         self.capture_complete: bool | None = None
         self.settled = False
         self.scopes: list[trio.CancelScope] = []
+
+    @property
+    def cleanup_error(self) -> BaseException | None:
+        """The FIRST failure of the cleanup, if the cleanup failed.
+
+        Several stages can fail, and the first one is the cause the others
+        follow from: a later failure is a consequence, and a consequence
+        that REPLACES the cause loses the diagnosis. Every failure is kept
+        in `cleanup_errors`.
+        """
+        return self.cleanup_errors[0] if self.cleanup_errors else None
+
+    def fail_cleanup(self, error: BaseException) -> None:
+        """Keep a failure of the cleanup, without losing the ones before it."""
+        self.cleanup_errors.append(error)
 
     def scope(self) -> trio.CancelScope:
         """A cancel scope of this run's own, so a task can be ended alone."""
@@ -352,7 +383,9 @@ async def _watch_exit(process: trio.Process, state: _State, error_fd: int | None
             state.status_error = error
             code = None
         if error_fd is not None:
-            state.spawn_error = backend.read_spawn_error(error_fd)
+            report = backend.read_spawn_report(error_fd)
+            state.spawn_error = report.errno
+            state.gate_closed = report.gate_closed
         state.exited = True
         state.returncode = code
         state.exited_event.set()
@@ -442,6 +475,17 @@ async def _settle(state: _State, spawned: backend.Spawned, policy: ProcessPolicy
     END, the captured output is DRAINED, the descendants that outlived the
     child are SETTLED, the parent is REAPED, and the boundary is REMOVED.
 
+    THE FINALIZATION IS NOT FINISHED UNTIL IT IS FINISHED. The flag that
+    says "this run was settled" is set at the END of it and not at the
+    beginning: a run whose cleanup stumbled half way through must be able
+    to settle again, because the stages that did not run yet are exactly
+    the ones that hold the descriptors, the readers and the boundary.
+
+    AND A STAGE THAT FAILS DOES NOT STOP THE ONES AFTER IT. Every stage is
+    guarded, and every failure is kept: a cleanup that stops at the first
+    error leaves the rest of the run's resources behind, and a cleanup that
+    keeps only the last error loses the cause.
+
     A run that ended on its own gives its readers the strategy's drain
     grace FIRST: a descendant may still hold the pipe, and the bytes it
     wrote are still ours to read. A run that was stopped gives its readers
@@ -457,15 +501,14 @@ async def _settle(state: _State, spawned: backend.Spawned, policy: ProcessPolicy
         # then reported. Settling twice is not a race, but it is twice the
         # work for one run.
         return
-    state.settled = True
     with trio.CancelScope(shield=True):
         if state.reason is None:
-            await _drain(state, _drain_budget(policy))
+            await _guard(state, _drain(state, _drain_budget(policy)))
             state.capture_complete = state.complete
-        await _stop(state, spawned, policy)
-        await _reap(state, spawned.process, policy)
-        await _drain(state, _TAIL)
-        await _close_boundary(state, spawned)
+        await _guard(state, _stop(state, spawned, policy))
+        await _guard(state, _reap(state, spawned, policy))
+        await _guard(state, _drain(state, _tail_budget(state, policy)))
+        await _guard(state, _close_boundary(state, spawned))
         for scope in state.scopes:
             scope.cancel()
         _close_streams(spawned)
@@ -475,6 +518,21 @@ async def _settle(state: _State, spawned: backend.Spawned, policy: ProcessPolicy
             # STILL RUNNING keeps its descriptor, because the handle the
             # caller gets is what stops it.
             backend.close_pidfd(spawned.pidfd)
+    state.settled = True
+
+
+async def _guard(state: _State, stage: Awaitable[None]) -> None:
+    """Run one stage of the cleanup, and keep its failure.
+
+    A stage that fails does not cancel the stages after it: the descriptors,
+    the readers and the boundary are released by the stages that come
+    later, and a cleanup that stopped early would leave them behind. The
+    failure is kept beside the outcome and never over it.
+    """
+    try:
+        await stage
+    except Exception as error:
+        state.fail_cleanup(error)
 
 
 async def _stop(state: _State, spawned: backend.Spawned, policy: ProcessPolicy) -> None:
@@ -485,34 +543,51 @@ async def _stop(state: _State, spawned: backend.Spawned, policy: ProcessPolicy) 
     descendant that is shutting itself down cleanly is what the grace is
     for. The direct child gets no grace at all: it is signalled, and it is
     not waited for.
+
+    THE ANSWER OF THE SIGNAL IS KEPT: a direct child that REFUSED the
+    signal is still running, and the stages after this one must not wait
+    for a process that is not going to end.
     """
     boundary = spawned.boundary
     if boundary is None:
         if not state.exited:
-            backend.stop_direct_child(spawned.pidfd)
+            state.signal_delivered = bool(backend.stop_direct_child(spawned.pidfd))
         return
     grace = (
         policy.strategy.terminate_grace if isinstance(policy.strategy, OwnedProcessTree) else 0.0
     )
-    try:
-        await backend.stop_tree(boundary, grace)
-    except backend.KillFailed as error:
-        # THE KERNEL REFUSED TO KILL THE WHOLE TREE, and nothing weaker is
-        # done instead: the cleanup failed, and the failure is reported
-        # beside the outcome and never over it.
-        if state.cleanup_error is None:
-            state.cleanup_error = error
+    # THE KERNEL REFUSED TO KILL THE WHOLE TREE, and nothing weaker is done
+    # instead: the cleanup failed, and the failure is reported beside the
+    # outcome and never over it. The guard keeps it - and keeps the stages
+    # after this one running, because the boundary is still there and still
+    # has to be dealt with.
+    await backend.stop_tree(boundary, grace)
 
 
-async def _reap(state: _State, process: trio.Process, policy: ProcessPolicy) -> None:
+async def _reap(state: _State, spawned: backend.Spawned, policy: ProcessPolicy) -> None:
     """Wait for the parent to be reaped, with a bounded window.
 
     The wait is the runner's own task, so the reaping happens in one place
     and the status is the child's own. A child that is still running when
     the window is over is the CALLER's: it is handed back, and it is not
     lost.
+
+    THE DIRECT CHILD IS NOT WAITED FOR. The deadline ended the waiting, and
+    a child that refused the signal is still running: waiting for it would
+    push the answer past the deadline for a process that is not going to
+    end. A child that took the signal is LOOKED AT for a short window, and
+    that is all: the fact that it is gone is worth a moment, and the wait
+    for it is not.
     """
-    budget = backend.REAP_WAIT if isinstance(policy.strategy, OwnedProcessTree) else _REAP_SLACK
+    process = spawned.process
+    if isinstance(policy.strategy, DirectChild):
+        if not state.signal_delivered:
+            # The signal did not take. The child is the caller's now, and
+            # the answer comes back at the deadline.
+            return
+        await _observe_exit(state, spawned, _DIRECT_STOP_WAIT)
+        return
+    budget = backend.REAP_WAIT
     with trio.move_on_after(budget):
         await state.exited_event.wait()
     if not state.exited:
@@ -521,11 +596,40 @@ async def _reap(state: _State, process: trio.Process, policy: ProcessPolicy) -> 
         # parent is still inside the boundary: the kernel refuses to take a
         # cgroup away from the processes in it. So the parent is reaped
         # HERE, and the boundary can be removed.
-        with trio.move_on_after(_REAP_SLACK):
+        with trio.move_on_after(_DIRECT_STOP_WAIT):
             with contextlib.suppress(ChildProcessError):
                 code = await process.wait()
                 state.exited = True
                 state.returncode = code
+
+
+async def _observe_exit(state: _State, spawned: backend.Spawned, budget: float) -> None:
+    """Look at a child that was stopped, for a short window.
+
+    The DESCRIPTOR is asked, not the process table: the descriptor refers
+    to the process and not to its number, and it becomes readable when that
+    process ends. The window is bounded, and the child that is not gone
+    inside it is the caller's - the runner does not wait for a process that
+    may never end.
+
+    A CHILD THAT ENDED IS ALSO REAPED. Seeing that a process ended is not
+    the same as collecting it: a process that was ended and not reaped is
+    a zombie that stays behind for everybody. The REAP IS NOT DONE HERE -
+    the one task that waits for the child owns its status, and a second
+    collector would take the status away from it - so the end is waited
+    for, briefly, and the window that is left is what it gets.
+    """
+    deadline = trio.current_time() + budget
+    while True:
+        if state.exited:
+            return
+        if backend.has_exited(spawned.pidfd):
+            with trio.move_on_after(max(0.0, deadline - trio.current_time())):
+                await state.exited_event.wait()
+            return
+        if trio.current_time() >= deadline:
+            return
+        await trio.sleep(_TICK)
 
 
 async def _drain(state: _State, budget: float) -> None:
@@ -546,19 +650,15 @@ async def _close_boundary(state: _State, spawned: backend.Spawned) -> None:
     boundary that holds something else after the tree was stopped is a
     CLEANUP ERROR, and the error carries the boundary so the caller can see
     what survived.
+
+    The error does not REPLACE the one that came before it: the refusal of
+    the kill is the cause, and a boundary that could not be removed is its
+    consequence. Both are kept.
     """
     boundary = spawned.boundary
     if boundary is None or not state.exited:
         return
-    try:
-        await backend.close_boundary(boundary)
-    except (
-        backend.BoundaryNotEmpty,
-        backend.BoundaryUnreadable,
-        backend.KillFailed,
-        OSError,
-    ) as error:
-        state.cleanup_error = error
+    await backend.close_boundary(boundary)
 
 
 def _close_streams(spawned: backend.Spawned) -> None:
@@ -586,6 +686,26 @@ def _drain_budget(policy: ProcessPolicy) -> float:
     return _SETTLE
 
 
+def _tail_budget(state: _State, policy: ProcessPolicy) -> float:
+    """How long the readers may take after WE stopped the child.
+
+    The tree owns its descendants, so their pipes are drained: the bytes a
+    descendant wrote before it was killed are still ours. The direct child
+    owns NO descendants, so their pipe is not waited for - and a child that
+    is STILL RUNNING is still writing to its pipe, so nothing is waited
+    for at all: the deadline ended the waiting.
+    """
+    if isinstance(policy.strategy, OwnedProcessTree):
+        return _TAIL
+    if state.exited:
+        # The child is gone, so its own bytes are in the pipe and the reader
+        # is given a short window to take them. A descendant that holds the
+        # pipe open is not waited for - this strategy promises nothing
+        # about descendants.
+        return _DIRECT_TAIL
+    return 0.0
+
+
 def _outcome(state: _State) -> Outcome:
     """The one closed vocabulary, decided by what actually happened.
 
@@ -605,6 +725,15 @@ def _outcome(state: _State) -> Outcome:
         return TimedOut()
     if state.failed:
         return CaptureFailed()
+    if state.gate_closed:
+        # THE LAUNCHER WAS NEVER RELEASED, so the command never ran. That
+        # is a spawn that failed and not a command that chose 126: the exit
+        # status of a launcher is not the exit status of the command.
+        name = state.command.executable if state.command is not None else "the command"
+        return SpawnFailed(
+            kind=SpawnFailureKind.OTHER,
+            message=f"the launcher of {name} was never released: the command did not run",
+        )
     if state.spawn_error is not None:
         return _spawn_failure_of(state.spawn_error, state.command)
     if state.capped:
@@ -629,9 +758,26 @@ def _status(state: _State, outcome: Outcome) -> int | None:
 
 
 def _left_running(state: _State, spawned: backend.Spawned) -> LeftRunning | None:
-    """The child that is still running, and the caller's now."""
+    """The child that is still running, and the caller's now.
+
+    THE LEADER IS NOT THE INVOCATION. A leader that ended is not the end of
+    the tree it started: a descendant may still be inside the boundary, and
+    a descendant that is still inside is a process that belongs to nobody
+    now. So the handle is handed back for the tree as well - the boundary
+    is what the caller needs, and it is what stops it.
+    """
     if state.exited:
-        return None
+        boundary = spawned.boundary
+        if boundary is None:
+            return None
+        try:
+            if boundary.is_empty():
+                return None
+        except backend.BoundaryUnreadable:
+            # The boundary could not be READ, so it is not known to be
+            # empty, and the caller is the one who can clean it up.
+            pass
+        return LeftRunning(process=spawned.process, boundary=boundary, pidfd=spawned.pidfd)
     return LeftRunning(process=spawned.process, boundary=spawned.boundary, pidfd=spawned.pidfd)
 
 
@@ -647,6 +793,7 @@ def _result(state: _State, spawned: backend.Spawned) -> RawResult:
         returncode=_status(state, outcome),
         left_running=_left_running(state, spawned),
         cleanup_error=state.cleanup_error,
+        cleanup_errors=tuple(state.cleanup_errors),
     )
 
 
@@ -664,15 +811,25 @@ async def stop_left_running(child: LeftRunning) -> bool:
     grace, no asking - because the caller asked for the child to be gone
     NOW.
 
-    True when the child is GONE, False when it is still running: a signal
-    the operating system refused is not a stopped child, and it must not
-    be dressed up as one.
+    THERE ARE TWO FACTS HERE, AND THE ANSWER IS ABOUT BOTH: the CHILD is
+    gone, and the BOUNDARY of the invocation is cleaned. A child that ended
+    does not prove that the boundary is empty - a descendant may be inside
+    it - and a boundary that is still there is not a cleanup that happened.
+
+    True when the child is GONE and the boundary is removed, False when the
+    child is still running: a signal the operating system refused is not a
+    stopped child, and it must not be dressed up as one. A boundary that
+    could not be removed is an ERROR and not a False: it is raised, because
+    a cleanup that failed silently is the thing this library is against.
     """
     process = child.process
-    if backend.is_running(process):
-        if child.boundary is not None:
-            await backend.stop_tree(child.boundary, 0.0)
-        elif child.pidfd is not None:
+    if child.boundary is not None:
+        # THE TREE IS OURS, LEADER OR NO LEADER: the leader may be gone
+        # while a descendant is still inside the boundary, and a descendant
+        # that is still inside is a process the caller asked to be gone.
+        await backend.stop_tree(child.boundary, 0.0)
+    elif backend.is_running(process):
+        if child.pidfd is not None:
             backend.stop_direct_child(child.pidfd)
         else:
             # A handle the library did not build carries no descriptor, and
@@ -690,8 +847,11 @@ async def stop_left_running(child: LeftRunning) -> bool:
         # use to anybody any more.
         backend.close_pidfd(child.pidfd)
     if gone and child.boundary is not None:
-        with contextlib.suppress(backend.BoundaryNotEmpty, OSError):
-            await backend.close_boundary(child.boundary)
+        # The boundary of the invocation is removed HERE, and a boundary
+        # that still holds a process is reported: the caller asked for the
+        # tree to be gone, and a tree that is still inside a boundary is not
+        # gone.
+        await backend.close_boundary(child.boundary)
     return gone
 
 

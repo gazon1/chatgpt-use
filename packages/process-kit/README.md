@@ -116,6 +116,15 @@ that refers to it: the signal goes out through the descriptor, and the
 process behind it is the one the runner started, whatever happened to its
 number since.
 
+**THE HANDLE IS ABOUT THE INVOCATION, AND NOT ABOUT THE LEADER ALONE.** A
+leader that ended is not the end of the tree it started: a descendant may
+still be inside the boundary, and a descendant that is still inside is a
+process that belongs to nobody now. So a tree that is not over is handed
+back even when its leader ended and chose its exit status - the handle
+carries the boundary, and the boundary is what stops it. The two facts are
+different and the result carries both: the outcome says how the leader
+ended, and the handle says what is still running.
+
 An EXCEPTION does not lose the child either. A run that breaks somewhere in
 the supervisor still owns the child it started, and the cleanup stops it the
 way the strategy promised. The error that propagates is the one that broke
@@ -123,7 +132,12 @@ the run - a `KeyboardInterrupt` stays a `KeyboardInterrupt` - and it is
 never replaced by a result. A child that REFUSED the signal travels WITH
 the error: `left_running_of(error)` is the handle, and the caller owns the
 child from then on. A cleanup that failed itself is reported beside the
-original error (`cleanup_error`), never over it.
+original error (`cleanup_error`), never over it. And a cleanup can fail in
+more than one place: `cleanup_error` is the FIRST of the failures - the
+cause the others follow from - and `cleanup_errors` is all of them, in the
+order they happened. A later failure never replaces the first one: the
+refusal of a kill is the reason a boundary was left behind, and a report
+that only said "the boundary is still there" would have lost the reason.
 
 ### The output is bytes
 
@@ -167,6 +181,7 @@ The budgets are SEPARATE and each one is bounded on its own:
 | the reap | how long the parent may take to be reaped |
 | the drain grace | how long the pipe readers may wait for an EOF a descendant holds open |
 | the boundary cleanup | how long an empty boundary may take to be removed |
+| the direct child's look | how long a stopped direct child is looked at (a tenth of a second) |
 
 One timeout is NOT used for all of them. A run that used up its budget gets
 no second window of its own: the tree was already asked to end and already
@@ -239,7 +254,18 @@ failure (a command that exists and cannot be run) from any other operating
 system refusal, and carries the `errno` and the message. A tree strategy
 whose ownership boundary cannot be created is a `SpawnFailed` too: the
 command does not run at all, because it cannot run with the promise the
-caller asked for.
+caller asked for. So is a launcher that was never released - the gate that
+holds the command closed could not be opened, and the command never ran:
+the exit status of a launcher is not the exit status of the command, and a
+spawn that reports one as the other is a lie the caller cannot see
+through. A spawn that fails leaves NOTHING behind: the boundary is removed
+again, the descriptors are closed and the child is ended, whether the
+failure was the boundary, a pipe that could not be made, or the gate.
+
+An `Exited` run is the LEADER's own end, and the tree may still be alive:
+the outcome says how the leader ended, and `left_running` says what is
+still running. A run that carries no handle leaves nothing of the
+invocation behind.
 
 ## The two strategies
 
@@ -339,6 +365,16 @@ past that moment. A descendant is NOT stopped by this strategy - that is the
 promise of that strategy, and not an oversight - and a descendant that holds
 the pipe open keeps it open.
 
+**THE ANSWER COMES BACK AT THE DEADLINE, AND THE WAITING IS NOT ONE.** A
+direct child that REFUSED the signal is still running, so it is not waited
+for at all: not for its end, and not for the EOF of its pipe. A child that
+TOOK the signal is LOOKED AT - the descriptor that refers to it says whether
+it is gone, and the window it is given is a tenth of a second - and that is
+all: the pipe of a child that is gone is read for a moment longer, and the
+pipe of a child that is still running is not read at all. The whole of what
+follows the deadline is a tenth of a second and a twentieth, and both of them
+are bounded on their own.
+
 The signal goes out by DESCRIPTOR: the descriptor that refers to the child
 is opened while the child is certainly ours, so a number that was freed and
 given to somebody else cannot be hit by accident. No group is signalled, and
@@ -354,9 +390,19 @@ hierarchy**. Concretely:
   a boundary can be created inside it;
 - `cgroup.procs` must be writable in that boundary, so the parent can put
   the child into it;
-- `cgroup.kill` (Linux 5.14 and newer) must be there: it is what stops
-  the whole boundary in one write, and a host without it is NOT given a
-  weaker tree.
+- `cgroup.kill` (Linux 5.14 and newer) must be there AND it must be
+  WRITABLE: it is what stops the whole boundary in one write, and a host
+  without it is NOT given a weaker tree. A file that is there and may not
+  be written is not a capability: the check opens the file of a boundary it
+  made itself and writes nothing, because the write is the kill. A host
+  whose kill cannot be opened for writing is refused here too, and it says
+  why - the same refusal, and not a weaker promise.
+
+The mount that is used is the one that EXPOSES the cgroup of this process,
+and the most specific of those: a host may mount the unified hierarchy more
+than once - a bind of a subtree next to the whole thing, a namespace that
+shows a part of it - and the first mount in the table is not necessarily the
+one this process belongs to.
 
 The signals themselves need `pidfd_open` and `pidfd_send_signal`
 (Linux 5.3 and newer): a descriptor that refers to the PROCESS and not to
@@ -426,6 +472,29 @@ not a race.
 It is also SHIELDED, but only for a bounded time: an outside cancellation
 does not abandon a live child, and every stage of the cleanup has its own
 deadline, so the shield cannot hang for ever.
+
+**A STAGE THAT FAILS DOES NOT STOP THE ONES AFTER IT.** The stages are the
+tree is stopped, the parent is reaped, the output is drained, the readers
+are closed and the boundary is removed - and the ones that come after a
+failed one are exactly the ones that release the descriptors, the readers
+and the boundary. So every stage is guarded, every failure is kept, and a
+cleanup that stumbled half way through still finishes the rest. A run that
+is settled is settled at the END of it: a run whose cleanup did not finish
+is not a run that is done, and the second attempt finds the stages that did
+not run yet.
+
+**THE FAILURES ARE COLLECTED, NOT REPLACED.** The first failure is the
+cause the others follow from, so `cleanup_error` is that one, and
+`cleanup_errors` is every one of them. The refusal of a kill and the
+boundary that could not be removed are two facts about the same cleanup,
+and the second one does not make the first one disappear.
+
+`stop_left_running` answers about BOTH facts as well: the child is gone, and
+the boundary of the invocation is removed. A child that ended does not prove
+that the boundary is empty - a descendant may be inside it - so the tree is
+stopped as a whole, leader or no leader, and a boundary that could not be
+removed is RAISED and not dressed up as a success. A cleanup that failed
+silently is the thing this library is against.
 
 A context exit is one of the endings and not a way around them: the error
 that broke the run is the one that travels to the caller, and a failure of

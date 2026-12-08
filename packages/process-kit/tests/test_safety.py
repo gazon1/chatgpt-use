@@ -14,6 +14,7 @@ import errno
 import os
 import pathlib
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -484,6 +485,152 @@ def test_a_mount_table_without_the_unified_hierarchy_has_no_mount() -> None:
     """A host without cgroup v2 has no mount for it."""
     table = "29 23 0:26 / /sys rw,nosuid,nodev,noexec shared:7 - sysfs sysfs rw\n"
     assert backend.parse_mountinfo(table) is None
+
+
+def test_the_mount_that_holds_this_process_is_the_one_that_is_used() -> None:
+    """A host may mount the hierarchy more than once, and the FIRST is not it.
+
+    A bind of a subtree next to the whole hierarchy is two mounts of the
+    same thing, and only one of them shows the cgroup this process is in.
+    The mount that is used is the one that shows it, and the most specific
+    of those - the one whose root is the longest, because the root is how
+    much of the hierarchy the mount shows.
+    """
+    table = (
+        "29 23 0:30 / /sys/fs/cgroup rw,nosuid,nodev,noexec shared:9 - cgroup2 cgroup2 rw\n"
+        "41 23 0:30 /user.slice/user-1000.slice /mnt/mine rw,nosuid,nodev,noexec shared:3 "
+        "- cgroup2 cgroup2 rw\n"
+    )
+    mount = backend.parse_mountinfo(table, "/user.slice/user-1000.slice/app")
+    assert mount is not None
+    assert mount.mountpoint == Path("/mnt/mine"), "the wrong mount was used"
+    assert mount.directory_of("/user.slice/user-1000.slice/app") == Path("/mnt/mine/app")
+    # A membership that the subtree does not show is still shown by the
+    # mount of the whole hierarchy.
+    whole = backend.parse_mountinfo(table, "/other.slice/app")
+    assert whole is not None
+    assert whole.mountpoint == Path("/sys/fs/cgroup")
+    # And a membership that NO mount shows has no mount at all: there is no
+    # honest path to it.
+    only_a_subtree = (
+        "41 23 0:30 /user.slice/user-1000.slice /mnt/mine rw,nosuid,nodev,noexec shared:3 "
+        "- cgroup2 cgroup2 rw\n"
+    )
+    assert backend.parse_mountinfo(only_a_subtree, "/other.slice/app") is None
+    # And without a membership there is nothing to choose by.
+    first = backend.parse_mountinfo(table)
+    assert first is not None
+    assert first.mountpoint == Path("/sys/fs/cgroup")
+
+
+def test_the_capability_probe_opens_the_kill_before_it_promises_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The preflight does what the cleanup will have to do.
+
+    A `cgroup.kill` that is there and may not be written is not a
+    capability: the write would fail with EACCES at the moment it is
+    needed, and the preflight would have promised the opposite. So the
+    probe OPENS the file of a throwaway boundary - the open is not a kill,
+    and the write is what kills.
+    """
+    real_open = os.open
+
+    def failing_open(path: object, flags: int, *args: object) -> int:
+        if isinstance(path, (str, os.PathLike)) and str(path).endswith("cgroup.kill"):
+            raise OSError(errno.EACCES, "not writable by this user")
+        return real_open(path, flags, *args)  # ty: ignore[invalid-argument-type]
+
+    monkeypatch.setattr(os, "open", failing_open)
+    support = backend.cgroup_support()
+    assert support.kill_supported is False, "a kill that cannot be written was promised"
+    assert "cgroup.kill" in support.kill_reason
+    # And the tree is refused on such a host: the spawn does not run a
+    # command that cannot be stopped as a whole.
+    with pytest.raises(backend.OwnershipUnavailable):
+        backend.create_boundary()
+
+
+def test_the_launcher_that_was_never_released_says_so() -> None:
+    """A launcher whose gate closed is not an exit status of 126.
+
+    The launcher ends with 126 when the gate closes, and 126 is also what
+    it ends with when the command could not be executed. Without a marker
+    the two are one fact, and a spawn that never ran the command would be
+    reported as a command that chose 126.
+    """
+    gate_read, gate_write = os.pipe()
+    report_read, report_write = os.pipe()
+    os.close(gate_write)
+    try:
+        finished = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                backend._LAUNCHER,
+                str(gate_read),
+                str(report_write),
+                "true",
+            ],
+            pass_fds=(gate_read, report_write),
+            capture_output=True,
+        )
+        assert finished.returncode == 126
+        assert os.read(report_read, 100) == b"gate", "the launcher did not report the gate"
+    finally:
+        os.close(gate_read)
+        os.close(report_read)
+        os.close(report_write)
+
+
+@pytest.mark.trio
+async def test_the_command_does_not_run_on_a_host_whose_kill_cannot_be_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that cannot kill the tree does not get the tree."""
+    real_open = os.open
+
+    def failing_open(path: object, flags: int, *args: object) -> int:
+        if isinstance(path, (str, os.PathLike)) and str(path).endswith("cgroup.kill"):
+            raise OSError(errno.EACCES, "not writable by this user")
+        return real_open(path, flags, *args)  # ty: ignore[invalid-argument-type]
+
+    monkeypatch.setattr(os, "open", failing_open)
+    before = boundaries()
+    result = await run(python("import time; time.sleep(30)"), tree_policy(timeout=10.0))
+    assert isinstance(result.outcome, SpawnFailed), "the command ran on a host that cannot stop it"
+    assert boundaries() == before, "a boundary was left behind by a refused spawn"
+
+
+@pytest.mark.trio
+@pytest.mark.parametrize("failing_call", [0, 1])
+async def test_a_pipe_that_cannot_be_made_leaves_no_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_call: int,
+) -> None:
+    """A setup that fails takes the boundary with it.
+
+    The boundary is made BEFORE the pipes, and a pipe that cannot be made
+    is a setup that failed - and a boundary left behind by a failed setup
+    is a directory that nobody owns any more. The first pipe is already
+    open when the second one is made, so it is closed as well.
+    """
+    real_pipe = backend._pipe
+    made: list[int] = []
+
+    def failing_pipe() -> tuple[int, int]:
+        if len(made) == failing_call:
+            raise OSError(errno.EIO, "the pipe could not be made")
+        made.append(1)
+        return real_pipe()
+
+    monkeypatch.setattr(backend, "_pipe", failing_pipe)
+    before = boundaries()
+    fds_before = len(os.listdir("/proc/self/fd"))
+    with pytest.raises(OSError):
+        await backend.spawn(python("import time; time.sleep(30)"), tree_policy())
+    assert boundaries() == before, "the boundary of a failed setup was left behind"
+    assert len(os.listdir("/proc/self/fd")) <= fds_before, "a descriptor was left behind"
 
 
 @pytest.mark.trio

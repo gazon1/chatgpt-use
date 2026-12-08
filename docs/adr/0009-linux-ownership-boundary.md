@@ -153,7 +153,11 @@ in. When that write FAILS, the cleanup reports the failure and nothing is
 done instead - a sweep of the members is a different mechanism with a
 different promise, and it is not the same thing. The capability is asked
 of the object that is used: the boundary that is created, not the cgroup
-of the caller.
+of the caller. And it is asked by OPENING the file for writing, not by
+looking at its name: a `cgroup.kill` that is there and may not be written
+is not a capability, and the write that kills would fail with EACCES at
+the moment it is needed. The probe opens the file of a boundary it made
+itself and writes nothing, because the write is the kill.
 
 And a kernel that has no `cgroup.kill` at all is NOT given a weaker tree.
 The boundary promises that the WHOLE tree is stopped, and a sweep of the
@@ -192,6 +196,15 @@ survivors to be gone; the reap bounds the wait for the parent; the pipe
 drain bounds the wait for EOF; the reader shutdown bounds the wait for the
 reader tasks; and the boundary cleanup bounds the wait for the empty cgroup.
 
+The DEADLINE ENDS THE WAITING, and it ends it for the direct child as well:
+a child that refused the signal is still running, so it is not waited for -
+neither for its end nor for the EOF of its pipe - and the answer comes back
+at the deadline. A child that took the signal is looked at for a tenth of a
+second, through the descriptor that refers to it, and that is all. The
+budgets that follow the deadline are bounded on their own, and they are
+small: the promise is that nothing the runner does to the child pushes the
+answer past that moment.
+
 ### ONE finalizer, in ONE order, with the reason kept
 
 Every ending - a normal exit, the deadline, a cancellation, a byte cap, a
@@ -218,13 +231,39 @@ The cleanup survives the cancellation that caused it, but every stage of it
 has its own deadline: a shielded cleanup that can wait for ever is a hang
 with a polite name.
 
+The finalization is not FINISHED before it is finished. The flag that says
+"this run was settled" is set at the end of the cleanup and not at the
+beginning, so a cleanup that stumbled half way through can settle again -
+and the stages that did not run yet are exactly the ones that hold the
+descriptors, the readers and the boundary. A stage that FAILS does not stop
+the stages after it: every stage is guarded, and the failures are COLLECTED
+instead of replacing one another. The first failure is the cause the others
+follow from - the refusal of a kill is the reason a boundary was left
+behind - so it is the one that is reported first, and a later failure never
+replaces it.
+
+The same rule is the rule of the caller's own cleanup: `stop_left_running`
+answers about the child AND about the boundary of the invocation. A child
+that ended does not prove that the boundary is empty - a descendant may be
+inside it - so the whole boundary is stopped, leader or no leader, and a
+boundary that could not be removed is RAISED and not dressed up as a
+success.
+
+The handle is about the INVOCATION, and not about the leader alone. The
+leader of a tree may end and choose its exit status while a descendant of
+the invocation is still inside the boundary, and that descendant belongs to
+nobody now: the caller has to own it, and the handle is how it gets it. So
+the outcome says how the leader ended and the handle says what is still
+running, and the two are different facts that the result carries together.
+
 ## Consequences
 
 - **The package needs a Linux runtime with cgroup v2 for the tree strategy.**
   The requirement is documented - unified cgroup v2 (Linux 5.7), the pidfd
-  calls (Linux 5.3), and the kernel's own `cgroup.kill` (Linux 5.14) - and
-  the refusal to start without them is a feature: a caller that asked for
-  a tree gets a tree, or an error that says why there is none.
+  calls (Linux 5.3), and the kernel's own `cgroup.kill` (Linux 5.14), which
+  has to be WRITABLE and not merely there - and the refusal to start without
+  them is a feature: a caller that asked for a tree gets a tree, or an error
+  that says why there is none.
 - **The public API is asynchronous.** `run` is awaited,
   `stop_left_running` is awaited, and the cancellation flag of the old API
   is gone: Trio's cancel scopes are the cancellation, and a caller that has a

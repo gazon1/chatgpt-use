@@ -106,12 +106,21 @@ def spawn(code: str, *args: str, into: Boundary | None = None) -> subprocess.Pop
 
 
 def read(path: Path) -> str:
-    """The contents of a file, once it is there."""
+    """The contents of a file, once it is there AND has something in it.
+
+    The child creates the file and writes into it, and the file exists a
+    moment before the write is in it - so an empty answer is not an
+    answer, and the wait goes on.
+    """
     for _ in range(500):
         try:
-            return path.read_text()
+            text = path.read_text()
         except OSError:
             time.sleep(0.02)
+            continue
+        if text:
+            return text
+        time.sleep(0.02)
     raise AssertionError(f"{path} never appeared")
 
 

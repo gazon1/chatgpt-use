@@ -178,7 +178,11 @@ class _Operations:
 
         def open_(path: object, flags: int, *args: object) -> int:
             if isinstance(path, (str, os.PathLike)) and str(path).endswith("cgroup.kill"):
-                events.append(("cgroup-kill", str(path)))
+                # The capability probe OPENS the file of a throwaway cgroup
+                # to find out whether it may be written - that is a check,
+                # not a kill, and the two are told apart here.
+                kind = "cgroup-kill-probe" if "process-kit-probe-" in str(path) else "cgroup-kill"
+                events.append((kind, str(path)))
             return real_open(path, flags, *args)  # ty: ignore[invalid-argument-type]
 
         monkeypatch.setattr(os, "pidfd_open", pidfd_open)

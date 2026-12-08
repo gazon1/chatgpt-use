@@ -126,6 +126,51 @@ contract is fixed before the code moves, and the code that follows it.
   are found where they are.
 - A refused `cgroup.kill` is reported as a cleanup failure of the run and
   not as an exception that replaces the outcome.
+- The finalization is not finished before it is finished. The flag that
+  says "this run was settled" is set at the END of the cleanup and not at
+  the beginning, so a cleanup that stumbled half way through can settle
+  again - and the stages that did not run yet are exactly the ones that
+  hold the descriptors, the readers and the boundary. A stage that FAILS
+  does not stop the stages after it either: every stage is guarded, and
+  the failures are collected instead of replacing one another.
+- The cleanup failures are COLLECTED: `RawResult.cleanup_error` is the
+  FIRST of them - the cause the others follow from - and the new
+  `RawResult.cleanup_errors` is every one of them, in the order they
+  happened. The refusal of a kill is the reason a boundary was left
+  behind, and it does not disappear because the boundary was the last
+  thing that failed.
+- The direct child answers AT THE DEADLINE. It used to be waited for
+  after the deadline - up to four hundred milliseconds of a reap and a
+  drain - while the strategy promises that the deadline ends the waiting.
+  A child that refused the signal is not waited for at all now, and a
+  child that took it is looked at for a tenth of a second.
+- `stop_left_running` no longer hides a boundary that could not be
+  removed, and it no longer stops only the leader: the leader may be gone
+  while a descendant is still inside the boundary, and that descendant is
+  what the caller asked to be gone. A boundary that is still there is an
+  ERROR now, and not a child that was stopped.
+- The capability check opens `cgroup.kill` for writing before it promises
+  it: a file that is there and may not be written is not a capability, and
+  the kill would fail with EACCES at the moment it is needed. A host whose
+  kill cannot be written is refused, and it says why.
+- A spawn that fails leaves nothing behind. The boundary is created before
+  the pipes, and the pipes were made outside the cleanup: a pipe that
+  could not be made left the boundary behind, and the first pipe stayed
+  open when the second one failed. Everything after the boundary is made
+  is inside ONE cleanup now.
+- A gate that could not be opened is a spawn that failed, and not a
+  command that chose 126: the launcher writes a marker of its own when it
+  is never released, and the marker is what the runner reports.
+- The mount that is used is the one that EXPOSES the cgroup of this
+  process, and the most specific of those: the first `cgroup2` mount of
+  the table is not necessarily the one this process belongs to.
+- The handle is about the INVOCATION, and not about the leader alone. A
+  leader that ended is not the end of the tree it started: a descendant
+  that is still inside the boundary belongs to nobody now, and the caller
+  has to own it. So a tree that is not over is handed back even when its
+  leader ended and chose its exit status - the handle carries the
+  boundary, and the boundary is what stops it. The outcome says how the
+  leader ended, and the handle says what is still running.
 
 ## [0.2.0] - 2026-12-08
 
