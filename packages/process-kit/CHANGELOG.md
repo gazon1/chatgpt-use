@@ -24,6 +24,11 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
 
 ### Added
 
+- `run(..., inherit_stdin=True)` - the third state of the child's stdin. A
+  payload is written to the child, an inherited stdin is the CALLER's own,
+  and neither gives it the empty device. A consumer whose child inherits the
+  caller's stdin cannot be ported onto a library that knows only the two
+  other states, and the port must not change what the command may read.
 - `process_kit.backend` - the platform backend, behind one narrow module:
   the spawn options a strategy needs, the signals it may send, the way a
   group is stopped, and the questions that have to be asked of a leader
@@ -83,6 +88,9 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
 
 ### Fixed
 
+- The leader is reaped when the CLEANUP ITSELF failed: a child that is gone
+  and not reaped stays behind as a zombie, and a cleanup that stumbled is not
+  a reason to leave one behind.
 - The terminate grace is the GROUP's window and not the leader's. The
   escalation waited for the LEADER to end, and a leader that ends the
   moment it is asked ended the wait: a descendant that was shutting

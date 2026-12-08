@@ -172,6 +172,52 @@ def test_the_payload_reaches_the_child_on_stdin() -> None:
     assert result.stdout == b"the payload"
 
 
+def test_a_child_without_a_payload_reads_the_empty_device() -> None:
+    """No payload and no inheritance: the child sees an EOF at once.
+
+    The empty device is not the caller's stdin: a child that reads it is
+    not left waiting for a reader that is never going to come.
+    """
+    result = run(python("import sys; sys.stdout.write(repr(sys.stdin.read()))"), group_policy())
+    assert result.stdout == b"''"
+
+
+def test_the_child_inherits_the_callers_stdin(tmp_path: Path) -> None:
+    """The third stdin state: the child's stdin is the CALLER's own.
+
+    A consumer whose child may read from the caller's stdin - chatgpt-use's
+    shell facade does - cannot be ported onto a library that knows only the
+    payload and the empty device, so the third state is here and it is
+    named.
+    """
+    path = tmp_path / "inherited.txt"
+    path.write_text("the caller's stdin")
+    saved = os.dup(0)
+    try:
+        with path.open("rb") as handle:
+            os.dup2(handle.fileno(), 0)
+            result = run(
+                python("import sys; sys.stdout.write(sys.stdin.read())"),
+                group_policy(),
+                inherit_stdin=True,
+            )
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+    assert result.stdout == b"the caller's stdin"
+
+
+def test_a_payload_and_an_inherited_stdin_are_refused() -> None:
+    """One stdin, one source: the two of them together are refused."""
+    with pytest.raises(ValueError, match="one stdin"):
+        run(
+            python("pass"),
+            group_policy(),
+            stdin=b"the payload",
+            inherit_stdin=True,
+        )
+
+
 def test_a_passed_descriptor_is_open_in_the_child(tmp_path: Path) -> None:
     path = tmp_path / "passed.txt"
     path.write_text("through the descriptor")
@@ -763,6 +809,34 @@ def test_the_context_exit_leaves_no_zombie_behind(
     monkeypatch.setattr(process_kit.runner, "_wait", boom)
     code = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
     with pytest.raises(RuntimeError):
+        run(python(code, str(pidfile)), group_policy(timeout=30.0))
+    pid = int(pidfile.read_text())
+    # A reaped child is not in the process table at all - not even as a
+    # zombie, which is a child that was killed and never waited for.
+    assert not Path(f"/proc/{pid}").exists()
+
+
+def test_a_cleanup_that_failed_leaves_no_zombie_behind(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A cleanup that stumbled still reaps the leader it can.
+
+    The stages of the cleanup are guarded, and a stage that fails does not
+    hide the leader: a child that is gone and not reaped stays behind as a
+    zombie, and a failed cleanup is not a reason to leave one behind.
+    """
+    pidfile = tmp_path / "child.pid"
+
+    def boom(*args: object, **kwargs: object) -> tuple[None, bool, bool]:
+        # Long enough for the child to end on its own: the leader is gone
+        # and unreaped when the cleanup fails.
+        time.sleep(0.5)
+        raise RuntimeError("the cleanup failed")
+
+    monkeypatch.setattr(process_kit.runner, "_settle", boom)
+    code = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(0.1)"
+    with pytest.raises(RuntimeError, match="the cleanup failed"):
         run(python(code, str(pidfile)), group_policy(timeout=30.0))
     pid = int(pidfile.read_text())
     # A reaped child is not in the process table at all - not even as a

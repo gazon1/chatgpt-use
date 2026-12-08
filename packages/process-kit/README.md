@@ -242,6 +242,20 @@ empty, and an explicit mapping is that mapping. The two empty ones are never
 collapsed: an empty environment is a choice and inheritance is another one.
 The package never mutates `os.environ`.
 
+### The child's stdin has three states
+
+`stdin=b"..."` writes the payload to the child, `inherit_stdin=True` gives
+the child the CALLER's own stdin, and neither gives it the empty device: it
+reads nothing and sees an EOF at once. A payload and an inherited stdin
+together are refused - a child has one stdin, and two sources for it are two
+different promises.
+
+The third state is there for a consumer whose child inherits the caller's
+stdin - `chatgpt-use`'s shell facade starts its shell that way, and a port
+that turned it into the empty device would change what the command may
+read. The library does not have to know WHICH consumer wants it; it has to
+be able to say it.
+
 ### Capture completeness has one definition
 
 | Word | Meaning |
@@ -444,6 +458,29 @@ mapping:
 A timeout in `agent-isolation` returns NO captured output today, and the
 library's partial bytes must not turn that into one: the consumer maps the
 outcome, and it keeps its own promise.
+
+### The rest of each consumer's contract stays its own
+
+The mapping above is about the OUTCOME. The rest of each consumer's
+behaviour is the consumer's, and the library does not take it over:
+
+- `agent-isolation` keeps its own environment policy (its sanitized
+  environment), its own dry run, its own `surrogateescape` decoding and its
+  own exit codes - 126, 127 and 124 are ITS vocabulary, and the library
+  never invents one.
+- `agent-isolation` keeps `DirectChildOnly`: it stops the direct child, and
+  a port must not silently turn that into a group kill, which reaches more
+  processes than the consumer promised.
+- `chatgpt-use` keeps its own bounded capture and its own browser process
+  lifecycle. The browser lifecycle is not process mechanics, and it does not
+  move into this library.
+- `chatgpt-use`'s shell facade inherits the caller's stdin, and the
+  library's third stdin state is what keeps that promise on a port.
+
+The rule is the same in every direction: the library provides the
+mechanics, and the consumer keeps the policy. A port that changes a
+consumer's promise is not a port, and each adapter gets a parity test
+before the old implementation is removed.
 
 ## Development
 

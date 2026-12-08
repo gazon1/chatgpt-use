@@ -123,7 +123,9 @@ instead of being lost behind it.
 - **The public API grows.** `capabilities` and `Capabilities` are new, and
   `OwnedProcessGroup` takes a new field, `terminate_grace`. That is a MINOR
   release: `0.2.0`. The package is not published yet, so no consumer pins
-  the old shape.
+  the old shape. **Amended by ADR 0010:** the termination grace is no longer
+  a public field - it is a stage of the cleanup, and the runner keeps it
+  (`process_kit.budgets`). The one window a caller names is the drain grace.
 - **The strategies keep their names.** `OwnedProcessGroup` and
   `DirectChildOnly` are the two strategies #83 settled, and they are still
   the two strategies: the owned process group and the direct child. The

@@ -93,6 +93,28 @@ the one finalization path and the closed handle are the shape the consumers
 already have. Nothing is redesigned on the way: the deadlines, the caps,
 the drain grace and the outcomes mean what they meant before.
 
+The contracts that are easy to lose on the way are named here, so a port
+cannot lose them silently:
+
+- **the child's stdin has three states.** A payload is written to the child,
+  an inherited stdin is the CALLER's own, and a child with neither reads the
+  empty device. `chatgpt-use`'s shell facade inherits the caller's stdin,
+  and a port that turned it into the empty device would change what the
+  command may read - so the library says the third state out loud
+  (`inherit_stdin`).
+- **the environment has three states.** `env=None` inherits, `env={}` is
+  intentionally empty, and the two are never collapsed into one another.
+- **the consumer keeps its own policy.** `agent-isolation` keeps its own
+  sanitized environment, its own dry run, its own `surrogateescape`
+  decoding and its own 126, 127 and 124, and it keeps `DirectChildOnly`: a
+  port must not turn a direct-child stop into a group kill, which reaches
+  more processes than the consumer promised. `chatgpt-use` keeps its own
+  bounded capture and its own browser process lifecycle - the browser
+  lifecycle is not process mechanics and does not move here.
+
+Each adapter gets a parity test before the old implementation is removed:
+a port that changes a consumer's promise is not a port.
+
 ### There is ONE lifecycle, and no second layer of it
 
 The stop of a child is the runner's own finalization path, and the backend

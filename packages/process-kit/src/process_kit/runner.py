@@ -166,12 +166,22 @@ def run(
     *,
     cancelled: Cancellation | None = None,
     stdin: bytes | None = None,
+    inherit_stdin: bool = False,
 ) -> RawResult:
     """Run `command` under `policy`, and say how it ended.
 
     `cancelled` is the per-invocation cancel flag and `stdin` is the
     per-invocation payload: neither belongs to the command or the policy,
     because both belong to ONE call.
+
+    THE CHILD'S STDIN HAS THREE STATES, and they are three different
+    promises: a payload is written to the child, an inherited stdin is the
+    CALLER's own, and a child that gets neither reads the empty device and
+    sees an EOF at once. A consumer whose child inherits the caller's stdin
+    - a shell that may read from it - cannot be ported onto a library that
+    only knows the two other states, so the third one is here and it is
+    named. A payload AND an inherited stdin are two different sources of
+    the same stream, and they are refused together.
 
     A child that never started is not an exception: it is a `SpawnFailed`
     outcome, so a caller can tell a missing command from a child that chose
@@ -181,8 +191,22 @@ def run(
     traceback are the caller's own - and the child that could not be
     stopped rides along on it: `left_running_of` is how a caller gets it.
     """
+    if inherit_stdin and stdin is not None:
+        raise ValueError(
+            "the payload and the inherited stdin are two different sources "
+            "of the same stream: a child has one stdin"
+        )
     kwargs: dict[str, Any] = _streams(policy.streams)
-    kwargs["stdin"] = subprocess.PIPE if stdin is not None else subprocess.DEVNULL
+    if stdin is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    elif inherit_stdin:
+        # The caller's own stdin, exactly as a plain child inherits it.
+        kwargs["stdin"] = None
+    else:
+        # No payload and no inheritance: the child reads the empty device,
+        # and sees an EOF at once instead of waiting for a reader that is
+        # never going to come.
+        kwargs["stdin"] = subprocess.DEVNULL
     # The group strategy owns a fresh session, so the group is the child's own
     # and this invocation owns it. The direct-child strategy inherits the
     # caller's session and group, exactly as a plain child does. The backend
@@ -524,6 +548,11 @@ def _finalize_on_error(
         # child nobody holds is a process nobody can stop. It is handed back
         # with the error, and the failure of the cleanup is beside it.
         left = _hand_back(proc, policy.strategy) if _still_running(proc) else None
+        # The leader is reaped even here: a child that is GONE and not
+        # reaped stays behind as a zombie, and a cleanup that failed is not
+        # a reason to leave one behind.
+        with contextlib.suppress(OSError):
+            _reap_leader(proc)
         return left, failure
     return left, None
 
