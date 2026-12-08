@@ -8,6 +8,7 @@ that calls `setsid()`.
 from __future__ import annotations
 
 import contextlib
+import signal
 import subprocess
 import sys
 import time
@@ -216,3 +217,163 @@ def test_the_boundary_of_one_invocation_is_not_the_boundary_of_another(
             child.wait(timeout=10)
     finally:
         other.remove()
+
+
+#: A parent that starts a child and EXITS, leaving the child behind. The
+#: exit of the parent does not end the invocation: the child is still in
+#: the boundary, and it is still in it after the parent is gone.
+PARENT_EXITS = (
+    "import os, subprocess, sys, time; "
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+    "open(sys.argv[1], 'w').write(str(p.pid)); "
+    "sys.exit(0)"
+)
+
+#: A child that makes a process group of its own and reports the group it
+#: is in. A group is not a boundary: the group may be new, and the
+#: boundary is the same either way.
+NEW_GROUP = (
+    "import os, sys, time; "
+    "os.setpgid(0, 0); "
+    "open(sys.argv[1], 'w').write(str(os.getpgid(0))); "
+    "open(sys.argv[1] + '.pid', 'w').write(str(os.getpid())); "
+    "time.sleep(30)"
+)
+
+#: A child that IGNORES SIGTERM: it is the case the escalation is for.
+REFUSES_TERM = (
+    "import os, signal, sys, time; "
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "open(sys.argv[1], 'w').write(str(os.getpid())); "
+    "time.sleep(30)"
+)
+
+#: A child that holds the pipe it inherited, so the reader never reaches
+#: EOF while it is alive.
+HOLDS_PIPE = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
+
+
+def alive(pid: int) -> bool:
+    """Is the process still RUNNING?
+
+    A process that ended and was not reaped is a ZOMBIE: it is still in
+    the process table and it still answers a signal, but it is not
+    running, and a test that called that "alive" would wait for a corpse.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return raw.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def test_the_child_of_a_parent_that_exits_is_still_inside(
+    boundary: Boundary, tmp_path: Path
+) -> None:
+    record = tmp_path / "child"
+    parent = spawn(PARENT_EXITS, str(record), into=boundary)
+    parent.wait(timeout=10)
+    child_pid = int(read(record))
+    try:
+        assert child_pid in boundary.members()
+        assert alive(child_pid)
+    finally:
+        boundary.kill_all()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and alive(child_pid):
+            time.sleep(0.02)
+        assert not alive(child_pid)
+
+
+def test_a_grandchild_is_inside_when_the_parent_and_the_child_are_gone(
+    boundary: Boundary, tmp_path: Path
+) -> None:
+    record = tmp_path / "child"
+    parent = spawn(PARENT_EXITS, str(record), into=boundary)
+    parent.wait(timeout=10)
+    child_pid = int(read(record))
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not alive(child_pid):
+        time.sleep(0.02)
+    try:
+        assert child_pid in boundary.members()
+    finally:
+        boundary.kill_all()
+
+
+def test_a_process_group_of_its_own_is_still_inside_the_boundary(
+    boundary: Boundary, tmp_path: Path
+) -> None:
+    record = tmp_path / "child"
+    child = spawn(NEW_GROUP, str(record), into=boundary)
+    try:
+        read(record)
+        group = int(read(record))
+        assert group == child.pid
+        assert child.pid in boundary.members()
+    finally:
+        boundary.kill_all()
+        child.wait(timeout=10)
+
+
+def test_a_descendant_that_refuses_to_end_is_killed_after_the_ask(
+    boundary: Boundary, tmp_path: Path
+) -> None:
+    record = tmp_path / "child"
+    child = spawn(REFUSES_TERM, str(record), into=boundary)
+    try:
+        pid = int(read(record))
+        boundary.signal(signal.SIGTERM)
+        time.sleep(0.3)
+        assert alive(pid)
+        assert pid in boundary.members()
+        boundary.kill_all()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and alive(pid):
+            time.sleep(0.02)
+        assert not alive(pid)
+    finally:
+        boundary.kill_all()
+        child.wait(timeout=10)
+
+
+def test_a_descendant_that_holds_the_pipe_is_inside_the_boundary(
+    boundary: Boundary, tmp_path: Path
+) -> None:
+    record = tmp_path / "child"
+    child = spawn(HOLDS_PIPE, str(record), into=boundary)
+    try:
+        pid = int(read(record))
+        assert pid in boundary.members()
+    finally:
+        boundary.kill_all()
+        child.wait(timeout=10)
+
+
+def test_two_boundaries_do_not_see_each_other(tmp_path: Path) -> None:
+    support = backend.cgroup_support()
+    if not support.available:
+        pytest.skip(f"the host has no ownership boundary: {support.reason}")
+    first = backend.create_boundary()
+    second = backend.create_boundary()
+    try:
+        one = tmp_path / "one"
+        two = tmp_path / "two"
+        child_one = spawn(REPORTS, str(one), into=first)
+        child_two = spawn(REPORTS, str(two), into=second)
+        try:
+            read(one)
+            read(two)
+            assert child_one.pid in first.members()
+            assert child_two.pid in second.members()
+            assert child_one.pid not in second.members()
+            assert child_two.pid not in first.members()
+        finally:
+            first.kill_all()
+            second.kill_all()
+            child_one.wait(timeout=10)
+            child_two.wait(timeout=10)
+    finally:
+        for made in (first, second):
+            with contextlib.suppress(OSError):
+                made.remove()
