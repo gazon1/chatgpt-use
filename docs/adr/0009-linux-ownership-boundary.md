@@ -97,6 +97,36 @@ the library from another runtime owns a Trio runtime of its own and hands the
 work to it - that is the consumer's business, and the library's contract is
 that it does not create a runtime behind its callers' backs.
 
+### The spawn is TRIO's, with a placement handshake
+
+Trio's own `trio.lowlevel.open_process()` starts the child, and the
+placement is handed to it as the `preexec_fn` of the spawn: the child
+writes itself into the boundary between the fork and the exec. So the
+spawn is the runtime's, and the library adds nothing to it but the two
+system calls that put the child inside its boundary.
+
+Why not a spawn of the library's own:
+
+- Trio's child watcher is what notices the exit, and it is exact: the
+  status is the child's own, taken with a pidfd when the kernel has one.
+  A spawn of the library's own would mean a SECOND watcher - and a
+  second supervisor of the same child, which is the failure mode this
+  package exists to prevent.
+- Trio's streams are Trio's streams: the readers are tasks in a nursery,
+  and there is no descriptor that a task has to share with a loop.
+- The placement is a PUBLIC option of the spawn (`preexec_fn`), not a
+  private corner of the runtime. The library reaches into nothing.
+
+The one thing the runtime does that the library does not like is worth
+saying out loud: CPython's `subprocess` may reap a child that ended on
+its own before anybody waited for it. With a process group that was
+fatal - a reaped leader's number may be handed to somebody else, and the
+group it led with it. With a cgroup it is not: the boundary belongs to
+the invocation, and it does not depend on the leader being alive.
+
+The reaping is the runtime's too: `Process.wait()` takes the status, and
+the library's own reap budget is what bounds the wait for it.
+
 ### The states are separate facts, and the budgets are separate
 
 One flag for "the child is done" was a lie: the parent may have exited
@@ -173,6 +203,8 @@ with a polite name.
 - **An asyncio compatibility layer, `trio-asyncio` or AnyIO.** The consumer
   owns its runtime, and the library does not pretend to be usable from every
   runtime there is.
+- **A spawn of the library's own.** A second child watcher is a second
+  supervisor of the same child, and the runtime already has one.
 - **Keeping the synchronous API.** Two APIs are two contracts, and the old
   one is the one this decision replaces.
 
