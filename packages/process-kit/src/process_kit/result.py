@@ -40,9 +40,11 @@ on:
 from __future__ import annotations
 
 import enum
-import subprocess
 from dataclasses import dataclass
-from typing import Any
+
+import trio
+
+from .backend import Boundary
 
 __all__ = [
     "Cancelled",
@@ -176,9 +178,10 @@ class LeftRunning:
     not pretend the child is gone: a `TimedOut` that hides a live child is a
     promise the runner cannot keep.
 
-    So the child is HANDED BACK: the process the runner started, and whether
-    the group it leads belongs to this invocation. `stop_left_running` stops
-    it and reaps it, and the caller owns the child until it does.
+    So the child is HANDED BACK: the process the runner started, and the
+    ownership boundary it belongs to - the cgroup of the invocation, when
+    the invocation had one. `stop_left_running` stops it and reaps it, and
+    the caller owns the child until it does.
 
     THE HANDLE IS THE PROCESS, NOT A NUMBER THAT NAMES IT. A pid is not an
     identity: the operating system hands the number to somebody else as
@@ -189,21 +192,31 @@ class LeftRunning:
     and nothing to hit by accident.
     """
 
-    process: subprocess.Popen[Any]
-    owns_group: bool = False
+    process: trio.Process
+    boundary: Boundary | None = None
 
     def __post_init__(self) -> None:
         """Refuse a handle that does not hold the process it names.
 
         The handle has to hold the very process the runner started - a name
-        or a number is not a process - and the ownership of the group is a
-        yes or a no: a caller that has to decide whether it may signal a
-        group decides it on THIS value.
+        or a number is not a process - and the boundary is either this
+        invocation's own or nothing: a caller that has to decide whether it
+        may signal a whole tree decides it on THIS value.
         """
-        if not isinstance(self.process, subprocess.Popen):
+        if not isinstance(self.process, trio.Process):
             raise ValueError("the handle holds the process the runner started")
-        if not isinstance(self.owns_group, bool):
-            raise ValueError("the ownership of the group is a yes or a no")
+        if self.boundary is not None and not isinstance(self.boundary, Boundary):
+            raise ValueError("the boundary is an ownership boundary or nothing")
+
+    @property
+    def owns_tree(self) -> bool:
+        """Does this handle own a whole tree?
+
+        True when the invocation created the boundary the child is in, and
+        False for the direct-child strategy, which owns no boundary and
+        promises nothing about the descendants.
+        """
+        return self.boundary is not None
 
     @property
     def pid(self) -> int:
@@ -243,6 +256,11 @@ class RawResult:
     the signal did not take, so the caller owns it now and may stop it with
     `stop_left_running`. It is `None` for every run that left nothing
     behind.
+
+    `cleanup_error` is a failure of the CLEANUP, and not of the run: the
+    ownership boundary that could not be removed, for instance. It is
+    reported beside the outcome and never over it - a run that timed out
+    does not become a successful run because its cleanup stumbled.
 
     The combinations the contract does not allow are REFUSED here, where the
     mistake is made, and not in every consumer that reads the result: an
@@ -294,6 +312,7 @@ class RawResult:
     stderr: bytes = b""
     returncode: int | None = None
     left_running: LeftRunning | None = None
+    cleanup_error: BaseException | None = None
 
     @property
     def complete(self) -> bool:

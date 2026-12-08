@@ -1,20 +1,27 @@
-"""The platform backend: how a child is started, stopped and reaped here.
+"""The Linux backend: how a child is started, owned, stopped and reaped here.
 
-Everything that is the operating system's lives in this module: the spawn
-options a strategy needs, the signals that strategy is allowed to send, the
-way a group is stopped, and the questions that have to be asked of a leader
-without reaping it. The runner above ASKS this module questions instead of
-calling the operating system itself, so a second platform is a second module
-and not a second runner - the runner's job is the lifecycle, and the
-lifecycle is the same everywhere.
+Everything that is the operating system's lives in this module: the
+ownership boundary a strategy needs, the spawn that puts the child inside
+it, the signals that strategy is allowed to send, the questions that have to
+be asked of a boundary, and the removal of the boundary at the end. The
+runner above ASKS this module questions instead of calling the operating
+system itself, so the orchestration stays in one place.
 
-The package supports Linux alone, so this module is the POSIX backend, and it
-says so where it can be asked: `capabilities()` reports the mechanism this
-host provides and the limits it has. A caller is never told more than the
-operating system can keep: a POSIX process group stops the descendants that
-are still IN it, and a descendant that left the group on its own is not
-stopped by it - a group kill is not a containment mechanism, and this module
-does not pretend otherwise.
+THE PACKAGE SUPPORTS LINUX ALONE, and this module is the whole of its
+platform story. There is no registry of backends, no plugin discovery and no
+second platform waiting to be implemented: a second platform would be a
+second module, and until there is one this module is one module.
+
+THE OWNERSHIP BOUNDARY IS A CGROUP v2 (ADR 0009). A process group is a
+group, and a descendant can leave a group - `setsid()` and `setpgid()` are
+ordinary calls. A cgroup is a property of the PROCESS: every descendant
+inherits it, and neither of those calls moves a process out of it. So the
+tree strategy owns a cgroup and not a group, and the direct-child strategy
+owns neither: it signals one process and promises nothing about the rest.
+
+THERE IS NO FALLBACK. When the boundary cannot be created the spawn is
+REFUSED, because a weaker mechanism wearing the promise's words is worse
+than a refusal the caller can see.
 """
 
 from __future__ import annotations
@@ -23,18 +30,50 @@ import contextlib
 import os
 import signal
 import subprocess
-import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .supervision import DirectChildOnly, OwnedProcessGroup, TerminationStrategy
+import trio
 
-__all__ = ["Capabilities", "capabilities"]
+from .command import CommandSpec
+from .supervision import (
+    DirectChild,
+    OwnedProcessTree,
+    ProcessPolicy,
+    StreamMode,
+    TerminationStrategy,
+)
 
-#: How long the wait of the escalation sleeps between two looks at the clock.
+__all__ = [
+    "Boundary",
+    "Capabilities",
+    "CgroupSupport",
+    "OwnershipUnavailable",
+    "Spawned",
+    "capabilities",
+    "cgroup_support",
+    "create_boundary",
+    "placement",
+]
+
+#: How long the survivors of the force kill are given to be gone.
+#:
+#: The force kill is SIGKILL, and SIGKILL is not a negotiation: a process
+#: that is still there after it was asked to die is a process that has to be
+#: given a moment to leave the process table. The window is bounded, so the
+#: cleanup cannot run for ever.
+FORCE_WAIT = 2.0
+
+#: How long the parent is given to be reaped after the tree was stopped.
+REAP_WAIT = 1.0
+
+#: How long the boundary is given to be empty before it is removed.
+CLEANUP_WAIT = 1.0
+
+#: How often the boundary is looked at while it is waited for.
 _TICK = 0.01
 
 
@@ -71,25 +110,25 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
     """What this host's backend does for `strategy`, and what it cannot.
 
     The report is per STRATEGY, because the strategy is what picks the
-    mechanism: the owned group is a process group and the direct child is a
-    single process, and the two make different promises.
+    mechanism: the owned tree is a cgroup v2 boundary and the direct child
+    is a single process, and the two make different promises.
     """
-    if isinstance(strategy, OwnedProcessGroup):
+    if isinstance(strategy, OwnedProcessTree):
         return Capabilities(
-            mechanism="posix_process_group",
+            mechanism="cgroup_v2_ownership_boundary",
             stops_descendants=True,
             limits=(
-                "a descendant that leaves the group on its own is not stopped: "
-                "a group kill is not a containment mechanism",
-                "a successful group kill reaches at least one member of the group, "
-                "not every one of them",
+                "the boundary needs a Linux runtime with a writable cgroup v2 "
+                "hierarchy: without one the spawn is REFUSED, and there is no "
+                "weaker fallback",
                 "a member that changed its credentials may be beyond the caller's "
                 "rights, and the signal does not take",
-                "the group is asked to end with SIGTERM and the survivors are killed "
-                "with SIGKILL after the grace",
+                "a process that a privileged helper moved into another cgroup has "
+                "left the boundary",
+                "the boundary is removed only when it is empty",
             ),
         )
-    if isinstance(strategy, DirectChildOnly):
+    if isinstance(strategy, DirectChild):
         return Capabilities(
             mechanism="direct_child_signal",
             stops_descendants=False,
@@ -101,184 +140,6 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
             ),
         )
     raise ValueError(f"{strategy!r} is not a termination strategy")
-
-
-def spawn_options(strategy: TerminationStrategy) -> dict[str, Any]:
-    """The spawn options `strategy` needs.
-
-    The owned group is given a FRESH SESSION, so the group it leads is its
-    own and this invocation owns it. The direct child inherits the caller's
-    session and process group, exactly as a plain child does: a group it did
-    not ask for is a promise it does not make, and `killpg` is never called.
-    """
-    return {"start_new_session": isinstance(strategy, OwnedProcessGroup)}
-
-
-def stop_child(proc: subprocess.Popen[Any]) -> None:
-    """Signal the direct child, and only the direct child.
-
-    The signal is best effort: a child this user may not be able to signal
-    refuses it, and the caller is handed the child rather than a promise
-    that cannot be kept. No group is ever signalled here.
-    """
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        proc.kill()
-
-
-def stop_group(proc: subprocess.Popen[Any], grace: float) -> None:
-    """Stop the group this invocation owns, and only that group.
-
-    The group is the child's own: it was given a fresh session for exactly
-    this reason, so the group id is the child's pid - and the group id is
-    the child's pid only while the child is still OURS. An unreaped leader
-    keeps its number, and the group it leads with it, so the ownership is
-    PROVED before the signal goes out, and a leader we cannot ask about is
-    left alone: reaching for it could stop a stranger's processes.
-
-    The stop is GRACEFUL first: the group is asked to end with SIGTERM, and
-    the survivors are killed with SIGKILL once the grace is gone. The grace
-    is BOUNDED, so the escalation cannot run for ever, and a grace of zero
-    is the hard stop the caller asked for.
-
-    THE GRACE IS THE GROUP'S, NOT THE LEADER'S. The wait is the WHOLE
-    window, whatever the leader does: a leader that ends the moment it is
-    asked leaves a descendant that is shutting itself down cleanly, and the
-    descendant is what the grace is for. A leader that ends early does not
-    shorten the window - the leader's exit says nothing about the members
-    that are still working, and a grace that ended with the leader would be
-    a grace the descendant never had.
-
-    The ownership is PROVED AGAIN before the kill: the grace is a DELAY,
-    and a leader that somebody else reaped in the meantime has a number
-    that may be somebody else's now. The group is then left alone rather
-    than reached for - a late kill must never land on a stranger.
-    """
-    if not ours(proc):
-        return
-    if grace > 0:
-        _signal_group(proc, signal.SIGTERM)
-        _wait_the_grace(grace)
-    if not ours(proc):
-        return
-    _signal_group(proc, signal.SIGKILL)
-
-
-def ours(proc: subprocess.Popen[Any]) -> bool:
-    """Is the leader still our child, and does it still hold its number?
-
-    `waitid(WNOWAIT)` answers without reaping: a leader that is still
-    waitable is a leader whose number is still ours, and the group it leads
-    is ours with it. A leader we cannot ask about - one that somebody else
-    reaped, or one whose question failed - is a leader whose number may be
-    somebody else's by now, and the group is left alone.
-    """
-    while True:
-        try:
-            os.waitid(os.P_PID, proc.pid, _WAIT)
-        except InterruptedError:
-            # The question was interrupted, not answered: ask it again, in a
-            # loop and not in a recursion.
-            continue
-        except (ChildProcessError, OSError):
-            return False
-        return True
-
-
-def exited(proc: subprocess.Popen[Any]) -> bool:
-    """Has the child ended? WITHOUT reaping it.
-
-    `waitid(WNOWAIT)` says the child is done and leaves it waitable: it is
-    a zombie that keeps its pid - and the group it leads - reserved. That
-    is what the cleanup needs: the group is signalled while the leader is
-    still ours, so a kill cannot land on a group the operating system
-    handed to somebody else in the meantime.
-
-    A child somebody else reaped raises: the run cannot promise an
-    ownership it cannot prove, and the caller has to hear about that rather
-    than get a result that says everything was tidy.
-    """
-    while True:
-        try:
-            return os.waitid(os.P_PID, proc.pid, _WAIT) is not None
-        except InterruptedError:
-            # The question was interrupted, not answered: ask it again.
-            continue
-
-
-def gone(proc: subprocess.Popen[Any]) -> bool:
-    """Has the child ENDED? WITHOUT reaping it.
-
-    The leader is reaped at the END of the run, after the group is settled:
-    a reaped leader's number may be handed to another process, and the group
-    it led may be handed to another group. So the question is asked without
-    reaping, and the leader keeps its number until the cleanup is done.
-
-    This is the question about the LEADER, and it is not the question about
-    the GRACE: a leader that ended in the first millisecond says nothing
-    about the members that are still working, and a wait that ended with the
-    leader would be a wait the descendants never had. The grace belongs to
-    the stop of the group - see `stop_group`.
-
-    A leader that is not waitable any more is gone - somebody reaped it -
-    and a question that failed is not an answer: a child that may be gone
-    is not one that may be stopped, so it is left to the caller.
-    """
-    while True:
-        try:
-            return os.waitid(os.P_PID, proc.pid, _WAIT) is not None
-        except InterruptedError:
-            continue
-        except ChildProcessError:
-            return True
-        except OSError:
-            return False
-
-
-#: The flags that ask the operating system about the leader WITHOUT reaping
-#: it.
-#:
-#: `WNOWAIT` says the child is done and leaves it waitable: it is a zombie
-#: that keeps its pid - and the group it leads - reserved. That is what the
-#: cleanup needs: the group is signalled while the leader is still ours, so
-#: a kill cannot land on a group the operating system handed to somebody else
-#: in the meantime.
-_WAIT = os.WEXITED | os.WNOWAIT | os.WNOHANG
-
-
-def _signal_group(proc: subprocess.Popen[Any], sig: int) -> None:
-    """Signal the group the child leads, and fall back to the child itself.
-
-    The group is gone and the child is not - a group whose members all left
-    it - and then the child is signalled directly. The fallback is
-    `os.kill` and not `Popen.kill()`, because the poll that `Popen.kill()`
-    does first would REAP the leader - and the exit status the run has to
-    report would be taken away from it by the very call that stops it.
-    """
-    try:
-        os.killpg(proc.pid, sig)
-    except (ProcessLookupError, PermissionError, OSError):
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.kill(proc.pid, sig)
-
-
-def _wait_the_grace(seconds: float) -> None:
-    """Wait out the grace, and look at NOTHING else while it runs.
-
-    The grace is the GROUP's, and the group is what the wait is for: a
-    leader that ends the moment it is asked leaves a descendant that is
-    shutting itself down cleanly, and the descendant is what the grace is
-    for. So the whole window passes here, and the leader is not looked at
-    at all - not to end the wait early, and not to be reaped.
-
-    The wait does NOT reap either: an unreaped leader keeps its number, and
-    the group it leads stays ours while the escalation is still to come.
-    """
-    stop = time.monotonic() + seconds
-    while True:
-        remaining = stop - time.monotonic()
-        if remaining <= 0:
-            return
-        time.sleep(min(remaining, _TICK))
 
 
 #: The name every boundary this library creates starts with.
@@ -304,6 +165,24 @@ class OwnershipUnavailable(RuntimeError):
     and drops its meaning is worse than a refusal, because the caller
     cannot see it.
     """
+
+
+class BoundaryNotEmpty(RuntimeError):
+    """The boundary still holds a process, so it could not be removed.
+
+    The kernel refuses to take a cgroup away from the processes inside it,
+    and that refusal is the point. The error carries the boundary and the
+    pids that are still in it, so the caller can see WHAT survived and can
+    stop it itself - the boundary is still there, and it is still ours.
+    """
+
+    def __init__(self, boundary: Boundary, pids: tuple[int, ...]) -> None:
+        super().__init__(
+            f"the ownership boundary {boundary.path} still holds {len(pids)} "
+            f"process(es): {', '.join(str(pid) for pid in pids)}"
+        )
+        self.boundary = boundary
+        self.pids = pids
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +222,12 @@ class Boundary:
     `setpgid()` moves a process out of it. That is the whole reason this
     boundary exists - a process group is a group, and a descendant can
     leave a group.
+
+    The boundary is also an IDENTITY that cannot be reused: the operating
+    system hands a pid to somebody else as soon as the process is gone, but
+    a directory this invocation created stays this invocation's until it is
+    removed. So the signals below cannot land on a stranger, and no pid
+    reuse can turn them into an accident.
     """
 
     path: Path
@@ -363,6 +248,9 @@ class Boundary:
 
         An empty tuple means the boundary holds nothing: either it never
         held anything, or everything in it is gone.
+
+        A ZOMBIE is still a member: it is a process that ended and was not
+        reaped, and it is inside the boundary until the reaping happens.
         """
         try:
             raw = self.procs.read_text()
@@ -461,7 +349,7 @@ def cgroup_support() -> CgroupSupport:
             kill_supported=False,
             root=mount,
         )
-    probe = own / f"{_LABEL}-probe-{os.getpid()}"
+    probe = own / f"{_LABEL}-probe-{os.getpid()}-{uuid.uuid4().hex[:_RANDOM]}"
     try:
         probe.mkdir()
     except OSError as error:
@@ -519,6 +407,9 @@ def placement(boundary: Boundary) -> Callable[[], None]:
 
     The function runs in the forked child, between the fork and the
     exec, so it does the least it can: two system calls and nothing else.
+    It opens its OWN descriptor and writes to it, so the write cannot land
+    at the wrong offset of a shared file description - and the descriptor
+    is closed again, so the command does not inherit it.
     """
     procs = str(boundary.procs)
 
@@ -565,3 +456,161 @@ def _own_cgroup(mount: Path) -> Path | None:
             continue
         return mount / parts[2].lstrip("/")
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class Spawned:
+    """A child that was started, and the boundary it belongs to.
+
+    The boundary is there for the tree strategy and is nothing for the
+    direct child: a strategy that owns no boundary has none to report.
+    """
+
+    process: trio.Process
+    boundary: Boundary | None = None
+
+
+async def spawn(
+    command: CommandSpec, policy: ProcessPolicy, *, want_stdin: bool = False
+) -> Spawned:
+    """Start the child the way the strategy promised.
+
+    THE TREE STRATEGY CREATES THE BOUNDARY FIRST and hands the placement
+    to the spawn: the child moves itself into the boundary between the
+    fork and the exec, so the command never runs outside it - not even
+    for the moment between the two. The direct-child strategy creates no
+    boundary and takes no new session: a boundary it did not ask for is a
+    promise it does not make.
+
+    A spawn that fails leaves nothing behind: the boundary is removed
+    again, and an empty boundary is removed by anyone.
+    """
+    boundary: Boundary | None = None
+    options: dict[str, Any] = {}
+    if isinstance(policy.strategy, OwnedProcessTree):
+        boundary = create_boundary()
+        options["preexec_fn"] = placement(boundary)
+        options["start_new_session"] = True
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE if want_stdin else subprocess.DEVNULL,
+        **_streams(policy.streams),
+    }
+    kwargs.update(options)
+    if command.cwd is not None:
+        kwargs["cwd"] = str(command.cwd)
+    if command.env is not None:
+        kwargs["env"] = dict(command.env)
+    if command.pass_fds:
+        kwargs["pass_fds"] = command.pass_fds
+    try:
+        process = await trio.lowlevel.open_process(list(command.argv), **kwargs)
+    except BaseException:
+        if boundary is not None:
+            with contextlib.suppress(OSError):
+                boundary.remove()
+        raise
+    return Spawned(process=process, boundary=boundary)
+
+
+def _streams(streams: StreamMode) -> dict[str, Any]:
+    """The pipe options a stream mode needs.
+
+    `INHERITED` is the child's own stdout and stderr - nothing is
+    captured, so nothing can be capped. `CAPTURED` keeps the two apart.
+    `MERGED` sends stderr into stdout, so the child's output is ONE
+    interleaved log.
+    """
+    if streams is StreamMode.INHERITED:
+        return {"stdout": None, "stderr": None}
+    if streams is StreamMode.CAPTURED:
+        return {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    return {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+
+
+async def stop_tree(
+    boundary: Boundary, grace: float, leader: int, *, leader_running: bool = True
+) -> None:
+    """Ask the whole tree to end, wait the grace, and kill what is left.
+
+    THE GRACE IS THE TREE'S. The whole window passes, whatever the parent
+    does: a parent that ends the moment it is asked leaves a descendant
+    that is shutting itself down cleanly, and the descendant is what the
+    grace is for. A parent that had already exited on its own - and left a
+    descendant holding the pipe - is the case this library cares about
+    most, and the grace is what it gets.
+
+    A grace of zero is the HARD STOP the caller asked for: the tree is
+    killed and never asked.
+
+    `leader_running` says whether the parent is still alive. A boundary
+    that holds nothing but a parent that has already ended is a tree that
+    is over: there is nobody to ask and nobody to kill, and the grace is
+    not spent on an empty boundary.
+
+    The parent is not reaped here: a parent that ended is a zombie until
+    it is reaped, and a zombie is still in the boundary. It is waited for
+    as the leader it is, and everything else in the boundary is a
+    descendant that is still working.
+    """
+    if not leader_running and not _others(boundary, leader):
+        return
+    if grace > 0:
+        boundary.signal(signal.SIGTERM)
+        await trio.sleep(grace)
+    boundary.kill_all()
+    with trio.move_on_after(FORCE_WAIT):
+        while _others(boundary, leader):
+            await trio.sleep(_TICK)
+
+
+def _others(boundary: Boundary, leader: int) -> tuple[int, ...]:
+    """The members of the boundary that are not the leader we are waiting for.
+
+    The leader that ended is a ZOMBIE until it is reaped, and a zombie is
+    still in the boundary: it is the parent the run has not reaped yet,
+    and it is not a descendant that is still working.
+    """
+    return tuple(pid for pid in boundary.members() if pid != leader)
+
+
+async def close_boundary(boundary: Boundary, budget: float = CLEANUP_WAIT) -> None:
+    """Wait for the boundary to be empty, and remove it.
+
+    The boundary is removed only when it is empty: the kernel refuses to
+    take a cgroup away from the processes inside it, and that refusal is
+    the point. A boundary that is not empty in time is a CLEANUP ERROR,
+    and not a tree that was stopped.
+    """
+    with trio.move_on_after(budget):
+        while boundary.members():
+            await trio.sleep(_TICK)
+    pids = boundary.members()
+    if pids:
+        raise BoundaryNotEmpty(boundary, pids)
+    boundary.remove()
+
+
+def stop_direct_child(process: trio.Process) -> None:
+    """Signal the direct child, and only the direct child.
+
+    The signal is best effort: a child this user may not be able to signal
+    refuses it, and the caller is handed the child rather than a promise
+    that cannot be kept. No group and no boundary is ever signalled here.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        process.kill()
+
+
+def exit_status(process: trio.Process) -> int | None:
+    """The child's own exit status, or `None` while it is still running.
+
+    The status is the child's own: a child that was reaped by somebody
+    else has no status this process may report, and a child that is still
+    running has not chosen one.
+    """
+    return process.returncode
+
+
+def is_running(process: trio.Process) -> bool:
+    """Is the child still running?"""
+    return process.returncode is None
