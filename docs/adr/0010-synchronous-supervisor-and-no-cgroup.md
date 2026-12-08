@@ -50,6 +50,14 @@ says so. There is no runtime dependency at all, and no asyncio or Trio
 compatibility layer: the consumer owns whatever runtime it has, and the
 library does not pretend to be usable from every runtime there is.
 
+The consumers are SYNCHRONOUS, and they stay that way: `agent-isolation`
+orchestrates synchronously, and the process code of `chatgpt-use` is
+synchronous. The asynchronous lifecycle of `chrome-use` is a separate
+subsystem and does not make the whole process layer asynchronous. There is
+no `trio.run()` inside the library - that would nest a runtime under the
+caller's feet - and there is no AnyIO compromise either: a contract that is
+synchronous does not need a runtime to be portable.
+
 ### The ownership boundary is a POSIX PROCESS GROUP, and nothing more
 
 `OwnedProcessGroup` starts the child in a FRESH session, so it leads a group
@@ -60,6 +68,15 @@ the child as any plain child and signals the child alone; it never calls
 There is no cgroup, no namespace and no libcontainer implementation. The
 boundary of an invocation is the group it created, and the group is
 identified by the leader's own pid.
+
+The containment that a group cannot give is NOT this library's job, and it
+is not lost by giving it up: `agent-isolation` owns the complete agent
+session through its systemd user scope and its cgroup, and that is where a
+descendant that leaves the group is stopped. A shared library that took the
+whole workload's containment on itself would decide the host configuration
+every consumer needs - unified cgroup v2, the delegation to create a child
+cgroup, a writable `cgroup.kill`, a supported kernel - and that is a
+requirement on the machine, not a promise about a process.
 
 ### A GROUP IS NOT A TREE, and the library says so
 
@@ -123,6 +140,14 @@ the group, and the limits are in words rather than in a footnote.
   dependency, the `pytest-trio` plugin and the asynchronous API are gone,
   and the runtime dependency list of the package is EMPTY - which is what
   `pgroups` issue #4 asks for and what the wheel smoke test proves.
+- **The issues are answered in the shape they were agreed in.** #95 asks
+  for the ownership backends on THIS contract - two explicit strategies and
+  one narrow backend module - and #96 asks for a bounded lifecycle with one
+  finalization path. Both are here, in the synchronous shape that #81 and
+  `pgroups` #1, #2 and #3 describe, and neither issue needed its contract
+  changed to be answered. A cgroup boundary, if a consumer ever wants one,
+  is a separate decision with its own issue - not an amendment of these
+  two.
 - **The strategies keep the names they had.** `OwnedProcessGroup` and
   `DirectChildOnly` are the two strategies of ADR 0008, and they are the two
   strategies of `pgroups` issue #2. The version stays `0.2.0`: the public
