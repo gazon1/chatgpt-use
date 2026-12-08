@@ -14,6 +14,35 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A change that only fixes a bug, or only rewrites what the docs said, is a
   PATCH.
 
+## [Unreleased]
+
+The Linux ownership boundary and the async supervisor (ADR 0009). The
+contract is fixed before the code moves, and the code that follows it.
+
+### Changed
+
+- The contract is LINUX ONLY, and it says so: one platform, one backend
+  module, no cross-platform abstraction and no backend registry.
+- The two strategies are renamed after what they keep: `DirectChildOnly` is
+  `DirectChild`, and `OwnedProcessGroup` is `OwnedProcessTree`. The owned
+  strategy owns a TREE and not a group: the boundary is a cgroup v2 created
+  for the invocation, the parent is placed in it BEFORE the command runs, and
+  a descendant that calls `setsid()` or `setpgid()` is still inside it.
+- The tree strategy REFUSES the spawn when the boundary cannot be created.
+  There is no fallback to a process group: a fallback that keeps the
+  promise's words and drops its meaning is worse than a refusal, because the
+  caller cannot see it. The direct-child strategy needs no cgroup and keeps
+  working without one.
+- The API is ASYNCHRONOUS: `run` is awaited, and the library never calls
+  `trio.run()` - the consumer owns the runtime. The selector loop, the
+  polling readers, the hand-written timers and the cancellation flag are
+  gone; Trio's readers, cancel scopes and nursery are what the runner uses.
+- The states are separate facts - the parent exited, the parent was reaped,
+  the boundary is empty, stdout reached EOF, stderr reached EOF, the readers
+  stopped - and the budgets are separate too: the execution deadline, the
+  graceful termination, the force termination, the reap, the pipe drain, the
+  reader shutdown and the boundary cleanup each have their own.
+
 ## [0.2.0] - 2026-12-08
 
 The platform backend, the capability report and the one finalization path
