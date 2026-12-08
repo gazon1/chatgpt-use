@@ -54,6 +54,17 @@ def test_the_callers_drain_grace_is_inside_the_bound() -> None:
     )
 
 
+def test_the_documented_bound_is_the_bound() -> None:
+    """The README says how long the cleanup may take, and it is true.
+
+    A caller asks "how long can a run take after its deadline", and the
+    README answers with a number. A number that drifts from the code is a
+    lie told to a caller, so the two are checked against each other here.
+    """
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert f"{BUDGETS.cleanup_upper_bound():g} seconds" in readme
+
+
 def test_the_cleanup_of_a_hostile_run_stays_inside_the_bound() -> None:
     """A child that ignores SIGTERM does not stretch the cleanup.
 

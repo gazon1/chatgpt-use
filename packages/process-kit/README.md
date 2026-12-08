@@ -404,10 +404,18 @@ contract: a caller that had to name them would be carrying the runner's
 states around, and the runner's states are the runner's business.
 
 The promise they add up to is a BOUND: the cleanup of a run cannot take
-longer than the sum of the windows, plus the caller's own drain grace. The
-bound is computed by the library, and a test proves it on a real child that
-ignores SIGTERM - a hostile child does not stretch the cleanup, and the
-cleanup of a run is never open ended.
+longer than the sum of the windows. With the library's own windows that is
+**3.7 seconds** after the deadline: the termination window, the reap
+window, the tail window and the drain window - whose length is the LARGER
+of the settle window and the caller's own drain grace, so a drain grace of
+your own that is longer than the settle window adds the difference and no
+more.
+
+So the answer to "how long can `run` take after the timeout" is: the
+deadline, plus that bound, and never longer. The bound is computed by the
+library, and a test proves it on a real child that ignores SIGTERM - a
+hostile child does not stretch the cleanup, and the cleanup of a run is
+never open ended.
 
 ## How the two consumers map the outcome
 
