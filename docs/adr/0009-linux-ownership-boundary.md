@@ -185,6 +185,12 @@ with a polite name.
 - **The consumers are migrated in the same change,** because the old
   implementation is deleted with the new one: two implementations side by
   side is the state this package was created to end.
+- **There is no consumer to migrate in THIS repository.** `chatgpt-use` does
+  not import the package - it is not a dependency of it (ADR 0007) - and
+  `agent-isolation` lives in its own repository, where the migration is that
+  repository's change. The async API is therefore landed here on its own, and
+  the package stays neutral: it names no consumer and no consumer's
+  vocabulary.
 - **The contract suite grows real process trees.** The guarantees are proved
   on real subprocesses - a parent that exits and leaves a child, a child
   that calls `setsid()`, a descendant that holds the pipe, a descendant that
@@ -210,8 +216,5 @@ with a polite name.
 
 ## Next
 
-- The cgroup v2 spike and the capability checks: what the target runtime
-  actually provides, and what the library says when it does not.
-- The spawn decision: Trio's own spawn with a placement handshake, or a
-  spawn of the library's own.
-- The consumer migration, and the deletion of the synchronous runner.
+- The consumer migration in `agent-isolation`'s own repository, and the
+  removal of the synchronous runner there.

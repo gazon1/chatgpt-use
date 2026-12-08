@@ -1,16 +1,18 @@
 [project]
 name = "process-kit"
-version = "0.2.0"
-description = "The synchronous process primitives shared by chatgpt-use and agent-isolation."
+version = "0.3.0"
+description = "The async process primitives shared by chatgpt-use and agent-isolation."
 readme = "README.md"
 # The range BOTH consumers actually need and that the package's own CI
 # tests: the intersection, not either project's metadata copied over.
 requires-python = ">=3.12,<3.13"
 license = "MIT"
 license-files = ["LICENSE"]
-# Nothing at runtime: the package is the standard library and nothing else.
-# A consumer that needs more than that needs it in its own code.
-dependencies = []
+# The runtime is Trio: the package is an ASYNC process supervisor, and Trio
+# is what owns the orchestration - the readers, the deadlines, the
+# cancellation and the tasks. The operating system's calls are the standard
+# library's, and nothing else is added on top of them.
+dependencies = ["trio>=0.35,<0.36"]
 classifiers = [
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3.12",
@@ -20,6 +22,7 @@ classifiers = [
 dev = [
     "pytest>=8",
     "pytest-timeout>=2.4,<3",
+    "pytest-trio>=0.8,<0.9",
     "ruff>=0.17,<0.18",
     "ty>=1",
 ]

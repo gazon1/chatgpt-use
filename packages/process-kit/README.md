@@ -1,38 +1,50 @@
 # process-kit
 
-The synchronous process primitives that `chatgpt-use` and `agent-isolation`
-have in common: what to run, how to supervise it, and how to say how it
-ended.
+The async process primitives that `chatgpt-use` and `agent-isolation` have
+in common: what to run, how to supervise it, and how to say how it ended.
 
 The package is deliberately small and deliberately neutral. It knows how to
 start a child process, how to keep it inside a deadline, how to bound its
-output, how to stop it, and how to report the result. It knows nothing about
-shells, permission modes, sandboxes, browsers or the applications that use it.
+output, how to stop it, how to own the WHOLE TREE it belongs to, and how to
+report the result. It knows nothing about shells, permission modes,
+sandboxes, browsers or the applications that use it.
 
-- **Runtime dependencies:** none. The standard library and nothing else.
+- **Runtime dependencies:** `trio`. Nothing else at runtime.
 - **Supported range:** Python 3.12 on Linux - the intersection of what both
   consumers actually need and what this package's own CI tests.
-- **Version:** `0.2.0`. The version is immutable: a consumer pins a released
+- **Version:** `0.3.0`. The version is immutable: a consumer pins a released
   version, and a release never depends on a moving branch.
 
 ## The public API
 
 ```python
-from process_kit import CommandSpec, ProcessPolicy, OwnedProcessGroup, StreamMode, run
+import trio
 
-result = run(
-    CommandSpec("git", ("diff", "--stat")),
-    ProcessPolicy(
-        strategy=OwnedProcessGroup(drain_grace=2.0),
-        timeout=30.0,
-        streams=StreamMode.CAPTURED,
-        stdout_cap=1_000_000,
-    ),
-)
+from process_kit import CommandSpec, OwnedProcessTree, ProcessPolicy, StreamMode, run
 
-if result.complete:
-    print(result.stdout.decode("utf-8", errors="replace"))
+
+async def main() -> None:
+    result = await run(
+        CommandSpec("git", ("diff", "--stat")),
+        ProcessPolicy(
+            strategy=OwnedProcessTree(drain_grace=2.0),
+            timeout=30.0,
+            streams=StreamMode.CAPTURED,
+            stdout_cap=1_000_000,
+        ),
+    )
+
+    if result.complete:
+        print(result.stdout.decode("utf-8", errors="replace"))
+
+
+trio.run(main)
 ```
+
+The CALLER owns the Trio runtime. `run` is a coroutine: it is awaited
+inside the caller's own `trio.run`, and it never starts a runtime of its
+own. There is no `asyncio` adapter and no `AnyIO`: this package is a Trio
+library, and a consumer that wants a different runtime does not use it.
 
 Seven things, and nothing else:
 
@@ -48,7 +60,8 @@ Seven things, and nothing else:
 
 `LeftRunning` is the handle the result carries when the child refused the
 signal: the child itself - the process the runner started, not a number that
-names it - and whether the group it leads belongs to this invocation.
+names it - and the ownership boundary it belongs to, if the invocation had
+one.
 
 ## The rules
 
@@ -63,19 +76,17 @@ caps or the strategy, and the disagreement shows up as a hang. The one
 exception is a child the runner could not stop: the ownership moves to the
 caller EXPLICITLY, in the result, and the caller ends it.
 
-### One thread owns every descriptor
+### Trio owns the orchestration
 
-The runner multiplexes the child's pipes with `selectors.DefaultSelector`: one
-loop reads stdout and stderr, writes stdin, watches the deadline and the
-cancel flag, and takes the child down when the policy says so. There is no
-reader thread and no writer thread, so there is no thread to leak and no
-descriptor to outlive the call: when `run` returns, every pipe is closed
-and no thread of the package is still alive.
+The runner is a Trio nursery with one task per concern: the exit watcher, the
+cancel watcher, the stdin writer, and one reader per captured stream. There
+is no selector loop, no polling of the pipes, no hand-written timer and no
+manual propagation of cancellation: the deadline is `trio.move_on_after`, the
+cleanup is a shielded `trio.CancelScope`, and the readers are Trio streams
+read concurrently by tasks that Trio waits for.
 
-A thread per pipe is the obvious way to write this, and it is why a
-thread-based runner needs a watchdog for its own watchdog: a writer blocked
-on a pipe nobody reads cannot be stopped, only waited for, and a reader
-blocked on a pipe a descendant holds open cannot be joined either.
+When `run` returns, no task of the package is still alive: the nursery has
+joined every one of them, and every pipe is closed.
 
 ### The child is owned from the moment it starts
 
@@ -94,21 +105,14 @@ the waiting, so the runner may not wait for it either.
 
 A live child nobody holds is a process nobody can stop. So the result
 carries it: `RawResult.left_running` is a `LeftRunning` - the child itself,
-and whether the group it leads belongs to this invocation - and the caller
-owns the child until it stops it with `stop_left_running`, which signals the
-child (or ITS group, and never anybody else's) and reaps it.
+and the boundary it belongs to - and the caller owns the child until it
+stops it with `stop_left_running`.
 
 The handle holds the PROCESS, not a number that names it. A pid is not an
 identity: the operating system hands it to somebody else as soon as the
 process is gone, and a handle that carried only a number could stop a
-stranger's process - or a stranger's whole group. The child is not reaped
-while the handle holds it, so its number stays reserved and there is nothing
-to hit by accident. A child that died on its own is not signalled again,
-and `stop_left_running` says whether the child is really gone: `True` when
-it is, `False` when the signal was refused and the child is still running.
-
-So a `TimedOut` never hides a live child, and `stopped` says the truth: a
-run whose child refused the signal stopped nothing, and the result says so.
+stranger's process. The child is not reaped while the handle holds it, so
+its number stays reserved and there is nothing to hit by accident.
 
 An EXCEPTION does not lose the child either. A run that breaks somewhere in
 the supervisor still owns the child it started, and the cleanup stops it the
@@ -118,40 +122,6 @@ never replaced by a result. A child that REFUSED the signal travels WITH
 the error: `left_running_of(error)` is the handle, and the caller owns the
 child from then on. A cleanup that failed itself is reported beside the
 original error (`cleanup_error`), never over it.
-
-### The leader is not reaped until the cleanup is done
-
-The exit of the child is noticed WITHOUT reaping it, and the leader is
-reaped after the pipes are drained and the group is settled. A reaped
-leader's pid may be handed to another process, and the group it led may be
-handed to another group - so a group kill sent after the reap can land on a
-stranger's group, and the check that the leader is gone would not save it:
-the pid is gone and the group is not the same group. While the leader is
-ours - a zombie keeps its pid - the group id is ours too, so the owned
-group is stopped while it is still this invocation's.
-
-The ownership is PROVED before the signal goes out: the leader has to be
-waitable as our child, and a leader we cannot ask about - one somebody else
-reaped, or one whose question failed - is a leader whose number may be
-somebody else's by now. The group is then left alone, because reaching for
-it could stop a stranger's processes, and the run says so rather than
-reaching. There is no fallback to the poll, which reaps: the package
-supports Linux only, and a fallback that quietly gave the ownership up
-would put the group back in the hands of a number that may belong to
-somebody else.
-
-A descendant that LEFT the group on its own is not stopped by the group
-kill, and that is the documented limit of a group, not a containment
-mechanism. What must never happen is the opposite: the cleanup must not
-reach out of its own group.
-
-### The payload is written in chunks, and the loop keeps its turn
-
-The runner writes one chunk of the payload per turn and comes back to the
-loop, where the deadline and the cancel flag are looked at. A write that
-took the whole payload would keep the runner inside the write, and a run
-that used up its budget has to be able to end it: the deadline and the
-flag are limits on the RUN, not on the write.
 
 ### The output is bytes
 
@@ -169,7 +139,8 @@ means NO cap. The cap is applied while the pipe is read: a child that writes
 more than the cap is not blocked on a full pipe - the reader keeps draining
 and keeps what fits - so the memory a run costs is the cap and not the output.
 A cap on an inherited stream is refused: nothing is captured, so there is
-nothing to cap.
+nothing to cap. A cap that is reached starts the ONE stop path, exactly like
+the deadline and the cancel flag do.
 
 ### The timeout is a deadline in seconds
 
@@ -181,35 +152,23 @@ translates it at its own boundary, before a policy is built: the library stays
 strict and the consumer keeps its own meaning.
 
 The deadline ENDS THE WAITING. The child is stopped when it can be, and the
-answer comes back on time whether or not the signal was refused: a child this
-user may not be able to signal - a `sudo` that changed the uid - is left to
-die on its own, and it is handed back to the caller rather than lost.
+answer comes back on time whether or not the signal was refused.
 
 Nothing the runner does to the CHILD may push the answer past the deadline.
-The OWNED group may wait a bounded moment for the child it stopped to be
-gone - the group is this invocation's own - but the direct-child strategy
-may not wait at all: a child that did not take the signal is asked, never
-waited for, and one that is still alive when the answer comes is handed back
-to the caller.
+The budgets are SEPARATE and each one is bounded on its own:
 
-The CAPTURE has a window of its own, and it may answer a little later. The
-deadline is the budget for the child's own execution; a child that ends on
-its own may leave a descendant holding the pipe, and the readers are then
-given the strategy's drain grace to reach EOF. That window is a separate,
-bounded budget - the drain grace, or the settle window where the strategy
-has none - and it can add up to that much to the answer. A run that was
-STOPPED gets no window at all: it has spent its budget, so its readers are
-closed at once.
+| Budget | What it bounds |
+|---|---|
+| the execution deadline | how long the command may run |
+| the terminate grace | how long the tree may take to end after SIGTERM |
+| the force wait | how long the survivors may take to leave the process table after SIGKILL |
+| the reap | how long the parent may take to be reaped |
+| the drain grace | how long the pipe readers may wait for an EOF a descendant holds open |
+| the boundary cleanup | how long an empty boundary may take to be removed |
 
-The ESCALATION has a window of its own, and it belongs to the GROUP. The
-owned group is asked to end and is given the terminate grace to do it, and
-the whole window passes whatever the leader does: a leader that ends the
-moment it is asked does not shorten it, because the descendant that is
-shutting itself down cleanly is what the grace is for, and a grace that
-ended with the leader would be a grace the descendant never had. A run that
-was STOPPED gets no second window: the group was already asked to end and
-already waited, so the cleanup that settles the group again is the hard
-stop.
+One timeout is NOT used for all of them. A run that used up its budget gets
+no second window of its own: the tree was already asked to end and already
+waited, so what follows is the hard stop.
 
 THE DEADLINE IS CHECKED BEFORE AN EXIT IS ACCEPTED. A run that used up its
 budget is not a run that finished inside it, even when the runner notices the
@@ -275,104 +234,152 @@ in every consumer that reads it.
 A spawn failure is NOT a non-zero exit, and it says why: `SpawnFailureKind`
 separates a missing executable (a name that does not exist) from a permission
 failure (a command that exists and cannot be run) from any other operating
-system refusal, and carries the `errno` and the message.
-
-### The exit status is the child's own, or it is nothing
-
-The exit status is taken from the operating system with `waitpid`, and NOT
-with `Popen.wait()` or `Popen.poll()`: when the child has been reaped by
-somebody else, CPython turns the `ECHILD` into the status 0 - so a command
-that failed would be reported as a command that succeeded. A run that cannot
-know the status says so: it raises `ChildProcessError` instead of reporting a
-status that was made up. The runner never reports a zero it did not get.
+system refusal, and carries the `errno` and the message. A tree strategy
+whose ownership boundary cannot be created is a `SpawnFailed` too: the
+command does not run at all, because it cannot run with the promise the
+caller asked for.
 
 ## The two strategies
 
-The strategy says how the child is stopped, and the runner keeps the promise:
+The strategy says how the child is started AND how it is stopped, because
+the two cannot be chosen apart: a tree can only be stopped if the invocation
+created the boundary that holds it, and a child that was put in a boundary
+must be put there on purpose. There is no default, and there is no third
+strategy and no callback.
 
 | Strategy | How the child is started | What it stops |
 |---|---|---|
-| `OwnedProcessGroup(drain_grace=..., terminate_grace=...)` | in a FRESH session, so it leads a group of its own | the processes that are still IN that owned group |
-| `DirectChildOnly()` | in the CALLER'S session and process group, as any plain child | the direct child, best effort; `killpg` is NEVER called |
+| `OwnedProcessTree(drain_grace=..., terminate_grace=...)` | in a cgroup v2 boundary created for this invocation ALONE | every process inside that boundary |
+| `DirectChild()` | in the CALLER'S session and process group, as any plain child | the direct child, best effort; no group and no boundary is ever signalled |
 
-The owned group is stopped twice over: when the deadline arrives, and when
-the capture did not finish after the drain grace. A descendant that held the
-pipe open does not outlive the run that started it. The direct-child
-strategy never signals a group, so a descendant that holds the pipe open
-keeps running there - that is the promise of that strategy, and not an
-oversight.
+### `OwnedProcessTree`: the boundary is a cgroup v2
 
-A pipe that FAILS under the reader stops the child too, in both strategies: a
-pipe nobody reads blocks the child that writes to it, so waiting for that
-child would be waiting for ever. The failure is its own outcome, and not a
-cap and not a timeout.
+A process GROUP is not enough for the promise. A descendant can leave a
+group - `setsid()` and `setpgid()` are ordinary calls - and a group that no
+longer holds the tree cannot end it. A cgroup is a property of the PROCESS:
+every descendant inherits it, and neither of those calls moves a process out
+of it. So the tree strategy owns a cgroup, and not a group.
 
-A group kill is not a containment mechanism: a descendant that left the group
-on its own is not stopped by it, and a successful `killpg` on Linux means the
-signal reached AT LEAST ONE member of the group. The drain grace belongs to
-the group strategy, because it is the only strategy with a drain to bound: it
-is how long the pipe readers are given to reach EOF after the child is gone.
+The boundary is created BEFORE the child is started, and the child moves
+ITSELF into it between the fork and the exec: it writes its own pid to the
+boundary's `cgroup.procs`, and the write moves the writer. There is no
+window, not even a short one, in which the command runs outside the
+boundary, and every descendant the command creates inherits it.
 
-The owned group is stopped GRACEFULLY FIRST: it is asked to end with SIGTERM,
-and the survivors are killed with SIGKILL once the `terminate_grace` is
-gone. The grace is bounded, so the escalation cannot run for ever, and a
-grace of zero is the hard stop the caller asked for. The grace belongs to the
-GROUP and not to the leader: the whole window passes, whatever the leader
-does, because the descendant that is shutting itself down cleanly is what
-the grace is for - and a leader that ends in the first millisecond does not
-shorten it. The ownership of the group is proved AGAIN before the kill: the
-grace is a delay, and a leader that somebody else reaped in the meantime has
-a number that may be somebody else's now - so the group is left alone rather
-than reached for, and a late kill never lands on a stranger.
+What it guarantees: the processes that are inside the boundary when the
+stop arrives are asked to END, and the ones that are still there when the
+grace is over are KILLED - as far as the caller's rights allow.
 
-## The backend, and what it guarantees
+What it does NOT promise: a member that changed its credentials - a `sudo`
+that became root - may be beyond the caller's rights, and a process that a
+privileged helper moved into another cgroup has left the boundary.
 
-Everything that is the operating system's lives in one module,
-`process_kit.backend`: the spawn options a strategy needs, the signals it may
-send, the way a group is stopped, and the questions that have to be asked of a
-leader without reaping it. The runner asks that module questions and does
-not call the operating system itself, so a second platform is a second
-module and not a second runner.
+THE PARENT'S EXIT IS NOT THE TREE'S END. The parent may exit on its own, or
+the moment it is asked, while a descendant is still working - and that
+descendant is what the tree owns. The grace is the TREE'S, not the parent's:
+the whole window passes whatever the parent does, because a descendant that
+is shutting itself down cleanly is what the grace is for. The same is true of
+the pipes: EOF on stdout or stderr is not the end of the invocation either, so
+a descendant that holds the pipe open is bounded by the drain grace and not
+by the parent's exit.
+
+The stop happens in this order:
+
+1. every member of the boundary is asked to end with SIGTERM;
+2. the whole terminate grace passes - regardless of the parent's exit;
+3. what is still inside is killed with SIGKILL, through the kernel's own
+   `cgroup.kill` when the kernel has it (Linux 5.14 and newer) and one
+   signal per process when it does not;
+4. the boundary is waited for to be empty, and removed only when it is.
+
+A grace of zero is the HARD STOP the caller asked for: the tree is killed and
+never asked. A boundary that is not empty in time is a CLEANUP ERROR and not
+a tree that was stopped: the kernel refuses to take a cgroup away from the
+processes inside it, and the result reports it beside the outcome.
+
+### `DirectChild`: one process, and nothing else
+
+The child inherits the caller's session and process group, exactly as a plain
+child does. This strategy never takes a new session, never creates a
+boundary, and never signals a group or a cgroup: a boundary it did not ask
+for is a promise it does not make. `killpg` is NEVER called.
+
+The signal goes to the DIRECT CHILD only, and when the signal does not take,
+the WAITING still ends at the deadline: nothing after it may push the answer
+past that moment. A descendant is NOT stopped by this strategy - that is the
+promise of that strategy, and not an oversight - and a descendant that holds
+the pipe open keeps it open.
+
+## The Linux runtime requirements
+
+The tree strategy needs a Linux host with a **writable unified cgroup v2
+hierarchy**. Concretely:
+
+- cgroup v2 must be mounted (`cgroup2` in `/proc/self/mountinfo`);
+- the cgroup this process belongs to must be writable by this user, so that
+  a boundary can be created inside it;
+- `cgroup.procs` must be writable in that boundary, so the child can place
+  itself into it;
+- `cgroup.kill` (Linux 5.14 and newer) is used when it is there, and the
+  members are killed one at a time when it is not.
+
+**THERE IS NO FALLBACK.** When the boundary cannot be created, the spawn is
+REFUSED and the command does not run. A weaker mechanism wearing the
+promise's words - a `killpg` in place of a cgroup - is worse than a refusal
+the caller can see, because the caller cannot see it. `DirectChild` needs no
+cgroup and keeps working without one.
 
 `capabilities(strategy)` says what the backend on THIS host does, and what it
 cannot do:
 
 ```python
-from process_kit import OwnedProcessGroup, capabilities
+from process_kit import OwnedProcessTree, capabilities
 
-report = capabilities(OwnedProcessGroup())
-print(report.mechanism)  # 'posix_process_group'
+report = capabilities(OwnedProcessTree())
+print(report.mechanism)  # 'cgroup_v2_ownership_boundary'
 print(report.stops_descendants)  # True
 print(report.limits)  # what the mechanism does NOT keep
 ```
 
 The report is per strategy, because the strategy is what picks the
-mechanism, and the limits are part of it and not a footnote: a descendant
-that left the group on its own is not stopped, a group kill reaches at least
-one member and not every one, a member that changed its credentials may be
-beyond the caller's rights, and the direct-child strategy signals one
-process, is not waited for after the deadline, and hands a child it could
-not signal back to the caller.
+mechanism, and the limits are part of it and not a footnote.
+
+## The backend
+
+Everything that is the operating system's lives in one module,
+`process_kit.backend`: the ownership boundary, the spawn that puts the child
+inside it, the signals the strategy may send, the questions that have to be
+asked of the boundary, the reap and the removal of the boundary at the end.
+The runner asks that module questions and does not call the operating system
+itself.
+
+The package supports LINUX ALONE. There is no registry of backends, no
+plugin discovery and no second platform waiting to be implemented: a second
+platform would be a second module, and until there is one this module is one
+module.
 
 ## One finalization path
 
 A normal exit, a timeout, a cancellation, a byte cap that reached the child,
 a pipe that failed under the reader, a capture that never finished and a
 CONTEXT EXIT - an exception on the way out - all end in the SAME place, and
-they end in the same order: the child is stopped the way the strategy
-promised, the pipes are given their bounded window, the group that outlived
-the child is settled, and the leader is reaped last - while its number, and
-the group it leads, are still ours.
+they end in the same order: the tree is stopped the way the strategy
+promised, the pipes are given their bounded window, the parent is reaped,
+the remaining output is drained, and the boundary is removed.
+
+The finalizer is IDEMPOTENT: a stop that finds nothing to stop is not a
+failure, and the path that settles the tree twice is the same path twice and
+not a race.
+
+It is also SHIELDED, but only for a bounded time: an outside cancellation
+does not abandon a live child, and every stage of the cleanup has its own
+deadline, so the shield cannot hang for ever.
 
 A context exit is one of the endings and not a way around them: the error
 that broke the run is the one that travels to the caller, and a failure of
 the cleanup is reported beside it and never over it. A child that refused
 the signal is not lost behind the error - the handle travels with it, and
 the caller owns the child from then on.
-
-The stops are idempotent: a stop that finds nothing to stop is not a
-failure, so the path that settles the group twice - the deadline and then
-the capture that did not finish - is the same path twice and not a race.
 
 ## How the two consumers map the outcome
 

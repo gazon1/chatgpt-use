@@ -14,10 +14,31 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A change that only fixes a bug, or only rewrites what the docs said, is a
   PATCH.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-08
 
 The Linux ownership boundary and the async supervisor (ADR 0009). The
 contract is fixed before the code moves, and the code that follows it.
+
+### Added
+
+- The ownership boundary is a CGROUP v2, created for the invocation alone.
+  The parent is placed in it BEFORE it executes the command - the child
+  moves itself between the fork and the exec, so there is no window, not
+  even a short one, in which the command runs outside the boundary - and
+  every descendant the command creates inherits it. A descendant that calls
+  `setsid()` or `setpgid()` changes its session and its process group, and
+  it does NOT leave the boundary: a cgroup is a property of the PROCESS,
+  and a process group is a group a descendant can walk out of.
+- `process_kit.backend` asks the operating system the questions the runner
+  needs answered: is a boundary available here, can one be created, is it
+  empty, who is inside it, and how is it removed. The runner does not call
+  the operating system itself.
+- The adversarial process-tree suite: real trees of real processes, on
+  real boundaries - a parent that ends before its child, a child that
+  ignores SIGTERM, a grandchild that outlives both, a descendant that left
+  its session, a descendant that holds a pipe open, two invocations that run
+  side by side - and each case ends with the same check: no descendant, no
+  boundary and no descriptor left behind.
 
 ### Changed
 
@@ -42,6 +63,27 @@ contract is fixed before the code moves, and the code that follows it.
   stopped - and the budgets are separate too: the execution deadline, the
   graceful termination, the force termination, the reap, the pipe drain, the
   reader shutdown and the boundary cleanup each have their own.
+- `RawResult.cleanup_error` - a failure of the CLEANUP, and not of the run:
+  a boundary that could not be removed is reported beside the outcome, and
+  never over it.
+
+### Fixed
+
+- The terminate grace is the TREE's window and not the parent's. The grace
+  used to end with the leader, and a leader that ended the moment it was
+  asked ended the wait: a descendant that was shutting itself down cleanly
+  was killed in the same breath, and a descendant that outlived a parent
+  which had already exited - the case this library cares about most - got
+  no grace at all. The whole window now passes, whatever the parent does.
+- A reader that was still waiting when the run closed the pipes no longer
+  fails the run: the capture ended because the run said so, and that is not
+  a pipe that failed.
+- A supervisor that fails now leaves no child behind: the tree is settled on
+  the way out, the parent is reaped even when the task that reaps it is the
+  one that failed, and the boundary is removed.
+- The exception that broke the run is the one that travels: a nursery that
+  reports a single failure is unwrapped, and a nursery that reports several
+  is passed on as the group it is.
 
 ## [0.2.0] - 2026-12-08
 
