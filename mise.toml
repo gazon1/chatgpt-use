@@ -64,11 +64,18 @@ run = "uv run --locked pytest -m os"
 # The floor (85%) is a MANDATORY gate and CI enforces it in the `coverage`
 # job, which runs this task. The floor and the report live in
 # `pyproject.toml` -> `[tool.coverage.*]`.
+#
+# `--cov-config=pyproject.toml` is named on purpose. pytest-cov otherwise
+# looks for a `.coveragerc`, finds none, and tells the CHILDREN it measures
+# to find a config of their own: a child that runs in a temporary directory
+# finds none, measures without branches, and the combine of the two data
+# sets fails. The config is named here so that every process in the
+# measurement - the suite and the children it starts - reads the same one.
 [tasks.coverage]
 description = "Run the suite with the branch coverage report"
 # The directory is created first: the XML report is written before the HTML
 # one, and coverage.py does not create the parent of an XML report.
-run = ["mkdir -p build/coverage", "uv run --locked pytest --cov=src/chatgpt_use --cov-report=term-missing --cov-report=xml --cov-report=html"]
+run = ["mkdir -p build/coverage", "uv run --locked pytest --cov=src/chatgpt_use --cov-config=pyproject.toml --cov-report=term-missing --cov-report=xml --cov-report=html"]
 
 # Opt-in, not part of `mise run check`: mutation testing is slow and it is
 # run on demand (or on a schedule), never on every commit.
