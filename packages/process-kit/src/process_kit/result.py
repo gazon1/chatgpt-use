@@ -167,7 +167,7 @@ class SpawnFailed:
 
 @dataclass(frozen=True, slots=True)
 class LeftRunning:
-    """The child was still running when the run ended, and it is the caller's now.
+    """What the run could not stop, and it is the caller's now.
 
     The runner stopped the child the way the strategy promised, and the
     child was still running when the answer came: the signal did not take -
@@ -182,14 +182,29 @@ class LeftRunning:
     the group it leads belongs to this invocation. `stop_left_running` stops
     it and reaps it, and the caller owns the child until it does.
 
+    THE HANDLE MAY STAND FOR THE GROUP, AND NOT ONLY FOR THE CHILD. A
+    leader that ended is not a group that ended: the descendants of an
+    owned group stay in it after the leader left it, and a group that could
+    not be stopped - a member that changed its credentials refuses the
+    signal - outlives the run. Then the handle is the GROUP, and the leader
+    it leads is already gone: the number of that leader is what the group
+    is identified by, so the leader is NOT reaped while the handle holds
+    it, and the caller can still stop the group.
+
+    Which of the two it is, the handle says: `stands_for_group` is True
+    when what is left of the invocation is the group, and False when it is
+    a child that is still running. The two are different facts about what
+    the caller owns, and a caller that has to say it in a log line asks
+    this one.
+
     THE HANDLE IS CLOSED. It carries the process and the ownership of the
     group, and it does NOT hand them out: the process is not a public
     attribute, and neither is the ownership. A consumer that gets the
     process can signal it, wait for it, poll it and reap it - four ways to
     take the ownership away from the library and to disagree with it about
     what the invocation owns. The ONE operation the handle has is
-    `stop_left_running`, and the one thing it says is the child's own
-    number, for a caller that has to talk about it in a log line.
+    `stop_left_running`; what it says is the child's own number and which
+    of the two it stands for.
 
     THE HANDLE IS THE PROCESS, NOT A NUMBER THAT NAMES IT. A pid is not an
     identity: the operating system hands the number to somebody else as
@@ -202,6 +217,7 @@ class LeftRunning:
 
     _process: subprocess.Popen[Any]
     _owns_group: bool = False
+    _leader_finished: bool = False
 
     def __post_init__(self) -> None:
         """Refuse a handle that does not hold the process it names.
@@ -215,6 +231,8 @@ class LeftRunning:
             raise ValueError("the handle holds the process the runner started")
         if not isinstance(self._owns_group, bool):
             raise ValueError("the ownership of the group is a yes or a no")
+        if not isinstance(self._leader_finished, bool):
+            raise ValueError("the end of the leader is a yes or a no")
 
     @property
     def pid(self) -> int:
@@ -224,6 +242,20 @@ class LeftRunning:
         not a copy that could outlive it and be handed to somebody else.
         """
         return self._process.pid
+
+    @property
+    def stands_for_group(self) -> bool:
+        """Is the handle the GROUP that outlived the leader, and not the child?
+
+        True when the leader has ended and what is left of the invocation is
+        the group: the members that stayed in it are still running, and they
+        are the caller's to stop. False when the handle stands for a child
+        that is still running - with or without a group of its own.
+
+        The two are different facts, and a caller that has to decide what it
+        owns asks this one: a leader that ended is not a group that ended.
+        """
+        return self._owns_group and self._leader_finished
 
 
 #: The closed set of ways a supervised run can end. There is no seventh kind
@@ -295,9 +327,16 @@ class RawResult:
         if self.left_running is not None:
             if not isinstance(self.left_running, LeftRunning):
                 raise ValueError("the child that is still running is a LeftRunning or nothing")
-            if isinstance(outcome, Exited | IncompleteCapture | SpawnFailed):
+            # A handle that stands for the GROUP may travel with a run that
+            # finished: the leader ended on its own, and the members that
+            # stayed in the group it led did not. A handle that stands for
+            # a RUNNING child may not.
+            group_only = self.left_running.stands_for_group
+            if isinstance(outcome, SpawnFailed):
+                raise ValueError("a run that never started leaves nothing running")
+            if not group_only and isinstance(outcome, Exited | IncompleteCapture):
                 raise ValueError("a finished run leaves no child running")
-            if self.returncode is not None:
+            if self.returncode is not None and not group_only:
                 raise ValueError("a child that chose its exit status is not running")
 
     outcome: Outcome

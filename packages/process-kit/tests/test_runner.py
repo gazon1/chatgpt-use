@@ -40,6 +40,13 @@ pytestmark = pytest.mark.os
 
 PYTHON = sys.executable
 
+#: The real `os.kill`, kept before anything patches it: a refusal that
+#: called the patched one would call itself.
+REAL_OS_KILL = os.kill
+
+#: The real `os.killpg`, kept for the same reason.
+REAL_OS_KILLPG = os.killpg
+
 #: A child that writes to both streams and exits.
 BOTH = "import sys; sys.stdout.write('out'); sys.stdout.flush(); sys.stderr.write('err')"
 
@@ -87,6 +94,17 @@ LEAVES_AND_EXITS = (
     "import subprocess, sys; "
     "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
     "open(sys.argv[1], 'w').write(str(p.pid)); sys.stdout.flush()"
+)
+
+#: A leader that dies on the SIGTERM and a descendant that does not: the
+#: descendant ignores the signal, so the group's SIGTERM does not take it
+#: and only the SIGKILL can - and the SIGKILL is the one that is refused.
+LEADER_DIES_AND_DESCENDANT_SURVIVES = (
+    "import subprocess, sys, time; "
+    "p = subprocess.Popen([sys.executable, '-c', "
+    "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)']); "
+    "open(sys.argv[1], 'w').write(str(p.pid)); sys.stdout.flush(); "
+    "time.sleep(30)"
 )
 
 
@@ -420,9 +438,18 @@ def test_the_owned_group_takes_the_descendants_with_it(tmp_path: Path) -> None:
     assert wait_gone(pid), "the descendant outlived the group it belonged to"
 
 
-def _refuse(self: object) -> None:
-    """The signal this user may not be able to deliver."""
-    raise PermissionError(1, "operation not permitted")
+def _refuse(pid: int, sig: int) -> None:
+    """The signal this user may not be able to deliver.
+
+    The stop goes through `os.kill` and NOT through `Popen.kill()`: the poll
+    that `Popen.kill()` does first would REAP the leader, and a reaped
+    number may be handed to somebody else. So the refusal belongs on the
+    call the library actually makes, and only the SIGKILL of the child is
+    refused - a signal of zero is the liveness question, and it answers.
+    """
+    if sig == signal.SIGKILL:
+        raise PermissionError(1, "operation not permitted")
+    REAL_OS_KILL(pid, sig)
 
 
 def test_the_direct_child_strategy_never_signals_a_group(tmp_path: Path) -> None:
@@ -640,9 +667,9 @@ def test_every_stop_goes_through_the_one_finalization_path(
     stops: list[int] = []
     real_stop = process_kit.runner._stop
 
-    def _stop(proc: Any, strategy: object) -> None:
+    def _stop(proc: Any, strategy: object) -> bool:
         stops.append(proc.pid)
-        real_stop(proc, strategy)
+        return real_stop(proc, strategy)
 
     monkeypatch.setattr(process_kit.runner, "_stop", _stop)
 
@@ -786,9 +813,9 @@ def test_the_context_exit_goes_through_the_one_finalization_path(
     stops: list[int] = []
     real_stop = process_kit.runner._stop
 
-    def _stop(proc: Any, strategy: object) -> None:
+    def _stop(proc: Any, strategy: object) -> bool:
         stops.append(proc.pid)
-        real_stop(proc, strategy)
+        return real_stop(proc, strategy)
 
     def boom(*args: object, **kwargs: object) -> process_kit.runner._Reason:
         raise RuntimeError("the supervisor failed")
@@ -911,7 +938,7 @@ def test_the_direct_child_strategy_does_not_wait_after_the_deadline(
     running when it is collected - which is exactly what this strategy
     promises, and the reason the warning is ignored here.
     """
-    monkeypatch.setattr(subprocess.Popen, "kill", _refuse)
+    monkeypatch.setattr(os, "kill", _refuse)
     policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.5, streams=StreamMode.CAPTURED)
     began = time.monotonic()
     result = run(python("import time; time.sleep(30)"), policy)
@@ -961,6 +988,158 @@ def test_a_child_that_took_the_signal_is_not_handed_back() -> None:
     assert isinstance(result.outcome, TimedOut)
     assert result.left_running is None
     assert result.stopped is True
+
+
+def _refuse_the_group(pgid: int, sig: int) -> None:
+    """The signal the operating system refuses to deliver to the group.
+
+    A member of the group that changed its credentials is beyond the rights
+    of the caller, and a group in which NOTHING may be signalled is refused
+    as a whole. The library cannot stop such a group, and it must not say
+    that it stopped it.
+    """
+    raise PermissionError(1, "operation not permitted")
+
+
+def _refuse_the_kill(pgid: int, sig: int) -> None:
+    """The SIGKILL the operating system refuses, and the SIGTERM it does not.
+
+    The escalation is the case the contract is about: the group is asked to
+    end, the leader takes the signal and ends, and the member that changed
+    its credentials is still there - and the SIGKILL that would end it is
+    refused. The answer the library gives is the group's, and not the
+    leader's.
+    """
+    if sig == signal.SIGKILL:
+        raise PermissionError(1, "operation not permitted")
+    REAL_OS_KILLPG(pgid, sig)
+
+
+def test_the_end_of_the_leader_is_not_the_end_of_the_group(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The end of the leader is not the end of the group.
+
+    The leader ended on its own, the descendant is still in the group, and
+    the group cannot be signalled: the group may still hold members, so the
+    handle comes back - and the run does not say that the cleanup finished.
+    """
+    pidfile = tmp_path / "descendant.pid"
+    monkeypatch.setattr(os, "killpg", _refuse_the_group)
+    result = run(python(LEAVES_AND_EXITS, str(pidfile)), group_policy(timeout=5.0))
+    descendant = int(pidfile.read_text())
+    # The handle stands for the GROUP: the leader it leads is already gone,
+    # and the members that stayed in it are the caller's.
+    assert result.left_running is not None
+    assert result.left_running.stands_for_group
+    assert alive(descendant), "a refused signal stopped the descendant"
+    # The group is still there, and the library does not call that a stopped
+    # group: the stop is refused again, and the answer is the truth.
+    assert stop_left_running(result.left_running) is False
+    assert alive(descendant)
+    # The handle keeps the ability to try again: the caller stops the group
+    # for real, and the descendant dies with it.
+    monkeypatch.undo()
+    assert stop_left_running(result.left_running) is True
+    assert wait_gone(descendant)
+    # And the handle may be asked twice: the stop that already happened is
+    # not undone by asking again, and the answer does not change.
+    assert stop_left_running(result.left_running) is True
+
+
+def test_a_leader_that_is_alive_is_not_a_group_that_outlived_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handle that stands for a running child says so.
+
+    The leader is still there - the group could not be signalled, and the
+    leader took no signal either - so the handle is the CHILD, and the group
+    it leads is stopped with it.
+    """
+    monkeypatch.setattr(os, "killpg", _refuse_the_group)
+    result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
+    assert isinstance(result.outcome, TimedOut)
+    assert result.left_running is not None
+    assert not result.left_running.stands_for_group
+    assert alive(result.left_running.pid)
+    # The group is still there, so the stop is not a stopped group.
+    assert stop_left_running(result.left_running) is False
+    monkeypatch.undo()
+    assert stop_left_running(result.left_running) is True
+    assert wait_gone(result.left_running.pid)
+
+
+def test_the_leader_that_died_on_the_signal_is_not_a_stopped_group(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The leader that took the signal is not the group that was stopped.
+
+    The group is asked to end and the leader takes the signal and dies. The
+    descendant that ignored it is still there, and the SIGKILL that would
+    end it is refused - so the group could not be stopped, and the run must
+    not say that it stopped anything. The handle comes back, and it keeps
+    the ability to try again.
+    """
+    pidfile = tmp_path / "descendant.pid"
+    monkeypatch.setattr(os, "killpg", _refuse_the_kill)
+    result = run(
+        python(LEADER_DIES_AND_DESCENDANT_SURVIVES, str(pidfile)),
+        group_policy(timeout=0.5),
+    )
+    descendant = int(pidfile.read_text())
+    assert isinstance(result.outcome, TimedOut)
+    assert result.left_running is not None
+    # The handle stands for the GROUP: the leader is gone, and the member
+    # that stayed in the group is the caller's.
+    assert result.left_running.stands_for_group
+    assert result.stopped is False, "a group that could not be stopped was stopped"
+    assert alive(descendant), "a refused signal stopped the descendant"
+    # The group is still there, so the stop is not a stopped group.
+    assert stop_left_running(result.left_running) is False
+    assert alive(descendant)
+    # And the handle keeps the ability to try again: the caller stops the
+    # group for real, and the descendant dies with it.
+    monkeypatch.undo()
+    assert stop_left_running(result.left_running) is True
+    assert wait_gone(descendant)
+
+
+def test_a_lost_ownership_is_not_a_group_that_was_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ECHILD` is not a proof that the group was stopped.
+
+    A reaper of the caller's own takes the status of the library's child.
+    The leader is then not ours any more: its number may be somebody else's
+    by now, and the group it led may be another group's. So the library does
+    not reach for the group - that could stop a stranger - and it does not
+    say that the group was stopped either: the handle comes back, and the
+    answer to a second stop is the truth.
+    """
+    real_waitid = os.waitid
+    real_waitpid = os.waitpid
+    stolen = False
+
+    def _waitid(idtype: int, pid: int, options: int) -> Any:
+        nonlocal stolen
+        info = real_waitid(idtype, pid, options)
+        if info is not None and not stolen:
+            # Somebody else takes the status the moment the leader is gone.
+            stolen = True
+            real_waitpid(pid, 0)
+        return info
+
+    monkeypatch.setattr(os, "waitid", _waitid)
+    result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
+    assert stolen, "the status was not taken by anybody"
+    # The run does not claim that the cleanup finished: the handle is the
+    # caller's, and the ownership of the group is lost with the leader.
+    assert result.left_running is not None
+    assert result.stopped is False
+    # And the group is not reached for: the number may be somebody else's.
+    assert stop_left_running(result.left_running) is False
 
 
 def test_an_exception_in_the_supervisor_leaves_no_child_behind(
@@ -1340,9 +1519,9 @@ def _record_the_loop(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None
         events.append("killpg")
         real_killpg(pgid, sig)
 
-    def _stop(proc: subprocess.Popen[Any], strategy: object) -> None:
+    def _stop(proc: subprocess.Popen[Any], strategy: object) -> bool:
         events.append("stop")
-        real_stop(proc, strategy)
+        return real_stop(proc, strategy)
 
     monkeypatch.setattr(subprocess.Popen, "poll", _poll)
     monkeypatch.setattr(os, "killpg", _killpg)
@@ -1414,18 +1593,6 @@ def test_a_child_that_finished_is_never_signalled(monkeypatch: pytest.MonkeyPatc
     assert "killpg" not in events
 
 
-def _refuse_during_the_run(state: dict[str, bool]) -> object:
-    """A `Popen.kill` that refuses while the run is going on."""
-    real_kill = subprocess.Popen.kill
-
-    def _kill(self: subprocess.Popen[Any]) -> None:
-        if state["during"]:
-            raise PermissionError(1, "operation not permitted")
-        real_kill(self)
-
-    return _kill
-
-
 def test_a_child_that_died_on_its_own_is_not_signalled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1436,15 +1603,18 @@ def test_a_child_that_died_on_its_own_is_not_signalled(
     """
     kills: list[int] = []
     real_os_kill = os.kill
+    state = {"during": True}
 
     def _record(pid: int, sig: int) -> None:
         if sig == signal.SIGKILL:
+            if state["during"]:
+                # The signal is refused while the run is going on: the child
+                # is the caller's then, and the refusal is not a kill.
+                raise PermissionError(1, "operation not permitted")
             kills.append(pid)
         real_os_kill(pid, sig)
 
     monkeypatch.setattr(os, "kill", _record)
-    state = {"during": True}
-    monkeypatch.setattr(subprocess.Popen, "kill", _refuse_during_the_run(state))
     policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.3, streams=StreamMode.CAPTURED)
     result = run(python("import time; time.sleep(0.8)"), policy)
     assert result.left_running is not None
@@ -1458,7 +1628,7 @@ def test_a_signal_that_was_refused_is_not_a_stopped_child(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The caller is told the truth: the child is still running."""
-    monkeypatch.setattr(subprocess.Popen, "kill", _refuse)
+    monkeypatch.setattr(os, "kill", _refuse)
     policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.3, streams=StreamMode.CAPTURED)
     result = run(python("import time; time.sleep(30)"), policy)
     assert result.left_running is not None
@@ -1472,7 +1642,7 @@ def test_a_signal_that_was_refused_is_not_a_stopped_child(
 
 def test_stopping_a_hand_back_child_twice_is_safe(monkeypatch: pytest.MonkeyPatch) -> None:
     """The handle may be used twice: the second call finds nothing to do."""
-    monkeypatch.setattr(subprocess.Popen, "kill", _refuse)
+    monkeypatch.setattr(os, "kill", _refuse)
     policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.3, streams=StreamMode.CAPTURED)
     result = run(python("import time; time.sleep(30)"), policy)
     assert result.left_running is not None
@@ -1820,7 +1990,7 @@ def test_an_exception_hands_the_child_over_with_the_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The child that refused the signal is not lost behind an exception."""
-    monkeypatch.setattr(subprocess.Popen, "kill", _refuse)
+    monkeypatch.setattr(os, "kill", _refuse)
     monkeypatch.setattr(process_kit.runner.selectors, "DefaultSelector", _no_selector)
     policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=30.0, streams=StreamMode.CAPTURED)
     with pytest.raises(OSError) as failure:

@@ -20,6 +20,7 @@ does not pretend otherwise.
 from __future__ import annotations
 
 import contextlib
+import enum
 import os
 import signal
 import subprocess
@@ -29,10 +30,43 @@ from typing import Any
 
 from .supervision import DirectChildOnly, OwnedProcessGroup, TerminationStrategy
 
-__all__ = ["Capabilities", "UnsupportedHost", "capabilities", "sigchld_ignored"]
+__all__ = [
+    "Capabilities",
+    "ChildState",
+    "UnsupportedHost",
+    "capabilities",
+    "sigchld_ignored",
+]
 
 #: How long the wait of the escalation sleeps between two looks at the clock.
 _TICK = 0.01
+
+
+class ChildState(enum.Enum):
+    """What the operating system says about the leader, asked WITHOUT reaping it.
+
+    The three states are three different facts, and the difference between
+    the last two is the whole ownership model of this package:
+
+    - `RUNNING` - the leader is running. It is our child, and its number
+      - and the group it leads - are ours.
+    - `ENDED` - the leader has ended, and we KNOW it: the question was
+      answered, and the leader is a zombie that keeps its number reserved.
+    - `UNKNOWN` - we cannot ask any more: somebody else reaped the child,
+      or the question failed. The child is not running any more - it was
+      reaped - but the ownership of its number is LOST, and the group it
+      led may be handed to another group by the operating system.
+
+    So `ENDED` and `UNKNOWN` say the same thing about the CHILD and a
+    different thing about the GROUP: the first one still owns its number,
+    the second one does not. A caller that wants to know whether a group
+    is still ours asks `ours`, and a caller that wants to know whether the
+    child is still running asks `gone`.
+    """
+
+    RUNNING = "running"
+    ENDED = "ended"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,12 +118,17 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
                 "a successful group kill reaches at least one member of the group, "
                 "not every one of them",
                 "a member that changed its credentials may be beyond the caller's "
-                "rights, and the signal does not take",
+                "rights, and the signal does not take: a group in which nothing "
+                "may be signalled is handed back to the caller, with its leader "
+                "unreaped",
                 "the group is asked to end with SIGTERM and the survivors are killed "
                 "with SIGKILL after the grace",
                 "the process that calls the library must not set SIGCHLD to SIG_IGN: "
                 "the kernel would reap the leader, and the ownership of the group "
                 "could not be proved",
+                "the process that calls the library must not set SA_NOCLDWAIT, and "
+                "must not reap the library's children itself: the ownership of the "
+                "group rests on the leader being waitable as our own child",
             ),
         )
     if isinstance(strategy, DirectChildOnly):
@@ -104,6 +143,9 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
                 "the process that calls the library must not set SIGCHLD to SIG_IGN: "
                 "the kernel would reap the child, and its exit status could not be "
                 "taken",
+                "the process that calls the library must not set SA_NOCLDWAIT, and "
+                "must not reap the library's children itself: the exit status of "
+                "the child could not be taken",
             ),
         )
     raise ValueError(f"{strategy!r} is not a termination strategy")
@@ -112,15 +154,20 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
 class UnsupportedHost(RuntimeError):
     """The host is in a mode this library cannot support.
 
-    A process that set `SIGCHLD` to `SIG_IGN` - or one that inherited
-    `SA_NOCLDWAIT` - has its children reaped by the KERNEL the moment they
-    end, and nobody may wait for them. The library then cannot ask whether
-    the leader is still its own child, cannot take the exit status of the
-    child, and cannot prove that the group it created is still its own.
+    A process that set `SIGCHLD` to `SIG_IGN` has its children reaped by the
+    KERNEL the moment they end, and nobody may wait for them. The library
+    then cannot ask whether the leader is still its own child, cannot take
+    the exit status of the child, and cannot prove that the group it created
+    is still its own.
 
     Those three are the promises the package is built on, so a run in that
     mode is REFUSED instead of made on a guess. The refusal says why, and it
     comes before the child is started: nothing is left behind.
+
+    `SA_NOCLDWAIT` is the same thing set from C, and Python cannot see it:
+    it is a documented PRECONDITION of the calling process and not a
+    checked one, and the library does not pretend to have refused a host it
+    cannot recognise.
     """
 
 
@@ -134,7 +181,9 @@ def sigchld_ignored() -> bool:
     group is left alone - and a run is not started in it.
 
     `SA_NOCLDWAIT` is the same thing set from C, and Python cannot see it:
-    it is a documented limit, not a checked one.
+    it is a documented limit, not a checked one. So is a reaper of the
+    caller's own that takes the status of the library's children - the
+    library cannot ask about a child it no longer owns.
     """
     return signal.getsignal(signal.SIGCHLD) is signal.SIG_IGN
 
@@ -150,15 +199,46 @@ def spawn_options(strategy: TerminationStrategy) -> dict[str, Any]:
     return {"start_new_session": isinstance(strategy, OwnedProcessGroup)}
 
 
-def stop_child(proc: subprocess.Popen[Any]) -> None:
+def stop_child(proc: subprocess.Popen[Any]) -> bool:
     """Signal the direct child, and only the direct child.
 
     The signal is best effort: a child this user may not be able to signal
     refuses it, and the caller is handed the child rather than a promise
     that cannot be kept. No group is ever signalled here.
+
+    The signal goes through `os.kill` and not through `Popen.kill()`, for
+    the reason the group kill does: the poll that `Popen.kill()` does first
+    would REAP the leader, and a reaped number may be handed to somebody
+    else. The state of the child is asked about first, so a child that
+    somebody else reaped is not signalled at all - its number may be
+    somebody else's now - and a child that has ALREADY ended is not
+    signalled again: there is nothing left to stop, and the end of the
+    child is the answer already.
+
+    It says whether the child was REACHED: True when the signal went to it
+    (or it was already gone) and False when the signal was refused. A child
+    that refused the signal is still running, and the caller has to hear
+    about it rather than believe the child was stopped.
     """
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        proc.kill()
+    child = state(proc)
+    if child is ChildState.UNKNOWN:
+        # Somebody else reaped it: the child is gone, and its number may be
+        # somebody else's now. It is not signalled.
+        return True
+    if child is ChildState.ENDED:
+        # It has already ended: there is nothing to stop, and a signal to a
+        # child that is gone would say nothing that its state does not.
+        return True
+    try:
+        os.kill(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        # It is gone already.
+        return True
+    except OSError:
+        # The signal was refused: the child is still running, and the
+        # caller has to know that.
+        return False
+    return True
 
 
 def stop_group(proc: subprocess.Popen[Any], grace: float) -> bool:
@@ -189,11 +269,19 @@ def stop_group(proc: subprocess.Popen[Any], grace: float) -> bool:
     that may be somebody else's now. The group is then left alone rather
     than reached for - a late kill must never land on a stranger.
 
-    It says whether the GROUP was reached: True when the group was
-    signalled - or is empty, and there is nothing left in it - and False
-    when it could not be, because the ownership could not be proved or the
-    signal was refused. The answer is what tells the runner whether the
-    group may be left alone or whether it still has to be handed back.
+    It says whether the GROUP was STOPPED: True when every member the
+    caller may signal took the final signal - or the group was empty, and
+    there was nothing left in it - and False when it could not be, because
+    the ownership could not be proved or the signal was refused for at
+    least one member. A member that changed its credentials is refused,
+    and it is still there.
+
+    THE ANSWER IS ABOUT THE GROUP, AND NOT ABOUT THE LEADER. A leader that
+    ended the moment it was asked says nothing about the members that are
+    still working, and a leader that is gone is not a group that is gone.
+    So the answer is what tells the runner whether the group may be left
+    alone or whether it still has to be handed back - and a leader that
+    ended is never the proof that the group ended.
     """
     if not ours(proc):
         return False
@@ -215,16 +303,28 @@ def ours(proc: subprocess.Popen[Any]) -> bool:
     reaped, or one whose question failed - is a leader whose number may be
     somebody else's by now, and the group is left alone.
     """
-    while True:
-        try:
-            os.waitid(os.P_PID, proc.pid, _WAIT)
-        except InterruptedError:
-            # The question was interrupted, not answered: ask it again, in a
-            # loop and not in a recursion.
-            continue
-        except (ChildProcessError, OSError):
-            return False
-        return True
+    try:
+        _ask(proc, os.WEXITED)
+    except (ChildProcessError, OSError):
+        return False
+    return True
+
+
+def state(proc: subprocess.Popen[Any]) -> ChildState:
+    """What the operating system says about the leader, asked WITHOUT reaping it.
+
+    The question is `waitid(WNOWAIT)`: it answers without reaping, so a
+    leader that has ended stays a zombie that keeps its number - and the
+    group it leads - reserved. The answer is one of the three states, and
+    the state that is not a plain liveness answer is `UNKNOWN`: somebody
+    else reaped the child, so the library cannot ask about it any more and
+    cannot prove that its number is still its own.
+    """
+    try:
+        info = _ask(proc, os.WEXITED)
+    except (ChildProcessError, OSError):
+        return ChildState.UNKNOWN
+    return ChildState.ENDED if info is not None else ChildState.RUNNING
 
 
 def exited(proc: subprocess.Popen[Any]) -> bool:
@@ -240,16 +340,11 @@ def exited(proc: subprocess.Popen[Any]) -> bool:
     ownership it cannot prove, and the caller has to hear about that rather
     than get a result that says everything was tidy.
     """
-    while True:
-        try:
-            return os.waitid(os.P_PID, proc.pid, _WAIT) is not None
-        except InterruptedError:
-            # The question was interrupted, not answered: ask it again.
-            continue
+    return _ask(proc, os.WEXITED) is not None
 
 
 def gone(proc: subprocess.Popen[Any]) -> bool:
-    """Has the child ENDED? WITHOUT reaping it.
+    """Has the child ENDED, and do we KNOW that it has? WITHOUT reaping it.
 
     The leader is reaped at the END of the run, after the group is settled:
     a reaped leader's number may be handed to another process, and the group
@@ -262,19 +357,65 @@ def gone(proc: subprocess.Popen[Any]) -> bool:
     leader would be a wait the descendants never had. The grace belongs to
     the stop of the group - see `stop_group`.
 
-    A leader that is not waitable any more is gone - somebody reaped it -
-    and a question that failed is not an answer: a child that may be gone
-    is not one that may be stopped, so it is left to the caller.
+    A leader that is not waitable any more is UNKNOWN, not gone: somebody
+    else reaped it, and the library cannot ask about it - and cannot prove
+    that the group it led is still its own. A question that failed is not an
+    answer either. So the answer is True only when the leader has ended
+    and we saw it end; the state that is not that is `state`, and a caller
+    that has to know whether the group is still ours asks `ours`.
+    """
+    return state(proc) is ChildState.ENDED
+
+
+def status(proc: subprocess.Popen[Any]) -> int:
+    """The child's own exit status, taken WITHOUT reaping it.
+
+    `waitid(WNOWAIT)` reads the status and leaves the child waitable: it is
+    a zombie that keeps its number - and the group it leads - reserved. A
+    run that has to keep that number - a group that outlived the child and
+    could not be stopped - reports the status the child chose and still
+    owns the group the caller has to stop.
+
+    The status is the child's own, in the shell's own words: the exit code
+    of a child that exited, and the negated number of the signal that
+    killed it. A child that stopped or continued has no code to report, and
+    the runner says so rather than making one up.
+
+    A child that somebody else reaped has no status to give: the question
+    raises `ChildProcessError`, and the caller hears about a status that is
+    not ours instead of getting one that was made up.
+    """
+    info = _ask(proc, os.WEXITED)
+    if info is None:
+        raise RuntimeError("the child has not ended, and has no status to give")
+    if info.si_code == os.CLD_EXITED:
+        return info.si_status
+    if info.si_code in (os.CLD_KILLED, os.CLD_DUMPED):
+        return -info.si_status
+    raise RuntimeError("the child ended in a way the runner cannot report")
+
+
+def _ask(proc: subprocess.Popen[Any], options: int) -> os.waitid_result | None:
+    """Ask the operating system about the leader, WITHOUT reaping it.
+
+    The question is `waitid`, and the flags say what it is about: `WNOWAIT`
+    leaves the child waitable, so a leader that has ended stays a zombie
+    that keeps its number - and the group it leads - reserved, and `WNOHANG`
+    makes the question answer `None` instead of waiting when the child is
+    still running.
+
+    `None` means "it is still running", and a `ChildProcessError` means the
+    question cannot be answered at all: the child was reaped by somebody
+    else, so the library cannot ask about it any more - and cannot prove
+    that its number is still its own.
     """
     while True:
         try:
-            return os.waitid(os.P_PID, proc.pid, _WAIT) is not None
+            return os.waitid(os.P_PID, proc.pid, options | os.WNOWAIT | os.WNOHANG)
         except InterruptedError:
+            # The question was interrupted, not answered: ask it again, in a
+            # loop and not in a recursion.
             continue
-        except ChildProcessError:
-            return True
-        except OSError:
-            return False
 
 
 #: The flags that ask the operating system about the leader WITHOUT reaping

@@ -6,6 +6,27 @@
 - **Builds on:** ADR 0006 (the policy), ADR 0007 (the package)
 - **Supersedes:** nothing.
 
+## What ADR 0010 changed here
+
+This ADR is the record of the decision as it was taken, and it is NOT
+rewritten: the history stays readable. Four of its decisions were changed
+by **ADR 0010** (the synchronous supervisor, the owned process group, and
+no cgroup), and each of them says so where it is written:
+
+- the capability report does not say "whether it stops the descendants"
+  any more - the boolean is `signals_process_group`, and it is named after
+  what the mechanism DOES and not after what it achieves;
+- the termination grace is not a public field of `OwnedProcessGroup` any
+  more: it is a stage of the cleanup, and the runner keeps it
+  (`process_kit.budgets`). The one window a caller names is the drain grace;
+- the questions the backend asks of a leader are three and not two: "has it
+  ended, and do we KNOW it?" is not the same question as "is it still our
+  child?", and the difference is what a lost ownership looks like;
+- the group is answered SEPARATELY from the leader: the end of a leader is
+  not the end of the group it led, a group that could not be stopped is
+  handed back with its leader unreaped, and neither fact is read as the
+  other.
+
 ## Context
 
 ADR 0007 moved the shared mechanics into `packages/process-kit` and settled
@@ -46,6 +67,10 @@ second platform is a second module and not a second runner.
 (`posix_process_group`, `direct_child_signal`), whether it stops the
 descendants, and the LIMITS it has - in words, and not as a footnote:
 
+**Amended by ADR 0010:** the boolean is not "whether it stops the
+descendants" any more - it is `signals_process_group`, and it is named after
+what the mechanism does and not after what it achieves.
+
 - a descendant that leaves the group on its own is not stopped: a group kill
   is not a containment mechanism;
 - a successful group kill reaches at least one member of the group, not every
@@ -64,6 +89,9 @@ The stop is a bounded graceful escalation: SIGTERM to the owned group, the
 `terminate_grace`, then SIGKILL for the survivors. A child that can shut
 itself down cleanly is allowed to; one that cannot is killed, and the grace
 is over either way. A grace of zero is the hard stop the caller asked for.
+
+**Amended by ADR 0010:** the grace is not a public field of the strategy any
+more. It is a stage of the cleanup, and the runner keeps it.
 
 THE GRACE IS THE GROUP'S, NOT THE LEADER'S. The whole window passes,
 whatever the leader does. A leader that ends the moment it is asked leaves
@@ -95,7 +123,11 @@ CONTEXT EXIT - an exception on the way out - all end in the same place, and
 they end in the same order:
 
 1. the child is stopped the way the strategy promised - and a child that
-   refused the signal is handed back, not lost;
+   refused the signal is handed back, not lost. **Amended by ADR 0010:** a
+   GROUP that could not be stopped is handed back too - with its leader
+   unreaped, because the number of that leader is what the group is
+   identified by - and the end of the leader is never read as the end of the
+   group;
 2. the group is given its BOUNDED TERMINATION PERIOD - the whole window,
    whatever the leader does;
 3. the pipes are given their bounded window - the drain grace for a run that

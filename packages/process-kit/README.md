@@ -51,8 +51,10 @@ These things, and nothing else:
 signal. It is a CLOSED handle: it holds the child itself - the process the
 runner started, not a number that names it - and the ownership of its group,
 and it does not hand either of them out. The one operation it has is
-`stop_left_running`; the one thing it says is the child's own number, for a
-caller that has to talk about it in a log line.
+`stop_left_running`. What it says is the child's own number, for a caller
+that has to talk about it in a log line, and `stands_for_group` - whether
+what is left of the invocation is the GROUP that outlived the leader, or a
+child that is still running.
 
 ## The rules
 
@@ -118,6 +120,36 @@ to hit by accident. A child that died on its own is not signalled again,
 and `stop_left_running` says whether the child is really gone: `True` when
 it is, `False` when the signal was refused and the child is still running.
 
+THE HANDLE MAY STAND FOR THE GROUP, and not only for the child. A leader
+that ended is not a group that ended: the descendants of an owned group stay
+in it after the leader left it, and a group that could not be stopped - a
+member that changed its credentials refuses the signal - outlives the run.
+Then the handle is the GROUP, `stands_for_group` says so, and the leader is
+not reaped while the handle holds it: its number is what the group is
+identified by, so the caller can still stop the group. A leader that ended
+is never the proof that the group ended, and the two are asked apart: the
+end of the leader is the leader's, and the stop of the group is the group's.
+
+`stop_left_running` answers about BOTH, and it says `True` only when
+everything the handle holds is gone. A group that could not be reached is
+not a stopped group - whatever happened to the leader - so the answer is
+`False`, the handle is still the caller's, and the leader stays unreaped:
+the number is what the group is identified by, and the next attempt is
+still safe.
+
+The handle may be asked twice, and the answer does not change: a stop that
+already happened is not undone by asking again.
+
+A LOST OWNERSHIP IS NOT A STOPPED GROUP EITHER. The ownership of the group
+rests on the leader being waitable as our child, and a leader somebody else
+reaped cannot be asked about: its number may be somebody else's by now, and
+the group it led may be another group's. The group is then left alone -
+reaching for it could stop a stranger - and the answer is `False`: the
+library cannot prove that the group is stopped, and it does not say that it
+is. The caller that has to know may look at the group itself - the number
+the handle exposes is the group's own id - but the library does not dress a
+lost ownership up as a finished cleanup.
+
 So a `TimedOut` never hides a live child, and `stopped` says the truth: a
 run whose child refused the signal stopped nothing, and the result says so.
 
@@ -152,14 +184,25 @@ would put the group back in the hands of a number that may belong to
 somebody else.
 
 The proof rests on ONE thing, and it is the host's own: the leader has to
-be waitable as our child. A process that set `SIGCHLD` to `SIG_IGN` - or
-one that inherited `SA_NOCLDWAIT` - has its children reaped by the kernel
-the moment they end, and nobody may wait for them: the leader is not
-waitable, its exit status cannot be taken, and the number of the group may
-be handed to somebody else. Such a host is NOT supported: `run` refuses it
-with `UnsupportedHost` BEFORE the child is started, and the refusal says
-why. `SA_NOCLDWAIT` is set from C and cannot be seen from Python, so it is
-a documented limit and not a checked one.
+be waitable as our child. A process that set `SIGCHLD` to `SIG_IGN` has its
+children reaped by the kernel the moment they end, and nobody may wait for
+them: the leader is not waitable, its exit status cannot be taken, and the
+number of the group may be handed to somebody else. Such a host is NOT
+supported: `run` refuses it with `UnsupportedHost` BEFORE the child is
+started, and the refusal says why.
+
+The OTHER two ways of losing that proof are PRECONDITIONS of the calling
+process, and they are not checked - they cannot be:
+
+- `SA_NOCLDWAIT` is the same thing as `SIG_IGN`, set from C. Python cannot
+  see it, and the library does not pretend to have refused a host it cannot
+  recognise: it is a documented limit and not a checked one.
+- a reaper of the caller's own that takes the status of the library's
+  children does the same thing at runtime. The library cannot ask about a
+  child it no longer owns, so the ownership of the group is lost with it -
+  and a lost ownership is never reported as a cleanup that finished: the
+  group is not reached for (its number may be somebody else's by now), and
+  the handle comes back to the caller.
 
 A descendant that LEFT the group on its own is not stopped by the group
 kill, and that is the documented limit of a group, not a containment
@@ -275,7 +318,7 @@ be able to say it.
 | `complete` | the captured bytes are the WHOLE output |
 | `partial` | the captured bytes are a PREFIX of the output, for any reason |
 | `truncated` | the BYTE CAP is why |
-| `stopped` | WE stopped the child - the deadline, the flag, or a cap that reached it while it was still running. A child that REFUSED the signal stopped nothing, and the result says so in `left_running` |
+| `stopped` | WE stopped the child - the deadline, the flag, or a cap that reached it while it was still running. A child that REFUSED the signal stopped nothing, and a GROUP that could not be stopped is not a stopped group either: the result says so in `left_running` |
 
 A spawn failure has no output at all, so it is neither complete nor partial.
 A capture that FAILED - a pipe that could not be read - is partial and is
@@ -357,6 +400,20 @@ on its own is not stopped by it, and a successful `killpg` on Linux means the
 signal reached AT LEAST ONE member of the group. The drain grace belongs to
 the group strategy, because it is the only strategy with a drain to bound: it
 is how long the pipe readers are given to reach EOF after the child is gone.
+
+THE STOP OF THE GROUP IS ANSWERED ON ITS OWN, and the answer is not the
+leader's. A group kill that the operating system refused - a member that
+changed its credentials, and nothing in the group the caller may signal -
+leaves the group where it was, and the run says so: the group is handed back
+with its leader unreaped, and the end of that leader is never read as the
+end of the group. A group kill that reached the group is what the runner
+reports as a stopped group, and the two facts - the leader's end and the
+group's stop - are kept apart all the way to the caller.
+
+And a group whose OWNERSHIP was lost is not a stopped group either: the
+leader is not waitable any more, so the number the group is identified by
+may name another group, and the library neither reaches for it nor reports
+it as stopped.
 
 The owned group is stopped GRACEFULLY FIRST: it is asked to end with SIGTERM,
 and the survivors are killed with SIGKILL once the termination window is

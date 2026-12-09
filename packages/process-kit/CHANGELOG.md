@@ -57,6 +57,11 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
   are the runner's own and are not part of the public contract: a caller
   names the deadline and the drain grace it already had, and the cleanup it
   gets is the cleanup the library promises.
+- `LeftRunning.stands_for_group` - which of the two the handle is. A handle
+  that stands for the GROUP is what is left of an invocation whose leader
+  has ended while the members of its group are still there; a handle that
+  stands for a CHILD is a child that is still running. The two are different
+  facts about what the caller owns, and the caller asks this one.
 
 ### Changed
 
@@ -92,6 +97,11 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
   ownership of the group is PROVED AGAIN before the kill: the grace is a
   delay, and a leader that somebody else reaped in the meantime has a
   number that may be somebody else's now.
+- The stop of the GROUP is answered on its own, and the end of the LEADER is
+  never read as the end of the group. A group kill that the operating system
+  refused leaves the group where it was, and the run hands the group back
+  with its leader unreaped: the number of that leader is what the group is
+  identified by, and the caller may still have to stop it.
 - ONE finalization path: a normal exit, a timeout, a cancellation, a byte
   cap that reached the child, a pipe that failed under the reader, a capture
   that never finished and a CONTEXT EXIT - an exception on the way out - all
@@ -128,6 +138,25 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
   finish - is no longer asked to end again: the first contact already gave
   it the grace, and the second one is the hard stop, so the cleanup budget
   is not spent twice.
+- The answer of the group kill was LOST, and a leader that ended was read as
+  a group that ended. The stop of the group is what says whether the group
+  may be left alone: a group that could not be stopped is handed back, with
+  its leader unreaped, and `stop_left_running` does not report a stopped
+  group while the group is still there - whatever happened to the leader.
+  The end of the leader and the stop of the group are two facts, and they are
+  asked apart all the way to the caller.
+- `ECHILD` is not a proof of anything. "The child ended and we know it" and
+  "we cannot ask about the child any more" are two different facts, and the
+  second one - somebody else reaped the child - is not a successful cleanup:
+  the ownership of the group is lost with the leader, the group is not
+  reached for (its number may be somebody else's by now), and the handle
+  comes back to the caller. `stop_left_running` answers `False` for such a
+  handle: the library cannot prove that the group is stopped, and it does
+  not say that it is.
+- A child that died on its own is not signalled again, and the stop of the
+  direct child goes through `os.kill` and not through `Popen.kill()`: the
+  poll that `Popen.kill()` does first would REAP the leader, and a reaped
+  number may be handed to somebody else.
 
 ## [0.1.0] - 2026-12-07
 

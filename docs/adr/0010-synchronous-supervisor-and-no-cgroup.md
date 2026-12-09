@@ -145,12 +145,48 @@ them: the leader is not waitable, its exit status cannot be taken, and the
 ownership of the group cannot be proved.
 
 Such a host is NOT supported, and the library says so instead of guessing:
-`run` refuses it with `UnsupportedHost` BEFORE the child is started. The
-alternative - ignoring `ECHILD` and signalling a group id that was saved
-earlier - would throw away the proof that keeps the kill off a stranger,
-and that proof is the reason the mechanism exists. `SA_NOCLDWAIT` is set
-from C and cannot be seen from Python, so it is a documented limit and not
-a checked one.
+`run` refuses a process that set `SIGCHLD` to `SIG_IGN` with
+`UnsupportedHost` BEFORE the child is started. The alternative - ignoring
+`ECHILD` and signalling a group id that was saved earlier - would throw
+away the proof that keeps the kill off a stranger, and that proof is the
+reason the mechanism exists.
+
+The OTHER two ways of losing that proof are PRECONDITIONS of the calling
+process, and the library does not pretend to check what it cannot see:
+
+- `SA_NOCLDWAIT` is the same thing as `SIG_IGN`, set from C. Python cannot
+  see it, so it is a documented limit and not a checked one - the library
+  does not claim that such a host was refused;
+- a reaper of the caller's own that takes the status of the library's
+  children loses the ownership at runtime. The library cannot ask about a
+  child it no longer owns, so the group is not reached for - its number may
+  be somebody else's by now - and a lost ownership is never reported as a
+  cleanup that finished: the handle comes back to the caller instead.
+
+So the states are kept apart: "the child ended, and we know it" and "we
+cannot ask about the child any more" are two different facts, and the
+second one is never read as the first.
+
+### The GROUP is answered apart from the LEADER
+
+A leader that ended is not a group that ended: the descendants of an owned
+group stay in it after the leader left it. So the answer of the group kill
+is what says whether the group may be left alone, and that answer is never
+lost and never replaced by the leader's:
+
+- a group kill that the operating system refused - a member that changed
+  its credentials, and nothing in the group the caller may signal - leaves
+  the group where it was. The group is handed back to the caller and its
+  leader is NOT reaped: the number of that leader is what the group is
+  identified by, and a group that outlives the run is a group nobody owns;
+- a leader that ended while the group did not is not a finished cleanup,
+  and `stop_left_running` does not report a stopped group while the group
+  is still there - whatever happened to the leader;
+- a group whose OWNERSHIP was lost is not a stopped group either: the
+  leader is not waitable as our child any more, so the number the group is
+  identified by may name another group. The group is left alone - reaching
+  for it could stop a stranger - and the answer is False: the library does
+  not report a cleanup it cannot prove.
 
 ### A failed cleanup is a LAST ATTEMPT, and not a surrender
 
