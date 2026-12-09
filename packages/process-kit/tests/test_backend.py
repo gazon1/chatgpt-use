@@ -185,6 +185,24 @@ def test_the_report_says_what_the_mechanism_cannot_do() -> None:
     assert "only the direct child is signalled" in child_limits
 
 
+def test_the_report_says_what_is_checked_and_what_is_a_precondition() -> None:
+    """The report does not promise a check the library cannot make.
+
+    A process that set `SIGCHLD` to `SIG_IGN` is REFUSED before the child
+    is started, and the report says so. `SA_NOCLDWAIT` is the same thing
+    set from C, and Python cannot see it: it is a PRECONDITION of the
+    calling process, and the report says that it is not a checked one -
+    the library does not pretend to have refused a host it cannot
+    recognise.
+    """
+    limits = " ".join(capabilities(OwnedProcessGroup()).limits)
+    assert "REFUSED" in limits
+    assert "SIG_IGN" in limits
+    assert "SA_NOCLDWAIT" in limits
+    assert "cannot be checked" in limits
+    assert "does not pretend to have refused" in limits
+
+
 def test_the_report_is_a_value_and_not_a_dictionary() -> None:
     report = capabilities(OwnedProcessGroup())
     assert report.limits
@@ -388,3 +406,25 @@ def test_every_signal_goes_out_while_the_group_is_still_ours(
     # The group is asked to end and then killed, and both signals go out
     # while the leader is still ours.
     assert signalled == [True, True], f"the group was signalled {signalled}"
+
+
+def test_the_members_of_the_group_are_found_while_they_run(tmp_path: Path) -> None:
+    """The group is asked about, and the answer is about what is RUNNING.
+
+    A member that is still working is a member of the group, and the leader
+    that is gone is not one: the end of the leader says nothing about the
+    members that stayed in it. A member that only waits to be reaped is
+    dead, and a dead member is not a survivor.
+    """
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        wait_for_pid(base)
+        assert backend.group_alive(proc) is True, "the member was not found"
+        backend.stop_group(proc, 0.0)
+        stop = time.monotonic() + 5.0
+        while backend.group_alive(proc) and time.monotonic() < stop:
+            time.sleep(0.02)
+        assert backend.group_alive(proc) is False, "the group was not empty"
+    finally:
+        stop_the_tree(proc)

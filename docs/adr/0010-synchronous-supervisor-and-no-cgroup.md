@@ -179,6 +179,18 @@ lost and never replaced by the leader's:
   the group where it was. The group is handed back to the caller and its
   leader is NOT reaped: the number of that leader is what the group is
   identified by, and a group that outlives the run is a group nobody owns;
+- a group kill that SUCCEEDED is not a group that is EMPTY either. The
+  operating system says the signal was delivered - to at least one member
+  the caller may signal - and it says nothing about a member that changed
+  its credentials and refused it. So the group is asked about apart, after
+  the leader is gone: the members of a group are the processes whose group
+  is that number, and the ones that are still running are found in
+  `/proc`. A group that still holds a member that runs is not a stopped
+  group: the handle comes back, the leader stays unreaped, and the run does
+  not say that the cleanup finished. A member that only waits to be reaped
+  is dead and is not a survivor, and a member this process may not SEE -
+  another user, on a host with `hidepid` - cannot be found: that is a limit
+  of the report and not a checked one;
 - a leader that ended while the group did not is not a finished cleanup,
   and `stop_left_running` does not report a stopped group while the group
   is still there - whatever happened to the leader;
@@ -187,6 +199,16 @@ lost and never replaced by the leader's:
   identified by may name another group. The group is left alone - reaching
   for it could stop a stranger - and the answer is False: the library does
   not report a cleanup it cannot prove.
+
+`ECHILD` is TWO facts, and the library keeps them apart: the child is gone
+- the kernel has no such child to wait for - AND the ownership of its
+number is lost with it. A lost ownership is never read as a child that is
+still running, and it is never read as a group that was stopped either.
+The two ways of losing the ownership are not the same either: a process
+that set `SIGCHLD` to `SIG_IGN` is REFUSED before the child is started,
+and `SA_NOCLDWAIT` - the same thing set from C, which Python cannot see -
+is a documented PRECONDITION of the calling process and not a checked one.
+The library does not pretend to have refused a host it cannot recognise.
 
 ### A failed cleanup is a LAST ATTEMPT, and not a surrender
 

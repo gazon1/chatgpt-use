@@ -29,6 +29,7 @@ from process_kit.result import (
     CaptureFailed,
     Exited,
     IncompleteCapture,
+    LeftRunning,
     SpawnFailed,
     SpawnFailureKind,
     TimedOut,
@@ -105,6 +106,28 @@ LEADER_DIES_AND_DESCENDANT_SURVIVES = (
     "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)']); "
     "open(sys.argv[1], 'w').write(str(p.pid)); sys.stdout.flush(); "
     "time.sleep(30)"
+)
+
+#: A child that exits at once and leaves its pipes open a little longer,
+#: through a descendant: the pipe that fails under the reader fails a while
+#: AFTER the child is gone. The test that uses it does not depend on how
+#: fast the kernel turns an exit into a zombie - and the run has an exit
+#: status of its own to report, with a failed capture to report with it.
+FAILS_AFTER_THE_CHILD = (
+    "import subprocess, sys; "
+    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.3)']); "
+    "sys.exit(0)"
+)
+
+#: A child that ends at once and leaves behind a descendant that ignores
+#: SIGTERM and holds the pipe: the group outlives the run, and the run has
+#: to say so.
+OUTLIVED_BY_ITS_GROUP = (
+    "import subprocess, sys; "
+    "p = subprocess.Popen([sys.executable, '-c', "
+    "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "time.sleep(30)']); "
+    "sys.stdout.write(str(p.pid)); sys.stdout.flush()"
 )
 
 
@@ -1015,6 +1038,19 @@ def _refuse_the_kill(pgid: int, sig: int) -> None:
     REAL_OS_KILLPG(pgid, sig)
 
 
+def _swallow_the_kill(pgid: int, sig: int) -> None:
+    """The SIGKILL that reaches nobody, and the SIGTERM that does.
+
+    The operating system says the group was REACHED: the call succeeded,
+    and it says nothing about the member the signal did not take. A group
+    kill that succeeds is not a group that is empty, and the library has to
+    ask about the group itself.
+    """
+    if sig == signal.SIGKILL:
+        return
+    REAL_OS_KILLPG(pgid, sig)
+
+
 def test_the_end_of_the_leader_is_not_the_end_of_the_group(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1117,6 +1153,15 @@ def test_a_lost_ownership_is_not_a_group_that_was_stopped(
     not reach for the group - that could stop a stranger - and it does not
     say that the group was stopped either: the handle comes back, and the
     answer to a second stop is the truth.
+
+    `ECHILD` is ALSO not a proof that the child is still running: it says
+    the child is gone and the ownership is lost, and the two are different
+    facts. The library keeps them apart - and neither of them is a group
+    that was stopped.
+
+     This is the shape a host with `SA_NOCLDWAIT` has: the kernel reaps
+     the child, nobody may wait for it, and the library cannot see the flag
+     - so it cannot refuse the host, and it has to refuse to guess instead.
     """
     real_waitid = os.waitid
     real_waitpid = os.waitpid
@@ -1140,6 +1185,71 @@ def test_a_lost_ownership_is_not_a_group_that_was_stopped(
     assert result.stopped is False
     # And the group is not reached for: the number may be somebody else's.
     assert stop_left_running(result.left_running) is False
+
+
+def test_a_group_kill_that_reached_nobody_is_not_a_stopped_group(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A signal that was DELIVERED is not a group that is EMPTY.
+
+    The group kill succeeds - the operating system says the group was
+    reached - and the member that the signal did not take is still there:
+    a member that changed its credentials refuses the signal of the user
+    that started it, and the kill says nothing about it. So the library
+    asks about the GROUP itself, and a group that still holds a member
+    that runs comes back with the handle - and the run does not say that
+    the cleanup finished.
+    """
+    pidfile = tmp_path / "descendant.pid"
+    monkeypatch.setattr(os, "killpg", _swallow_the_kill)
+    result = run(
+        python(LEADER_DIES_AND_DESCENDANT_SURVIVES, str(pidfile)),
+        group_policy(timeout=0.5),
+    )
+    descendant = int(pidfile.read_text())
+    assert isinstance(result.outcome, TimedOut)
+    assert result.left_running is not None
+    # The handle stands for the GROUP: the leader is gone, and the member
+    # that stayed in it is the caller's.
+    assert result.left_running.stands_for_group
+    assert result.stopped is False, "a group that still holds a member was stopped"
+    assert alive(descendant), "a signal that reached nobody stopped the descendant"
+    # The group is still there, so the stop is not a stopped group.
+    assert stop_left_running(result.left_running) is False
+    assert alive(descendant)
+    # And the handle keeps the ability to try again: the caller stops the
+    # group for real, and the descendant dies with it.
+    monkeypatch.undo()
+    assert stop_left_running(result.left_running) is True
+    assert wait_gone(descendant)
+
+
+def test_a_group_that_outlived_a_finished_run_is_not_a_stopped_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run that FINISHED on its own asks about the group as well.
+
+    The child ended by itself, and the descendant that outlived it holds
+    the pipe - so the capture never finished and the group was settled.
+    The group kill was delivered to the leader, which was already gone,
+    and the member that refused the signal is still there. The handle is
+    the group's, and the caller can still stop it.
+    """
+    monkeypatch.setattr(os, "killpg", _swallow_the_kill)
+    result = run(python(OUTLIVED_BY_ITS_GROUP), group_policy(timeout=5.0))
+    descendant = int(result.stdout)
+    assert result.left_running is not None
+    assert result.left_running.stands_for_group
+    assert alive(descendant), "a signal that reached nobody stopped the descendant"
+    # The group is still there, so the stop is not a stopped group.
+    assert stop_left_running(result.left_running) is False
+    assert alive(descendant)
+    # And the handle keeps the ability to try again: the caller stops the
+    # group for real, and the descendant dies with it.
+    monkeypatch.undo()
+    assert stop_left_running(result.left_running) is True
+    assert wait_gone(descendant)
 
 
 def test_an_exception_in_the_supervisor_leaves_no_child_behind(
@@ -1386,10 +1496,12 @@ def test_a_stderr_that_fails_when_the_stdout_is_done_is_a_failed_capture(
 ) -> None:
     """One pipe reached EOF and the other failed, and the failure is reported.
 
-    The child writes nothing and exits, so both pipes reach EOF at the
-    moment it goes - and the stderr read fails instead of answering. The
-    capture is a prefix, and it is a FAILED one: no limit was reached, so
-    no limit is what shortened it.
+    The child exits at once and a descendant of its own holds the pipes a
+    little longer, so the stderr read fails instead of answering - and it
+    fails a while AFTER the child is gone, so the run has the exit status
+    of a child that ended on its own to report. The capture is a prefix,
+    and it is a FAILED one: no limit was reached, so no limit is what
+    shortened it.
     """
     fds: list[int] = []
     real_pipe = process_kit.runner._Pipe
@@ -1408,7 +1520,7 @@ def test_a_stderr_that_fails_when_the_stdout_is_done_is_a_failed_capture(
 
     monkeypatch.setattr(process_kit.runner, "_Pipe", RecordingPipe)
     monkeypatch.setattr(process_kit.runner, "_read_chunk", broken)
-    result = run(python("pass"), group_policy())
+    result = run(python(FAILS_AFTER_THE_CHILD), group_policy())
     assert isinstance(result.outcome, CaptureFailed)
     assert result.returncode == 0
     assert result.truncated is False
@@ -1635,6 +1747,33 @@ def test_a_signal_that_was_refused_is_not_a_stopped_child(
     assert stop_left_running(result.left_running) is False
     assert alive(result.left_running.pid)
     # And the child is still the caller's to end.
+    monkeypatch.undo()
+    assert stop_left_running(result.left_running) is True
+    assert wait_gone(result.left_running.pid)
+
+
+def test_the_direct_child_strategy_answers_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deadline ends the ANSWER, even when the signal was refused.
+
+    The whole run is measured and not a private method: the child refuses
+    the signal, so the runner asks it once and never waits for it, and the
+    answer comes at the deadline and not a window later. A wait that was
+    added after the deadline would push the answer past it, and the
+    deadline is the contract of the direct-child strategy.
+    """
+    monkeypatch.setattr(os, "kill", _refuse)
+    policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.3, streams=StreamMode.CAPTURED)
+    started = time.monotonic()
+    result = run(python("import time; time.sleep(30)"), policy)
+    elapsed = time.monotonic() - started
+    # The child refused the signal, so it is the caller's now.
+    assert result.left_running is not None
+    assert alive(result.left_running.pid)
+    # The answer came at the deadline: the run did not wait for a child it
+    # may not signal.
+    assert elapsed < 1.0, f"the run answered {elapsed:.3f}s after it started"
     monkeypatch.undo()
     assert stop_left_running(result.left_running) is True
     assert wait_gone(result.left_running.pid)
@@ -2143,3 +2282,33 @@ def test_the_direct_child_strategy_asks_once_and_never_waits(
         proc.kill()
         proc.wait(timeout=5.0)
     assert len(asked) == 1, "the child was asked more than once"
+
+
+def test_a_child_that_another_reaper_took_is_gone_and_not_ours(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child that somebody else reaped is gone - and the ownership is lost.
+
+    The two are DIFFERENT facts, and the answer keeps them apart: the child
+    does not run any more - `ECHILD` means the kernel has no such child to
+    wait for - so the handle holds nothing that runs. The ownership of the
+    child's number is lost with it, and that is not a group that was
+    stopped: the direct-child strategy owns no group, so there is nothing
+    else that the lost ownership could have left behind.
+    """
+    proc = subprocess.Popen([PYTHON, "-c", "import time; time.sleep(30)"])
+    handle = LeftRunning(_process=proc)
+    real_waitpid = os.waitpid
+
+    def _stolen(pid: int, options: int) -> tuple[int, int]:
+        # Somebody else takes the status, and the library is told that
+        # there is nothing left to wait for.
+        real_waitpid(pid, 0)
+        raise ChildProcessError(10, "No child processes")
+
+    monkeypatch.setattr(os, "waitpid", _stolen)
+    try:
+        assert stop_left_running(handle) is True
+    finally:
+        monkeypatch.undo()
+        assert wait_gone(proc.pid)

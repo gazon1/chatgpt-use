@@ -130,6 +130,20 @@ identified by, so the caller can still stop the group. A leader that ended
 is never the proof that the group ended, and the two are asked apart: the
 end of the leader is the leader's, and the stop of the group is the group's.
 
+A GROUP THAT WAS REACHED IS NOT A GROUP THAT IS EMPTY. The group kill says
+that the signal was DELIVERED - to at least one member the caller may
+signal - and not that every member took it: a member that changed its
+credentials refuses the signal of the user that started it, and the
+operating system says nothing about it. So the group is asked about apart,
+after the leader is gone: the members of a group are the processes whose
+group is that number, and the ones that are still running are found in
+`/proc`. A group that still holds a member that runs is not a stopped
+group: the handle comes back, the leader stays unreaped, and the run does
+not say that the cleanup finished. A member that only waits to be reaped is
+dead and is not a survivor, and a member this process may not SEE - another
+user, on a host with `hidepid` - cannot be found at all: that is a limit of
+the report, and not a checked one.
+
 `stop_left_running` answers about BOTH, and it says `True` only when
 everything the handle holds is gone. A group that could not be reached is
 not a stopped group - whatever happened to the leader - so the answer is
@@ -149,6 +163,14 @@ library cannot prove that the group is stopped, and it does not say that it
 is. The caller that has to know may look at the group itself - the number
 the handle exposes is the group's own id - but the library does not dress a
 lost ownership up as a finished cleanup.
+
+`ECHILD` IS TWO FACTS, AND NOT ONE. It says the child is gone - the
+kernel has no such child to wait for - AND that the ownership of its number
+is lost with it. The two are kept apart: a child that is gone does not run
+any more, and the ownership of its number may name another process by now.
+So a lost ownership is never read as a child that is still running, and it
+is never read as a group that was stopped either - the group is asked about
+apart, and a group that cannot be reached is not called stopped.
 
 So a `TimedOut` never hides a live child, and `stopped` says the truth: a
 run whose child refused the signal stopped nothing, and the result says so.

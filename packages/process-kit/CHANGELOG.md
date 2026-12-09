@@ -39,7 +39,8 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
   does for a strategy, and what it cannot do: the mechanism it uses, whether
   it signals the process group, and the limits it has - a descendant that
   leaves the group on its own is not stopped, a group kill reaches at least
-  one member and not every one, and the direct-child strategy signals one
+  one member and not every one - and a group that still holds a member that
+  runs comes back to the caller - and the direct-child strategy signals one
   process and is not waited for.
 - `UnsupportedHost` - the host is in a mode the library cannot support, and
   the run is REFUSED in it instead of made on a guess. A process that set
@@ -48,7 +49,8 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
   group cannot be proved - so a group kill could land on a stranger's
   processes. The refusal comes before the child is started, and it says why.
   `SA_NOCLDWAIT` is the same thing set from C, and Python cannot see it: it
-  is a documented limit and not a checked one.
+  is a documented limit and not a checked one - a PRECONDITION of the
+  calling process, which the library does not pretend to have checked.
 - `process_kit.budgets` - the windows the runner spends on its own - the
   termination window, the reap window, the tail window and the settle
   window - in ONE place, and the BOUND they add up to. The bound is a
@@ -115,6 +117,28 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
 
 ### Fixed
 
+- `ECHILD` is TWO facts, and the library kept them apart: the child is
+  gone - the kernel has no such child to wait for - AND the ownership of
+  its number is lost with it. A lost ownership is never read as a child
+  that is still running, and it is never read as a group that was stopped:
+  the group is asked about apart, and a group that cannot be reached is not
+  called stopped. A run that loses the ownership says so in an error that
+  names the reason, and the handle of the group comes back with it.
+- A group kill that SUCCEEDED is not a group that is EMPTY. The operating
+  system says the signal was delivered - to at least one member the caller
+  may signal - and it says nothing about a member that changed its
+  credentials and refused it. The end of the leader said nothing about the
+  group either, so the run reported a finished cleanup while a member of the
+  group was still working, and nobody held the handle to it. The group is
+  now asked about apart, after the leader is gone: the members of a group
+  are the processes whose group is that number, and the ones that are still
+  running are found in `/proc`. A group that still holds a member that runs
+  is not a stopped group - the handle comes back, the leader stays unreaped,
+  and `stop_left_running` does not report a stopped group while the group is
+  still there. A member that only waits to be reaped is dead and is not a
+  survivor, and a member this process may not SEE - another user, on a host
+  with `hidepid` - cannot be found: that is a limit of the report and not a
+  checked one.
 - A cleanup that FAILED now makes a LAST ATTEMPT at the group the
   invocation owns: the group is asked to end once more - hard, and while
   the leader is still ours - because a leader that is gone is not a group

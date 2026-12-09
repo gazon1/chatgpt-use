@@ -9,7 +9,7 @@
 ## What ADR 0010 changed here
 
 This ADR is the record of the decision as it was taken, and it is NOT
-rewritten: the history stays readable. Four of its decisions were changed
+rewritten: the history stays readable. Five of its decisions were changed
 by **ADR 0010** (the synchronous supervisor, the owned process group, and
 no cgroup), and each of them says so where it is written:
 
@@ -26,6 +26,10 @@ no cgroup), and each of them says so where it is written:
   not the end of the group it led, a group that could not be stopped is
   handed back with its leader unreaped, and neither fact is read as the
   other.
+- a group kill that SUCCEEDED is not a group that is EMPTY: the signal says
+  that it was delivered to at least one member the caller may signal, and
+  the group is asked about apart - so a group that still holds a member
+  that runs is handed back the same way.
 
 ## Context
 
@@ -80,6 +84,14 @@ what the mechanism does and not after what it achieves.
 - the direct-child strategy signals one process, is not waited for after the
   deadline, and hands a child it could not signal back to the caller.
 
+**Amended by ADR 0010:** a group that still holds a member that RUNS is
+handed back to the caller, with its leader unreaped. The group kill says
+that the signal was delivered - to at least one member the caller may
+signal - and not that every member took it, so the group is asked about
+apart, after the leader is gone. A member this process may not SEE - another
+user, on a host with `hidepid` - cannot be found at all: that is a limit of
+the report, and not a checked one.
+
 A report that only says what the mechanism DOES would be an advertisement.
 The limits are the point of it.
 
@@ -127,7 +139,8 @@ they end in the same order:
    GROUP that could not be stopped is handed back too - with its leader
    unreaped, because the number of that leader is what the group is
    identified by - and the end of the leader is never read as the end of the
-   group;
+   group. A group kill that SUCCEEDED is not a stopped group either: a group
+   that still holds a member that runs is handed back the same way;
 2. the group is given its BOUNDED TERMINATION PERIOD - the whole window,
    whatever the leader does;
 3. the pipes are given their bounded window - the drain grace for a run that

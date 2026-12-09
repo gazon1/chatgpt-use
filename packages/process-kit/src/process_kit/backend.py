@@ -35,11 +35,17 @@ __all__ = [
     "ChildState",
     "UnsupportedHost",
     "capabilities",
+    "group_alive",
     "sigchld_ignored",
 ]
 
 #: How long the wait of the escalation sleeps between two looks at the clock.
 _TICK = 0.01
+
+#: The states of a process that is dead and only waits to be reaped: a
+#: zombie, and the state a process gets when it cannot be waited for any
+#: more. Neither of them is running, and neither of them is a survivor.
+_DEAD_STATES = ("Z", "X")
 
 
 class ChildState(enum.Enum):
@@ -115,20 +121,26 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
             limits=(
                 "a descendant that leaves the group on its own is not stopped: "
                 "a group kill is not a containment mechanism",
-                "a successful group kill reaches at least one member of the group, "
-                "not every one of them",
-                "a member that changed its credentials may be beyond the caller's "
-                "rights, and the signal does not take: a group in which nothing "
-                "may be signalled is handed back to the caller, with its leader "
-                "unreaped",
+                "a group kill reaches at least one member the caller may signal, "
+                "and not every one of them: a member that changed its credentials "
+                "is not reached, and the group is asked about again - a group that "
+                "still holds a member that runs is handed back to the caller, with "
+                "its leader unreaped",
+                "the members of the group are looked for in /proc, and a member "
+                "this process may not see - another user, on a host with hidepid - "
+                "cannot be found: the group is then reported as stopped although "
+                "the member lives on",
                 "the group is asked to end with SIGTERM and the survivors are killed "
                 "with SIGKILL after the grace",
-                "the process that calls the library must not set SIGCHLD to SIG_IGN: "
-                "the kernel would reap the leader, and the ownership of the group "
-                "could not be proved",
+                "a process that set SIGCHLD to SIG_IGN is REFUSED before the child "
+                "is started: the kernel would reap the leader, and the ownership "
+                "of the group could not be proved",
                 "the process that calls the library must not set SA_NOCLDWAIT, and "
-                "must not reap the library's children itself: the ownership of the "
-                "group rests on the leader being waitable as our own child",
+                "must not reap the library's children itself: it is a precondition "
+                "that cannot be checked - the library cannot see the flag, and it "
+                "does not pretend to have refused a host it cannot recognise - and "
+                "the ownership of the group rests on the leader being waitable as "
+                "our own child",
             ),
         )
     if isinstance(strategy, DirectChildOnly):
@@ -140,12 +152,14 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
                 "the child is not waited for after the deadline",
                 "the signal is best effort: a child this user may not signal - a sudo "
                 "that became root - stays alive and is handed back to the caller",
-                "the process that calls the library must not set SIGCHLD to SIG_IGN: "
-                "the kernel would reap the child, and its exit status could not be "
-                "taken",
+                "a process that set SIGCHLD to SIG_IGN is REFUSED before the child "
+                "is started: the kernel would reap the child, and its exit status "
+                "could not be taken",
                 "the process that calls the library must not set SA_NOCLDWAIT, and "
-                "must not reap the library's children itself: the exit status of "
-                "the child could not be taken",
+                "must not reap the library's children itself: it is a precondition "
+                "that cannot be checked - the library cannot see the flag, and it "
+                "does not pretend to have refused a host it cannot recognise - and "
+                "the exit status of the child could not be taken",
             ),
         )
     raise ValueError(f"{strategy!r} is not a termination strategy")
@@ -308,6 +322,84 @@ def ours(proc: subprocess.Popen[Any]) -> bool:
     except (ChildProcessError, OSError):
         return False
     return True
+
+
+def group_alive(proc: subprocess.Popen[Any]) -> bool:
+    """Is the group this invocation owns still holding something that RUNS?
+
+    The group kill says that the signal was DELIVERED - to at least one
+    member the caller may signal - and not that every member took it. A
+    member that changed its credentials refuses the signal of the user that
+    started it, and the operating system says nothing about it: the kill
+    succeeds, the member lives on, and a group that was "stopped" is not
+    stopped at all. The end of the LEADER says nothing either - the members
+    that stayed in the group are still there, working or not.
+
+    So the question is not whether the signal went out; it is whether the
+    group still holds a member that is RUNNING. The kernel keeps the
+    members of a group in `/proc`: the state and the group of every process
+    are in its `stat` line, and a member of the group is a process whose
+    group is that number.
+
+    A member that is a ZOMBIE is dead - it only waits to be reaped - and a
+    zombie is not a survivor. The LEADER is not one either: it is the
+    caller's own child, the runner asks about it apart, and a leader that
+    is still running is not a member that outlived the group.
+
+    A `/proc` that cannot be read is not an answer: the group is then not
+    confirmed empty, and the caller keeps the handle rather than take a
+    group that nobody looked at for a group that was stopped.
+    """
+    pgid = proc.pid
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        # The members cannot be looked for, so the group cannot be
+        # confirmed empty: it is reported as alive, and nobody is told a
+        # group that was not looked at was stopped.
+        return True
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit() or int(name) == pgid:
+            # The leader is the runner's own child, and it is asked about
+            # apart: it is not a member that outlived the group.
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as handle:
+                line = handle.read()
+        except OSError:
+            # The process went away while the group was read: it is not a
+            # member that is still running.
+            continue
+        member = _member(line)
+        if member is None:
+            continue
+        state, group = member
+        if group != pgid or state in _DEAD_STATES:
+            continue
+        return True
+    return False
+
+
+def _member(line: bytes) -> tuple[str, int] | None:
+    """The state and the group of a process, from its `stat` line.
+
+    The line is `pid (name) state parent group ...`, and the name may hold
+    any character - a bracket among them - so the fields are read from
+    AFTER the last bracket, which is the one that closes the name. The
+    fields are the state, the parent and the group, in that order.
+    """
+    end = line.rfind(b")")
+    if end < 0:
+        return None
+    fields = line[end + 1 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        group = int(fields[2])
+    except ValueError:
+        return None
+    return fields[0].decode("ascii", "replace"), group
 
 
 def state(proc: subprocess.Popen[Any]) -> ChildState:
