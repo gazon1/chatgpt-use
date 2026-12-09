@@ -201,6 +201,12 @@ lost and never replaced by the leader's:
 - a leader that ended while the group did not is not a finished cleanup,
   and `stop_left_running` does not report a stopped group while the group
   is still there - whatever happened to the leader;
+- a handle that the SECOND stop made STALE is dropped: the handle comes back
+  when the first attempt to stop the group did not reach it, and the second
+  attempt - the hard one that settles the capture that did not finish - may
+  reach it. A handle about a group that is already stopped is not the
+  caller's to stop: it is dropped, and the leader is reaped, so a stopped
+  run leaves no zombie behind;
 - a group whose OWNERSHIP was lost is not a stopped group either: the
   leader is not waitable as our child any more, so the number the group is
   identified by may name another group. The group is left alone - reaching

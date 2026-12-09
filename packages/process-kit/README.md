@@ -521,6 +521,14 @@ The stops are idempotent: a stop that finds nothing to stop is not a
 failure, so the path that settles the group twice - the deadline and then
 the capture that did not finish - is the same path twice and not a race.
 
+And a handle that the SECOND stop made STALE is dropped. The handle comes
+back when the first attempt to stop the group did not reach it; the second
+attempt - the hard one that settles the capture that did not finish - may
+reach it, and then the group is stopped. A handle about a group that is
+already stopped is not the caller's to stop, so it is dropped, and the
+leader is reaped instead of being left behind as a zombie for the caller
+to clean up.
+
 ## The cleanup has a bound, and the bound is a number
 
 The windows the runner spends on its own - the termination window, the reap

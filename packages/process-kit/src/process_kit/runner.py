@@ -284,6 +284,30 @@ def _group_settled(proc: subprocess.Popen[Any], policy: ProcessPolicy) -> bool:
     return _group_empty(proc, BUDGETS.reap)
 
 
+def _stopped_now(proc: subprocess.Popen[Any], policy: ProcessPolicy, window: float) -> bool:
+    """Is the owned group STOPPED now - the leader ended AND nothing runs in it?
+
+    The handle that came back from the first attempt may be STALE: the
+    second attempt reached the group, and the group may be stopped now. The
+    two facts are asked apart: the leader has to have ENDED - without being
+    reaped, because its number is what the group is identified by - and the
+    group must hold nothing that RUNS.
+
+    The window is the one the cleanup has left: a group that was never
+    asked about still has the reap window, and a group that WAS asked about
+    has none. So the question is asked inside the bound the library
+    promises, and never outside it.
+    """
+    if window <= 0.0 or not isinstance(policy.strategy, OwnedProcessGroup):
+        return False
+    half = window / 2
+    if not _wait_ended(proc, half):
+        # The leader has not ended, or the ownership of it is lost: the
+        # group cannot be said to be stopped.
+        return False
+    return _group_empty(proc, max(0.0, window - half))
+
+
 def run(
     command: CommandSpec,
     policy: ProcessPolicy,
@@ -713,10 +737,11 @@ def _settle(
     """
     pipes = [pipe for pipe in (out, err) if pipe is not None]
     left: LeftRunning | None = None
+    window = 0.0
     if not finished:
         # WE stopped it. The child is stopped the way the strategy promised,
         # and a child that refused the signal is handed back instead of lost.
-        left = _stop_and_reap(proc, policy.strategy)
+        left, window = _stop_and_reap(proc, policy.strategy)
     # The child is gone. A DESCENDANT may still hold the pipe, so the
     # readers are given a bounded chance to reach EOF.
     complete = _drain(selector, pipes, _grace(policy, finished))
@@ -734,8 +759,20 @@ def _settle(
         # and the reap of the leader are where it was asked - and it is not
         # asked twice: the cleanup has ONE window for it, and the bound the
         # library promises is the bound of one.
-        if not reached or (finished and not _group_settled(proc, policy)):
+        if not reached:
             left = left or _hand_back(proc, policy.strategy)
+        elif finished:
+            if not _group_settled(proc, policy):
+                left = left or _hand_back(proc, policy.strategy)
+        elif left is not None and _stopped_now(proc, policy, window):
+            # The handle came back from the FIRST attempt, and the SECOND
+            # attempt reached the group: the handle may be STALE. A group
+            # that is stopped now - the leader has ended and nothing runs in
+            # it - is not the caller's to stop, so the handle is dropped and
+            # the leader is reaped HERE, and it does not stay behind as a
+            # zombie for the caller to clean up.
+            left = None
+            _reap_leader(proc)
     return left, complete, failed
 
 
@@ -1374,7 +1411,9 @@ def _wait_ended(proc: subprocess.Popen[Any], timeout: float) -> bool:
         time.sleep(0.001)
 
 
-def _stop_and_reap(proc: subprocess.Popen[Any], strategy: object) -> LeftRunning | None:
+def _stop_and_reap(
+    proc: subprocess.Popen[Any], strategy: object
+) -> tuple[LeftRunning | None, float]:
     """Stop the child, and hand it back when the stop did not take.
 
     A child that refused the signal is still running, and a child nobody
@@ -1390,6 +1429,13 @@ def _stop_and_reap(proc: subprocess.Popen[Any], strategy: object) -> LeftRunning
     back with its leader UNREAPED: the number of the leader is what the
     group is identified by, and a group that outlives the run is a group
     nobody owns.
+
+    It returns the HANDLE - None when nothing is left running - and the
+    window the cleanup still has for the LAST question about the group. A
+    group that was never asked about still has the whole reap window: the
+    cleanup may ask again, and the answer may say the handle is stale. A
+    group that WAS asked about has none: the question was asked, and the
+    window that asked it is gone.
     """
     reached = _stop(proc, strategy)
     if isinstance(strategy, OwnedProcessGroup):
@@ -1397,15 +1443,20 @@ def _stop_and_reap(proc: subprocess.Popen[Any], strategy: object) -> LeftRunning
             # The group may still hold members: the handle comes back, and
             # the leader stays unreaped - its number is what the group is
             # identified by, and the caller has to be able to stop it.
-            return _hand_back(proc, strategy)
+            #
+            # The group has NOT been asked about yet, so the reap window is
+            # still there: the cleanup may ask about the group once more,
+            # and a group that is stopped by then does not need the caller
+            # to stop it again.
+            return _hand_back(proc, strategy), BUDGETS.reap
         if _reap(proc, strategy):
-            return None
-        return _hand_back(proc, strategy)
+            return None, 0.0
+        return _hand_back(proc, strategy), 0.0
     # The direct child is ASKED once and never waited for: a child that died
     # anyway is gone, and one that is still there is the caller's.
     if _reap(proc, strategy):
-        return None
-    return _hand_back(proc, strategy)
+        return None, 0.0
+    return _hand_back(proc, strategy), 0.0
 
 
 def _reap(proc: subprocess.Popen[Any], strategy: object) -> bool:

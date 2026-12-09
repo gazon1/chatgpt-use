@@ -9,7 +9,7 @@
 ## What ADR 0010 changed here
 
 This ADR is the record of the decision as it was taken, and it is NOT
-rewritten: the history stays readable. Six of its decisions were changed
+rewritten: the history stays readable. Seven of its decisions were changed
 by **ADR 0010** (the synchronous supervisor, the owned process group, and
 no cgroup), and each of them says so where it is written:
 
@@ -34,6 +34,10 @@ no cgroup), and each of them says so where it is written:
   and the read is a snapshot - a member that forks while the read is made
   leaves a child the read cannot see - so only two looks in a row that find
   nothing running make the group empty.
+- a handle that the SECOND stop made STALE is dropped: the handle comes back
+  when the first attempt to stop the group did not reach it, and the second
+  attempt may reach it - then the group is stopped, and a handle about a
+  group that is already stopped is not the caller's to stop.
 
 ## Context
 

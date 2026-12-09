@@ -147,6 +147,13 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
   running make the group empty. A member that forked between the two looks
   is found by the second one, and the group comes back with the handle
   instead of being reported as stopped.
+- A handle that the SECOND stop made STALE is dropped. The handle comes back
+  when the first attempt to stop the group did not reach it, and the second
+  attempt - the hard one that settles the capture that did not finish - may
+  reach it: then the group is stopped, and a handle about a group that is
+  already stopped is not the caller's to stop. The handle is dropped and the
+  leader is reaped, so a stopped run does not leave a zombie behind for the
+  caller to clean up.
 - A cleanup that FAILED now makes a LAST ATTEMPT at the group the
   invocation owns: the group is asked to end once more - hard, and while
   the leader is still ours - because a leader that is gone is not a group

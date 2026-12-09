@@ -130,6 +130,15 @@ OUTLIVED_BY_ITS_GROUP = (
     "sys.stdout.write(str(p.pid)); sys.stdout.flush()"
 )
 
+#: A child that starts a descendant that holds the pipe, records its OWN
+#: pid and sleeps: the capture cannot finish while the descendant holds the
+#: pipe, and the child is still there to be stopped.
+CHILD_AND_HOLDER = (
+    "import os, subprocess, sys, time; "
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+    "open(sys.argv[1], 'w').write(str(os.getpid())); sys.stdout.flush(); time.sleep(30)"
+)
+
 
 def group_policy(
     *,
@@ -476,6 +485,15 @@ def _refuse(pid: int, sig: int) -> None:
 
 
 def test_the_direct_child_strategy_never_signals_a_group(tmp_path: Path) -> None:
+    """The DESCENDANT of a direct child survives the direct-child stop.
+
+    The direct-child strategy signs the DIRECT CHILD and nothing else: a
+    descendant that stayed in the child's group is not signalled, because
+    that group is not the library's - the child was not given a group of
+    its own, so it stayed in the caller's. A regression that gave the child
+    a fresh session, or that signed the group, would take the descendant
+    with it - and this is the test that says the descendant survives.
+    """
     pidfile = tmp_path / "pid"
     policy = ProcessPolicy(
         strategy=DirectChildOnly(),
@@ -1299,6 +1317,55 @@ def test_a_group_that_only_looked_empty_once_is_not_an_empty_group(
     monkeypatch.undo()
     assert stop_left_running(result.left_running) is True
     assert wait_gone(descendant)
+
+
+def test_a_handle_that_the_second_stop_made_stale_is_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The handle from the FIRST attempt may be STALE.
+
+    The first attempt to stop the group did not reach it, so the handle
+    came back with the run - and the second attempt reached it, and the
+    group is stopped. The handle is then about a group that is already
+    stopped: it is dropped, the leader is reaped, and no zombie is left
+    behind for the caller to clean up.
+
+    The first attempt is made to fail here, and the second one is left
+    alone: what is being checked is that the cleanup believes the facts it
+    has, and not that a signal failed once.
+    """
+    pidfile = tmp_path / "child.pid"
+    real = process_kit.backend.stop_group
+    graces: list[float] = []
+
+    def the_first_attempt_does_not_reach_the_group(
+        proc: subprocess.Popen[Any], grace: float
+    ) -> bool:
+        graces.append(grace)
+        if len(graces) == 1:
+            return False
+        return real(proc, grace)
+
+    monkeypatch.setattr(
+        process_kit.backend, "stop_group", the_first_attempt_does_not_reach_the_group
+    )
+    result = run(python(CHILD_AND_HOLDER, str(pidfile)), group_policy(timeout=0.5))
+    child = int(pidfile.read_text())
+    assert isinstance(result.outcome, TimedOut)
+    assert len(graces) >= 2, "the group was stopped once, and once is not enough"
+    assert result.left_running is None, "a handle for a stopped group was handed back"
+    assert not _in_the_table(child), "the leader stayed behind as a zombie"
+
+
+def _in_the_table(pid: int) -> bool:
+    """Is the pid still in the process table - a zombie is still in it."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            handle.read(1)
+    except OSError:
+        return False
+    return True
 
 
 def test_an_exception_in_the_supervisor_leaves_no_child_behind(
