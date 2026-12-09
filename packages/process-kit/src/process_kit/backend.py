@@ -130,6 +130,11 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
                 "this process may not see - another user, on a host with hidepid - "
                 "cannot be found: the group is then reported as stopped although "
                 "the member lives on",
+                "the members of the group are looked for in /proc, and the look is "
+                "a snapshot: a member that forks while the snapshot is taken "
+                "leaves a child the snapshot cannot see, so the group is asked "
+                "about twice, and only two looks in a row that find nothing "
+                "running make the group empty",
                 "the group is asked to end with SIGTERM and the survivors are killed "
                 "with SIGKILL after the grace",
                 "a process that set SIGCHLD to SIG_IGN is REFUSED before the child "
@@ -349,6 +354,12 @@ def group_alive(proc: subprocess.Popen[Any]) -> bool:
     A `/proc` that cannot be read is not an answer: the group is then not
     confirmed empty, and the caller keeps the handle rather than take a
     group that nobody looked at for a group that was stopped.
+
+    THE ANSWER IS A SNAPSHOT, and a snapshot can miss a member: a member
+    that forks WHILE the snapshot is taken leaves a child the snapshot
+    cannot see - a new pid lands in the middle of the range, and the walk
+    has already passed it. So the caller asks the group TWICE, and only two
+    looks in a row that find nothing running make the group empty.
     """
     pgid = proc.pid
     try:

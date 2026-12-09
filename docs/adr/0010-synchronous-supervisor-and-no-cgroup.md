@@ -191,6 +191,13 @@ lost and never replaced by the leader's:
   is dead and is not a survivor, and a member this process may not SEE -
   another user, on a host with `hidepid` - cannot be found: that is a limit
   of the report and not a checked one;
+- the look of the group is a SNAPSHOT, and a snapshot can MISS a member: the
+  members are read out of `/proc`, and a member that forks while the read is
+  made leaves a child the read cannot see - a new pid lands in the middle of
+  the range, and the walk has already passed it. So the group that looked
+  empty is asked about AGAIN, and only two looks in a row that find nothing
+  running make the group empty. A group that is not confirmed empty is not a
+  stopped group, whatever the leader did;
 - a leader that ended while the group did not is not a finished cleanup,
   and `stop_left_running` does not report a stopped group while the group
   is still there - whatever happened to the leader;

@@ -428,3 +428,26 @@ def test_the_members_of_the_group_are_found_while_they_run(tmp_path: Path) -> No
         assert backend.group_alive(proc) is False, "the group was not empty"
     finally:
         stop_the_tree(proc)
+
+
+def test_the_look_of_the_group_is_a_fresh_snapshot_every_time(tmp_path: Path) -> None:
+    """Every look reads `/proc` again, so the answer is the state NOW.
+
+    The look of the group is a SNAPSHOT, and a snapshot that was kept
+    would miss a member that forked after it was taken. So every look
+    reads the members again: a member that is there is found, and a
+    member that is gone - a zombie, which only waits to be reaped - is
+    not a member that runs and is not found any more.
+    """
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        child = wait_for_pid(base)
+        assert backend.group_alive(proc) is True, "the member was not found"
+        os.kill(child, signal.SIGKILL)
+        stop = time.monotonic() + 5.0
+        while backend.group_alive(proc) and time.monotonic() < stop:
+            time.sleep(0.02)
+        assert backend.group_alive(proc) is False, "the member was found after it died"
+    finally:
+        stop_the_tree(proc)

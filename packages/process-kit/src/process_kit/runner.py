@@ -103,6 +103,13 @@ comes back with the error, and the leader stays UNREAPED: its number is
 what the group is identified by, and a group that outlives the run is a
 group nobody owns.
 
+AN EMPTY GROUP IS ASKED ABOUT TWICE. The members of the group are read out
+of `/proc`, and the read is a SNAPSHOT: a member that forks while the read
+is made leaves a child the read cannot see. So a group that looks empty is
+asked about again, and only two looks in a row that find nothing running
+make the group empty - and a group that is not confirmed empty is not a
+stopped group, whatever the leader did.
+
 THE EXIT STATUS IS THE CHILD'S OWN, OR IT IS NOTHING. The status is taken
 from the operating system with `waitpid`, and not with `Popen.wait()` or
 `Popen.poll()`: when the child has been reaped by somebody else, CPython
@@ -227,12 +234,39 @@ def _group_empty(proc: subprocess.Popen[Any], timeout: float) -> bool:
 
     The wait is BOUNDED: a member that cannot be signalled does not end,
     and a wait that could run for ever is not a wait.
+
+    THE ANSWER IS TAKEN TWICE, because the look is a SNAPSHOT. The members
+    are read out of `/proc`, and a member that forks WHILE the snapshot is
+    taken leaves a child the snapshot cannot see: a new pid lands in the
+    middle of the range, and the walk has already passed it. So a group
+    that looks empty is asked about AGAIN, a tick later, and only TWO looks
+    in a row that find nothing running make the group empty. A member that
+    forked between the two looks is found by the second one - and a child
+    that is not running any more is not a survivor, so the second look
+    answers about what is left.
+
+    A look that found a member is not remembered: the group is asked about
+    until it looks empty twice, and the answer is not given while the
+    window lasts.
     """
     stop = _now() + timeout
+    empty = False
     while True:
-        if not backend.group_alive(proc):
+        if backend.group_alive(proc):
+            # Something is still running in the group: the answer is not
+            # given, and the next look has to find the group empty twice.
+            empty = False
+        elif empty:
+            # Two looks in a row found nothing running: the group is empty.
             return True
+        else:
+            # The first look found nothing: it is asked again, because the
+            # look is a snapshot and a snapshot can miss a member that
+            # forked while it was taken.
+            empty = True
         if _now() >= stop:
+            # The window is over, and the group was NOT seen empty twice: it
+            # is not confirmed empty, and it is not called empty.
             return False
         time.sleep(_GROUP_TICK)
 
@@ -1408,10 +1442,14 @@ def _reap(proc: subprocess.Popen[Any], strategy: object) -> bool:
         # is asked once, and the answer is the answer at that moment.
         return _gone(proc)
     stop = _now() + BUDGETS.reap
+    # The group is asked about AFTER the leader is gone, and the question
+    # takes TWO looks: the room for them is taken out of the window the
+    # leader is given, so the whole stage still fits in the reap window.
+    reserve = 2 * _GROUP_TICK
     while True:
         if _gone(proc):
             break
-        if _now() >= stop:
+        if _now() >= stop - reserve:
             return False
         time.sleep(0.001)
     # The leader is gone, and the GROUP is a different question: the members

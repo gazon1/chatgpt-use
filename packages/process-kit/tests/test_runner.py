@@ -1252,6 +1252,55 @@ def test_a_group_that_outlived_a_finished_run_is_not_a_stopped_group(
     assert wait_gone(descendant)
 
 
+def test_a_group_that_only_looked_empty_once_is_not_an_empty_group(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A snapshot can miss a member, so the group is asked about TWICE.
+
+    The members of the group are read out of `/proc`, and the read is a
+    SNAPSHOT: a member that forks while the snapshot is taken leaves a
+    child the snapshot cannot see - a new pid lands in the middle of the
+    range, and the walk has already passed it. So the FIRST look is made
+    to answer the way such a snapshot answers - "nothing runs" - and the
+    runner has to ask AGAIN: the second look finds the member that is
+    still there, so the group is not empty, and it comes back with the
+    handle instead of being reported as stopped.
+
+    The member is not stopped here either: the group kill is swallowed by
+    the test, so what is being checked is the QUESTION, not the kill.
+    """
+    pidfile = tmp_path / "descendant.pid"
+    monkeypatch.setattr(os, "killpg", _swallow_the_kill)
+    real = process_kit.backend.group_alive
+    looks: list[subprocess.Popen[Any]] = []
+
+    def the_first_look_misses_the_member(proc: subprocess.Popen[Any]) -> bool:
+        looks.append(proc)
+        if len(looks) == 1:
+            # The answer of a snapshot that missed the member.
+            return False
+        return real(proc)
+
+    monkeypatch.setattr(process_kit.backend, "group_alive", the_first_look_misses_the_member)
+    result = run(
+        python(LEADER_DIES_AND_DESCENDANT_SURVIVES, str(pidfile)),
+        group_policy(timeout=0.5),
+    )
+    descendant = int(pidfile.read_text())
+    assert isinstance(result.outcome, TimedOut)
+    assert len(looks) >= 2, "the group was asked about once, and once is not enough"
+    assert result.left_running is not None
+    assert result.left_running.stands_for_group
+    assert result.stopped is False, "a group that still holds a member was stopped"
+    assert alive(descendant), "a member the first look missed was lost"
+    # The handle keeps the ability to try again: the caller stops the group
+    # for real, and the descendant dies with it.
+    monkeypatch.undo()
+    assert stop_left_running(result.left_running) is True
+    assert wait_gone(descendant)
+
+
 def test_an_exception_in_the_supervisor_leaves_no_child_behind(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

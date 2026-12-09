@@ -144,6 +144,13 @@ dead and is not a survivor, and a member this process may not SEE - another
 user, on a host with `hidepid` - cannot be found at all: that is a limit of
 the report, and not a checked one.
 
+THE LOOK IS A SNAPSHOT, AND A SNAPSHOT CAN MISS A MEMBER: the members are
+read out of `/proc`, and a member that forks while the read is made leaves
+a child the read cannot see - a new pid lands in the middle of the range,
+and the walk has already passed it. So the group is asked about TWICE, and
+only two looks in a row that find nothing running make the group empty. A
+member that forked between the two looks is found by the second one.
+
 `stop_left_running` answers about BOTH, and it says `True` only when
 everything the handle holds is gone. A group that could not be reached is
 not a stopped group - whatever happened to the leader - so the answer is

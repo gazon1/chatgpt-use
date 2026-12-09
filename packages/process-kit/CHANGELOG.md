@@ -139,6 +139,14 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
   survivor, and a member this process may not SEE - another user, on a host
   with `hidepid` - cannot be found: that is a limit of the report and not a
   checked one.
+- The look of the group is a SNAPSHOT, and a snapshot can MISS a member: the
+  members are read out of `/proc`, and a member that forks while the read is
+  made leaves a child the read cannot see - a new pid lands in the middle of
+  the range, and the walk has already passed it. So the group that looked
+  empty is asked about AGAIN, and only two looks in a row that find nothing
+  running make the group empty. A member that forked between the two looks
+  is found by the second one, and the group comes back with the handle
+  instead of being reported as stopped.
 - A cleanup that FAILED now makes a LAST ATTEMPT at the group the
   invocation owns: the group is asked to end once more - hard, and while
   the leader is still ours - because a leader that is gone is not a group
