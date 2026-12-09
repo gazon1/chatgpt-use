@@ -197,7 +197,22 @@ lost and never replaced by the leader's:
   the range, and the walk has already passed it. So the group that looked
   empty is asked about AGAIN, and only two looks in a row that find nothing
   running make the group empty. A group that is not confirmed empty is not a
-  stopped group, whatever the leader did;
+  stopped group, whatever the leader did. A HARD STOP goes out between the
+  two looks - while the ownership can still be proved, and ONCE, because
+  stopping the group again says nothing the first stop did not - and that
+  is what catches the child a look could not see. The look is still a look
+  and not a proof: a member that forks after that stop can still leave a
+  child the last look cannot see. A process group is not a containment
+  mechanism, and the promise is the narrow honest one - the group is not
+  left behind on purpose, and a group that could not be stopped comes back
+  to the caller with its handle;
+- the group is settled on EVERY ending, and not only on the bad ones: a run
+  that finished on its own and whose capture was complete may still own a
+  member - a descendant that closed the pipes it inherited and went on
+  working - and a group that outlives the run is a group nobody owns. So
+  the owned group is settled after the capture, whether the capture
+  finished or not, and the direct-child strategy owns no group and asks
+  nothing;
 - a leader that ended while the group did not is not a finished cleanup,
   and `stop_left_running` does not report a stopped group while the group
   is still there - whatever happened to the leader;

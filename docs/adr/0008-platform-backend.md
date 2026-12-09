@@ -9,7 +9,7 @@
 ## What ADR 0010 changed here
 
 This ADR is the record of the decision as it was taken, and it is NOT
-rewritten: the history stays readable. Seven of its decisions were changed
+rewritten: the history stays readable. Eight of its decisions were changed
 by **ADR 0010** (the synchronous supervisor, the owned process group, and
 no cgroup), and each of them says so where it is written:
 
@@ -33,7 +33,16 @@ no cgroup), and each of them says so where it is written:
 - an EMPTY group is asked about TWICE: the members are read out of `/proc`,
   and the read is a snapshot - a member that forks while the read is made
   leaves a child the read cannot see - so only two looks in a row that find
-  nothing running make the group empty.
+  nothing running make the group empty. **Amended by ADR 0010:** a HARD STOP
+  goes out between the two looks - while the ownership can still be proved -
+  and it is what catches the child a look could not see. The look is still a
+  look and not a proof, and a process group is not a containment mechanism.
+- the group is settled on EVERY ending, and not only on the bad ones.
+  **Amended by ADR 0010:** a run that finished on its own may still own a
+  member - a descendant that closed the pipes it inherited and went on
+  working - and a group that outlives the run is a group nobody owns. So the
+  owned group is settled after the capture, whether the capture finished or
+  not.
 - a handle that the SECOND stop made STALE is dropped: the handle comes back
   when the first attempt to stop the group did not reach it, and the second
   attempt may reach it - then the group is stopped, and a handle about a
@@ -153,15 +162,19 @@ they end in the same order:
    whatever the leader does;
 3. the pipes are given their bounded window - the drain grace for a run that
    finished on its own, nothing for a run that was stopped;
-4. the group that outlived the child is settled, if the capture did not
-   finish - and the second contact is the HARD STOP, because the first one
-   already spent the grace;
+4. the group that outlived the child is settled - and the second contact is
+   the HARD STOP, because the first one already spent the grace.
+   **Amended by ADR 0010:** the group is settled whether the capture
+   finished or not - a descendant that closed the pipes it inherited and
+   went on working belongs to this invocation too;
 5. the leader is reaped LAST, while its number, and the group it leads, are
    still ours.
 
 The stops are idempotent: a stop that finds nothing to stop is not a
 failure, so the path that settles the group twice - the deadline and then the
 capture that did not finish - is the same path twice and not a race.
+**Amended by ADR 0010:** the successful exit settles the group once, and it
+settles it the same way.
 
 A CONTEXT EXIT IS ONE OF THE ENDINGS, not a way around them. The exception
 that broke the run is the one that travels to the caller, and the cleanup on

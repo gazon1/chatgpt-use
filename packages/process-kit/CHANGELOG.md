@@ -146,7 +146,22 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
   empty is asked about AGAIN, and only two looks in a row that find nothing
   running make the group empty. A member that forked between the two looks
   is found by the second one, and the group comes back with the handle
-  instead of being reported as stopped.
+  instead of being reported as stopped. The two looks are separated by a
+  HARD STOP - it goes out while the ownership can still be proved, and it
+  goes out ONCE - and that is what catches the child that neither look
+  could see. The look is still a look and not a proof: a member that forks
+  after that stop can still leave a child the last look cannot see. A
+  process group is not a containment mechanism, and the promise is the
+  narrow honest one - the group is not left behind on purpose, and a group
+  that could not be stopped comes back with its handle.
+- The group that outlived a SUCCESSFUL run is settled now. The capture
+  finished and the child exited on its own, and the group was left alone: a
+  descendant that closed the pipes it inherited and went on working
+  outlived the run that started it, and nobody held the handle to it. The
+  owned group is settled after the capture on EVERY ending - the deadline,
+  the capture that did not finish, and the successful exit - and a group
+  that could not be stopped comes back with its handle and its leader
+  unreaped.
 - A handle that the SECOND stop made STALE is dropped. The handle comes back
   when the first attempt to stop the group did not reach it, and the second
   attempt - the hard one that settles the capture that did not finish - may

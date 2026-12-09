@@ -139,6 +139,26 @@ CHILD_AND_HOLDER = (
     "open(sys.argv[1], 'w').write(str(os.getpid())); sys.stdout.flush(); time.sleep(30)"
 )
 
+#: The same child, and it records the pid of the DESCENDANT as well: the
+#: test that uses it has to know that the descendant is gone, and not only
+#: that the leader was reaped.
+CHILD_AND_HOLDER_PIDS = (
+    "import os, subprocess, sys, time; "
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+    "open(sys.argv[1], 'w').write(str(os.getpid()) + ' ' + str(p.pid)); "
+    "sys.stdout.flush(); time.sleep(30)"
+)
+
+#: A child that starts a descendant that closed BOTH pipes it inherited,
+#: and exits: the capture finishes, and the descendant is still there -
+#: working, and holding nothing.
+SILENT_DESCENDANT = (
+    "import subprocess, sys; "
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+    "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+    "open(sys.argv[1], 'w').write(str(p.pid)); sys.stdout.flush()"
+)
+
 
 def group_policy(
     *,
@@ -540,6 +560,27 @@ def test_the_owned_group_takes_the_descendant_that_held_the_pipe() -> None:
     assert wait_gone(pid), "the descendant outlived the run that started it"
 
 
+def test_the_owned_group_takes_the_descendant_that_closed_the_pipes(
+    tmp_path: Path,
+) -> None:
+    """The capture finishing does not leave the group behind.
+
+    The child ended on its own, and the descendant that outlived it closed
+    the pipes it inherited - so the capture finished, and the run was over.
+    But the descendant belongs to the group this invocation owns, and a
+    group that outlives the run is a group nobody owns: the caller has no
+    handle to it and cannot stop it. So the group is settled before the
+    run returns, and the descendant does not outlive the run that started
+    it.
+    """
+    pidfile = tmp_path / "pid"
+    result = run(python(SILENT_DESCENDANT, str(pidfile)), group_policy(timeout=5.0))
+    descendant = int(pidfile.read_text())
+    assert isinstance(result.outcome, Exited)
+    assert result.left_running is None, "a group that was stopped was handed back"
+    assert wait_gone(descendant), "the descendant outlived the run that started it"
+
+
 def test_the_direct_child_strategy_leaves_that_descendant_alone() -> None:
     policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=None, streams=StreamMode.CAPTURED)
     result = run(python(HOLDER), policy)
@@ -789,6 +830,12 @@ def test_the_finalization_is_one_ordered_sequence_of_real_operations(
     The group is asked to end, the survivors are killed, and the leader is
     reaped LAST - while its number, and the group it leads, are still ours.
     Every signal goes out right after the ownership was proved.
+
+    The group is killed TWICE: once by the escalation, and once by the hard
+    stop that goes out BETWEEN the two looks at the members of the group.
+    That hard stop is what catches the child a look cannot see - a member
+    that forks while the look is taken leaves a child the look never sees -
+    and it is the reason the second look is worth taking at all.
     """
     events = _record_the_backend(monkeypatch)
     began = time.monotonic()
@@ -797,7 +844,7 @@ def test_the_finalization_is_one_ordered_sequence_of_real_operations(
 
     assert isinstance(result.outcome, IncompleteCapture)
     signals = [sig for name, sig in events if name == "signal"]
-    assert signals == [signal.SIGTERM, signal.SIGKILL]
+    assert signals == [signal.SIGTERM, signal.SIGKILL, signal.SIGKILL]
     for index, event in enumerate(events):
         if event[0] == "signal":
             assert events[index - 1] == ("ours", True), "a signal went out without the ownership"
@@ -1042,6 +1089,16 @@ def _refuse_the_group(pgid: int, sig: int) -> None:
     raise PermissionError(1, "operation not permitted")
 
 
+def _refuse_the_child(pid: int, sig: int) -> None:
+    """The signal the operating system refuses to deliver to the child.
+
+    The group kill is refused AND the child itself cannot be signalled:
+    the leader is still there when the run ends, so the handle stands for
+    the CHILD and not for the group.
+    """
+    raise PermissionError(1, "operation not permitted")
+
+
 def _refuse_the_kill(pgid: int, sig: int) -> None:
     """The SIGKILL the operating system refuses, and the SIGTERM it does not.
 
@@ -1110,8 +1167,15 @@ def test_a_leader_that_is_alive_is_not_a_group_that_outlived_it(
     The leader is still there - the group could not be signalled, and the
     leader took no signal either - so the handle is the CHILD, and the group
     it leads is stopped with it.
+
+    Both signals are refused here: the group kill AND the signal that goes
+    to the child itself as a last resort. A child that took the last
+    resort is gone, and a group that holds nothing that runs is a group
+    that is stopped - so a leader that is really still there is what makes
+    the handle stand for the child.
     """
     monkeypatch.setattr(os, "killpg", _refuse_the_group)
+    monkeypatch.setattr(os, "kill", _refuse_the_child)
     result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
     assert isinstance(result.outcome, TimedOut)
     assert result.left_running is not None
@@ -1319,6 +1383,46 @@ def test_a_group_that_only_looked_empty_once_is_not_an_empty_group(
     assert wait_gone(descendant)
 
 
+def test_the_group_is_hard_stopped_between_the_two_looks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The hard stop BETWEEN the looks is what makes the second look worth taking.
+
+    A look at the members of the group is a SNAPSHOT: a member that forks
+    while the look is taken leaves a child the look cannot see - a new pid
+    lands in the middle of the range, and the walk has already passed it.
+    Two looks in a row are not a proof either: the member that forks while
+    the SECOND look is taken leaves a child that look cannot see as well.
+
+    So the group is hard stopped between the two looks, and that stop is
+    what catches the child the look could not see: it is killed before the
+    next look has to find it. The order of the two is the contract, and
+    it is checked here as it happens.
+    """
+    events: list[str] = []
+    real_group_alive = process_kit.backend.group_alive
+    real_killpg = os.killpg
+
+    def _group_alive(proc: subprocess.Popen[Any]) -> bool:
+        events.append("look")
+        return real_group_alive(proc)
+
+    def _killpg(pgid: int, sig: int) -> None:
+        events.append(f"signal {sig}")
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(process_kit.backend, "group_alive", _group_alive)
+    monkeypatch.setattr(os, "killpg", _killpg)
+    result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
+    assert isinstance(result.outcome, TimedOut)
+    looks = [index for index, event in enumerate(events) if event == "look"]
+    assert len(looks) >= 2, f"the group was asked about once: {events}"
+    between = events[looks[0] + 1 : looks[1]]
+    assert f"signal {signal.SIGKILL}" in between, (
+        f"the group was not stopped between the two looks: {events}"
+    )
+
+
 def test_a_handle_that_the_second_stop_made_stale_is_dropped(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1334,6 +1438,12 @@ def test_a_handle_that_the_second_stop_made_stale_is_dropped(
     The first attempt is made to fail here, and the second one is left
     alone: what is being checked is that the cleanup believes the facts it
     has, and not that a signal failed once.
+
+    And the DESCENDANT is checked too: the handle is dropped because the
+    group is stopped, and a group that is stopped is a group whose members
+    are gone. A test that only looked at the leader would pass even when
+    the descendant was left running - which is the one thing the handle
+    was dropped for.
     """
     pidfile = tmp_path / "child.pid"
     real = process_kit.backend.stop_group
@@ -1350,12 +1460,13 @@ def test_a_handle_that_the_second_stop_made_stale_is_dropped(
     monkeypatch.setattr(
         process_kit.backend, "stop_group", the_first_attempt_does_not_reach_the_group
     )
-    result = run(python(CHILD_AND_HOLDER, str(pidfile)), group_policy(timeout=0.5))
-    child = int(pidfile.read_text())
+    result = run(python(CHILD_AND_HOLDER_PIDS, str(pidfile)), group_policy(timeout=0.5))
+    child, descendant = (int(part) for part in pidfile.read_text().split())
     assert isinstance(result.outcome, TimedOut)
     assert len(graces) >= 2, "the group was stopped once, and once is not enough"
     assert result.left_running is None, "a handle for a stopped group was handed back"
     assert not _in_the_table(child), "the leader stayed behind as a zombie"
+    assert wait_gone(descendant), "the descendant outlived the group that was stopped"
 
 
 def _in_the_table(pid: int) -> bool:
@@ -1803,22 +1914,29 @@ def test_the_deadline_is_looked_at_before_the_child_is_polled(
     assert events.index("killpg") < first_poll
 
 
-def test_a_child_that_finished_is_never_signalled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A child that ended on its own keeps its number to itself.
+def test_a_finished_run_still_settles_the_group_it_owns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run that ended on its own does not leave the group it owns behind.
 
-    The runner polled it, so the operating system may hand its number to
-    somebody else - and the runner must not signal a number it has already
-    given away.
+    The group is identified by the leader's number, and the leader is not
+    reaped before the cleanup is done - so the number is still ours when
+    the group is settled, and every signal goes out right after the
+    ownership was proved. A group that outlives the run is a group nobody
+    owns, and that is the one thing the library must not leave behind.
     """
-    events: list[str] = []
-    _record_the_loop(monkeypatch, events)
+    events = _record_the_backend(monkeypatch)
     result = run(
         CommandSpec("/bin/true"),
         group_policy(timeout=30.0, streams=StreamMode.INHERITED),
     )
     assert isinstance(result.outcome, Exited)
     assert result.returncode == 0
-    assert "killpg" not in events
+    signals = [sig for name, sig in events if name == "signal"]
+    assert signals, "the group the run owns was not settled"
+    for index, event in enumerate(events):
+        if event[0] == "signal":
+            assert events[index - 1] == ("ours", True), "a signal went out without the ownership"
 
 
 def test_a_child_that_died_on_its_own_is_not_signalled(

@@ -103,12 +103,29 @@ comes back with the error, and the leader stays UNREAPED: its number is
 what the group is identified by, and a group that outlives the run is a
 group nobody owns.
 
-AN EMPTY GROUP IS ASKED ABOUT TWICE. The members of the group are read out
-of `/proc`, and the read is a SNAPSHOT: a member that forks while the read
-is made leaves a child the read cannot see. So a group that looks empty is
-asked about again, and only two looks in a row that find nothing running
-make the group empty - and a group that is not confirmed empty is not a
-stopped group, whatever the leader did.
+AN EMPTY GROUP IS ASKED ABOUT TWICE, AND STOPPED IN BETWEEN. The members of
+the group are read out of `/proc`, and the read is a SNAPSHOT: a member
+that forks while the read is made leaves a child the read cannot see. So a
+group that looks empty is asked about again, and only two looks in a row
+that find nothing running make the group empty - and a group that is not
+confirmed empty is not a stopped group, whatever the leader did.
+
+A HARD STOP goes out between the two looks, and that is what catches the
+child a look could not see: it is killed before the next look has to find
+it. The hard stop goes out while the OWNERSHIP can still be proved, and it
+goes out ONCE - stopping the group again says nothing the first stop did
+not. The look is still a look and not a proof: a member that forks after
+that stop can still leave a child the last look cannot see. A process
+group is not a containment mechanism, and the promise is the narrow honest
+one - the group is not left behind on purpose, and a group that could not
+be stopped comes back to the caller with its handle.
+
+THE GROUP IS SETTLED ON EVERY ENDING, AND NOT ONLY ON THE BAD ONES. A run
+that finished on its own may still own a member: a descendant that closed
+the pipes it inherited and went on working belongs to this invocation, and
+a group that outlives the run is a group nobody owns. So the owned group is
+settled after the capture - whether the capture finished or not - and the
+direct-child strategy owns no group and asks nothing.
 
 THE EXIT STATUS IS THE CHILD'S OWN, OR IT IS NOTHING. The status is taken
 from the operating system with `waitpid`, and not with `Popen.wait()` or
@@ -222,8 +239,8 @@ def _now() -> float:
     return time.monotonic()
 
 
-def _group_empty(proc: subprocess.Popen[Any], timeout: float) -> bool:
-    """Is the owned group free of members that are still RUNNING?
+def _group_stopped(proc: subprocess.Popen[Any], window: float) -> bool:
+    """Is the owned group STOPPED - and is that an answer we may give?
 
     The stop of the group says that the signal went out; it does not say
     that every member took it - a member that changed its credentials
@@ -245,13 +262,33 @@ def _group_empty(proc: subprocess.Popen[Any], timeout: float) -> bool:
     that is not running any more is not a survivor, so the second look
     answers about what is left.
 
+    AND THE GROUP IS HARD STOPPED BETWEEN THE TWO LOOKS, which is what
+    makes the second look worth taking. Two looks are not a proof either:
+    the member that forks while the SECOND look is taken leaves a child
+    that look cannot see as well. The hard stop that follows a look catches
+    the child the look could not see - it is killed before the next look
+    has to find it - so a member that forks while the look is taken cannot
+    leave a child behind. The group is asked about, stopped hard, asked
+    about again, and only two looks in a row that find nothing running,
+    with a hard stop between them, make the group stopped.
+
+    The hard stop goes out only while the OWNERSHIP can be proved: a
+    leader we cannot ask about is a leader whose number may be somebody
+    else's by now, and the group is then left alone - and it is not called
+    stopped either. A lost ownership is not a cleanup that finished.
+
     A look that found a member is not remembered: the group is asked about
     until it looks empty twice, and the answer is not given while the
     window lasts.
     """
-    stop = _now() + timeout
+    stop = _now() + window
     empty = False
+    stopped = False
     while True:
+        if not _ours(proc):
+            # The ownership is LOST: the group may be another group's by
+            # now, so it is not reached for, and it is not called stopped.
+            return False
         if backend.group_alive(proc):
             # Something is still running in the group: the answer is not
             # given, and the next look has to find the group empty twice.
@@ -264,6 +301,13 @@ def _group_empty(proc: subprocess.Popen[Any], timeout: float) -> bool:
             # look is a snapshot and a snapshot can miss a member that
             # forked while it was taken.
             empty = True
+        if not stopped:
+            # The HARD STOP between the two looks is what catches the child
+            # a look could not see: it is killed here, before the next look
+            # has to find it. It goes out ONCE - the group is stopped, and
+            # stopping it again says nothing that the first one did not.
+            _kill_group(proc, 0.0)
+            stopped = True
         if _now() >= stop:
             # The window is over, and the group was NOT seen empty twice: it
             # is not confirmed empty, and it is not called empty.
@@ -272,16 +316,19 @@ def _group_empty(proc: subprocess.Popen[Any], timeout: float) -> bool:
 
 
 def _group_settled(proc: subprocess.Popen[Any], policy: ProcessPolicy) -> bool:
-    """Is the group this run owns free of members that are still running?
+    """Is the group this run owns STOPPED, and is that ours to say?
 
     The direct-child strategy owns no group, so the question is not asked
     at all: there is nothing to ask about, and a descendant that the direct
     child strategy leaves alone is a documented limit, not a group that
-    outlived the run.
+    outlived the run. The group strategy asks it, and the answer is the
+    group's and not the leader's: the group is confirmed empty - with a
+    hard stop between the two looks - or it is not stopped, and the caller
+    keeps the handle.
     """
     if not isinstance(policy.strategy, OwnedProcessGroup):
         return True
-    return _group_empty(proc, BUDGETS.reap)
+    return _group_stopped(proc, BUDGETS.reap)
 
 
 def _stopped_now(proc: subprocess.Popen[Any], policy: ProcessPolicy, window: float) -> bool:
@@ -305,7 +352,7 @@ def _stopped_now(proc: subprocess.Popen[Any], policy: ProcessPolicy, window: flo
         # The leader has not ended, or the ownership of it is lost: the
         # group cannot be said to be stopped.
         return False
-    return _group_empty(proc, max(0.0, window - half))
+    return _group_stopped(proc, max(0.0, window - half))
 
 
 def run(
@@ -506,7 +553,7 @@ def stop_left_running(child: LeftRunning) -> bool:
             # group cannot be said to be stopped, and the leader stays
             # UNREAPED so the caller can try again.
             return False
-        if not _group_empty(process, BUDGETS.reap):
+        if not _group_stopped(process, BUDGETS.reap):
             # The group still holds a member that RUNS: the signal went out,
             # and a member that could not be signalled is still there. The
             # leader stays UNREAPED - its number is what the group is
@@ -773,6 +820,21 @@ def _settle(
             # zombie for the caller to clean up.
             left = None
             _reap_leader(proc)
+    elif finished and isinstance(policy.strategy, OwnedProcessGroup):
+        # The capture FINISHED, and the group this invocation owns may
+        # still hold a member: a descendant that closed the pipes it
+        # inherited and went on working belongs to this invocation, and a
+        # group that outlives the run is a group nobody owns. So the group
+        # is settled here as well - the leftover is asked to end, and a
+        # group that could not be stopped comes back with the handle, and
+        # its leader stays unreaped, because its number is what the group is
+        # identified by.
+        reached = _stop_the_rest(proc, policy, selector, pipes, _rest_grace(policy, finished))
+        # A group that could not be REACHED is the caller's, and so is a
+        # group that was reached and still holds a member that runs. The
+        # second question is not asked when the first one already said no.
+        if not reached or not _group_settled(proc, policy):
+            left = left or _hand_back(proc, policy.strategy)
     return left, complete, failed
 
 
@@ -857,7 +919,7 @@ def _recover(proc: subprocess.Popen[Any], strategy: object) -> LeftRunning | Non
             # WITHOUT reaping it, because a reaped leader's number is what
             # the group is identified by - and the group is asked about
             # before that number is released.
-            if _wait_ended(proc, BUDGETS.reap) and _group_empty(proc, BUDGETS.reap):
+            if _wait_ended(proc, BUDGETS.reap) and _group_stopped(proc, BUDGETS.reap):
                 # The group is empty and the leader has ended: the leader
                 # is reaped here, and its number is released. The answer of
                 # the reap is not asked about - the ownership was proved a
@@ -1228,6 +1290,13 @@ def _stop_the_rest(
     rather than believe the cleanup finished.
     """
     if isinstance(policy.strategy, OwnedProcessGroup):
+        if not backend.group_alive(proc):
+            # Nothing of ours is RUNNING in the group: there is nothing to
+            # stop, and nothing left running either. The grace is not paid
+            # for a group that is not there - a run that ends cleanly does
+            # not wait for a group that has nothing in it.
+            _drain(selector, pipes, BUDGETS.tail)
+            return True
         reached = _kill_group(proc, grace)
         _drain(selector, pipes, BUDGETS.tail)
         return reached
@@ -1494,9 +1563,10 @@ def _reap(proc: subprocess.Popen[Any], strategy: object) -> bool:
         return _gone(proc)
     stop = _now() + BUDGETS.reap
     # The group is asked about AFTER the leader is gone, and the question
-    # takes TWO looks: the room for them is taken out of the window the
-    # leader is given, so the whole stage still fits in the reap window.
-    reserve = 2 * _GROUP_TICK
+    # takes TWO looks and a hard stop between them: the room for them is
+    # taken out of the window the leader is given, so the whole stage still
+    # fits in the reap window.
+    reserve = 3 * _GROUP_TICK
     while True:
         if _gone(proc):
             break
@@ -1508,7 +1578,7 @@ def _reap(proc: subprocess.Popen[Any], strategy: object) -> bool:
     # credentials refuses the signal - and the end of the leader says
     # nothing about them. So the group is asked about apart, and it is given
     # what is left of the window to empty itself.
-    return _group_empty(proc, max(0.0, stop - _now()))
+    return _group_stopped(proc, max(0.0, stop - _now()))
 
 
 def _grace(policy: ProcessPolicy, finished: bool) -> float:

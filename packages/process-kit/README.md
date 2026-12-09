@@ -412,12 +412,26 @@ changes its process group leaves the group and is not stopped, and the
 library says so in `capabilities().limits` and here rather than in one
 footnote.
 
-The owned group is stopped twice over: when the deadline arrives, and when
-the capture did not finish after the drain grace. A descendant that held the
-pipe open does not outlive the run that started it. The direct-child
-strategy never signals a group, so a descendant that holds the pipe open
-keeps running there - that is the promise of that strategy, and not an
-oversight.
+The owned group is settled on EVERY ending: when the deadline arrives, when
+the capture did not finish after the drain grace, and when the run finished
+on its own and the capture was complete. A descendant that held the pipe
+open does not outlive the run that started it, and neither does a
+descendant that closed the pipe it inherited and went on working. The
+direct-child strategy never signals a group, so a descendant that holds the
+pipe open keeps running there - that is the promise of that strategy, and
+not an oversight.
+
+THE GROUP IS LOOKED AT TWICE, AND STOPPED IN BETWEEN. The members of the
+group are read out of `/proc`, and the read is a SNAPSHOT: a member that
+forks while the read is made leaves a child the read cannot see. So a group
+that looks empty is looked at again, and only two looks in a row that find
+nothing running make the group empty. A HARD STOP goes out between the two
+looks - while the ownership can still be proved - and that is what catches
+the child a look could not see. The look is still a look and not a proof: a
+member that forks after that stop can still leave a child the last look
+cannot see. A process group is not a containment mechanism, and the
+library says what it does instead: the group is not left behind on
+purpose, and a group that could not be stopped comes back with its handle.
 
 A pipe that FAILS under the reader stops the child too, in both strategies: a
 pipe nobody reads blocks the child that writes to it, so waiting for that
@@ -520,6 +534,7 @@ reserved.
 The stops are idempotent: a stop that finds nothing to stop is not a
 failure, so the path that settles the group twice - the deadline and then
 the capture that did not finish - is the same path twice and not a race.
+The successful exit settles the group once, and it settles it the same way.
 
 And a handle that the SECOND stop made STALE is dropped. The handle comes
 back when the first attempt to stop the group did not reach it; the second

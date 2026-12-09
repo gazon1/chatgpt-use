@@ -134,7 +134,10 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
                 "a snapshot: a member that forks while the snapshot is taken "
                 "leaves a child the snapshot cannot see, so the group is asked "
                 "about twice, and only two looks in a row that find nothing "
-                "running make the group empty",
+                "running make the group empty; a hard stop goes out between the "
+                "two looks and is what catches that child, and a member that "
+                "forks after that stop can still leave a child the last look "
+                "cannot see: a process group is not a containment mechanism",
                 "the group is asked to end with SIGTERM and the survivors are killed "
                 "with SIGKILL after the grace",
                 "a process that set SIGCHLD to SIG_IGN is REFUSED before the child "
