@@ -2274,7 +2274,7 @@ def test_a_signal_that_was_refused_is_not_a_stopped_child(
     assert wait_gone(result.left_running.pid)
 
 
-def test_the_direct_child_strategy_answers_at_the_deadline(
+def test_the_direct_child_that_refused_the_signal_answers_at_the_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The deadline ends the ANSWER, even when the signal was refused.
@@ -2284,6 +2284,14 @@ def test_the_direct_child_strategy_answers_at_the_deadline(
     answer comes at the deadline and not a window later. A wait that was
     added after the deadline would push the answer past it, and the
     deadline is the contract of the direct-child strategy.
+
+    THIS IS THE REFUSAL PATH THROUGH THE COMPLETE RUNNER: the signal the
+    library really sends is refused by the operating system, and the whole
+    run - the deadline, the stop, the hand back - is measured around it.
+    The child holds the captured pipes open for the whole of its life, so a
+    runner that waited for the pipe to close would be waiting for the
+    child to end: the bound below would be broken by exactly the change it
+    pins.
 
     THE MEASUREMENT IS THE FASTEST OF THREE RUNS. The noise of a machine -
     a process that is descheduled for a moment, a child that starts late -
