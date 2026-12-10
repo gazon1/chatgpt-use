@@ -427,6 +427,40 @@ the shape #2 and #3 describe, and #4 says they will be MOVED, not written
 again. A second implementation would be a second copy of the mechanics in
 the other repository; there is no such copy, and #4 forbids making one.
 
+### The DECISION #95 made, and the decision THIS ADR makes, are not the same one
+
+#95 made a DECISION about where the implementation is tracked and who owns
+it. Its update of 2026-12-08 says: "Implementation work has been moved to
+`gazon1/pgroups` #2", and "This issue is closed as a duplicate so there is
+one implementation backlog and one source of truth." That decision is NOT
+reopened here, and nothing in this PR contradicts it:
+
+- there is ONE implementation backlog, and it is `gazon1/pgroups` #2 and
+  #3 - the runtime mechanics;
+- THIS repository opens NO mechanics backlog of its own. What it tracks is
+  the design references (#95 and #96) and the consumer wiring (chatgpt-use
+  #85 and agent-isolation #86). The mechanics are not specified twice, and
+  an issue here does not become a second place where they are specified;
+- there is ONE implementation of the mechanics, and `gazon1/pgroups` has no
+  source at all today - a licence and a `.gitignore`.
+
+WHAT THIS ADR DECIDES is a smaller and different thing: WHERE the code sits
+between now and the move, and who moves it. The answer is the destination's
+own plan (`gazon1/pgroups` #4), and it is a plan, not an opinion: this
+directory is the SOURCE package of the move, the move is a move ("Do not
+reimplement the package from scratch"), and step 8 of #4 keeps the copy
+here until both consumers use the released artifact - chatgpt-use #85 and
+agent-isolation #86, which are not done.
+
+SO THE TWO DECISIONS MEET LIKE THIS: the IMPLEMENTATION OWNERSHIP is
+`gazon1/pgroups`'s, and it stays there; the CODE is here until #4 moves it;
+and #4 is the issue that does the moving, by MOVING the package and not by
+writing it again. The risk that two repositories grow competing backlogs is
+answered by the rule above and by the other one: a change to the mechanics
+made here is a change to the SOURCE package of the move, and it is carried
+to `gazon1/pgroups` by that move - it does not open a second backlog there,
+and it does not leave one here.
+
 ## Consequences
 
 - **The package is synchronous and dependency-free again.** The Trio

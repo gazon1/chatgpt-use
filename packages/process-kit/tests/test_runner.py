@@ -1177,6 +1177,14 @@ def test_the_direct_child_strategy_does_not_wait_after_the_deadline(
     deadline arrives, and the child is handed back instead of being lost:
     the caller owns it and can stop it.
 
+    THIS IS THE REFUSAL PATH THROUGH THE COMPLETE RUNNER, and not a mocked
+    one: the signal the library really sends is refused by the operating
+    system, and the whole run - the deadline, the stop, the hand back - is
+    measured around it. The child holds the captured pipe open for the
+    whole of its life, so a runner that waited for the pipe to close would
+    be waiting for the child to end: the bound below would be broken by
+    exactly the change it pins.
+
     The child is left running, so Python warns that a subprocess is still
     running when it is collected - which is exactly what this strategy
     promises, and the reason the warning is ignored here.
