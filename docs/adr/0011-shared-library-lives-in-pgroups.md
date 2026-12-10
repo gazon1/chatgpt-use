@@ -75,7 +75,8 @@ repository holds a second implementation while the other one waits.
   ADR 0008 (the platform backend) and ADR 0010 (the synchronous supervisor
   and no cgroup).
 - **#95 and #96 are NOT closed by the move.** They are the design
-  references for the contract, and they stay open as they are.
+  references for the contract, they stay open as they are, and their
+  `Disposition` sections say the same.
 
 ## Rejected
 

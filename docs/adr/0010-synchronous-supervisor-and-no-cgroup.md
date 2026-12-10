@@ -3,7 +3,8 @@
 - **Status:** accepted
 - **Date:** 2026-12-08
 - **Issues:** #95 (the ownership backends), #96 (the bounded lifecycle) -
-  answered in content, left OPEN as design references
+  answered in content, left OPEN as design references, and their
+  `Disposition` sections say so
 - **Builds on:** ADR 0006 (the policy), ADR 0007 (the package), ADR 0008 (the backend)
 - **Supersedes:** ADR 0009 (the Linux ownership boundary, and the async supervisor)
 
