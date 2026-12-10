@@ -94,6 +94,15 @@ dev = [
     "pytest-cov>=6,<7",
     "pytest-randomly==5.1.0",
     "pytest-timeout>=2.4,<3",
+    # The shared process library, pinned to the immutable release: the wheel of
+    # the release tag, with its digest. The shell facade will use it (issue #85),
+    # and the parity tests in tests/python/test_process_kit.py use it NOW. A
+    # branch or a checkout would make every answer the answer of whatever that
+    # branch said today, and a dependency that floats would make two installs of
+    # one commit disagree. It is a dev dependency and not a runtime one until
+    # the facade imports it: a published wheel must not carry a dependency the
+    # published code does not use.
+    "process-kit @ https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl#sha256=b89255d90edb8e21ecad65ea9c7d886819dc8b56efd5a0e6e3ed2c19402bea9f",
     "ty>=1",
 ]
 
