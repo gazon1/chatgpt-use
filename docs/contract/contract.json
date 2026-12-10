@@ -1549,7 +1549,7 @@
       }
     ],
     "name": "chatgpt-use",
-    "version": "0.8.0"
+    "version": "0.9.0"
   },
   "contract_version": 1,
   "delegation": {
@@ -2234,7 +2234,7 @@
           "protocolVersion": "<the version the client asked for, when the server speaks it; otherwise the server's own latest>",
           "serverInfo": {
             "name": "chatgpt-use",
-            "version": "0.8.0"
+            "version": "0.9.0"
           }
         },
         "ping": {
@@ -2701,7 +2701,7 @@
   },
   "package": {
     "name": "chatgpt-use",
-    "version": "0.8.0"
+    "version": "0.9.0"
   },
   "paths": {
     "auth": "~/.chatgpt-use/auth.json",
