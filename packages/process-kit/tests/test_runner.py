@@ -392,6 +392,36 @@ def test_both_streams_under_pressure_come_back_whole() -> None:
     assert result.outcome == Exited()
 
 
+def test_both_streams_under_pressure_at_the_same_time_come_back_whole() -> None:
+    """The two streams are drained AT THE SAME TIME, and not one after the other.
+
+    The child writes to stdout and to stderr at once, from two threads, and
+    both pipes fill up. A reader that took one pipe to its end before it
+    looked at the other one would block the child on the pipe it was not
+    reading: the child could not finish, the run would end at the deadline
+    and the capture would come back short. Both streams come back whole,
+    and the run ends with the child's own exit.
+    """
+    code = (
+        "import sys, threading\n"
+        "def w(stream):\n"
+        "    chunk = b'x' * 4096\n"
+        "    for _ in range(256):\n"
+        "        stream.buffer.write(chunk)\n"
+        "        stream.buffer.flush()\n"
+        "first = threading.Thread(target=w, args=(sys.stdout,))\n"
+        "second = threading.Thread(target=w, args=(sys.stderr,))\n"
+        "first.start()\n"
+        "second.start()\n"
+        "first.join()\n"
+        "second.join()\n"
+    )
+    result = run(python(code), group_policy(timeout=10.0))
+    assert result.outcome == Exited()
+    assert result.stdout_bytes == 256 * 4096
+    assert result.stderr_bytes == 256 * 4096
+
+
 def test_the_cap_stops_the_run_and_keeps_what_fits() -> None:
     code = "import sys; sys.stdout.buffer.write(b'x' * 100000)"
     result = run(python(code), group_policy(stdout_cap=1024))
@@ -399,6 +429,26 @@ def test_the_cap_stops_the_run_and_keeps_what_fits() -> None:
     assert result.truncated is True
     assert result.partial is True
     assert result.stdout_bytes <= 1024
+
+
+def test_the_cap_of_the_stderr_is_the_stderrs_own() -> None:
+    """The cap of one stream does not touch the other one.
+
+    The stderr is capped and the stdout is not, and the two are read by two
+    pipes with two limits of their own: a reader that applied the stdout's
+    cap to the stderr - or the other way round - would truncate a stream
+    that was never asked to be truncated.
+    """
+    code = (
+        "import sys; "
+        "sys.stdout.buffer.write(b'o' * 100000); sys.stdout.buffer.flush(); "
+        "sys.stderr.buffer.write(b'e' * 100000); sys.stderr.buffer.flush()"
+    )
+    result = run(python(code), group_policy(stderr_cap=1024))
+    assert isinstance(result.outcome, Capped)
+    assert result.truncated is True
+    assert result.stderr_bytes == 1024
+    assert result.stdout_bytes == 100000, "the cap of the stderr touched the stdout"
 
 
 def test_an_uncapped_capture_keeps_everything() -> None:
