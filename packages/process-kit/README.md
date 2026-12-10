@@ -15,6 +15,21 @@ shells, permission modes, sandboxes, browsers or the applications that use it.
 - **Version:** `0.2.0`. The version is immutable: a consumer pins a released
   version, and a release never depends on a moving branch.
 
+## Where this package lives
+
+This package is a project of its own: its own `pyproject.toml`, its own
+wheel and sdist, its own contract suite and its own import-linter
+contract, and it imports nothing of the repository that hosts it. It is
+not a dependency of `chatgpt-use` - the application does not use it yet,
+and the wiring of its call sites is chatgpt-use#85.
+
+Its HOME is `gazon1/pgroups`, and the move is that repository's issue #4 -
+"Move the existing process-kit package into pgroups and publish immutable
+releases". That issue names this directory as the SOURCE package, and it
+keeps the copy here until both consumers use the released artifact. So
+there is ONE implementation, and it moves out of here when the consumers
+are wired; nothing is implemented twice.
+
 ## The public API
 
 ```python
