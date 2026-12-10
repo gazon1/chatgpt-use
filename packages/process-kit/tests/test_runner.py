@@ -245,6 +245,25 @@ def wait_gone(pid: int, timeout: float = 5.0) -> bool:
     return not alive(pid)
 
 
+def wait_not_running(pid: int, timeout: float = 5.0) -> bool:
+    """Wait for a pid to stop RUNNING - a zombie is not running.
+
+    A process that was killed and whose parent is gone waits to be reaped
+    by the init of the host, and how promptly that happens is not the
+    library's business - and not the test's either. What the test is
+    about is the process that RUNS: a member that was stopped cannot work
+    any more, and a zombie that waits to be reaped cannot work either.
+    So the question is whether the pid still WORKS, and not whether the
+    process table has forgotten it yet.
+    """
+    stop = time.monotonic() + timeout
+    while time.monotonic() < stop:
+        if not running(pid):
+            return True
+        time.sleep(0.05)
+    return not running(pid)
+
+
 def test_the_argv_boundaries_survive_verbatim() -> None:
     argument = "a b; rm -rf /"
     result = run(python("import sys; sys.stdout.write(sys.argv[1])", argument), group_policy())
@@ -1664,7 +1683,10 @@ def test_the_hard_stop_between_the_looks_catches_the_member_the_first_look_misse
     )
     # And the member the first look missed is GONE: the stop between the
     # looks is what caught it, and the second look finds nothing running.
-    assert wait_gone(descendant), "the member the first look missed is still running"
+    # It is asked whether the member still WORKS: a member that was
+    # killed and whose parent is gone waits to be reaped by the init of
+    # the host, and how promptly that happens is not this test's business.
+    assert wait_not_running(descendant), "the member the first look missed is still running"
     assert result.left_running is None, "a group that was settled came back with a handle"
 
 
