@@ -50,12 +50,6 @@ local full = new Mapping<String, Step> {
         exclusive = true
         check = "bash scripts/smoke-wheel.sh"
     }
-    // The shared process library (`packages/process-kit`) is its own project:
-    // its wheel is built and installed outside the checkout, and it is run
-    // from there, so a missing file or a stray relative path fails here.
-    ["process-kit-wheel"] {
-        check = "bash packages/process-kit/scripts/smoke-wheel.sh"
-    }
 }
 
 hooks {

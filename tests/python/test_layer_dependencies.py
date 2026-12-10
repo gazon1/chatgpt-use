@@ -104,8 +104,9 @@ TARGETS: frozenset[str] = frozenset(
 #: keeps the name honest.
 #:
 #: The shared process library (the command identity, the supervision policy
-#: and the typed result) is NOT here: it is its own project under
-#: `packages/process-kit` (ADR 0007), and its own tests keep it neutral.
+#: and the typed result) is NOT here: it is its own project in its own
+#: repository (`gazon1/pgroups`, ADR 0011), and its own tests keep it
+#: neutral.
 LEAVES: frozenset[str] = frozenset(
     {
         "adapters.process.output",

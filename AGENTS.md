@@ -45,14 +45,17 @@ against": the fixtures are the comparison.
 
 ## The shared process library
 
-`packages/process-kit` is a SEPARATE project (ADR 0007): the synchronous
-process primitives `chatgpt-use` and `agent-isolation` share. It has its own
-`pyproject.toml`, its own contract suite and its own wheel, it imports nothing
-of this project, and it is not a dependency of this package — it is not
-published yet, and a published wheel must not depend on an unpublished one.
+The shared process library — the synchronous process primitives
+`chatgpt-use` and `agent-isolation` share — lives in its OWN repository,
+`gazon1/pgroups` (ADR 0011). It has its own `pyproject.toml`, its own
+contract suite, its own CI and its own wheel, it imports nothing of this
+project, and it is not a dependency of this package: it is not published yet,
+and a published wheel must not depend on an unpublished one.
 
-Its suite runs with the repository gate (`mise run check`), and its wheel is
-built and installed outside the checkout by the `process-kit-wheel` step. When
-you change it, keep it neutral: no shell, no permission mode, no consumer's
-vocabulary, no decoding of the captured bytes.
+Its suite runs with THAT repository's gate, and its wheel is built and
+installed outside the checkout there, so the package is proved to work
+without either consumer. The contract it implements is decided here, in the
+ADRs (`docs/adr`), and the wiring of this application's call sites is
+chatgpt-use#85. When you change the contract, change the ADR here and the
+package there — never a copy of the package in this checkout.
 
