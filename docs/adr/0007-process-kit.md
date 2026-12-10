@@ -5,6 +5,9 @@
 - **Issues:** #84 (the typed result), #86 (the package)
 - **Builds on:** ADR 0006 (the command identity and the supervision policy)
 - **Supersedes:** nothing.
+- **Amended by:** ADR 0011 - in ONE decision only: where the package lives.
+  It moved to `gazon1/pgroups`, which is the repository that owns it. Every
+  other decision below stands as it was written.
 
 ## Context
 
@@ -45,6 +48,10 @@ stay where they are.
 ## Decision
 
 ### The package lives in this repository, as its own project
+
+(Amended by ADR 0011: the package lives in `gazon1/pgroups` now, and this
+repository keeps the contract. The paragraph below is the decision as it
+was taken, and it is kept as the record of it.)
 
 `packages/process-kit/` is a standalone Python project: its own
 `pyproject.toml`, its own `README.md` (the API documentation), its own
@@ -384,18 +391,18 @@ outcome and keeps its own promise.
   descendant holds open, a missing executable, a command that cannot be run.
 - **The call sites are not wired yet.** #85 is that work, and until it lands
   `chatgpt-use` keeps its own capture and its own diagnostics.
-- **The repository name is still open.** #86 asks for the name and the
-  ownership to be confirmed before the package is bootstrapped in its own
-  repository; until that is decided the package lives here, where it is
-  developed, gated and built - and it ships this repository's licence and
-  copyright holder, because it is this repository's package for now.
+- **The repository name is NOT open any more.** #86 asked for the name and
+  the ownership to be confirmed before the package was bootstrapped in its
+  own repository, and ADR 0011 is the answer: the package lives in
+  `gazon1/pgroups`, and it ships the licence and the copyright holder of
+  the repository it was cut out of.
 - **#86 is NOT finished by this change.** The package EXISTS, it is built as
-  a wheel, it has its own version and its own suite - but the rest of #86
-  (the repository, the ownership, the registry, a published release a
-  consumer can pin) needs a decision that has not been taken yet, so #86
-  stays open. The half of it that is a decision - the name and the owner -
-  is not a coding task, and guessing it would create a repository under the
-  wrong name.
+  a wheel, it has its own version and its own suite, and it has its own
+  repository (ADR 0011) - but the rest of #86 (the registry, a published
+  release a consumer can pin) is `gazon1/pgroups` #4 step 7, so #86 stays
+  open. The half of it that was a decision - the name and the owner - was
+  not a coding task, and guessing it would have created a repository under
+  the wrong name.
 
 ## Rejected
 

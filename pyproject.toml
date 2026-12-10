@@ -117,20 +117,20 @@ packages = ["src/chatgpt_use"]
 # The package lives under `src/`, so deptry cannot see it as a local module
 # of the repository root; the scripts that import it are first-party code.
 known_first_party = ["chatgpt_use"]
-# The shared process library (`packages/process-kit`) is its own project with
-# its own dependency list, and it is not a dependency of this package: its
-# tests are its business, not this package's dependency graph. The FastMCP
-# spike (issue #64) is not shipped code either: it runs in its own venv,
-# where fastmcp is measured rather than depended on. Its imports are not the
-# package's dependencies, so it is not part of the dependency scan.
-extend_exclude = ["packages/process-kit/", "spikes"]
+# The shared process library lives in its own repository (`gazon1/pgroups`,
+# ADR 0011) with its own dependency list, and it is not a dependency of this
+# package: its tests are its business, not this package's dependency graph.
+# The FastMCP spike (issue #64) is not shipped code either: it runs in its own
+# venv, where fastmcp is measured rather than depended on. Its imports are not
+# the package's dependencies, so it is not part of the dependency scan.
+extend_exclude = ["spikes"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-# The shared process library lives in this repository as its own project
-# (`packages/process-kit`), and the gate covers it with the same pinned tools.
-src = ["src", "tests/python", "packages/process-kit/src", "packages/process-kit/tests"]
+# The shared process library lives in its own repository (`gazon1/pgroups`,
+# ADR 0011), and its own gate covers it there.
+src = ["src", "tests/python"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
@@ -154,9 +154,6 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
 # The tests build subprocess arguments and temporary paths; the bandit's
 # findings there are the fixture, not a defect.
 "tests/python/*" = ["S", "S101", "S603", "S607", "S108"]
-# The library's own tests build subprocess arguments and temporary paths; the
-# findings there are the fixture, not a defect.
-"packages/process-kit/tests/*" = ["S", "S101", "S603", "S607", "S108"]
 # The FastMCP spike (issue #64) is test code too: it asserts, it starts a
 # subprocess and it names a token.
 "spikes/fastmcp/*" = ["S", "S101", "S603", "S607", "S108"]
@@ -173,11 +170,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
 #   60s, seven times the slowest test measured (8.1s), and it is
 #   overridable with `--timeout` or `PYTEST_TIMEOUT`.
 [tool.pytest.ini_options]
-testpaths = ["tests/python", "packages/process-kit/tests"]
-# The shared process library is its own project and is NOT a dependency of
-# this package (it is not published yet), so the suite imports it from its
-# own source tree. The wheel smoke test proves the installed case.
-pythonpath = ["packages/process-kit/src"]
+testpaths = ["tests/python"]
 addopts = "--strict-config --strict-markers -ra"
 xfail_strict = true
 filterwarnings = ["error"]
@@ -227,13 +220,10 @@ directory = "build/coverage/html"
 # The type checker is Astral `ty` (issue #54). It replaced BasedPyright;
 # there is no second toolchain beside it.
 [tool.ty.src]
-include = ["src", "tests/python", "packages/process-kit/src", "packages/process-kit/tests"]
+include = ["src", "tests/python"]
 
 [tool.ty.environment]
 python-version = "3.12"
-# The shared process library is its own project and is not installed in this
-# environment, so the type checker is told where its source tree is.
-extra-paths = ["packages/process-kit/src"]
 
 # Import direction from docs/adr/0001-python-migration.md and the boundary map
 # in docs/architecture.md: the layers may only import downwards, and the

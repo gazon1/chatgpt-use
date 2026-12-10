@@ -13,7 +13,7 @@ ADR 0009 made two decisions at once: that the shared library is ASYNCHRONOUS
 and driven by Trio, and that the ownership boundary of an invocation is a
 **cgroup v2** created for that invocation alone.
 
-Both are wrong for the library this repository is building.
+Both are wrong for the library this work is about.
 
 The library's destination is `gazon1/pgroups` (issue #1 of that
 repository), and that issue says what the library IS: "a process
@@ -425,7 +425,7 @@ for this process - a report that named it for a reader that sees every
 process would refuse a strategy the host supports, and promise a doubt that
 is not there.
 
-### The implementation lives HERE, and it is the SOURCE of the move
+### The implementation lives THERE, and ADR 0011 says how it got there
 
 Two of the issues that govern this work - #95 and #96 - carry an update
 from 2026-12-08: the implementation is tracked in `gazon1/pgroups` #2 and
@@ -434,57 +434,43 @@ came with them is `gazon1/pgroups` #4, and it says where the code is and
 what happens to it. Its own words:
 
 - "Source package: `gazon1/chatgpt-use/packages/process-kit`" - the source
-  of the move is THIS directory.
+  of the move was THIS directory.
 - "Move the neutral package modules and their focused real-process tests
   from `chatgpt-use/packages/process-kit` into a conventional src-layout
   project here" - the move is a MOVE, and the same issue says "Do not
   reimplement the package from scratch".
 - step 8: "Remove the copied package from chatgpt-use only after both
   consumers use the released artifact and the repository test suite no
-  longer relies on its source path" - so the copy stays here until the
-  consumers are wired to the released artifact (chatgpt-use #85 and
-  agent-isolation #86), which has not happened yet.
+  longer relies on its source path" - and the repository test suite does
+  not rely on the source path any more: the tests moved with the modules
+  they test, and this repository's gate does not reach into the package.
 
-So this repository holds the ONE implementation, and it holds it because
-the destination's own plan says it is the source. `gazon1/pgroups` has no
-source at all today - a licence and a `.gitignore` - so there is no second
-copy to drift from this one, and there is nothing to drift FROM.
+AND THE MOVE IS DONE. `gazon1/pgroups` #9 carries the modules, their
+real-process tests and their contracts as they were - a MOVE and not a
+rewrite - and the package is a project of its own there: its own
+`pyproject.toml`, its own lock, its own CI and its own wheel and sdist
+smoke test. There is ONE implementation and it lives in the repository
+that owns it, which is what #95 asked for and what its update says.
 
-THE MOVE IS TRACKED, AND IT IS NOT DONE HERE. `gazon1/pgroups` #4 has
-eight steps and every one of them is still open: the modules and their
-tests move into a src-layout project there (1), the agreed API comes with
-them (2), the runtime dependencies stay empty (3), the matrix is Linux and
-Python 3.12 (4), the destination gets its own tooling, lockfile, smoke
-tests and versioning (5), the wheel and the sdist are built and installed
-in a clean environment (6), an IMMUTABLE VERSION IS PUBLISHED (7), and
-only THEN is the copy removed from here (8). Step 8 is the one that
-decides where the code lives, and it names its own condition: the copy
-comes out of this repository when both consumers use the released artifact
-and the repository test suite no longer relies on the source path.
+WHAT THIS REPOSITORY KEEPS IS THE CONTRACT: the ADRs that say why the
+contract is what it is, the documents that describe it, and the consumers'
+own code until they pin the released artifact. The package's README and its
+CHANGELOG travel with the package, because they are its documentation and
+not this repository's.
 
-Step 7 is the gate, and it is the destination's own: a release is cut
-from the destination repository, and the credentials that publish it live
-there and not here. So the copy stays here until that release exists and
-the consumers pin it - and the repository that holds the only
-implementation in the meantime is the one whose CI builds it, installs
-it and runs its real-process tests on every change. The move is not this
-PR's work, and this PR does not pretend to have done it.
-
-WHAT THE ISSUES FORBID IS A SECOND IMPLEMENTATION, and a second
-implementation is not what this is. The package here is not a rival of
-`pgroups` #2 and #3: it is the code those issues describe, in the shape
-they describe, and the move plan names it as the thing that will be moved
-once the consumers use a released artifact. The copy is removed from here
-when that happens - and until then, the repository that holds the only
-implementation is the one that is gated, built and tested by CI.
+THE RELEASE IS `pgroups` #4 STEP 7, and it is the destination's own: a
+consumer pins an immutable version (chatgpt-use #85 and agent-isolation
+#86), and a published wheel must not depend on an unpublished one - so
+until that release exists, `chatgpt-use` keeps its own bounded capture,
+exactly as it did before the package existed.
 
 THE TWO ARE NOT IN CONFLICT, and the division is the destination's own:
 `pgroups` #2 and #3 own the RUNTIME MECHANICS - the two strategies, the
 deadline, the ownership and the finalization - and `pgroups` #4 owns the
-package extraction, the build and the release. The mechanics are here, in
-the shape #2 and #3 describe, and #4 says they will be MOVED, not written
+package extraction, the build and the release. The mechanics are THERE, in
+the shape #2 and #3 describe, and #4 says they are MOVED, not written
 again. A second implementation would be a second copy of the mechanics in
-the other repository; there is no such copy, and #4 forbids making one.
+this repository; there is no such copy, and #4 forbids making one.
 
 ### The DECISION #95 made, and the decision THIS ADR makes, are not the same one
 
@@ -542,21 +528,16 @@ and it does not leave one here.
   strategies of `pgroups` issue #2. The version stays `0.2.0`: the public
   API of the package is not changed by this decision, and the package is not
   published yet, so no consumer pins the old shape.
-- **The package stays in THIS repository for now.** Moving it to
-  `gazon1/pgroups` is that repository's issue #4, and it happens when the
-  name and the owner are confirmed. Until then it is developed, gated and
-  built here. That issue names THIS directory as the source package - "Move
-  the neutral package modules and their focused real-process tests from
-  `chatgpt-use/packages/process-kit` into a conventional src-layout project
-  here", and it says "Do not reimplement the package from scratch": the move
-  is a MOVE, and this repository holds the ONE implementation until it
-  happens. The other repository holds no source at all, so there is no
-  second copy to drift from this one - and the copy is removed from here
-  only after both consumers use the released artifact (#4, step 8), which
-  is not the case yet. The decision above says the same thing in full: the
-  implementation lives here because the destination's own plan names this
-  directory as its source, and what #95 and #96 forbid is a SECOND
-  implementation - not the one the move plan will carry away.
+- **The package lives in `gazon1/pgroups`, and this repository keeps the
+  CONTRACT.** The move is that repository's issue #4, and it is DONE:
+  `gazon1/pgroups` #9 carries the modules, their real-process tests and
+  their contracts as they were - "Do not reimplement the package from
+  scratch" - and the package is built, tested and released there. There
+  is ONE implementation and it is in the repository that owns it, which is
+  what #95's update asked for and what it forbids here: a SECOND copy.
+  This repository keeps the ADRs, the documents and the consumers' own
+  code, and it opens no mechanics backlog of its own - the backlog is
+  `pgroups` #2 and #3, and the release is `pgroups` #4 step 7.
 - **The documents that described the other shape are superseded.** ADR 0009
   is marked superseded, and the README, the changelog and the package's own
   tests describe the synchronous runner and the owned process group.

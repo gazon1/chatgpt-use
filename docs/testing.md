@@ -132,12 +132,12 @@ The strict warning policy found a defect in the package: the drain readers of
 held, and the process warned about it on the way out. It is fixed at the
 source — the readers are closed there, not silenced in the tests.
 
-The shared process library (`packages/process-kit`, ADR 0007) has its own
-contract suite, and the gate runs it with everything else: every test in it
-starts a real child and carries the `os` marker. Its wheel is built and
-installed outside the checkout by the `process-kit-wheel` step, so the
-package is proved to work without this repository and without either
-consumer.
+The shared process library lives in its own repository (`gazon1/pgroups`,
+ADR 0011), and it has its own contract suite and its own gate: every test in
+it starts a real child and carries the `os` marker, and its wheel is built
+and installed outside that checkout, so the package is proved to work
+without either consumer. This repository's gate does not reach into it any
+more, and it does not have to: the library is gated where it lives.
 
 ## The coverage baseline
 
