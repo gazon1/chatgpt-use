@@ -1590,6 +1590,84 @@ def test_the_group_is_hard_stopped_between_the_two_looks(
     )
 
 
+def test_the_hard_stop_between_the_looks_catches_the_member_the_first_look_missed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The hard stop between the looks CATCHES the member the look missed.
+
+    The order of the two looks and the stop between them is one half of
+    the promise, and the test before this one pins the ORDER. The other
+    half is the EFFECT: a member that a look could not see is killed by
+    the stop that goes out between the looks, and not merely looked for
+    again. A test that only recorded the order would pass with an
+    implementation that asked about the group twice and never stopped it,
+    and the member would keep working - so this one checks that the
+    member is GONE.
+
+    THE MEMBER IS ALIVE AT THE FIRST LOOK, and it is not there by the
+    second one: it is a descendant that ignores SIGTERM, so the group
+    kill of the first stop cannot reach it - that escalation is swallowed
+    here, because a member that refuses the final signal is exactly the
+    case the two looks exist for - and the first look is made to answer
+    the way a snapshot that missed the member answers.
+
+    So the member is there, the first look cannot see it, and the stop
+    between the looks is the REAL one: the member is killed by it, and
+    the second look finds nothing running.
+    """
+    pidfile = tmp_path / "descendant.pid"
+    events: list[str] = []
+    real_killpg = os.killpg
+    real_group_state = process_kit.backend.group_state
+    kills: list[int] = []
+
+    def _killpg(pgid: int, sig: int) -> None:
+        if sig == signal.SIGKILL:
+            kills.append(sig)
+            if len(kills) == 1:
+                # The escalation of the FIRST stop is swallowed: the member
+                # that refuses it is the one the two looks are for, and it
+                # has to be alive at the first look.
+                events.append("signal 9 (refused)")
+                return
+        events.append(f"signal {sig}")
+        real_killpg(pgid, sig)
+
+    looks: list[subprocess.Popen[Any]] = []
+
+    def _group_state(
+        proc: subprocess.Popen[Any], deadline: float | None = None
+    ) -> backend.GroupState:
+        looks.append(proc)
+        if len(looks) == 1:
+            # The answer of a snapshot that missed the member.
+            events.append("look")
+            return backend.GroupState.EMPTY
+        events.append("look")
+        return real_group_state(proc, deadline)
+
+    monkeypatch.setattr(os, "killpg", _killpg)
+    monkeypatch.setattr(process_kit.backend, "group_state", _group_state)
+    result = run(
+        python(LEADER_DIES_AND_DESCENDANT_SURVIVES, str(pidfile)),
+        group_policy(timeout=0.5),
+    )
+    descendant = int(pidfile.read_text())
+    assert isinstance(result.outcome, TimedOut)
+    assert len(looks) >= 2, f"the group was asked about once: {events}"
+    # The stop BETWEEN the looks was the real one, and not the escalation
+    # of the first stop that was refused.
+    between = events[events.index("look") + 1 : events.index("look", events.index("look") + 1)]
+    assert f"signal {signal.SIGKILL}" in between, (
+        f"the group was not stopped between the two looks: {events}"
+    )
+    # And the member the first look missed is GONE: the stop between the
+    # looks is what caught it, and the second look finds nothing running.
+    assert wait_gone(descendant), "the member the first look missed is still running"
+    assert result.left_running is None, "a group that was settled came back with a handle"
+
+
 def test_a_handle_that_the_second_stop_made_stale_is_dropped(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
