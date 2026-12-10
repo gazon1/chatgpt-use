@@ -72,10 +72,12 @@ failed. The public API does not change.
   other users' processes from a reader that may not TRACE them, so the
   capabilities of the process are read - a root inside a user namespace may
   not trace anything outside it - and a reader that may trace sees every
-  process whatever `hidepid` says. And a mount table that cannot be read
-  is not a proof of anything: the listing is reported as incomplete there
-  too, because the answer the library may not give is the answer that says
-  the group is empty.
+  process whatever `hidepid` says. The capability counts only in the
+  INITIAL user namespace: a capability of a namespace of the caller's own
+  reaches the processes of that namespace and not the ones of the host.
+  And a mount table that cannot be read is not a proof of anything: the
+  listing is reported as incomplete there too, because the answer the
+  library may not give is the answer that says the group is empty.
 
 ## [0.2.0] - 2026-12-08
 

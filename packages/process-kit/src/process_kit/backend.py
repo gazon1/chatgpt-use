@@ -513,7 +513,10 @@ def inventory_is_complete() -> bool:
     says, so the question is not asked for such a reader. The reader is
     asked about rather than guessed at: a root inside a user namespace is
     not a reader that may look at all of them, and the privilege of the
-    uid says nothing about the capabilities the process holds.
+    uid says nothing about the capabilities the process holds. And a
+    capability of a namespace of the caller's own reaches the processes of
+    that namespace and not the ones of the host, so the capability counts
+    only in the initial user namespace.
 
     AND A MOUNT TABLE THAT CANNOT BE READ IS NOT A PROOF OF ANYTHING.
     The library cannot say that the listing is whole when it cannot say
@@ -552,7 +555,9 @@ def _may_trace() -> bool:
     privilege of the uid is not the thing that counts: a root inside a
     user namespace may not trace anything outside it. So the CAPABILITIES
     of this process are read, and `CAP_SYS_PTRACE` is the one that lets a
-    reader see the processes of the other users whatever `hidepid` says.
+    reader see the processes of the other users whatever `hidepid` says -
+    but only in the INITIAL user namespace, where a capability reaches the
+    processes of the other users at all.
 
     A capability set that cannot be read is not a capability: the answer
     is that the reader may not trace, and the listing is asked about.
@@ -560,7 +565,37 @@ def _may_trace() -> bool:
     effective = _effective_capabilities()
     if effective is None:
         return False
-    return bool(effective & (1 << _CAP_SYS_PTRACE))
+    if not effective & (1 << _CAP_SYS_PTRACE):
+        return False
+    return _in_the_initial_user_namespace()
+
+
+def _in_the_initial_user_namespace() -> bool:
+    """Is this process in the user namespace the kernel started with?
+
+    A capability of a process in a user of its own reaches the processes
+    of that namespace and not the ones outside it, so `CAP_SYS_PTRACE` in
+    a namespace of the caller's own says nothing about the processes of
+    the other users of the host. The mapping of the ids says which
+    namespace this is: the initial one maps every id to itself.
+    """
+    lines = _uid_map_lines()
+    if lines is None:
+        return False
+    for line in lines:
+        fields = line.split()
+        if len(fields) == 3 and fields[0] == "0" and fields[1] == "0":
+            return fields[2] == "4294967295"
+    return False
+
+
+def _uid_map_lines() -> list[str] | None:
+    """The mapping of the ids of this process, or `None`."""
+    try:
+        with open("/proc/self/uid_map", encoding="utf-8", errors="replace") as handle:
+            return handle.read().splitlines()
+    except OSError:
+        return None
 
 
 def _effective_capabilities() -> int | None:

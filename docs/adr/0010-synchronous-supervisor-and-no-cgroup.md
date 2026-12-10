@@ -231,10 +231,12 @@ lost and never replaced by the leader's:
   users' processes from a reader that may not TRACE them, so the
   capabilities of the process are read - a root inside a user namespace may
   not trace anything outside it - and a reader that may trace sees every
-  process whatever `hidepid` says. And a mount table that cannot be read
-  is not a proof of anything: the listing is reported as incomplete there
-  too, because the answer the library may not give is the answer that says
-  the group is empty;
+  process whatever `hidepid` says. The capability counts only in the
+  INITIAL user namespace: a capability of a namespace of the caller's own
+  reaches the processes of that namespace and not the ones of the host. And
+  a mount table that cannot be read is not a proof of anything: the listing
+  is reported as incomplete there too, because the answer the library may
+  not give is the answer that says the group is empty;
 - the look of the group is a SNAPSHOT, and a snapshot can MISS a member: the
   members are read out of `/proc`, and a member that forks while the read is
   made leaves a child the read cannot see - a new pid lands in the middle of

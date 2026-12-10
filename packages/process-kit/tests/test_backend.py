@@ -607,6 +607,44 @@ def test_the_capability_that_lets_a_reader_see_the_other_users_is_read(
     assert backend._may_trace() is False
 
 
+def test_a_capability_of_a_namespace_of_its_own_reaches_nothing_outside_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CAPABILITY counts only in the initial user namespace.
+
+    A capability of a process in a user namespace of its own reaches the
+    processes of that namespace and not the ones of the host, so a reader
+    that holds `CAP_SYS_PTRACE` in a namespace of the caller's own may
+    not trace the processes of the other users of the host - and the
+    listing is asked about instead.
+    """
+    monkeypatch.setattr(backend, "_effective_capabilities", lambda: 1 << 19)
+    monkeypatch.setattr(backend, "_in_the_initial_user_namespace", lambda: False)
+    assert backend._may_trace() is False
+
+    monkeypatch.setattr(backend, "_in_the_initial_user_namespace", lambda: True)
+    assert backend._may_trace() is True
+
+
+def test_the_mapping_of_the_ids_says_which_namespace_this_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The initial namespace maps every id to itself.
+
+    A namespace of the caller's own maps the ids it owns, and the ids it
+    owns are not the ids of the host - so a reader in such a namespace
+    may not look at the processes of the other users of the host.
+    """
+    monkeypatch.setattr(backend, "_uid_map_lines", lambda: ["0 0 4294967295"])
+    assert backend._in_the_initial_user_namespace() is True
+
+    monkeypatch.setattr(backend, "_uid_map_lines", lambda: ["0 1000 1"])
+    assert backend._in_the_initial_user_namespace() is False
+
+    monkeypatch.setattr(backend, "_uid_map_lines", lambda: None)
+    assert backend._in_the_initial_user_namespace() is False
+
+
 def test_a_listing_that_hides_the_other_users_is_not_a_look_that_found_nothing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
