@@ -271,6 +271,6 @@ def test_a_handle_that_does_not_hold_a_process_is_refused(bad: Callable[[], Left
         bad()
 
 
-def test_a_handle_that_could_not_say_who_owns_the_group_is_refused() -> None:
+def test_a_handle_that_could_not_say_what_it_holds_is_refused() -> None:
     with _child() as proc, pytest.raises(ValueError):
-        LeftRunning(_process=proc, _owns_group="yes")  # ty: ignore[invalid-argument-type]
+        LeftRunning(_process=proc, _state="yes")  # ty: ignore[invalid-argument-type]

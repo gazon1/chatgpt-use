@@ -22,7 +22,10 @@ from typing import Any
 import pytest
 
 import process_kit.backend
+import process_kit.capture
+import process_kit.lifecycle
 import process_kit.runner
+from process_kit import backend
 from process_kit.command import CommandSpec
 from process_kit.result import (
     Cancelled,
@@ -389,7 +392,7 @@ def test_an_exit_status_taken_by_another_reaper_is_not_invented() -> None:
     # so that it does not go looking for a status that is not there.
     child.returncode = 3
     with pytest.raises(ChildProcessError):
-        process_kit.runner._exit_status(child, process_kit.runner._Reason.EXITED)
+        process_kit.lifecycle.exit_status(child, True)
 
 
 def test_a_run_whose_status_was_taken_does_not_say_it_succeeded(
@@ -626,16 +629,16 @@ def test_the_writer_writes_one_chunk_at_a_time(monkeypatch: pytest.MonkeyPatch) 
     that takes the whole payload keeps the runner from looking at either
     until the payload is gone.
     """
-    chunk = process_kit.runner._CHUNK
+    chunk = process_kit.capture.CHUNK
     calls: list[int] = []
 
     def fake_write(fd: int, data: bytes) -> int:
         calls.append(len(data))
         return len(data)
 
-    monkeypatch.setattr(process_kit.runner, "_write_chunk", fake_write)
+    monkeypatch.setattr(process_kit.capture, "write_chunk", fake_write)
     read_fd, write_fd = os.pipe()
-    feeder = process_kit.runner._Feeder(_WriteEnd(write_fd), b"x" * (3 * chunk))
+    feeder = process_kit.capture.Feeder(_WriteEnd(write_fd), b"x" * (3 * chunk))
     try:
         feeder.write()
         assert calls == [chunk], "one call writes one chunk"
@@ -654,13 +657,13 @@ def _slow_write(monkeypatch: pytest.MonkeyPatch) -> None:
     chunks, so a runner that wrote the whole payload in one call would only
     look at them at the end of it.
     """
-    real_write = process_kit.runner._write_chunk
+    real_write = process_kit.capture.write_chunk
 
     def slow_write(fd: int, data: bytes) -> int:
         time.sleep(0.005)
         return real_write(fd, data)
 
-    monkeypatch.setattr(process_kit.runner, "_write_chunk", slow_write)
+    monkeypatch.setattr(process_kit.capture, "write_chunk", slow_write)
 
 
 def test_the_deadline_is_looked_at_between_the_writes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -729,7 +732,7 @@ def test_a_read_error_is_not_a_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     def broken(fd: int) -> bytes:
         raise OSError(5, "input/output error")
 
-    monkeypatch.setattr(process_kit.runner, "_read_chunk", broken)
+    monkeypatch.setattr(process_kit.capture, "read_chunk", broken)
     result = run(python(BOTH), group_policy())
     assert not isinstance(result.outcome, Capped)
     assert result.truncated is False
@@ -748,13 +751,13 @@ def test_every_stop_goes_through_the_one_finalization_path(
     second signal to a child that may already be gone.
     """
     stops: list[int] = []
-    real_stop = process_kit.runner._stop
+    real_stop = process_kit.lifecycle.stop
 
-    def _stop(proc: Any, strategy: object) -> bool:
+    def _stop(proc: Any, strategy: object, deadline: float) -> bool:
         stops.append(proc.pid)
-        return real_stop(proc, strategy)
+        return real_stop(proc, strategy, deadline)
 
-    monkeypatch.setattr(process_kit.runner, "_stop", _stop)
+    monkeypatch.setattr(process_kit.lifecycle, "stop", _stop)
 
     def _broken(fd: int) -> bytes:
         raise OSError(5, "input/output error")
@@ -785,7 +788,7 @@ def test_every_stop_goes_through_the_one_finalization_path(
         assert len(stops) == 1, f"{name} stopped the child {len(stops)} times"
 
     stops.clear()
-    monkeypatch.setattr(process_kit.runner, "_read_chunk", _broken)
+    monkeypatch.setattr(process_kit.capture, "read_chunk", _broken)
     run(python(BOTH), group_policy())
     assert len(stops) == 1, "the failed pipe stopped the child a number of times"
 
@@ -900,16 +903,16 @@ def test_the_context_exit_goes_through_the_one_finalization_path(
     is the one that travels to the caller.
     """
     stops: list[int] = []
-    real_stop = process_kit.runner._stop
+    real_stop = process_kit.lifecycle.stop
 
-    def _stop(proc: Any, strategy: object) -> bool:
+    def _stop(proc: Any, strategy: object, deadline: float) -> bool:
         stops.append(proc.pid)
-        return real_stop(proc, strategy)
+        return real_stop(proc, strategy, deadline)
 
     def boom(*args: object, **kwargs: object) -> process_kit.runner._Reason:
         raise RuntimeError("the supervisor failed")
 
-    monkeypatch.setattr(process_kit.runner, "_stop", _stop)
+    monkeypatch.setattr(process_kit.lifecycle, "stop", _stop)
     monkeypatch.setattr(process_kit.runner, "_wait", boom)
     with pytest.raises(RuntimeError, match="the supervisor failed"):
         run(python("import time; time.sleep(30)"), group_policy(timeout=30.0))
@@ -962,7 +965,7 @@ def test_a_cleanup_that_failed_leaves_no_zombie_behind(
         time.sleep(0.5)
         raise RuntimeError("the cleanup failed")
 
-    monkeypatch.setattr(process_kit.runner, "_settle", boom)
+    monkeypatch.setattr(process_kit.lifecycle, "settle", boom)
     code = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(0.1)"
     with pytest.raises(RuntimeError, match="the cleanup failed"):
         run(python(code, str(pidfile)), group_policy(timeout=30.0))
@@ -1058,7 +1061,7 @@ def test_the_owned_group_hands_back_the_group_it_owns(
     caller's: the handle is closed, and the library is the one that stops
     the group it created.
     """
-    monkeypatch.setattr(process_kit.runner, "_kill_group", lambda proc, grace: None)
+    monkeypatch.setattr(process_kit.lifecycle, "kill_group", lambda proc, grace: None)
     result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
     assert isinstance(result.outcome, TimedOut)
     assert result.left_running is not None
@@ -1355,17 +1358,17 @@ def test_a_group_that_only_looked_empty_once_is_not_an_empty_group(
     """
     pidfile = tmp_path / "descendant.pid"
     monkeypatch.setattr(os, "killpg", _swallow_the_kill)
-    real = process_kit.backend.group_alive
+    real = process_kit.backend.group_state
     looks: list[subprocess.Popen[Any]] = []
 
-    def the_first_look_misses_the_member(proc: subprocess.Popen[Any]) -> bool:
+    def the_first_look_misses_the_member(proc: subprocess.Popen[Any]) -> backend.GroupState:
         looks.append(proc)
         if len(looks) == 1:
             # The answer of a snapshot that missed the member.
-            return False
+            return backend.GroupState.EMPTY
         return real(proc)
 
-    monkeypatch.setattr(process_kit.backend, "group_alive", the_first_look_misses_the_member)
+    monkeypatch.setattr(process_kit.backend, "group_state", the_first_look_misses_the_member)
     result = run(
         python(LEADER_DIES_AND_DESCENDANT_SURVIVES, str(pidfile)),
         group_policy(timeout=0.5),
@@ -1401,18 +1404,18 @@ def test_the_group_is_hard_stopped_between_the_two_looks(
     it is checked here as it happens.
     """
     events: list[str] = []
-    real_group_alive = process_kit.backend.group_alive
+    real_group_state = process_kit.backend.group_state
     real_killpg = os.killpg
 
-    def _group_alive(proc: subprocess.Popen[Any]) -> bool:
+    def _group_state(proc: subprocess.Popen[Any]) -> backend.GroupState:
         events.append("look")
-        return real_group_alive(proc)
+        return real_group_state(proc)
 
     def _killpg(pgid: int, sig: int) -> None:
         events.append(f"signal {sig}")
         real_killpg(pgid, sig)
 
-    monkeypatch.setattr(process_kit.backend, "group_alive", _group_alive)
+    monkeypatch.setattr(process_kit.backend, "group_state", _group_state)
     monkeypatch.setattr(os, "killpg", _killpg)
     result = run(python("import time; time.sleep(30)"), group_policy(timeout=0.5))
     assert isinstance(result.outcome, TimedOut)
@@ -1515,7 +1518,7 @@ def test_a_read_error_stops_the_child_instead_of_hanging(
     def broken(fd: int) -> bytes:
         raise OSError(5, "input/output error")
 
-    monkeypatch.setattr(process_kit.runner, "_read_chunk", broken)
+    monkeypatch.setattr(process_kit.capture, "read_chunk", broken)
     code = "import sys; sys.stdout.buffer.write(b'x' * 500000); sys.stdout.buffer.flush()"
     began = time.monotonic()
     result = run(python(code), group_policy(timeout=None))
@@ -1539,7 +1542,7 @@ def test_a_read_error_does_not_wait_for_a_child_that_keeps_writing(
             raise OSError(5, "input/output error")
         return os.read(fd, 65536)
 
-    monkeypatch.setattr(process_kit.runner, "_read_chunk", broken)
+    monkeypatch.setattr(process_kit.capture, "read_chunk", broken)
     code = (
         "import sys; "
         "sys.stdout.buffer.write(b'o' * 100000); sys.stdout.buffer.flush(); "
@@ -1620,7 +1623,7 @@ def _expired_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     and then the clock says the budget was spent a hundred seconds ago.
     """
     base = time.monotonic()
-    monkeypatch.setattr(process_kit.runner, "_now", _ScriptedClock([base, base, base + 100.0]))
+    monkeypatch.setattr(process_kit.lifecycle, "now", _ScriptedClock([base, base, base + 100.0]))
 
 
 def test_the_deadline_beats_an_exit_the_runner_noticed_too_late(
@@ -1710,7 +1713,7 @@ def test_a_zero_cap_is_a_cap() -> None:
 
 def test_a_cap_that_lands_on_the_chunk_boundary_is_not_a_cap() -> None:
     """Exactly the cap is not over the cap."""
-    chunk = process_kit.runner._CHUNK
+    chunk = process_kit.capture.CHUNK
     result = run(
         python(f"import sys; sys.stdout.buffer.write(b'x' * {chunk})"),
         group_policy(stdout_cap=chunk),
@@ -1732,22 +1735,22 @@ def test_a_stderr_that_fails_when_the_stdout_is_done_is_a_failed_capture(
     shortened it.
     """
     fds: list[int] = []
-    real_pipe = process_kit.runner._Pipe
+    real_pipe = process_kit.capture.Pipe
 
     class RecordingPipe(real_pipe):  # type: ignore[misc, valid-type]
         def __init__(self, stream: object, cap: int | None) -> None:
             super().__init__(stream, cap)
             fds.append(self.fd)
 
-    real_read = process_kit.runner._read_chunk
+    real_read = process_kit.capture.read_chunk
 
     def broken(fd: int) -> bytes | None:
         if len(fds) > 1 and fd == fds[1]:
             raise OSError(5, "input/output error")
         return real_read(fd)
 
-    monkeypatch.setattr(process_kit.runner, "_Pipe", RecordingPipe)
-    monkeypatch.setattr(process_kit.runner, "_read_chunk", broken)
+    monkeypatch.setattr(process_kit.capture, "Pipe", RecordingPipe)
+    monkeypatch.setattr(process_kit.capture, "read_chunk", broken)
     result = run(python(FAILS_AFTER_THE_CHILD), group_policy())
     assert isinstance(result.outcome, CaptureFailed)
     assert result.returncode == 0
@@ -1849,7 +1852,7 @@ def _record_the_loop(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None
     """
     real_poll = subprocess.Popen.poll
     real_killpg = os.killpg
-    real_stop = process_kit.runner._stop
+    real_stop = process_kit.lifecycle.stop
 
     def _poll(self: subprocess.Popen[Any]) -> int | None:
         events.append("poll")
@@ -1859,13 +1862,13 @@ def _record_the_loop(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None
         events.append("killpg")
         real_killpg(pgid, sig)
 
-    def _stop(proc: subprocess.Popen[Any], strategy: object) -> bool:
+    def _stop(proc: subprocess.Popen[Any], strategy: object, deadline: float) -> bool:
         events.append("stop")
-        return real_stop(proc, strategy)
+        return real_stop(proc, strategy, deadline)
 
     monkeypatch.setattr(subprocess.Popen, "poll", _poll)
     monkeypatch.setattr(os, "killpg", _killpg)
-    monkeypatch.setattr(process_kit.runner, "_stop", _stop)
+    monkeypatch.setattr(process_kit.lifecycle, "stop", _stop)
 
 
 def test_the_cancel_flag_is_asked_before_the_child_is_polled(
@@ -2085,8 +2088,8 @@ def test_the_questions_are_asked_again_without_growing_the_stack(
     monkeypatch.setattr(subprocess.Popen, "poll", _no_poll)
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
-        assert process_kit.runner._gone(child) is False
-        assert process_kit.runner._ours(child) is True
+        assert process_kit.backend.gone(child) is False
+        assert process_kit.backend.ours(child) is True
     finally:
         os.kill(child.pid, signal.SIGKILL)
         child.wait()
@@ -2391,10 +2394,10 @@ def test_a_cleanup_that_fails_does_not_mask_the_error(monkeypatch: pytest.Monkey
     """Both causes are kept, and the original error is the one that travels."""
     monkeypatch.setattr(process_kit.runner.selectors, "DefaultSelector", _no_selector)
 
-    def _broken_cleanup(proc: subprocess.Popen[Any], strategy: object) -> None:
+    def _broken_cleanup(proc: subprocess.Popen[Any], strategy: object, deadline: float) -> None:
         raise OSError("the cleanup failed too")
 
-    monkeypatch.setattr(process_kit.runner, "_stop", _broken_cleanup)
+    monkeypatch.setattr(process_kit.lifecycle, "stop", _broken_cleanup)
     with pytest.raises(OSError) as failure:
         run(python("import time; time.sleep(30)"), group_policy(timeout=30.0))
     # The error that broke the run is the one that travels.
@@ -2431,7 +2434,7 @@ def test_a_group_that_could_not_be_stopped_is_handed_back(
         raise OSError("the group could not be signalled")
 
     monkeypatch.setattr(process_kit.runner, "_wait", boom)
-    monkeypatch.setattr(process_kit.runner, "_kill_group", _refuse)
+    monkeypatch.setattr(process_kit.lifecycle, "kill_group", _refuse)
     with pytest.raises(RuntimeError, match="the supervisor failed") as failure:
         run(python(LEAVES_AND_EXITS, str(pidfile)), group_policy(timeout=30.0))
     # The error that broke the run is the one that travels.
@@ -2462,7 +2465,7 @@ def test_a_failed_capture_leaves_no_descendant_behind(
     def _broken(*args: object, **kwargs: object) -> bool:
         raise RuntimeError("the drain failed")
 
-    monkeypatch.setattr(process_kit.runner, "_drain", _broken)
+    monkeypatch.setattr(process_kit.capture, "drain", _broken)
     with pytest.raises(RuntimeError, match="the drain failed"):
         run(python(LEAVES_AND_EXITS, str(pidfile)), group_policy(timeout=30.0))
     descendant = int(pidfile.read_text())
@@ -2608,10 +2611,10 @@ def test_the_direct_child_strategy_asks_once_and_never_waits(
         asked.append(proc.pid)
         return False
 
-    monkeypatch.setattr(process_kit.runner, "_gone", _asked)
+    monkeypatch.setattr(process_kit.backend, "gone", _asked)
     proc = subprocess.Popen([PYTHON, "-c", "import time; time.sleep(30)"])
     try:
-        assert process_kit.runner._reap(proc, DirectChildOnly()) is False
+        assert process_kit.lifecycle.reap(proc, DirectChildOnly(), time.monotonic() + 1.0) is False
     finally:
         proc.kill()
         proc.wait(timeout=5.0)

@@ -1,5 +1,14 @@
 """The one way to start and supervise a child process.
 
+THIS MODULE IS THE COMPOSITION, and not the machinery. It starts the child,
+owns the wait loop, and hands the run to the lifecycle - which is where the
+child is stopped, the output is drained, the group is settled and the
+leader is reaped. The capture - the pipes, the byte cap, the payload - is
+in `capture.py`, and the questions about the operating system are in
+`backend.py`. One thing in one place, and the places do not reach into each
+other: the backend answers, the lifecycle decides, and this module is the
+one that puts them together.
+
 ONE THREAD OWNS EVERY DESCRIPTOR. The runner multiplexes the child's pipes
 with `selectors.DefaultSelector` instead of running a reader thread and a
 writer thread per stream. A thread per pipe is the obvious way to write this,
@@ -36,6 +45,13 @@ and not a number that names it, because a pid is handed to somebody else
 as soon as the process is gone, and a library that stopped a pid would stop
 whoever got it next.
 
+THE HANDLE IS ASKED IN ITS OWN STATES. The caller may ask twice - the stop
+did not take, and it is asked again - and the handle says in one closed set
+of states what it holds NOW: a child that runs, a leader that runs, a group
+that outlived its leader, an ownership that was lost, or a thing the library
+reaped. A handle whose ownership was lost is never signalled again: the
+number may be somebody else's by now.
+
 THE LEADER IS NOT REAPED UNTIL THE CLEANUP IS DONE. The exit of the child is
 noticed WITHOUT reaping it, and the leader is reaped after the pipes are
 drained and the group is settled. A reaped leader's pid may be handed to
@@ -44,8 +60,8 @@ group kill sent after the reap can land on a stranger's group. While the
 leader is ours - a zombie keeps its pid - the group id is ours too. And the
 ownership is PROVED before the signal goes out: the leader has to be
 waitable as our child, and a leader we cannot ask about is a leader whose
-number may be somebody else's by now - the group is then left alone, and
-the run says so instead of reaching for it. There is no fallback to the
+number may be somebody else's by now - the group is then left alone, and the
+run says so instead of reaching for it. There is no fallback to the
 poll, which reaps: the package supports Linux only, and a fallback that
 quietly gave the ownership up would put the group back in the hands of a
 number that may belong to somebody else.
@@ -108,7 +124,10 @@ the group are read out of `/proc`, and the read is a SNAPSHOT: a member
 that forks while the read is made leaves a child the read cannot see. So a
 group that looks empty is asked about again, and only two looks in a row
 that find nothing running make the group empty - and a group that is not
-confirmed empty is not a stopped group, whatever the leader did.
+confirmed empty is not a stopped group, whatever the leader did. A LOOK
+THAT COULD NOT BE READ IS NOT AN EMPTY LOOK: an entry this process may not
+read cannot be ruled out, so the group is not reported as stopped and the
+handle comes back.
 
 A HARD STOP goes out between the two looks, and that is what catches the
 child a look could not see: it is killed before the next look has to find
@@ -140,22 +159,21 @@ from __future__ import annotations
 
 import contextlib
 import enum
-import os
 import selectors
 import subprocess
-import sys
-import time
 from typing import Any
 
-from . import backend
+from . import backend, capture, lifecycle
 from .backend import UnsupportedHost
 from .budgets import BUDGETS
+from .capture import Feeder, Pipe
 from .command import CommandSpec
 from .result import (
     Cancelled,
     Capped,
     CaptureFailed,
     Exited,
+    HandleState,
     IncompleteCapture,
     LeftRunning,
     Outcome,
@@ -166,26 +184,11 @@ from .result import (
 )
 from .supervision import (
     Cancellation,
-    OwnedProcessGroup,
     ProcessPolicy,
     StreamMode,
 )
 
 __all__ = ["left_running_of", "run", "stop_left_running"]
-
-#: How many bytes one read asks for.
-_CHUNK = 65536
-
-#: How long the runner waits between two looks at the members of the group.
-#: The look is a walk of `/proc`, so it is not made every millisecond.
-_GROUP_TICK = 0.01
-
-#: The word CPython uses for a child that is DEAD and whose status is not
-#: known: `Popen.__del__` leaves the status alone when it is set, and warns
-#: about a child that is still running when it is not. A child that somebody
-#: else reaped is dead - the runner just cannot say how it ended - and it
-#: must not be left looking like a child that is still running.
-_DEAD = sys.maxsize
 
 
 class _Reason(enum.Enum):
@@ -205,156 +208,6 @@ class _Reason(enum.Enum):
     CAPTURE_FAILED = "capture_failed"
 
 
-class _Reaped(enum.Enum):
-    """How the child went away, and what that leaves the library holding.
-
-    The three are three different facts, and the difference between the
-    first two is the whole ownership model of this package:
-
-    - `OURS` - the child is gone and WE reaped it: its status is ours, and
-      its number is ours to release.
-    - `LOST` - the child is gone and SOMEBODY ELSE reaped it: the status
-      is not ours to know, and the ownership of its number is lost with
-      it - the group it led may be another group's by now.
-    - `RUNNING` - the child is still there, and it is the caller's.
-
-    A child that is gone is a child that does not run any more, whichever
-    of the two it is - but only the first one says that the library may
-    release the number. So `LOST` is never read as a cleanup that
-    finished, and never as a group that was stopped: the two facts are
-    kept apart, and a caller that has to know asks about the group itself.
-    """
-
-    OURS = "ours"
-    LOST = "lost"
-    RUNNING = "running"
-
-
-def _now() -> float:
-    """The clock the DEADLINE is measured against.
-
-    One function, so a test can put the deadline and the child's exit in a
-    known order instead of hoping the scheduler does it for them.
-    """
-    return time.monotonic()
-
-
-def _group_stopped(proc: subprocess.Popen[Any], window: float) -> bool:
-    """Is the owned group STOPPED - and is that an answer we may give?
-
-    The stop of the group says that the signal went out; it does not say
-    that every member took it - a member that changed its credentials
-    refuses the signal of the user that started it - and the end of the
-    leader says nothing about the members that stayed in the group at all.
-    So the group is asked about APART, and the answer decides whether the
-    group may be left alone or whether it has to be handed back.
-
-    The wait is BOUNDED: a member that cannot be signalled does not end,
-    and a wait that could run for ever is not a wait.
-
-    THE ANSWER IS TAKEN TWICE, because the look is a SNAPSHOT. The members
-    are read out of `/proc`, and a member that forks WHILE the snapshot is
-    taken leaves a child the snapshot cannot see: a new pid lands in the
-    middle of the range, and the walk has already passed it. So a group
-    that looks empty is asked about AGAIN, a tick later, and only TWO looks
-    in a row that find nothing running make the group empty. A member that
-    forked between the two looks is found by the second one - and a child
-    that is not running any more is not a survivor, so the second look
-    answers about what is left.
-
-    AND THE GROUP IS HARD STOPPED BETWEEN THE TWO LOOKS, which is what
-    makes the second look worth taking. Two looks are not a proof either:
-    the member that forks while the SECOND look is taken leaves a child
-    that look cannot see as well. The hard stop that follows a look catches
-    the child the look could not see - it is killed before the next look
-    has to find it - so a member that forks while the look is taken cannot
-    leave a child behind. The group is asked about, stopped hard, asked
-    about again, and only two looks in a row that find nothing running,
-    with a hard stop between them, make the group stopped.
-
-    The hard stop goes out only while the OWNERSHIP can be proved: a
-    leader we cannot ask about is a leader whose number may be somebody
-    else's by now, and the group is then left alone - and it is not called
-    stopped either. A lost ownership is not a cleanup that finished.
-
-    A look that found a member is not remembered: the group is asked about
-    until it looks empty twice, and the answer is not given while the
-    window lasts.
-    """
-    stop = _now() + window
-    empty = False
-    stopped = False
-    while True:
-        if not _ours(proc):
-            # The ownership is LOST: the group may be another group's by
-            # now, so it is not reached for, and it is not called stopped.
-            return False
-        if backend.group_alive(proc):
-            # Something is still running in the group: the answer is not
-            # given, and the next look has to find the group empty twice.
-            empty = False
-        elif empty:
-            # Two looks in a row found nothing running: the group is empty.
-            return True
-        else:
-            # The first look found nothing: it is asked again, because the
-            # look is a snapshot and a snapshot can miss a member that
-            # forked while it was taken.
-            empty = True
-        if not stopped:
-            # The HARD STOP between the two looks is what catches the child
-            # a look could not see: it is killed here, before the next look
-            # has to find it. It goes out ONCE - the group is stopped, and
-            # stopping it again says nothing that the first one did not.
-            _kill_group(proc, 0.0)
-            stopped = True
-        if _now() >= stop:
-            # The window is over, and the group was NOT seen empty twice: it
-            # is not confirmed empty, and it is not called empty.
-            return False
-        time.sleep(_GROUP_TICK)
-
-
-def _group_settled(proc: subprocess.Popen[Any], policy: ProcessPolicy) -> bool:
-    """Is the group this run owns STOPPED, and is that ours to say?
-
-    The direct-child strategy owns no group, so the question is not asked
-    at all: there is nothing to ask about, and a descendant that the direct
-    child strategy leaves alone is a documented limit, not a group that
-    outlived the run. The group strategy asks it, and the answer is the
-    group's and not the leader's: the group is confirmed empty - with a
-    hard stop between the two looks - or it is not stopped, and the caller
-    keeps the handle.
-    """
-    if not isinstance(policy.strategy, OwnedProcessGroup):
-        return True
-    return _group_stopped(proc, BUDGETS.reap)
-
-
-def _stopped_now(proc: subprocess.Popen[Any], policy: ProcessPolicy, window: float) -> bool:
-    """Is the owned group STOPPED now - the leader ended AND nothing runs in it?
-
-    The handle that came back from the first attempt may be STALE: the
-    second attempt reached the group, and the group may be stopped now. The
-    two facts are asked apart: the leader has to have ENDED - without being
-    reaped, because its number is what the group is identified by - and the
-    group must hold nothing that RUNS.
-
-    The window is the one the cleanup has left: a group that was never
-    asked about still has the reap window, and a group that WAS asked about
-    has none. So the question is asked inside the bound the library
-    promises, and never outside it.
-    """
-    if window <= 0.0 or not isinstance(policy.strategy, OwnedProcessGroup):
-        return False
-    half = window / 2
-    if not _wait_ended(proc, half):
-        # The leader has not ended, or the ownership of it is lost: the
-        # group cannot be said to be stopped.
-        return False
-    return _group_stopped(proc, max(0.0, window - half))
-
-
 def run(
     command: CommandSpec,
     policy: ProcessPolicy,
@@ -365,7 +218,7 @@ def run(
 ) -> RawResult:
     """Run `command` under `policy`, and say how it ended.
 
-    `cancelled` is the per-invocation cancel flag and `stdin` is the
+    `cancelled` is the per-inocation cancel flag and `stdin` is the
     per-invocation payload: neither belongs to the command or the policy,
     because both belong to ONE call.
 
@@ -439,7 +292,7 @@ def run(
     try:
         return _supervise(proc, policy, cancelled=cancelled, stdin=stdin)
     finally:
-        _close(proc)
+        capture.close_streams(proc)
 
 
 def _streams(streams: StreamMode) -> dict[str, Any]:
@@ -466,7 +319,7 @@ def stop_left_running(child: LeftRunning) -> bool:
     promise: the child is stopped here, and it is reaped, so it does not
     stay behind as a zombie.
 
-    The group is signalled only when this invocation created it. A group
+    THE GROUP IS SIGNalled only when this invocation created it. A group
     that belongs to somebody else is not ours to kill, and the handle says
     which group this is. And the group is signalled WHETHER THE LEADER IS
     STILL RUNNING OR NOT: a leader that ended is not a group that ended,
@@ -505,62 +358,134 @@ def stop_left_running(child: LeftRunning) -> bool:
     so a group that outlives the caller's attempt keeps the number that
     identifies it, and the next attempt is still safe.
 
-    THE HANDLE MAY BE ASKED TWICE, and the answer does not change: a stop
-    that already happened is not undone by asking again, and the answer is
-    the one the first call gave.
+    THE HANDLE MAY BE ASKED TWICE, and the answer follows the state it is
+    in: a handle the library already reaped is an idempotent success, a
+    handle whose ownership was lost is never signalled again, and a handle
+    that still holds something is stopped once more. The state is the one
+    fact both calls agree on, and it is kept in the handle - not in a set of
+    flags that may contradict each other.
     """
-    # The handle is CLOSED: the process and the ownership of the group are
+    # The handle is CLOSED: the process and the state of what is left are
     # the library's, and the caller gets the one operation. Reading them
     # here is the package reading its own state, not the caller being given
     # the process to manage.
-    process = child._process
-    if child._owns_group:
-        # The GROUP is what is still running: the leader may have finished
-        # long ago, and the members that stayed in the group are not. The
-        # stop is the hard one - no grace, no asking.
-        if not _ours(process):
-            # The leader is not waitable as our child any more: it was
-            # reaped - by an earlier call of this one, or by somebody else -
-            # and its number may be somebody else's by now. The group is not
-            # ours to signal, and the library cannot say anything about it
-            # either: the number the group is identified by may name another
-            # group by now, so no question about it has our answer in it.
-            #
-            # So the answer is NOT a stopped group. A lost ownership is not
-            # a cleanup that finished, and it is not a group that is gone:
-            # the two are different facts, and the library reports the one
-            # it can prove. The caller that has to know may look at the
-            # group itself - the number the handle exposes is the group's own
-            # id - but the library does not dress a lost ownership up as a
-            # finished cleanup.
-            #
-            # The ONE exception is the leader WE reaped - in an earlier call
-            # of this one, and after that call stopped the group. The handle
-            # holds a process that is gone, and nothing of it is running: the
-            # answer is the one that call gave, and asking the handle twice
-            # does not change it. A leader somebody ELSE reaped has no
-            # status of ours, and it says so in the return code the process
-            # was given.
-            return process.returncode is not None and process.returncode != _DEAD
-        if not _kill_group(process, 0.0):
-            # The group could not be reached: it may still hold members, and
-            # the leader stays UNREAPED, because its number is what the
-            # group is identified by and the caller has to try again.
-            return False
-        ended = _wait_ended(process, BUDGETS.reap)
-        if not ended:
-            # The leader is not gone, or the ownership of it is lost: the
-            # group cannot be said to be stopped, and the leader stays
-            # UNREAPED so the caller can try again.
-            return False
-        if not _group_stopped(process, BUDGETS.reap):
-            # The group still holds a member that RUNS: the signal went out,
-            # and a member that could not be signalled is still there. The
-            # leader stays UNREAPED - its number is what the group is
-            # identified by - and the answer is not a stopped group.
-            return False
-        _reap_leader(process)
+    state = child._state
+    if state is HandleState.REAPED:
+        # Everything the handle held is gone, and the library reaped it:
+        # asking again changes nothing.
         return True
+    if state is HandleState.LOST_GROUP:
+        # The ownership of the number was lost: the group may be another
+        # group's by now, so it is not reached for, and nothing is reported
+        # as stopped. The library cannot prove anything about a number it
+        # does not own.
+        return False
+    if state is HandleState.LOST_CHILD:
+        # The direct child was reaped by somebody else: it does not run any
+        # more, and the strategy owns no group behind it. Nothing of the
+        # invocation runs, and the answer is the same one the first call
+        # gave.
+        return True
+    if state in (HandleState.LEADER, HandleState.GROUP, HandleState.UNPROVEN):
+        return _stop_the_group(child)
+    return _stop_the_child(child)
+
+
+def _stop_the_group(child: LeftRunning) -> bool:
+    """Stop the group the handle stands for, and say whether it is gone.
+
+    The group is asked to end - hard, without a grace: the caller has
+    already waited for the graceful one, and a second window would spend
+    the budget twice.
+
+    The answer is about the GROUP and not about the leader: a leader that
+    ended is not a group that ended, and the group is asked about apart. A
+    group that could not be reached, or that still holds a member that runs,
+    is NOT a stopped group, and the handle keeps the leader unreaped so the
+    caller can try again.
+    """
+    process = child._process
+    state = backend.state(process)
+    if state is backend.ChildState.LOST:
+        # The leader is not waitable as our child any more: it was reaped -
+        # by an earlier call of this one, or by somebody else - and its
+        # number may be somebody else's by now. The group is not ours to
+        # signal, and the library cannot say anything about it either: the
+        # number the group is identified by may name another group by now,
+        # so no question about it has our answer in it.
+        #
+        # So the answer is NOT a stopped group. A lost ownership is not a
+        # cleanup that finished, and it is not a group that is gone: the two
+        # are different facts, and the library reports the one it can prove.
+        # The caller that has to know may look at the group itself - the
+        # number the handle exposes is the group's own id - but the library
+        # does not dress a lost ownership up as a finished cleanup.
+        child._state = HandleState.LOST_GROUP
+        return False
+    if state is backend.ChildState.UNKNOWN:
+        # The QUESTION failed: the leader may be running and it may be gone,
+        # and the ownership of its number is UNPROVEN rather than lost. No
+        # signal goes out on a guess - reaching for a number that may be
+        # somebody else's now could stop a stranger - and the handle is NOT
+        # frozen as lost: the question may be answered next time, and the
+        # caller may ask again.
+        child._state = HandleState.UNPROVEN
+        return False
+    if not lifecycle.kill_group(process, 0.0):
+        # The group could not be reached: it may still hold members, and
+        # the leader stays UNREAPED, because its number is what the group
+        # is identified by and the caller has to try again.
+        child._state = _group_state(process)
+        return False
+    if not lifecycle.wait_ended(process, BUDGETS.reap):
+        # The leader is not gone, or the ownership of it is lost: the
+        # group cannot be said to be stopped, and the leader stays
+        # UNREAPED so the caller can try again.
+        child._state = _group_state(process)
+        return False
+    if not lifecycle.group_stopped(process, BUDGETS.reap):
+        # The group still holds a member that RUNS: the signal went out,
+        # and a member that could not be signalled is still there. The
+        # leader stays UNREAPED - its number is what the group is
+        # identified by - and the answer is not a stopped group.
+        child._state = HandleState.GROUP
+        return False
+    lifecycle.reap_leader(process)
+    child._state = HandleState.REAPED
+    return True
+
+
+def _group_state(process: subprocess.Popen[Any]) -> HandleState:
+    """What the handle holds now, after the leader was asked about.
+
+    The leader that ended makes the GROUP what is left; a leader that
+    cannot be asked about any more makes the ownership LOST; a leader that
+    still runs is the LEADER. The three are different facts, and the caller
+    acts on them differently.
+    """
+    child = backend.state(process)
+    if child is backend.ChildState.LOST:
+        # Somebody else reaped it: the ownership of the number is lost, and
+        # nothing may be signalled any more.
+        return HandleState.LOST_GROUP
+    if child is backend.ChildState.RUNNING:
+        return HandleState.LEADER
+    if child is backend.ChildState.UNKNOWN:
+        # The question FAILED: the ownership is unproven rather than lost,
+        # and the handle says so - the caller may ask again.
+        return HandleState.UNPROVEN
+    # The leader ENDED: the group is what is left.
+    return HandleState.GROUP
+
+
+def _stop_the_child(child: LeftRunning) -> bool:
+    """Stop the direct child the handle holds, and say whether it is gone.
+
+    The child is asked about before it is signalled: a child that died on
+    its own is not signalled again, and a child somebody else reaped is not
+    signalled at all - its number may belong to somebody else by now.
+    """
+    process = child._process
     if process.returncode is None:
         # The child is asked, and the backend asks the operating system
         # about it first: a child that died on its own is not signalled
@@ -570,13 +495,18 @@ def stop_left_running(child: LeftRunning) -> bool:
     # The child may be one this user cannot signal at all, and a wait for it
     # would block for ever. So it is waited for a bounded moment, and one
     # that is still alive is left to the caller.
-    ended = _wait_gone(process, BUDGETS.reap)
-    # A child that is GONE does not run any more, whoever reaped it: the
-    # handle holds nothing that runs, and that is what the answer is
-    # about. The ownership of its NUMBER is lost in the second case - and
-    # the direct-child strategy owns no group, so there is nothing else
-    # that the lost ownership could have left behind.
-    return ended is not _Reaped.RUNNING
+    ended = lifecycle.wait_gone(process, BUDGETS.reap)
+    if ended is lifecycle.Reaped.RUNNING:
+        child._state = HandleState.CHILD
+        return False
+    if ended is lifecycle.Reaped.LOST:
+        # Somebody else reaped it: the child does not run any more, and the
+        # strategy owns no group behind it - so nothing of the invocation
+        # runs, and the answer is the one the first call gave.
+        child._state = HandleState.LOST_CHILD
+        return True
+    child._state = HandleState.REAPED
+    return True
 
 
 def left_running_of(error: BaseException) -> LeftRunning | None:
@@ -622,8 +552,8 @@ def _spawn_failure(error: OSError, command: CommandSpec) -> SpawnFailed:
     guess is worse than saying "something else".
 
     The same goes for a permission failure: a command that cannot be
-    executed is a permission failure, and a working directory that cannot be
-    entered is not.
+    executed is a permission failure, and a working directory that cannot
+    be entered is not.
     """
     filename = error.filename
     if isinstance(error, FileNotFoundError):
@@ -666,17 +596,19 @@ def _supervise(
     caller afterwards.
     """
     selector: selectors.BaseSelector | None = None
-    out: _Pipe | None = None
-    err: _Pipe | None = None
+    out: Pipe | None = None
+    err: Pipe | None = None
     try:
         selector = selectors.DefaultSelector()
-        out = _Pipe(proc.stdout, policy.stdout_cap) if proc.stdout is not None else None
-        err = _Pipe(proc.stderr, policy.stderr_cap) if proc.stderr is not None else None
+        out = capture.Pipe(proc.stdout, policy.stdout_cap) if proc.stdout is not None else None
+        err = capture.Pipe(proc.stderr, policy.stderr_cap) if proc.stderr is not None else None
         pipes = [pipe for pipe in (out, err) if pipe is not None]
         for pipe in pipes:
             selector.register(pipe.fd, selectors.EVENT_READ, pipe)
         feeder = (
-            _Feeder(proc.stdin, stdin) if stdin is not None and proc.stdin is not None else None
+            capture.Feeder(proc.stdin, stdin)
+            if stdin is not None and proc.stdin is not None
+            else None
         )
         if feeder is not None:
             selector.register(feeder.fd, selectors.EVENT_WRITE, feeder)
@@ -706,8 +638,8 @@ def _finalize(
     policy: ProcessPolicy,
     reason: _Reason,
     selector: selectors.BaseSelector | None,
-    out: _Pipe | None,
-    err: _Pipe | None,
+    out: Pipe | None,
+    err: Pipe | None,
 ) -> RawResult:
     """The ONE path every run ends in.
 
@@ -720,15 +652,15 @@ def _finalize(
 
     A CONTEXT EXIT - an exception on the way out - ends here too: it is the
     same cleanup in the same order, and the exception travels to the caller
-    afterwards. `_settle` is that cleanup, and this function is the answer
-    it produces.
+    afterwards.
 
     The stops are IDEMPOTENT: a stop that finds nothing to stop is not a
     failure, so a path that settles the group twice - the deadline and then
     the capture that did not finish - is the same path twice and not a race.
     """
-    left, complete, failed = _settle(
-        proc, policy, finished=reason is _Reason.EXITED, selector=selector, out=out, err=err
+    finished = reason is _Reason.EXITED
+    left, complete, failed = lifecycle.settle(
+        proc, policy, finished=finished, selector=selector, pipes=[p for p in (out, err) if p]
     )
     pipes = [pipe for pipe in (out, err) if pipe is not None]
     # The child's own exit status - and the reaping of the leader. The
@@ -736,7 +668,7 @@ def _finalize(
     # unreaped its pid, and the group it leads, are still ours. A handle
     # that was handed back keeps it that way: the number the group is
     # identified by is not released while the caller may have to stop it.
-    code = _exit_status(proc, reason, left)
+    code = lifecycle.exit_status(proc, finished, left)
     return RawResult(
         outcome=_outcome(reason, complete, any(pipe.capped for pipe in pipes), failed),
         stdout=b"" if out is None else out.data(),
@@ -751,99 +683,12 @@ def _finalize(
     )
 
 
-def _settle(
-    proc: subprocess.Popen[Any],
-    policy: ProcessPolicy,
-    *,
-    finished: bool,
-    selector: selectors.BaseSelector | None,
-    out: _Pipe | None,
-    err: _Pipe | None,
-) -> tuple[LeftRunning | None, bool, bool]:
-    """The cleanup every run ends with: stop, drain, settle the group.
-
-    `finished` says whether the CHILD ended on its own. A run that finished
-    gets the strategy's drain grace - a descendant may still hold the pipe -
-    and a run that was stopped gets nothing: it spent its budget, and the
-    answer comes back on time.
-
-    The order is the contract, and it is five steps: the child or the group
-    is TERMINATED, the group is given the BOUNDED TERMINATION PERIOD, the
-    captured output is DRAINED, the descendants that outlived the child are
-    SETTLED, and the leader is REAPED - last, while its number, and the
-    group it leads, are still ours.
-
-    The child is stopped FIRST, so the pipes are held by a process that is
-    going away, and the group that outlived the child is settled AFTER the
-    drain, so the last bytes of a pipe that a descendant held are still ours
-    to read.
-
-    It returns what is still running (the child, or the group that outlived
-    it, if the stop did not take), whether the capture finished, and whether
-    a pipe failed under the reader.
-    """
-    pipes = [pipe for pipe in (out, err) if pipe is not None]
-    left: LeftRunning | None = None
-    window = 0.0
-    if not finished:
-        # WE stopped it. The child is stopped the way the strategy promised,
-        # and a child that refused the signal is handed back instead of lost.
-        left, window = _stop_and_reap(proc, policy.strategy)
-    # The child is gone. A DESCENDANT may still hold the pipe, so the
-    # readers are given a bounded chance to reach EOF.
-    complete = _drain(selector, pipes, _grace(policy, finished))
-    failed = any(pipe.failed for pipe in pipes)
-    # The capture did not finish: the group that outlived the child is
-    # settled, and a group that could not be stopped is the CALLER's - it
-    # comes back with the handle, and its leader stays unreaped.
-    if not complete:
-        reached = _stop_the_rest(proc, policy, selector, pipes, _rest_grace(policy, finished))
-        # A group that could not be REACHED is the caller's, and so is a
-        # group that was reached and still holds a member that runs: the
-        # signal went out, but the member that refused it is still there.
-        #
-        # A run that was STOPPED has asked that question already - the stop
-        # and the reap of the leader are where it was asked - and it is not
-        # asked twice: the cleanup has ONE window for it, and the bound the
-        # library promises is the bound of one.
-        if not reached:
-            left = left or _hand_back(proc, policy.strategy)
-        elif finished:
-            if not _group_settled(proc, policy):
-                left = left or _hand_back(proc, policy.strategy)
-        elif left is not None and _stopped_now(proc, policy, window):
-            # The handle came back from the FIRST attempt, and the SECOND
-            # attempt reached the group: the handle may be STALE. A group
-            # that is stopped now - the leader has ended and nothing runs in
-            # it - is not the caller's to stop, so the handle is dropped and
-            # the leader is reaped HERE, and it does not stay behind as a
-            # zombie for the caller to clean up.
-            left = None
-            _reap_leader(proc)
-    elif finished and isinstance(policy.strategy, OwnedProcessGroup):
-        # The capture FINISHED, and the group this invocation owns may
-        # still hold a member: a descendant that closed the pipes it
-        # inherited and went on working belongs to this invocation, and a
-        # group that outlives the run is a group nobody owns. So the group
-        # is settled here as well - the leftover is asked to end, and a
-        # group that could not be stopped comes back with the handle, and
-        # its leader stays unreaped, because its number is what the group is
-        # identified by.
-        reached = _stop_the_rest(proc, policy, selector, pipes, _rest_grace(policy, finished))
-        # A group that could not be REACHED is the caller's, and so is a
-        # group that was reached and still holds a member that runs. The
-        # second question is not asked when the first one already said no.
-        if not reached or not _group_settled(proc, policy):
-            left = left or _hand_back(proc, policy.strategy)
-    return left, complete, failed
-
-
 def _finalize_on_error(
     proc: subprocess.Popen[Any],
     policy: ProcessPolicy,
     selector: selectors.BaseSelector | None,
-    out: _Pipe | None,
-    err: _Pipe | None,
+    out: Pipe | None,
+    err: Pipe | None,
 ) -> tuple[LeftRunning | None, BaseException | None]:
     """The ONE finalization, on the way out through an exception.
 
@@ -861,9 +706,10 @@ def _finalize_on_error(
     - the cleanup itself may fail, and then that failure is reported
       beside the original error instead of over it.
     """
+    pipes = [pipe for pipe in (out, err) if pipe is not None]
     try:
-        left, _complete, _failed = _settle(
-            proc, policy, finished=False, selector=selector, out=out, err=err
+        left, _complete, _failed = lifecycle.settle(
+            proc, policy, finished=False, selector=selector, pipes=pipes
         )
         if left is None:
             # The leader is reaped here too, so it does not stay behind as a
@@ -871,73 +717,28 @@ def _finalize_on_error(
             # is still ours until it is reaped. A leader that was handed
             # back is NOT reaped: its number keeps the group it led
             # reserved, and the group is what the caller still has to stop.
-            _reap_leader(proc)
+            lifecycle.reap_leader(proc)
     except BaseException as failure:
         # The cleanup failed, so the child may still be running - and a live
         # child nobody holds is a process nobody can stop. It is handed back
         # with the error, and the failure of the cleanup is beside it.
-        left = _recover(proc, policy.strategy)
+        left = lifecycle.recover(proc, policy.strategy)
         if left is None:
             # Nothing of this run is left running, so the leader is reaped:
             # a child that is GONE and not reaped stays behind as a zombie,
             # and a cleanup that failed is not a reason to leave one behind.
             with contextlib.suppress(OSError):
-                _reap_leader(proc)
+                lifecycle.reap_leader(proc)
         return left, failure
     return left, None
-
-
-def _recover(proc: subprocess.Popen[Any], strategy: object) -> LeftRunning | None:
-    """What this run still owns, after a cleanup that failed.
-
-    A leader that is GONE is not a group that is gone: the descendants of
-    an owned group stay in it after the leader left it, and a group that
-    outlives the run is a group nobody owns any more. So the group is asked
-    to end ONE more time - hard, and while the leader is still ours - and
-    the handle is handed back when the group could not be reached.
-
-    The handle keeps the leader UNREAPED, and that is the point: an unreaped
-    leader keeps its number, and the number is what the group it led is
-    identified by. So the caller can still stop the group, and the group is
-    not freed for somebody else while the caller holds it.
-
-    The direct-child strategy owns no group: a child that is still running
-    is the caller's, and one that is gone is nobody's.
-    """
-    if isinstance(strategy, OwnedProcessGroup):
-        try:
-            reached = _kill_group(proc, 0.0)
-        except Exception:
-            # The stop itself failed, so the group may still hold
-            # processes - and the handle is the only thing left that can
-            # stop them.
-            reached = False
-        if reached:
-            # The group was reached, so the leader is asked about once
-            # more: a leader that is gone is nobody's, and one that is
-            # still there is the caller's. The leader is asked about
-            # WITHOUT reaping it, because a reaped leader's number is what
-            # the group is identified by - and the group is asked about
-            # before that number is released.
-            if _wait_ended(proc, BUDGETS.reap) and _group_stopped(proc, BUDGETS.reap):
-                # The group is empty and the leader has ended: the leader
-                # is reaped here, and its number is released. The answer of
-                # the reap is not asked about - the ownership was proved a
-                # moment ago, and a lost ownership in between is a race
-                # nobody can win, not a fact to report.
-                _wait_gone(proc, BUDGETS.reap)
-                return None
-            return _hand_back(proc, strategy)
-        return _hand_back(proc, strategy)
-    return _hand_back(proc, strategy) if _still_running(proc) else None
 
 
 def _wait(
     proc: subprocess.Popen[Any],
     policy: ProcessPolicy,
     selector: selectors.BaseSelector,
-    pipes: list[_Pipe],
-    feeder: _Feeder | None,
+    pipes: list[Pipe],
+    feeder: Feeder | None,
     cancelled: Cancellation | None,
 ) -> _Reason:
     """Wait for the child to end, and say why the wait ended.
@@ -957,17 +758,17 @@ def _wait(
     INSIDE the budget is the child's own answer, and a run we stopped
     carries no exit status at all.
     """
-    deadline = None if policy.timeout is None else _now() + policy.timeout
+    deadline = None if policy.timeout is None else lifecycle.now() + policy.timeout
     try:
         while True:
             for key, _mask in selector.select(_timeout(deadline)):
                 if feeder is not None and key.data is feeder:
                     feeder.write()
                     if feeder.done:
-                        _unregister(selector, feeder.fd)
+                        capture.unregister(selector, feeder.fd)
                         feeder.close()
                 else:
-                    _serve(selector, key)
+                    capture.serve(selector, key)
             # The cancel flag and the deadline are asked BEFORE the child is
             # looked at. The child is not reaped when the exit is noticed,
             # and a reaped child's pid may be handed to another process - so
@@ -977,10 +778,10 @@ def _wait(
             # while that is still true.
             if cancelled is not None and cancelled.is_set():
                 return _Reason.CANCELLED
-            if deadline is not None and _now() >= deadline:
+            if deadline is not None and lifecycle.now() >= deadline:
                 return _Reason.TIMED_OUT
             try:
-                ended = _exited(proc)
+                ended = backend.exited(proc)
             except ChildProcessError as error:
                 # SOMEBODY ELSE REAPED THE LEADER. The question cannot be
                 # asked any more - the child is gone, and the ownership of
@@ -1016,7 +817,7 @@ def _wait(
         _drop_feeder(selector, feeder)
 
 
-def _drop_feeder(selector: selectors.BaseSelector, feeder: _Feeder | None) -> None:
+def _drop_feeder(selector: selectors.BaseSelector, feeder: Feeder | None) -> None:
     """Take the writer out of the loop and close it.
 
     The payload is written by the loop and not by a thread, so the writer
@@ -1026,7 +827,7 @@ def _drop_feeder(selector: selectors.BaseSelector, feeder: _Feeder | None) -> No
     """
     if feeder is None:
         return
-    _unregister(selector, feeder.fd)
+    capture.unregister(selector, feeder.fd)
     feeder.close()
 
 
@@ -1038,566 +839,7 @@ def _timeout(deadline: float | None) -> float:
     """
     if deadline is None:
         return BUDGETS.poll
-    return max(0.0, min(BUDGETS.poll, deadline - _now()))
-
-
-def _exited(proc: subprocess.Popen[Any]) -> bool:
-    """Has the child ended? WITHOUT reaping it.
-
-    `Popen.poll()` reaps, and a reaped child's pid may be handed to another
-    process - and the group it led may be handed to another group. The
-    cleanup still has to settle that group, so the leader stays ours.
-
-    The question itself is the operating system's, so the BACKEND asks it:
-    the runner does not call the operating system for the answer to a
-    question about a child.
-    """
-    return backend.exited(proc)
-
-
-def _gone(proc: subprocess.Popen[Any]) -> bool:
-    """Is the child gone? WITHOUT reaping it.
-
-    The leader is reaped at the END of the run, after the group is settled:
-    a reaped leader's number may be handed to another process, and the group
-    it led may be handed to another group. So the question is asked without
-    reaping, and the leader keeps its number until the cleanup is done.
-
-    The question itself is the operating system's, so the BACKEND asks it.
-    """
-    return backend.gone(proc)
-
-
-def _ours(proc: subprocess.Popen[Any]) -> bool:
-    """Is the leader still our child, and does it still hold its number?
-
-    A leader that is still waitable is a leader whose number is still ours,
-    and the group it leads is ours with it. A leader we cannot ask about -
-    one somebody else reaped, or one whose question failed - is a leader
-    whose number may be somebody else's by now, and the group is left alone:
-    reaching for it could stop a stranger's processes.
-
-    The question itself is the operating system's, so the BACKEND asks it.
-    """
-    return backend.ours(proc)
-
-
-def _exit_status(
-    proc: subprocess.Popen[Any],
-    reason: _Reason,
-    left: LeftRunning | None = None,
-) -> int | None:
-    """The child's own exit status, and the reaping of the leader.
-
-    A run we stopped carries no exit status: the child did not choose one.
-    A run that ended with the child has its own status, and the leader is
-    reaped HERE - after the pipes are drained and the group is settled,
-    because an unreaped leader keeps its pid, and the group it leads,
-    reserved.
-
-    A HANDLE THAT WAS HANDED BACK changes both of those: the leader is NOT
-    reaped - its number is what the group it led is identified by, and the
-    caller may still have to stop that group - and the status is taken
-    WITHOUT reaping it, so the run can report the end the child chose and
-    still keep the number reserved.
-
-    A status that somebody else took is an ERROR and not a zero, and the
-    error is the one that travels: the handle comes back with it, because
-    the group the handle stands for is still the caller's.
-    """
-    if left is not None:
-        if reason is not _Reason.EXITED:
-            return None
-        child = backend.state(proc)
-        if child is backend.ChildState.RUNNING:
-            # The leader has not ended, and a run cannot report a status it
-            # did not get. It cannot happen - the run ended with the child -
-            # and it is said rather than papered over with a zero.
-            raise RuntimeError("the child has not ended, and has no exit status to report")
-        if child is backend.ChildState.UNKNOWN:
-            # Somebody else reaped the leader: the status is not ours to
-            # know, and the run cannot say how the child ended. The handle
-            # is not lost because of that - the group it stands for is
-            # still the caller's, and the error carries it.
-            if proc.returncode is None:
-                proc.returncode = _DEAD
-            raise ChildProcessError(
-                "the exit status of the child was taken by another reaper: "
-                "the run cannot say how the child ended"
-            )
-        try:
-            code = backend.status(proc)
-        except ChildProcessError as error:
-            # The leader was reaped between the question above and this
-            # one: the same fact, asked twice.
-            if proc.returncode is None:
-                proc.returncode = _DEAD
-            raise ChildProcessError(
-                "the exit status of the child was taken by another reaper: "
-                "the run cannot say how the child ended"
-            ) from error
-        proc.returncode = code
-        return code
-    if reason is not _Reason.EXITED:
-        # The run carries no exit status, but the leader is still reaped,
-        # so it does not stay behind as a zombie.
-        _reap_leader(proc)
-        return None
-    return _take_status(proc)
-
-
-def _take_status(proc: subprocess.Popen[Any]) -> int:
-    """The child's own exit status, taken from the operating system.
-
-    `Popen.wait()` and `Popen.poll()` are NOT used for this. When the child
-    has been reaped by somebody else, CPython turns the `ECHILD` into the
-    status 0 - so a command that failed would be reported as a command that
-    succeeded. The status is taken with `waitpid` instead, and a child that
-    is not ours any more is an ERROR and not a zero: the run cannot say how
-    the child ended, and it says that rather than making a guess up.
-
-    The leader is reaped HERE, after the pipes are drained and the group is
-    settled - an unreaped leader keeps its pid, and the group it leads,
-    reserved.
-    """
-    while True:
-        try:
-            _, status = os.waitpid(proc.pid, 0)
-            break
-        except InterruptedError:
-            # The question was interrupted, not answered: ask it again.
-            continue
-        except ChildProcessError as error:
-            # The child is not ours any more: it is dead, and its status is
-            # not ours to know. The process is told that it is dead - the
-            # word CPython uses - so that it does not leave a warning about
-            # a child that is still running behind it.
-            if proc.returncode is None:
-                proc.returncode = _DEAD
-            raise ChildProcessError(
-                "the exit status of the child was taken by another reaper: "
-                "the run cannot say how the child ended"
-            ) from error
-    code = _decode(status)
-    if code is None:
-        raise RuntimeError("the child ended in a way the runner cannot report")
-    # The process is told what happened, so that a later `poll` or `wait`
-    # does not go looking for a status that is already ours.
-    proc.returncode = code
-    return code
-
-
-def _decode(status: int) -> int | None:
-    """The exit code of a child, the way a shell reads it.
-
-    A child that ended on its own has a code, and a child that was killed
-    has the number of the signal, negated - the same answer `Popen` gives.
-    None for a status the runner cannot name: a child that stopped or
-    continued is not a child that ended, and there is no code to report.
-    """
-    if os.WIFEXITED(status):
-        return os.WEXITSTATUS(status)
-    if os.WIFSIGNALED(status):
-        return -os.WTERMSIG(status)
-    return None
-
-
-def _reap_leader(proc: subprocess.Popen[Any]) -> None:
-    """Reap the leader, if it is gone.
-
-    A child that is still running is the CALLER's: it was handed back, and
-    the caller ends it. One that is gone is reaped here, so it does not
-    stay behind as a zombie - with `waitpid`, and not with `Popen.wait()`,
-    which would turn a child that somebody else reaped into the status 0.
-
-    A leader that somebody ELSE reaped is not ours to reap, and its status
-    is not ours to know: it is gone, and the process is told so, so that it
-    does not leave a warning about a child that is still running behind it.
-    """
-    state = backend.state(proc)
-    if state is backend.ChildState.RUNNING:
-        return
-    if state is backend.ChildState.UNKNOWN:
-        # Somebody else reaped it: it is gone, and its status is not ours to
-        # know.
-        if proc.returncode is None:
-            proc.returncode = _DEAD
-        return
-    while True:
-        try:
-            _, status = os.waitpid(proc.pid, 0)
-            break
-        except InterruptedError:
-            continue
-        except ChildProcessError:
-            # Somebody else reaped it: it is gone, and its status is not
-            # ours to know.
-            if proc.returncode is None:
-                proc.returncode = _DEAD
-            return
-    code = _decode(status)
-    if code is not None:
-        proc.returncode = code
-
-
-def _drain(selector: selectors.BaseSelector | None, pipes: list[_Pipe], seconds: float) -> bool:
-    """Read the pipes for `seconds`. True when every one of them reached EOF.
-
-    A pipe that a descendant holds open never reaches EOF, and the wait has
-    to end at some moment: that is what turns "waits for ever" into "waits a
-    moment".
-
-    A selector that could not be made is no selector at all: there is no
-    loop to read with, and there are no pipes to read - the pipes are made
-    after the selector - so the capture is empty and there is nothing to
-    wait for.
-    """
-    if selector is None:
-        return not pipes
-    stop = _now() + seconds
-    while True:
-        if all(pipe.done for pipe in pipes):
-            break
-        remaining = max(0.0, stop - _now())
-        for key, _mask in selector.select(remaining):
-            _serve(selector, key)
-        if remaining <= 0:
-            break
-    return all(pipe.eof for pipe in pipes)
-
-
-def _stop_the_rest(
-    proc: subprocess.Popen[Any],
-    policy: ProcessPolicy,
-    selector: selectors.BaseSelector | None,
-    pipes: list[_Pipe],
-    grace: float,
-) -> bool:
-    """The capture did not finish: stop what this run still owns.
-
-    The group strategy stops the OWNED group, so a descendant that held the
-    pipe does not outlive the run that started it - the same promise the
-    deadline keeps. The direct-child strategy never signals a group: the
-    descendant keeps running, and only the read ends are closed here.
-
-    `grace` is what THIS contact with the group is given, and it is not
-    always the strategy's grace: a group that was already asked to end and
-    already waited out its grace is not asked again, and a second window
-    would spend the cleanup budget twice.
-
-    It says whether the GROUP was reached: a group that could not be
-    stopped may still hold members, and the caller has to hear about that
-    rather than believe the cleanup finished.
-    """
-    if isinstance(policy.strategy, OwnedProcessGroup):
-        if not backend.group_alive(proc):
-            # Nothing of ours is RUNNING in the group: there is nothing to
-            # stop, and nothing left running either. The grace is not paid
-            # for a group that is not there - a run that ends cleanly does
-            # not wait for a group that has nothing in it.
-            _drain(selector, pipes, BUDGETS.tail)
-            return True
-        reached = _kill_group(proc, grace)
-        _drain(selector, pipes, BUDGETS.tail)
-        return reached
-    _drain(selector, pipes, 0.0)
-    return True
-
-
-def _rest_grace(policy: ProcessPolicy, finished: bool) -> float:
-    """The grace the contact with the group that outlived the child gets.
-
-    A run that FINISHED on its own has not touched the group at all: the
-    child ended by itself, and the descendant that outlived it - the one
-    that still holds the pipe - is exactly what the grace is for. So the
-    first contact gets the whole window, and the leader's exit does not
-    shorten it.
-
-    A run that was STOPPED already gave the group its window: the child was
-    asked to end, the grace was waited out, and the survivors were killed.
-    The second contact is therefore the HARD STOP - a second window would
-    push the answer past the budget the run promised.
-    """
-    if not finished or not isinstance(policy.strategy, OwnedProcessGroup):
-        return 0.0
-    return BUDGETS.terminate_grace
-
-
-def _stop(proc: subprocess.Popen[Any], strategy: object) -> bool:
-    """Stop the child the way the strategy promised.
-
-    The group strategy signals the OWNED group - the child leads a session it
-    was given for exactly this - and falls back to the single process when
-    the group is already gone. The direct-child strategy signals the direct
-    child ONLY: `killpg` is never called, because a group it did not create
-    belongs to somebody else.
-
-    The owned group gets the strategy's grace, and the grace is the GROUP's:
-    the window belongs to the members that are still working, and the leader
-    ending in the first millisecond does not shorten it.
-
-    It says whether the TARGET was REACHED: the group for the group
-    strategy, the child for the direct child. The answer is about THAT and
-    not about the leader: a leader that ended is not a group that ended,
-    and a leader that is gone says nothing about the members that are still
-    working in the group it led.
-    """
-    if isinstance(strategy, OwnedProcessGroup):
-        return _kill_group(proc, BUDGETS.terminate_grace)
-    return backend.stop_child(proc)
-
-
-def _kill_group(proc: subprocess.Popen[Any], grace: float) -> bool:
-    """Kill the group this invocation owns, and only that one.
-
-    The group is the child's own: it was given a fresh session for exactly
-    this reason, so the group id is the child's pid. And the group id is
-    the child's pid only while the child is still OURS: an unreaped leader
-    keeps its number, and the group it leads with it. So the ownership is
-    PROVED before the signal goes out, and a leader we cannot ask about is
-    a leader whose number may be somebody else's by now - the group is then
-    left alone, because reaching for it could stop a stranger's processes.
-
-    A descendant that stayed in the group dies with it; one that left it on
-    its own is not reached, because a group kill is not a containment
-    mechanism.
-
-    The group is asked to END FIRST and killed after the grace, so a child
-    that can shut itself down cleanly is allowed to. The grace is bounded,
-    so the escalation cannot run for ever.
-
-    The grace is the GROUP's window and not the leader's: the whole window
-    passes, whatever the leader does, because the descendant that is shutting
-    itself down is what the grace is for. A grace of zero is the hard stop.
-
-    It says whether the GROUP was reached: False when the ownership could
-    not be proved or the signal was refused, and the group may still hold
-    processes. The answer is what decides whether the group may be left
-    alone or whether it has to be handed back to the caller.
-    """
-    return backend.stop_group(proc, grace)
-
-
-def _still_running(proc: subprocess.Popen[Any]) -> bool:
-    """Is the child still alive? The question is asked without reaping it."""
-    return not _gone(proc)
-
-
-def _hand_back(proc: subprocess.Popen[Any], strategy: object) -> LeftRunning:
-    """What is still running, and the caller's now.
-
-    The handle is the invocation's ownership of what it could not stop: the
-    child, or the GROUP that outlived it. A leader that has ended is not a
-    group that has ended, and the handle says which of the two it stands
-    for - so a caller knows whether it has a process to end or a group to
-    settle.
-    """
-    child = backend.state(proc)
-    # Somebody else reaped the leader: it is gone, and the process is told
-    # so, so that it does not leave a warning about a child that is still
-    # running behind it.
-    if child is backend.ChildState.UNKNOWN and proc.returncode is None:
-        proc.returncode = _DEAD
-    return LeftRunning(
-        _process=proc,
-        _owns_group=isinstance(strategy, OwnedProcessGroup),
-        _leader_finished=child is not backend.ChildState.RUNNING,
-    )
-
-
-def _wait_gone(proc: subprocess.Popen[Any], timeout: float) -> _Reaped:
-    """Wait for the child to end, and take its status.
-
-    The status is taken with `waitpid` and not with `Popen.wait()`: when the
-    child has been reaped by somebody else, CPython turns the `ECHILD` into
-    the status 0, and the runner hands out no status it did not get.
-
-    THE THREE ANSWERS ARE THREE FACTS, and they are not one answer with a
-    flag on it. `ECHILD` means the child is not ours any more - somebody
-    else reaped it - and the child itself is gone; but the OWNERSHIP of its
-    number is lost with it, so this answer says nothing about a group that
-    may still be there. The group is asked about apart, by the stop that
-    reached it, and a group that could not be stopped is never called
-    stopped because a leader ended - or because a leader was reaped by
-    somebody else.
-
-    A question that could not be answered is not an answer: `ECHILD` is
-    the child being gone AND the ownership being lost, and the two are
-    told apart by the state they leave the library in.
-    """
-    stop = _now() + timeout
-    while True:
-        try:
-            pid, status = os.waitpid(proc.pid, os.WNOHANG)
-        except InterruptedError:
-            continue
-        except ChildProcessError:
-            # Somebody else reaped it: it is gone, and its status is not
-            # ours to know - and the ownership of its number is lost with
-            # it. The child does not run any more; the group it led may
-            # still be there, and it is not ours to prove.
-            if proc.returncode is None:
-                proc.returncode = _DEAD
-            return _Reaped.LOST
-        if pid == proc.pid:
-            code = _decode(status)
-            if code is not None:
-                proc.returncode = code
-            return _Reaped.OURS
-        if _now() >= stop:
-            return _Reaped.RUNNING
-        time.sleep(0.001)
-
-
-def _wait_ended(proc: subprocess.Popen[Any], timeout: float) -> bool:
-    """Wait for the child to END, WITHOUT reaping it.
-
-    The question is asked with `waitid(WNOWAIT)`: the leader stays a zombie
-    that keeps its number - and the group it leads - reserved. That is what
-    the group needs: a leader that is reaped releases the number the group
-    is identified by, and a group that may still hold members has to keep
-    it.
-
-    A QUESTION THAT CANNOT BE ANSWERED IS NOT AN ANSWER. Somebody else
-    reaped the leader, so the library cannot ask about it any more - and the
-    answer is False: the child is not running, but the group it led is not
-    ours to prove, and "the group is stopped" is not a thing anybody may
-    say out of a lost ownership.
-    """
-    stop = _now() + timeout
-    while True:
-        try:
-            if backend.exited(proc):
-                return True
-        except ChildProcessError:
-            # Somebody else reaped it: it is gone, and the ownership of its
-            # number is lost with it. It is not running any more, and the
-            # group it led is not ours to prove - so the group is not
-            # reported as stopped.
-            return False
-        if _now() >= stop:
-            return False
-        time.sleep(0.001)
-
-
-def _stop_and_reap(
-    proc: subprocess.Popen[Any], strategy: object
-) -> tuple[LeftRunning | None, float]:
-    """Stop the child, and hand it back when the stop did not take.
-
-    A child that refused the signal is still running, and a child nobody
-    holds is a child nobody can stop. So it is handed back - with the process
-    and the ownership of its group - instead of being lost behind a result
-    that says the deadline stopped it.
-
-    A GROUP that could not be stopped is handed back as well, and that is a
-    different fact from a leader that is still running: the leader may be
-    gone - it took the signal and ended - while the members that stayed in
-    the group are not. The end of the leader is not the end of the group, so
-    the group is asked about, and a group that could not be stopped comes
-    back with its leader UNREAPED: the number of the leader is what the
-    group is identified by, and a group that outlives the run is a group
-    nobody owns.
-
-    It returns the HANDLE - None when nothing is left running - and the
-    window the cleanup still has for the LAST question about the group. A
-    group that was never asked about still has the whole reap window: the
-    cleanup may ask again, and the answer may say the handle is stale. A
-    group that WAS asked about has none: the question was asked, and the
-    window that asked it is gone.
-    """
-    reached = _stop(proc, strategy)
-    if isinstance(strategy, OwnedProcessGroup):
-        if not reached:
-            # The group may still hold members: the handle comes back, and
-            # the leader stays unreaped - its number is what the group is
-            # identified by, and the caller has to be able to stop it.
-            #
-            # The group has NOT been asked about yet, so the reap window is
-            # still there: the cleanup may ask about the group once more,
-            # and a group that is stopped by then does not need the caller
-            # to stop it again.
-            return _hand_back(proc, strategy), BUDGETS.reap
-        if _reap(proc, strategy):
-            return None, 0.0
-        return _hand_back(proc, strategy), 0.0
-    # The direct child is ASKED once and never waited for: a child that died
-    # anyway is gone, and one that is still there is the caller's.
-    if _reap(proc, strategy):
-        return None, 0.0
-    return _hand_back(proc, strategy), 0.0
-
-
-def _reap(proc: subprocess.Popen[Any], strategy: object) -> bool:
-    """Is the stopped child GONE? - only where waiting for it is allowed.
-
-    True when the child is gone, False when it is still running: the answer
-    decides whether the child is handed back to the caller.
-
-    The leader is NOT reaped here: it is reaped at the end of the run, after
-    the group is settled, because a reaped leader's number may be handed to
-    somebody else, and the group it leads may be handed to another group.
-
-    The group strategy owns the group it stopped: the child leads the
-    session this invocation created, it has this user's uid, and the signal
-    was ours to deliver. So a bounded wait for it to be gone is ours too.
-
-    THE ANSWER IS ABOUT THE LEADER, AND NOT ABOUT THE GROUP. The two are
-    asked apart on purpose: a leader that is gone is not a group that is
-    gone, and a group that still holds a member that runs is handed back
-    even when its leader ended on the first signal. The group is asked
-    about AFTER the leader is gone, because a member that is only waiting
-    to be reaped is not a member that is still running.
-
-    The direct-child strategy may NOT wait: its promise is that the deadline
-    ends the WAITING and that nothing after it pushes the answer past that
-    moment. A child this user cannot signal - a `sudo` that changed the
-    uid - stays alive, and waiting for it would add a second the caller
-    never asked for. The child is ASKED instead, without ever blocking: one
-    that died anyway is gone, and one that did not is left to the caller,
-    who still owns it.
-    """
-    if not isinstance(strategy, OwnedProcessGroup):
-        # ASKED, never waited for: one question, and no sleeping. The child
-        # is asked once, and the answer is the answer at that moment.
-        return _gone(proc)
-    stop = _now() + BUDGETS.reap
-    # The group is asked about AFTER the leader is gone, and the question
-    # takes TWO looks and a hard stop between them: the room for them is
-    # taken out of the window the leader is given, so the whole stage still
-    # fits in the reap window.
-    reserve = 3 * _GROUP_TICK
-    while True:
-        if _gone(proc):
-            break
-        if _now() >= stop - reserve:
-            return False
-        time.sleep(0.001)
-    # The leader is gone, and the GROUP is a different question: the members
-    # that stayed in it may still be running - a member that changed its
-    # credentials refuses the signal - and the end of the leader says
-    # nothing about them. So the group is asked about apart, and it is given
-    # what is left of the window to empty itself.
-    return _group_stopped(proc, max(0.0, stop - _now()))
-
-
-def _grace(policy: ProcessPolicy, finished: bool) -> float:
-    """How long the readers may take to reach EOF once the child is gone.
-
-    A run we stopped has spent its deadline, so its readers are closed at
-    once: the answer comes back on time. A run that finished on its own gets
-    the strategy's own drain grace, or the runner's bounded settle when the
-    strategy has none.
-
-    The window is a budget of its own, and it is the one thing that may
-    answer after the deadline: the deadline bounds the CHILD, and the
-    capture is what is left over.
-    """
-    if not finished:
-        return 0.0
-    if isinstance(policy.strategy, OwnedProcessGroup):
-        return policy.strategy.drain_grace or 0.0
-    return BUDGETS.settle
+    return max(0.0, min(BUDGETS.poll, deadline - lifecycle.now()))
 
 
 def _outcome(reason: _Reason, complete: bool, capped: bool, failed: bool) -> Outcome:
@@ -1624,178 +866,3 @@ def _outcome(reason: _Reason, complete: bool, capped: bool, failed: bool) -> Out
     if not complete:
         return IncompleteCapture()
     return Exited()
-
-
-def _serve(selector: selectors.BaseSelector, key: selectors.SelectorKey) -> None:
-    """Take what a pipe has, and let it go when it has nothing more.
-
-    A pipe at EOF stays readable for ever, so it is taken OUT of the loop
-    once it is done: a descriptor that always says "readable" would spin
-    the loop while the rest of the run is waiting for something else.
-    """
-    pipe = key.data
-    pipe.read()
-    if pipe.done:
-        _unregister(selector, pipe.fd)
-
-
-def _unregister(selector: selectors.BaseSelector, fd: int) -> None:
-    """Take a descriptor out of the loop; it is closed by its owner."""
-    with contextlib.suppress(KeyError, OSError, ValueError):
-        selector.unregister(fd)
-
-
-def _close(proc: subprocess.Popen[Any]) -> None:
-    """Close every pipe the run opened.
-
-    The pipes are closed by the objects that own them, so a descriptor is
-    closed exactly once, and none of them is left open when the answer is
-    returned.
-    """
-    for stream in (proc.stdin, proc.stdout, proc.stderr):
-        if stream is not None:
-            with contextlib.suppress(OSError, ValueError):
-                stream.close()
-
-
-class _Pipe:
-    """One captured pipe: read it without blocking, keep at most the cap.
-
-    The cap is applied WHILE the pipe is read: the reader keeps draining
-    what does not fit, so a child that writes more than the cap is not
-    blocked on a full pipe and the run's memory stays bounded by the cap.
-    """
-
-    def __init__(self, stream: Any, cap: int | None) -> None:
-        self._stream = stream
-        self._fd = stream.fileno()
-        # Non-blocking, so a read never waits for a writer that will not come.
-        os.set_blocking(self._fd, False)
-        self._cap = cap
-        self._chunks: list[bytes] = []
-        self.size = 0
-        self.capped = False
-        self.failed = False
-        self.eof = False
-
-    @property
-    def fd(self) -> int:
-        return self._fd
-
-    @property
-    def done(self) -> bool:
-        """Nothing more will come from this pipe."""
-        return self.eof or self.failed
-
-    def read(self) -> None:
-        """Take whatever is waiting, without ever blocking."""
-        try:
-            chunk = _read_chunk(self._fd)
-        except OSError:
-            # A READ ERROR is not a cap and not an EOF: the pipe failed under
-            # us. The capture is incomplete because of that, and never
-            # because a limit was reached.
-            self.failed = True
-            return
-        if chunk is None:
-            return
-        if not chunk:
-            self.eof = True
-            return
-        self._keep(chunk)
-
-    def _keep(self, chunk: bytes) -> None:
-        if self._cap is None:
-            self._chunks.append(chunk)
-            self.size += len(chunk)
-            return
-        room = self._cap - self.size
-        if room <= 0:
-            self.capped = True
-            return
-        self._chunks.append(chunk[:room])
-        self.size += min(len(chunk), room)
-        if len(chunk) > room:
-            self.capped = True
-
-    def data(self) -> bytes:
-        """The bytes that were kept."""
-        return b"".join(self._chunks)
-
-
-def _read_chunk(fd: int) -> bytes | None:
-    """Read once. `None` when nothing was ready, empty at EOF.
-
-    An operating-system refusal is raised, not swallowed: the caller has to
-    tell a failed pipe from an empty one.
-    """
-    try:
-        return os.read(fd, _CHUNK)
-    except BlockingIOError:
-        return None
-
-
-class _Feeder:
-    """Write the payload to the child's stdin, without blocking the loop.
-
-    The write is part of the same loop that reads the output, so a child
-    that reads late cannot deadlock the run, and a child that never reads
-    cannot leave a thread behind: the loop simply stops writing when the
-    child is gone.
-    """
-
-    def __init__(self, stream: Any, payload: bytes) -> None:
-        self._stream = stream
-        self._fd = stream.fileno()
-        os.set_blocking(self._fd, False)
-        self._payload = payload
-        self._offset = 0
-        self.done = False
-
-    @property
-    def fd(self) -> int:
-        return self._fd
-
-    def write(self) -> None:
-        """Write ONE chunk of the payload, and give the loop its turn back.
-
-        One chunk, and not the whole payload: a child that reads the payload
-        as fast as it arrives would otherwise keep the runner inside this
-        call for the whole transfer, and the deadline and the cancel flag
-        are looked at BETWEEN the chunks - in the loop, and not here. A run
-        that used up its budget must be able to end it.
-        """
-        if self.done:
-            return
-        if self._offset >= len(self._payload):
-            self.done = True
-            return
-        try:
-            written = _write_chunk(self._fd, self._payload[self._offset : self._offset + _CHUNK])
-        except BlockingIOError:
-            # The pipe is full: the child will read it, and the loop comes
-            # back when the pipe is writable again.
-            return
-        except OSError:
-            # The child is gone and will never read it: its choice, and
-            # not a reason to fail the run.
-            self.done = True
-            return
-        self._offset += written
-        if self._offset >= len(self._payload):
-            self.done = True
-
-    def close(self) -> None:
-        """Close the write end, so the child sees the end of the payload."""
-        with contextlib.suppress(OSError, ValueError):
-            self._stream.close()
-
-
-def _write_chunk(fd: int, data: bytes) -> int:
-    """Write once. The refusals are raised, not swallowed.
-
-    A full pipe and a broken one are different facts, and the caller has to
-    tell them apart: the first is a child that is slow, the second is a
-    child that is gone.
-    """
-    return os.write(fd, data)

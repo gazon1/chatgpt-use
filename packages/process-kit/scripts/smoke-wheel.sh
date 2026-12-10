@@ -73,7 +73,17 @@ with tarfile.open(sys.argv[1]) as archive:
 for wanted in ("PKG-INFO", "pyproject.toml", "README.md", "LICENSE"):
     assert any(name.endswith(wanted) for name in names), wanted
 
-for source in ("__init__.py", "command.py", "result.py", "runner.py", "supervision.py"):
+for source in (
+    "__init__.py",
+    "backend.py",
+    "budgets.py",
+    "capture.py",
+    "command.py",
+    "lifecycle.py",
+    "result.py",
+    "runner.py",
+    "supervision.py",
+):
     assert any(name.endswith("src/process_kit/" + source) for name in names), source
 PY
 

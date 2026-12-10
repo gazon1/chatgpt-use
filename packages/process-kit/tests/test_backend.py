@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+import process_kit.lifecycle
 import process_kit.runner
 from process_kit import backend
 from process_kit.backend import capabilities
@@ -126,11 +127,11 @@ def budgets(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
     """
 
     def _set(**windows: float) -> None:
-        monkeypatch.setattr(
-            process_kit.runner,
-            "BUDGETS",
-            dataclasses.replace(BUDGETS, **windows),
-        )
+        windows_ = dataclasses.replace(BUDGETS, **windows)
+        # The windows are read by the lifecycle, and the runner keeps its
+        # own reference for the ones it asks about itself.
+        monkeypatch.setattr(process_kit.lifecycle, "BUDGETS", windows_)
+        monkeypatch.setattr(process_kit.runner, "BUDGETS", windows_)
 
     return _set
 
@@ -420,12 +421,12 @@ def test_the_members_of_the_group_are_found_while_they_run(tmp_path: Path) -> No
     proc = spawn_tree(LEADER, base, 30.0, "stay")
     try:
         wait_for_pid(base)
-        assert backend.group_alive(proc) is True, "the member was not found"
+        assert backend.group_state(proc) is backend.GroupState.ALIVE, "the member was not found"
         backend.stop_group(proc, 0.0)
         stop = time.monotonic() + 5.0
-        while backend.group_alive(proc) and time.monotonic() < stop:
+        while backend.group_state(proc) is backend.GroupState.ALIVE and time.monotonic() < stop:
             time.sleep(0.02)
-        assert backend.group_alive(proc) is False, "the group was not empty"
+        assert backend.group_state(proc) is backend.GroupState.EMPTY, "the group was not empty"
     finally:
         stop_the_tree(proc)
 
@@ -443,11 +444,117 @@ def test_the_look_of_the_group_is_a_fresh_snapshot_every_time(tmp_path: Path) ->
     proc = spawn_tree(LEADER, base, 30.0, "stay")
     try:
         child = wait_for_pid(base)
-        assert backend.group_alive(proc) is True, "the member was not found"
+        assert backend.group_state(proc) is backend.GroupState.ALIVE, "the member was not found"
         os.kill(child, signal.SIGKILL)
         stop = time.monotonic() + 5.0
-        while backend.group_alive(proc) and time.monotonic() < stop:
+        while backend.group_state(proc) is backend.GroupState.ALIVE and time.monotonic() < stop:
             time.sleep(0.02)
-        assert backend.group_alive(proc) is False, "the member was found after it died"
+        assert backend.group_state(proc) is backend.GroupState.EMPTY, (
+            "the member was found after it died"
+        )
+    finally:
+        stop_the_tree(proc)
+
+
+def test_a_stat_that_cannot_be_read_leaves_the_group_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A READ THAT FAILED IS NOT AN ABSENCE.
+
+    The members of the group are found in `/proc`, and an entry this
+    process may not read - another user, a host with hidepid - cannot be
+    ruled out. So the group is NOT reported as empty: the answer is
+    UNKNOWN, and nobody is told that a group nobody could look at was
+    stopped.
+    """
+
+    def _cannot_read(name: str) -> bytes:
+        raise PermissionError(1, "operation not permitted")
+
+    monkeypatch.setattr(backend, "_read_stat", _cannot_read)
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        wait_for_pid(base)
+        assert backend.group_state(proc) is backend.GroupState.UNKNOWN, (
+            "a group nobody could look at was reported as empty"
+        )
+    finally:
+        stop_the_tree(proc)
+
+
+def test_a_process_that_went_away_is_not_a_survivor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A process that is NOT THERE is not a member that runs.
+
+    The entry is gone by the time it is read: the process ended, and an
+    ended process is not a survivor. That is the one read failure that IS
+    an answer - the kernel makes it for us - and the group is empty.
+    """
+
+    def _went_away(name: str) -> bytes:
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(backend, "_read_stat", _went_away)
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        wait_for_pid(base)
+        assert backend.group_state(proc) is backend.GroupState.EMPTY, (
+            "a process that went away was reported as a survivor"
+        )
+    finally:
+        stop_the_tree(proc)
+
+
+def test_a_stat_that_does_not_parse_leaves_the_group_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A line that does not PARSE is a member that cannot be ruled out.
+
+    The group of that process cannot be told, so it cannot be ruled out
+    either, and the group is not confirmed empty.
+    """
+    monkeypatch.setattr(backend, "_read_stat", lambda name: b"this is not a stat line")
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        wait_for_pid(base)
+        assert backend.group_state(proc) is backend.GroupState.UNKNOWN, (
+            "a line that did not parse was reported as an absent member"
+        )
+    finally:
+        stop_the_tree(proc)
+
+
+def test_a_member_that_runs_is_found_even_when_another_entry_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A FACT BEATS THE DOUBT: a member that runs is a member.
+
+    Another entry could not be read, and the group is not confirmed empty
+    for that - but a member that WAS found is a fact, and the fact is the
+    answer: the group is alive.
+    """
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        descendant = wait_for_pid(base)
+        real_read = backend._read_stat
+
+        def _only_the_member(name: str) -> bytes:
+            if name == str(descendant):
+                return real_read(name)
+            raise PermissionError(1, "operation not permitted")
+
+        monkeypatch.setattr(backend, "_read_stat", _only_the_member)
+        assert backend.group_state(proc) is backend.GroupState.ALIVE, (
+            "a member that runs was lost in the doubt about the others"
+        )
     finally:
         stop_the_tree(proc)

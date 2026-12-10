@@ -14,6 +14,52 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A change that only fixes a bug, or only rewrites what the docs said, is a
   PATCH.
 
+## [Unreleased]
+
+The lifecycle is split out of the runner, the answer about the group is one
+of three, and the ownership of a number is not lost by a question that
+failed. The public API does not change.
+
+### Changed
+
+- The runner is COMPOSITION, and the lifecycle is its own module. The
+  capture - the pipes, the payload, the byte cap and the bounded drain -
+  lives in `process_kit.capture`, and the ONE lifecycle - the stop, the
+  drain, the settling of the group, the reaping of the leader and the
+  finalization - lives in `process_kit.lifecycle`. The backend answers the
+  questions about the operating system and the lifecycle decides what they
+  mean, so every one of those questions has ONE implementation: the runner
+  used to carry a second copy of the ownership check, the exit check and
+  the group kill.
+- The answer about the group is ONE OF THREE. The group is `EMPTY` when
+  every member was looked for and none of them runs, `ALIVE` when a
+  member that runs was found, and `UNKNOWN` when the members could not be
+  looked for, or one of them could not be read. An entry that could not be
+  read is a member that could not be ruled out, and it is not a proof that
+  the group is empty: so `UNKNOWN` is never reported as a stopped group,
+  the handle comes back to the caller, and the leader stays unreaped. A
+  member that runs beats the doubt about the entries that could not be
+  read, and a process that went away by the time its entry was read is not
+  a survivor.
+- A QUESTION THAT FAILED IS NOT A LOST OWNERSHIP. `ECHILD` means somebody
+  else reaped the child: the ownership of its number is lost with it, and
+  nothing may be signalled any more. A question that failed means the
+  library cannot ask about the child at this moment: the ownership is
+  UNPROVEN rather than lost, nothing is signalled on a guess, and the
+  handle may be asked again - the question may be answered then. The two
+  are kept apart, and neither of them is read as a group that was stopped.
+- The handle is asked in its OWN STATES, and the states are what two calls
+  agree on: one closed set - a child that runs, a leader that runs, a group
+  that outlived its leader, an ownership that is unproven, a thing the
+  library reaped, and the two ways of losing the ownership - and not a set
+  of flags that may contradict each other. A handle whose ownership was
+  lost is never signalled again, and a handle whose ownership is unproven
+  is not frozen as though it were lost.
+- The cleanup has ONE DEADLINE. The stages do not each carry a window of
+  their own that they may spend on top of the others: the phase has one
+  monotonic deadline, every stage inside it is given what is LEFT of it,
+  and the cleanup cannot take longer than the bound the package documents.
+
 ## [0.2.0] - 2026-12-08
 
 The platform backend, the capability report and the one finalization path

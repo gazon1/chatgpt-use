@@ -124,6 +124,16 @@ answers the questions about the operating system. A separate
 its own budgets - is not ported: two lifecycle layers are two sets of bugs
 and two answers to the same question.
 
+The lifecycle is its own MODULE, and the runner is the composition. The
+capture - the pipes, the payload, the byte cap and the bounded drain -
+lives in `process_kit.capture`; the ONE lifecycle lives in
+`process_kit.lifecycle`; the questions about the operating system live in
+`process_kit.backend`; and `process_kit.runner` starts the child, waits
+and hands the run over. The backend ANSWERS and the lifecycle DECIDES, so
+there is one implementation of every question about the operating system:
+the runner used to carry a second copy of the ownership check, the exit
+check and the group kill, and two copies of one question are two answers.
+
 ### The direct child is ASKED, and never waited for
 
 The direct-child strategy promises that the deadline ends the WAITING, and
@@ -163,9 +173,14 @@ process, and the library does not pretend to check what it cannot see:
   be somebody else's by now - and a lost ownership is never reported as a
   cleanup that finished: the handle comes back to the caller instead.
 
-So the states are kept apart: "the child ended, and we know it" and "we
-cannot ask about the child any more" are two different facts, and the
-second one is never read as the first.
+So the states are kept apart, and there are FOUR of them: "the child runs",
+"the child ended, and we KNOW it", "somebody else REAPED it, and the
+ownership of its number is lost with it", and "the QUESTION failed, and
+the ownership is unproven rather than lost". The third and the fourth are
+different facts, and neither of them is read as the first or the second:
+the third means that nothing may be signalled any more, and the fourth
+means that nothing may be signalled ON A GUESS - and that the question may
+be asked again, and may be answered then.
 
 ### The GROUP is answered apart from the LEADER
 
@@ -188,9 +203,20 @@ lost and never replaced by the leader's:
   `/proc`. A group that still holds a member that runs is not a stopped
   group: the handle comes back, the leader stays unreaped, and the run does
   not say that the cleanup finished. A member that only waits to be reaped
-  is dead and is not a survivor, and a member this process may not SEE -
-  another user, on a host with `hidepid` - cannot be found: that is a limit
-  of the report and not a checked one;
+  is dead and is not a survivor;
+- the answer about the group is ONE OF THREE, and the third one is the
+  point. A group that holds nothing that RUNS is `EMPTY`; a group that
+  holds a member that runs is `ALIVE`; and a group that could not be
+  LOOKED AT is `UNKNOWN`. The members are read out of `/proc`, and a
+  read can fail: another user, a host with `hidepid`, a directory this
+  process may not open. An entry that could not be read is a member that
+  could not be RULED OUT, and a member that could not be ruled out is not a
+  proof that the group is empty. So `UNKNOWN` is never reported as a
+  stopped group: the handle comes back, the leader stays unreaped, and the
+  run does not say that the cleanup finished. A member that RUNS beats the
+  doubt about the entries that could not be read - a fact is a fact - and a
+  process that went away by the time its entry was read is not a survivor
+  either: that is the one read failure that IS an answer;
 - the look of the group is a SNAPSHOT, and a snapshot can MISS a member: the
   members are read out of `/proc`, and a member that forks while the read is
   made leaves a child the read cannot see - a new pid lands in the middle of
@@ -238,6 +264,22 @@ and `SA_NOCLDWAIT` - the same thing set from C, which Python cannot see -
 is a documented PRECONDITION of the calling process and not a checked one.
 The library does not pretend to have refused a host it cannot recognise.
 
+AND A QUESTION THAT FAILED IS A THIRD THING, and not a lost ownership. The
+operating system could not be asked about the leader, so the library cannot
+say whether it runs and cannot say that it is gone: the ownership of the
+number is UNPROVEN rather than lost. Nothing is signalled on a guess - a
+number that may be somebody else's by now could stop a stranger - and the
+handle is NOT frozen as though the ownership were lost: it may be asked
+again, and the question may be answered then.
+
+THE HANDLE IS ASKED IN ITS OWN STATES, and the states are what two calls
+agree on: one closed set - a child that runs, a leader that runs, a group
+that outlived its leader, an ownership that is unproven, a thing the
+library reaped, and the two ways of losing the ownership - and not a set of
+flags that may contradict each other. A handle whose ownership was lost is
+never signalled again, and a handle whose ownership is unproven is not
+frozen as though it were lost.
+
 ### A failed cleanup is a LAST ATTEMPT, and not a surrender
 
 An error that breaks the run still ends with the group the invocation
@@ -274,6 +316,14 @@ The promise is a BOUND: the cleanup of a run cannot take longer than the
 sum of the windows, plus the caller's own drain grace. The bound is
 computed by the library, and a test proves it on a real child that ignores
 SIGTERM and does not stretch the cleanup.
+
+AND THE CLEANUP HAS ONE DEADLINE. The stages do not each carry a window of
+their own that they may spend on top of the others: the phase has one
+monotonic deadline, every stage inside it is given what is LEFT of it, and
+the cleanup as a whole cannot take longer than the bound above. A stage
+that added a window of its own would push the answer past that bound
+without anybody noticing - so the bound is an invariant and not a sum that
+drifts when a stage is added.
 
 ### The capability report is TRUTHFUL
 

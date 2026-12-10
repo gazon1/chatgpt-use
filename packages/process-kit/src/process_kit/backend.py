@@ -33,9 +33,10 @@ from .supervision import DirectChildOnly, OwnedProcessGroup, TerminationStrategy
 __all__ = [
     "Capabilities",
     "ChildState",
+    "GroupState",
     "UnsupportedHost",
     "capabilities",
-    "group_alive",
+    "group_state",
     "sigchld_ignored",
 ]
 
@@ -51,27 +52,56 @@ _DEAD_STATES = ("Z", "X")
 class ChildState(enum.Enum):
     """What the operating system says about the leader, asked WITHOUT reaping it.
 
-    The three states are three different facts, and the difference between
-    the last two is the whole ownership model of this package:
+    The four states are four different facts, and the difference between the
+    last two is the whole ownership model of this package:
 
     - `RUNNING` - the leader is running. It is our child, and its number
       - and the group it leads - are ours.
     - `ENDED` - the leader has ended, and we KNOW it: the question was
       answered, and the leader is a zombie that keeps its number reserved.
-    - `UNKNOWN` - we cannot ask any more: somebody else reaped the child,
-      or the question failed. The child is not running any more - it was
-      reaped - but the ownership of its number is LOST, and the group it
-      led may be handed to another group by the operating system.
+    - `LOST` - somebody else REAPED the child: it is gone, and the
+      ownership of its number is gone with it. The number may be handed to
+      somebody else by the operating system, and the group it led may be
+      handed to another group. Nothing may be signalled any more.
+    - `UNKNOWN` - the QUESTION FAILED: the library cannot ask about the
+      child at this moment. The child may be running and it may be gone,
+      and the ownership of its number is NOT lost - it is unproven. The
+      question may be asked again, and it may be answered then.
 
-    So `ENDED` and `UNKNOWN` say the same thing about the CHILD and a
-    different thing about the GROUP: the first one still owns its number,
-    the second one does not. A caller that wants to know whether a group
+    So `ENDED` and `LOST` say the same thing about the CHILD - it does not
+    run any more - and a different thing about the NUMBER: the first one
+    still owns it, the second one does not. `UNKNOWN` says neither: the
+    question was not answered. A caller that wants to know whether a group
     is still ours asks `ours`, and a caller that wants to know whether the
     child is still running asks `gone`.
     """
 
     RUNNING = "running"
     ENDED = "ended"
+    LOST = "lost"
+    UNKNOWN = "unknown"
+
+
+class GroupState(enum.Enum):
+    """What the operating system says about the GROUP, asked without a promise.
+
+    Three answers, and the third one is the point of this enum: the members
+    of a group are found by reading `/proc`, and a read that FAILS is not an
+    answer.
+
+    - `EMPTY` - the members were looked for and none of them runs. This is
+      the only answer that may be reported as "the group is stopped".
+    - `ALIVE` - a member that RUNS was found. The group is still there.
+    - `UNKNOWN` - the members could not be looked for, or one of them could
+      not be read, and a member cannot be ruled out. The group is NOT
+      reported as empty: an unreadable entry is not proof of an absent one.
+
+    `ALIVE` wins over `UNKNOWN`: a member that was found is a fact, and a
+    fact beats the doubt about the entries that could not be read.
+    """
+
+    EMPTY = "empty"
+    ALIVE = "alive"
     UNKNOWN = "unknown"
 
 
@@ -128,16 +158,19 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
                 "its leader unreaped",
                 "the members of the group are looked for in /proc, and a member "
                 "this process may not see - another user, on a host with hidepid - "
-                "cannot be found: the group is then reported as stopped although "
-                "the member lives on",
+                "cannot be read: an entry that cannot be read is a member that "
+                "cannot be ruled out, so the group is NOT reported as empty and "
+                "the handle comes back to the caller",
                 "the members of the group are looked for in /proc, and the look is "
                 "a snapshot: a member that forks while the snapshot is taken "
                 "leaves a child the snapshot cannot see, so the group is asked "
                 "about twice, and only two looks in a row that find nothing "
-                "running make the group empty; a hard stop goes out between the "
-                "two looks and is what catches that child, and a member that "
-                "forks after that stop can still leave a child the last look "
-                "cannot see: a process group is not a containment mechanism",
+                "running make the group empty; a look that could not be read "
+                "breaks the pair, because an unreadable entry is not an absent "
+                "one; a hard stop goes out between the two looks and is what "
+                "catches that child, and a member that forks after that stop can "
+                "still leave a child the last look cannot see: a process group "
+                "is not a containment mechanism",
                 "the group is asked to end with SIGTERM and the survivors are killed "
                 "with SIGKILL after the grace",
                 "a process that set SIGCHLD to SIG_IGN is REFUSED before the child "
@@ -243,10 +276,16 @@ def stop_child(proc: subprocess.Popen[Any]) -> bool:
     about it rather than believe the child was stopped.
     """
     child = state(proc)
-    if child is ChildState.UNKNOWN:
-        # Somebody else reaped it: the child is gone, and its number may be
-        # somebody else's now. It is not signalled.
+    if child is ChildState.LOST:
+        # Somebody else reaped it: it does not run any more, and its number
+        # may be somebody else's now, so it is not signalled.
         return True
+    if child is ChildState.UNKNOWN:
+        # The QUESTION FAILED: the child may be running and it may be gone,
+        # and the ownership of its number is unproven rather than lost. No
+        # signal goes out on a guess - and the answer says that the child
+        # was NOT reached, because it was not.
+        return False
     if child is ChildState.ENDED:
         # It has already ended: there is nothing to stop, and a signal to a
         # child that is gone would say nothing that its state does not.
@@ -328,12 +367,14 @@ def ours(proc: subprocess.Popen[Any]) -> bool:
     try:
         _ask(proc, os.WEXITED)
     except (ChildProcessError, OSError):
+        # Nobody answered: the child was reaped by somebody else, or the
+        # question failed. Neither of them proves that the number is ours.
         return False
     return True
 
 
-def group_alive(proc: subprocess.Popen[Any]) -> bool:
-    """Is the group this invocation owns still holding something that RUNS?
+def group_state(proc: subprocess.Popen[Any]) -> GroupState:
+    """What does the group this invocation owns still hold?
 
     The group kill says that the signal was DELIVERED - to at least one
     member the caller may signal - and not that every member took it. A
@@ -354,9 +395,22 @@ def group_alive(proc: subprocess.Popen[Any]) -> bool:
     caller's own child, the runner asks about it apart, and a leader that
     is still running is not a member that outlived the group.
 
-    A `/proc` that cannot be read is not an answer: the group is then not
-    confirmed empty, and the caller keeps the handle rather than take a
-    group that nobody looked at for a group that was stopped.
+    A READ THAT FAILED IS NOT AN ABSENCE. The members are found by reading
+    `/proc`, and a read can fail: a host with `hidepid`, a member that
+    belongs to another user, a directory this process may not open. An
+    entry that could not be read is a member that could not be RULED OUT,
+    and a member that could not be ruled out is not a proof that the group
+    is empty. So the answer is one of three: `EMPTY` when every entry was
+    read and none of them is a running member, `ALIVE` when a running
+    member was found, and `UNKNOWN` when an entry could not be read or could
+    not be parsed - the group is then NOT confirmed empty, and the caller
+    keeps the handle rather than take a group that nobody could look at for
+    a group that was stopped.
+
+    A PROCESS THAT WENT AWAY IS NOT A SURVIVOR: the entry that is gone by
+    the time it is read is a process that ended, and an ended process is not
+    a member that runs. That is the one read failure that IS an answer, and
+    it is the one the kernel makes for us: the file is simply not there.
 
     THE ANSWER IS A SNAPSHOT, and a snapshot can miss a member: a member
     that forks WHILE the snapshot is taken leaves a child the snapshot
@@ -369,9 +423,10 @@ def group_alive(proc: subprocess.Popen[Any]) -> bool:
         entries = list(os.scandir("/proc"))
     except OSError:
         # The members cannot be looked for, so the group cannot be
-        # confirmed empty: it is reported as alive, and nobody is told a
-        # group that was not looked at was stopped.
-        return True
+        # confirmed empty: nobody is told a group that was not looked at was
+        # stopped.
+        return GroupState.UNKNOWN
+    unknown = False
     for entry in entries:
         name = entry.name
         if not name.isdigit() or int(name) == pgid:
@@ -379,20 +434,39 @@ def group_alive(proc: subprocess.Popen[Any]) -> bool:
             # apart: it is not a member that outlived the group.
             continue
         try:
-            with open(f"/proc/{name}/stat", "rb") as handle:
-                line = handle.read()
-        except OSError:
+            line = _read_stat(name)
+        except FileNotFoundError:
             # The process went away while the group was read: it is not a
             # member that is still running.
             continue
+        except OSError:
+            # The entry could not be READ: the member cannot be ruled out,
+            # so the group is not confirmed empty.
+            unknown = True
+            continue
         member = _member(line)
         if member is None:
+            # The line does not parse: the group of that process cannot be
+            # told, so it cannot be ruled out either.
+            unknown = True
             continue
         state, group = member
         if group != pgid or state in _DEAD_STATES:
             continue
-        return True
-    return False
+        return GroupState.ALIVE
+    return GroupState.UNKNOWN if unknown else GroupState.EMPTY
+
+
+def _read_stat(name: str) -> bytes:
+    """The `stat` line of a process, read out of `/proc`.
+
+    The read is a separate step so that the ways it can FAIL are visible:
+    a file that is not there is a process that went away, and any other
+    failure is a member that cannot be ruled out. The two are told apart by
+    the kind of failure, and only the first one is an answer.
+    """
+    with open(f"/proc/{name}/stat", "rb") as handle:
+        return handle.read()
 
 
 def _member(line: bytes) -> tuple[str, int] | None:
@@ -428,7 +502,13 @@ def state(proc: subprocess.Popen[Any]) -> ChildState:
     """
     try:
         info = _ask(proc, os.WEXITED)
-    except (ChildProcessError, OSError):
+    except ChildProcessError:
+        # Somebody else reaped the child: the number is not ours any more,
+        # and it may be somebody else's by now.
+        return ChildState.LOST
+    except OSError:
+        # The question failed: nobody reaped the child, and the ownership
+        # is unproven rather than lost. The question may be asked again.
         return ChildState.UNKNOWN
     return ChildState.ENDED if info is not None else ChildState.RUNNING
 

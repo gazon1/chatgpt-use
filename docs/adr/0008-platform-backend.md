@@ -21,7 +21,10 @@ no cgroup), and each of them says so where it is written:
   (`process_kit.budgets`). The one window a caller names is the drain grace;
 - the questions the backend asks of a leader are three and not two: "has it
   ended, and do we KNOW it?" is not the same question as "is it still our
-  child?", and the difference is what a lost ownership looks like;
+  child?", and the difference is what a lost ownership looks like.
+  **Amended by ADR 0010:** they are FOUR and not three: "somebody else
+  REAPED it" and "the QUESTION failed" are different facts, and neither of
+  them may be signalled on a guess;
 - the group is answered SEPARATELY from the leader: the end of a leader is
   not the end of the group it led, a group that could not be stopped is
   handed back with its leader unreaped, and neither fact is read as the
@@ -47,6 +50,14 @@ no cgroup), and each of them says so where it is written:
   when the first attempt to stop the group did not reach it, and the second
   attempt may reach it - then the group is stopped, and a handle about a
   group that is already stopped is not the caller's to stop.
+- the answer about the group is ONE OF THREE. **Amended by ADR 0010:** it
+  is `EMPTY`, `ALIVE` or `UNKNOWN`, and `UNKNOWN` - a member that
+  could not be READ, and so could not be ruled out - is never reported as a
+  stopped group: the handle comes back, and the leader stays unreaped.
+- the backend and the lifecycle are SEPARATE, and each of them owns one
+  thing. **Amended by ADR 0010:** the backend answers the questions about
+  the operating system and the lifecycle decides what they mean, so there
+  is one implementation of every one of those questions.
 
 ## Context
 
@@ -76,8 +87,13 @@ group, and the exit status reaped the leader. Three paths, three orders.
 `process_kit.backend` owns everything that is the platform's: the spawn
 options a strategy needs, the signals that strategy may send, the way a
 group is stopped, and the questions that have to be asked of a leader
-without reaping it (`exited`, `gone`, `ours`). The runner asks the backend
-questions and does not call the operating system itself.
+without reaping it (`state`, `exited`, `gone`, `ours`). The runner asks
+the backend questions and does not call the operating system itself.
+
+**Amended by ADR 0010:** the questions are asked by the LIFECYCLE, which
+decides what the answers mean, and the runner asks the lifecycle. The
+backend answers, and the runner does not carry a second copy of the
+ownership check, the exit check or the group kill.
 
 One module, not a package of them: the package supports Linux alone, and a
 second platform is a second module and not a second runner.
@@ -106,8 +122,11 @@ handed back to the caller, with its leader unreaped. The group kill says
 that the signal was delivered - to at least one member the caller may
 signal - and not that every member took it, so the group is asked about
 apart, after the leader is gone. A member this process may not SEE - another
-user, on a host with `hidepid` - cannot be found at all: that is a limit of
-the report, and not a checked one.
+user, on a host with `hidepid` - cannot be found at all. **Amended by ADR
+0010:** that is not a limit of the report but a third ANSWER: the group is
+`UNKNOWN` - a member that could not be read is a member that could not be
+ruled out - and `UNKNOWN` is never reported as a stopped group, so the
+handle comes back and the leader stays unreaped.
 
 A report that only says what the mechanism DOES would be an advertisement.
 The limits are the point of it.

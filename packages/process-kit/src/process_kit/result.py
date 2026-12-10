@@ -165,7 +165,51 @@ class SpawnFailed:
             raise ValueError("the message must be a string")
 
 
-@dataclass(frozen=True, slots=True)
+class HandleState(enum.Enum):
+    """What the handle holds RIGHT NOW, in one closed set of states.
+
+    The handle is asked more than once - a caller may stop it, see that the
+    stop did not take, and stop it again - and every one of those calls has
+    to know what is left. So the states are named, and there are no flags
+    that may contradict each other:
+
+    - `CHILD` - the direct child is still running. It is the only thing the
+      handle holds, and there is no group behind it.
+    - `LEADER` - the leader of the OWNED group is still running. The group
+      is behind it, and the group is ours.
+    - `GROUP` - the leader has ENDED, and the group is what is left: the
+      members that stayed in it may still be running. The leader is not
+      reaped while the handle holds it, because its number is what the
+      group is identified by.
+    - `UNPROVEN` - the QUESTION FAILED: the library cannot say whether the
+      leader runs, and cannot say that it is gone either. The ownership of
+      the number is unproven rather than lost, so nothing is signalled on a
+      guess - and the handle may be asked again, and the question may be
+      answered then.
+    - `REAPED` - the library reaped the leader and confirmed that nothing
+      of the invocation runs any more. Asking again is an idempotent
+      success.
+    - `LOST_CHILD` - the ownership of the number was LOST and there is no
+      group behind it: somebody else reaped the child, so the number may be
+      somebody else's by now. The child does not run any more, and nothing
+      may be signalled any more.
+    - `LOST_GROUP` - the ownership of the number was LOST and the group may
+      still hold members: somebody else reaped the child, so the number may
+      be somebody else's by now. Nothing may be signalled any more, and
+      nothing may be reported as stopped - the group may be another group's
+      by now, and the library cannot prove a thing about it.
+    """
+
+    CHILD = "child"
+    LEADER = "leader"
+    GROUP = "group"
+    UNPROVEN = "unproven"
+    REAPED = "reaped"
+    LOST_CHILD = "lost_child"
+    LOST_GROUP = "lost_group"
+
+
+@dataclass(slots=True)
 class LeftRunning:
     """What the run could not stop, and it is the caller's now.
 
@@ -178,9 +222,9 @@ class LeftRunning:
     the child is gone: a `TimedOut` that hides a live child is a promise
     the runner cannot keep.
 
-    So the child is HANDED BACK: the process the runner started, and whether
-    the group it leads belongs to this invocation. `stop_left_running` stops
-    it and reaps it, and the caller owns the child until it does.
+    So the child is HANDED BACK: the process the runner started, and the
+    state of what is left of the invocation. `stop_left_running` stops it
+    and reaps it, and the caller owns the child until it does.
 
     THE HANDLE MAY STAND FOR THE GROUP, AND NOT ONLY FOR THE CHILD. A
     leader that ended is not a group that ended: the descendants of an
@@ -197,9 +241,9 @@ class LeftRunning:
     the caller owns, and a caller that has to say it in a log line asks
     this one.
 
-    THE HANDLE IS CLOSED. It carries the process and the ownership of the
-    group, and it does NOT hand them out: the process is not a public
-    attribute, and neither is the ownership. A consumer that gets the
+    THE HANDLE IS CLOSED. It carries the process and the state of what is
+    left, and it does NOT hand them out: the process is not a public
+    attribute, and neither is the state. A consumer that gets the
     process can signal it, wait for it, poll it and reap it - four ways to
     take the ownership away from the library and to disagree with it about
     what the invocation owns. The ONE operation the handle has is
@@ -216,23 +260,20 @@ class LeftRunning:
     """
 
     _process: subprocess.Popen[Any]
-    _owns_group: bool = False
-    _leader_finished: bool = False
+    _state: HandleState = HandleState.CHILD
 
     def __post_init__(self) -> None:
         """Refuse a handle that does not hold the process it names.
 
         The handle has to hold the very process the runner started - a name
-        or a number is not a process - and the ownership of the group is a
-        yes or a no: a caller that has to decide whether it may signal a
-        group decides it on THIS value.
+        or a number is not a process - and it has to be in one of the
+        states the handle may be in: a state that is not one of them is a
+        state nobody may act on.
         """
         if not isinstance(self._process, subprocess.Popen):
             raise ValueError("the handle holds the process the runner started")
-        if not isinstance(self._owns_group, bool):
-            raise ValueError("the ownership of the group is a yes or a no")
-        if not isinstance(self._leader_finished, bool):
-            raise ValueError("the end of the leader is a yes or a no")
+        if not isinstance(self._state, HandleState):
+            raise ValueError("the handle is in a state it may not be in")
 
     @property
     def pid(self) -> int:
@@ -255,7 +296,11 @@ class LeftRunning:
         The two are different facts, and a caller that has to decide what it
         owns asks this one: a leader that ended is not a group that ended.
         """
-        return self._owns_group and self._leader_finished
+        return self._state in (
+            HandleState.GROUP,
+            HandleState.UNPROVEN,
+            HandleState.LOST_GROUP,
+        )
 
 
 #: The closed set of ways a supervised run can end. There is no seventh kind

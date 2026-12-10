@@ -155,9 +155,21 @@ group is that number, and the ones that are still running are found in
 `/proc`. A group that still holds a member that runs is not a stopped
 group: the handle comes back, the leader stays unreaped, and the run does
 not say that the cleanup finished. A member that only waits to be reaped is
-dead and is not a survivor, and a member this process may not SEE - another
-user, on a host with `hidepid` - cannot be found at all: that is a limit of
-the report, and not a checked one.
+dead and is not a survivor.
+
+THE ANSWER ABOUT THE GROUP IS ONE OF THREE, and the third one is the point.
+A group that holds nothing that RUNS is `EMPTY`. A group that holds a
+member that runs is `ALIVE`. And a group that could not be LOOKED AT is
+`UNKNOWN`: the members are read out of `/proc`, and a read can fail -
+another user, a host with `hidepid`, a directory this process may not open.
+An entry that could not be read is a member that could not be RULED OUT, and
+a member that could not be ruled out is not a proof that the group is empty.
+So `UNKNOWN` is never reported as empty: the handle comes back to the
+caller, the leader stays unreaped, and the run does not say that the cleanup
+finished. A member that RUNS beats the doubt about the entries that could
+not be read - a fact is a fact - and a process that went away by the time
+its entry was read is not a survivor either: that is the one read failure
+that IS an answer.
 
 THE LOOK IS A SNAPSHOT, AND A SNAPSHOT CAN MISS A MEMBER: the members are
 read out of `/proc`, and a member that forks while the read is made leaves
@@ -173,8 +185,24 @@ not a stopped group - whatever happened to the leader - so the answer is
 the number is what the group is identified by, and the next attempt is
 still safe.
 
-The handle may be asked twice, and the answer does not change: a stop that
-already happened is not undone by asking again.
+THE HANDLE IS ASKED IN ITS OWN STATES, and the states are what two calls
+agree on - one closed set, and not a set of flags that may contradict each
+other:
+
+| State | What it holds | A second stop |
+| --- | --- | --- |
+| `CHILD` | the direct child, and it is still running | asks the child to end |
+| `LEADER` | the leader of the owned group, and it is still running | asks the group to end |
+| `GROUP` | the leader ended, and the group is what is left | asks the group to end |
+| `UNPROVEN` | the question failed, and nobody may say what it holds | asks nothing, and may be asked again |
+| `REAPED` | nothing of the invocation runs any more | an idempotent success |
+| `LOST_CHILD` | the ownership of the number was lost | signals nothing any more |
+| `LOST_GROUP` | the ownership of the number was lost, and the group may still be there | signals nothing any more |
+
+The handle may be asked twice, and the answer follows the state it is in: a
+handle the library already reaped is an idempotent success, a handle whose
+ownership was lost is never signalled again, and a handle that still holds
+something is stopped once more.
 
 A LOST OWNERSHIP IS NOT A STOPPED GROUP EITHER. The ownership of the group
 rests on the leader being waitable as our child, and a leader somebody else
@@ -193,6 +221,15 @@ any more, and the ownership of its number may name another process by now.
 So a lost ownership is never read as a child that is still running, and it
 is never read as a group that was stopped either - the group is asked about
 apart, and a group that cannot be reached is not called stopped.
+
+A QUESTION THAT FAILED IS A THIRD THING, AND NOT A LOST OWNERSHIP. The
+operating system could not be asked about the leader, so the library cannot
+say whether it runs and cannot say that it is gone: the ownership of the
+number is UNPROVEN rather than lost. The two are different facts, and the
+library keeps them apart. Nothing is signalled on a guess - a number that
+may be somebody else's by now could stop a stranger - and the handle is NOT
+frozen as lost: it may be asked again, and the question may be answered
+then.
 
 So a `TimedOut` never hides a live child, and `stopped` says the truth: a
 run whose child refused the signal stopped nothing, and the result says so.
@@ -537,6 +574,15 @@ promised, the pipes are given their bounded window, the group that outlived
 the child is settled, and the leader is reaped last - while its number, and
 the group it leads, are still ours.
 
+The pieces live in one place each, and each of them owns one thing.
+`command.py` says what to run, `supervision.py` says how it is supervised,
+`backend.py` answers the questions about the operating system,
+`capture.py` owns the pipes, the payload and the byte cap, `lifecycle.py`
+owns the ONE lifecycle and the finalization, and `runner.py` is the
+composition: it starts the child, waits, and hands the run to the
+lifecycle. The backend answers and the lifecycle decides, so every question
+about the operating system has ONE implementation.
+
 A context exit is one of the endings and not a way around them: the error
 that broke the run is the one that travels to the caller, and a failure of
 the cleanup is reported beside it and never over it. A child that refused
@@ -582,11 +628,20 @@ of the settle window and the caller's own drain grace, so a drain grace of
 your own that is longer than the settle window adds the difference and no
 more.
 
+THE CLEANUP HAS ONE DEADLINE. The stages do not each carry a window of
+their own that they may spend on top of the others: the phase has one
+monotonic deadline, every stage inside it is given what is LEFT of it, and
+the cleanup as a whole cannot take longer than the bound above. A stage
+that added a window of its own would push the answer past that bound
+without anybody noticing.
+
 So the answer to "how long can `run` take after the timeout" is: the
 deadline, plus that bound, and never longer. The bound is computed by the
 library, and a test proves it on a real child that ignores SIGTERM - a
 hostile child does not stretch the cleanup, and the cleanup of a run is
-never open ended.
+never open ended. A tree that survives its leader is the harder case: the
+leader ignores the SIGTERM and the descendant ignores it too, and the
+cleanup still stays inside the bound.
 
 ## How the two consumers map the outcome
 
