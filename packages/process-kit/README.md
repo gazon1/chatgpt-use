@@ -233,6 +233,13 @@ process, and they are not checked - they cannot be:
   group is not reached for (its number may be somebody else's by now), and
   the handle comes back to the caller.
 
+Both of those are PINNED by real processes, and the `SA_NOCLDWAIT` one is
+pinned in the mode itself: the test sets the flag from C, the run starts
+- the library cannot see the flag - and when the leader ends, the
+ownership is lost with it. The group is NOT reached for, the run says the
+status was taken by another reaper, and the handle of the group comes back
+with the error.
+
 A descendant that LEFT the group on its own is not stopped by the group
 kill, and that is the documented limit of a group, not a containment
 mechanism. What must never happen is the opposite: the cleanup must not

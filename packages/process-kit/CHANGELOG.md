@@ -211,6 +211,15 @@ POSIX PROCESS GROUP - not a cgroup (ADR 0010).
   direct child goes through `os.kill` and not through `Popen.kill()`: the
   poll that `Popen.kill()` does first would REAP the leader, and a reaped
   number may be handed to somebody else.
+- The two ways of losing the ownership are pinned by REAL processes now. A
+  host that set `SIGCHLD` to `SIG_IGN` is refused BEFORE the child is
+  started - and the test proves it with a marker file the child would have
+  written, so a refusal that came after the spawn would fail it. A host
+  that inherited `SA_NOCLDWAIT`, the same thing set from C, is NOT refused:
+  the library cannot see the flag, and the test says what happens instead.
+  The ownership is lost with the leader, the group is not reached for (its
+  number may be somebody else's by now), the run says the status was taken
+  by another reaper, and the handle of the group comes back with the error.
 
 ## [0.1.0] - 2026-12-07
 

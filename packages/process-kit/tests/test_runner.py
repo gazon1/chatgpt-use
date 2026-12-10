@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import platform
 import selectors
 import signal
 import subprocess
@@ -2475,23 +2476,122 @@ def test_a_process_that_ignores_sigchld_is_refused(tmp_path: Path) -> None:
     of the group could not be proved and the group could not be stopped
     safely. The run is REFUSED - before the child is started - and the
     refusal says why.
+
+    The child is NOT started, and the test says so with a marker file: a
+    refusal that came after the child was started would leave a process
+    behind on a host the library cannot supervise, and the refusal would
+    be a promise instead of a fact.
     """
+    marker = tmp_path / "the-child-ran"
     helper = tmp_path / "ignore_sigchld.py"
     helper.write_text(
         "import signal, sys\n"
         f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})\n"
         "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
-        "from process_kit import CommandSpec, OwnedProcessGroup, ProcessPolicy, StreamMode\n"
+        "from process_kit import (CommandSpec, OwnedProcessGroup, ProcessPolicy,\n"
+        "    StreamMode, UnsupportedHost)\n"
         "from process_kit.runner import run\n"
-        "run(CommandSpec(sys.executable, ('-c', 'import time; time.sleep(30)')),\n"
-        "    ProcessPolicy(strategy=OwnedProcessGroup(drain_grace=0.5), timeout=30.0,\n"
-        "        streams=StreamMode.CAPTURED))\n"
+        "try:\n"
+        "    run(CommandSpec(sys.executable, ('-c',\n"
+        '        \'import sys; open(sys.argv[1], "w").write("ran")\', sys.argv[1])),\n'
+        "        ProcessPolicy(strategy=OwnedProcessGroup(drain_grace=0.5), timeout=30.0,\n"
+        "            streams=StreamMode.CAPTURED))\n"
+        "except UnsupportedHost as refusal:\n"
+        "    print('REFUSED', refusal)\n"
+        "else:\n"
+        "    print('ACCEPTED')\n"
+    )
+    refused = subprocess.run(
+        [sys.executable, str(helper), str(marker)], capture_output=True, text=True, timeout=60.0
+    )
+    assert refused.returncode == 0, f"the helper failed: {refused.stderr}"
+    assert "REFUSED" in refused.stdout, f"the run was not refused: {refused.stdout}"
+    assert "SIGCHLD" in refused.stdout, f"the refusal does not say why: {refused.stdout}"
+    assert not marker.exists(), "the child was started on a host that cannot be supervised"
+
+
+@pytest.mark.skipif(
+    platform.machine() != "x86_64",
+    reason="the layout of struct sigaction is the one of this platform only",
+)
+def test_a_host_that_reaps_the_children_for_us_is_not_pretended_away(
+    tmp_path: Path,
+) -> None:
+    """`SA_NOCLDWAIT` is a PRECONDITION, and the library does not pretend
+    it has refused a host it cannot recognise.
+
+    `SA_NOCLDWAIT` is `SIG_IGN` set from C, and Python cannot see it: the
+    run is NOT refused up front, and the child is started. The kernel then
+    reaps the leader the moment it ends, and the library cannot ask about
+    a child it no longer owns - so the OWNERSHIP of the group is lost.
+
+    Two things are pinned here, and they are the two halves of the
+    contract:
+
+    - the group is NOT reached for: the number of the group may be another
+      group's by now, and a signal that cannot be proven is a signal that
+      may land on a stranger. The test watches `os.killpg` itself;
+    - the run does not report a cleanup that finished: it says the status
+      was taken by another reaper, and the handle of the group comes back
+      with the error, because the group is the caller's now.
+    """
+    marker = tmp_path / "the-group-was-signalled"
+    helper = tmp_path / "no_cldwait.py"
+    helper.write_text(
+        "import ctypes, os, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})\n"
+        "\n"
+        "\n"
+        "class Sigaction(ctypes.Structure):\n"
+        "    _fields_ = [('sa_handler', ctypes.c_void_p),\n"
+        "                ('sa_mask', ctypes.c_ubyte * 128),\n"
+        "                ('sa_flags', ctypes.c_int),\n"
+        "                ('sa_restorer', ctypes.c_void_p)]\n"
+        "\n"
+        "SA_NOCLDWAIT = 0x01000000\n"
+        "action = Sigaction()\n"
+        "action.sa_handler = 1  # SIG_IGN\n"
+        "action.sa_flags = SA_NOCLDWAIT\n"
+        "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n"
+        "libc.sigaction(ctypes.c_int(17), ctypes.byref(action), None)\n"
+        "\n"
+        "real_killpg = os.killpg\n"
+        "\n"
+        "\n"
+        "def watched_killpg(pgid: int, sig: int) -> None:\n"
+        f"    open({str(marker)!r}, 'a').write(f'{{pgid}} {{sig}}\\n')\n"
+        "    real_killpg(pgid, sig)\n"
+        "\n"
+        "os.killpg = watched_killpg\n"
+        "\n"
+        "from process_kit import CommandSpec, OwnedProcessGroup, ProcessPolicy, StreamMode\n"
+        "from process_kit.runner import left_running_of, run\n"
+        "\n"
+        "try:\n"
+        "    run(CommandSpec(sys.executable, ('-c', 'import time; time.sleep(2)')),\n"
+        "        ProcessPolicy(strategy=OwnedProcessGroup(drain_grace=0.5), timeout=10.0,\n"
+        "            streams=StreamMode.CAPTURED))\n"
+        "except BaseException as failure:\n"
+        "    print('ERROR', type(failure).__name__, failure)\n"
+        "    print('HANDLE', left_running_of(failure) is not None)\n"
+        "else:\n"
+        "    print('RESULT')\n"
     )
     refused = subprocess.run(
         [sys.executable, str(helper)], capture_output=True, text=True, timeout=60.0
     )
-    assert refused.returncode != 0, "the run was not refused"
-    assert "SIGCHLD" in refused.stderr
+    assert refused.returncode == 0, f"the helper failed: {refused.stderr}"
+    assert "ERROR" in refused.stdout, f"the run did not say what happened: {refused.stdout}"
+    assert "ChildProcessError" in refused.stdout, (
+        f"the run reported a status it did not get: {refused.stdout}"
+    )
+    assert "another reaper" in refused.stdout, (
+        f"the error does not name the reason: {refused.stdout}"
+    )
+    assert "HANDLE True" in refused.stdout, (
+        f"the handle of the group did not come back: {refused.stdout}"
+    )
+    assert not marker.exists(), "the group was signalled without a proof that it is ours"
 
 
 def test_the_direct_child_strategy_asks_once_and_never_waits(
