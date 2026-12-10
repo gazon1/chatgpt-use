@@ -2309,6 +2309,26 @@ def test_the_report_says_that_a_descendant_that_leaves_the_group_is_not_stopped(
     assert "not a containment mechanism" in limits
 
 
+def test_a_descendant_that_left_the_group_survives_the_stop_of_the_group() -> None:
+    """The limit of the mechanism, EXERCISED and not only described.
+
+    The child starts a descendant that calls `setsid()`: it leads a group
+    of its own, and the owned group cannot reach it. The run stops the
+    group - and the descendant is still there afterwards. That is the
+    promise of a process group, and a test that does not exercise it does
+    not pin it: a future change could claim a containment the mechanism
+    does not have while every other test stayed green.
+    """
+    result = run(python(LEAVES_AND_WAITS), group_policy(timeout=0.5))
+    assert isinstance(result.outcome, TimedOut)
+    pid = int(result.stdout.strip())
+    try:
+        assert alive(pid), "the descendant that left the group was stopped anyway"
+    finally:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
 def test_the_owned_group_is_signalled_while_it_is_still_ours(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

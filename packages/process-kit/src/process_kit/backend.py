@@ -49,6 +49,10 @@ _TICK = 0.01
 #: more. Neither of them is running, and neither of them is a survivor.
 _DEAD_STATES = ("Z", "X")
 
+#: The capability that lets a reader look at the processes of the other
+#: users - the one the kernel asks about when `hidepid` is set.
+_CAP_SYS_PTRACE = 19
+
 
 class ChildState(enum.Enum):
     """What the operating system says about the leader, asked WITHOUT reaping it.
@@ -505,20 +509,79 @@ def inventory_is_complete() -> bool:
     The host says so in the options of the `/proc` mount itself, which is
     where the kernel publishes the setting it was mounted with.
 
-    A PRIVILEGED reader sees every process whatever `hidepid` says, so the
-    question is not asked for a reader that may look at all of them. A
-    mount table that cannot be read is not a reason to distrust the
-    listing: the listing is the ordinary case, and the library does not
-    turn a host it cannot read into a host it cannot support.
+    A reader that may TRACE may look at every process whatever `hidepid`
+    says, so the question is not asked for such a reader. The reader is
+    asked about rather than guessed at: a root inside a user namespace is
+    not a reader that may look at all of them, and the privilege of the
+    uid says nothing about the capabilities the process holds.
+
+    AND A MOUNT TABLE THAT CANNOT BE READ IS NOT A PROOF OF ANYTHING.
+    The library cannot say that the listing is whole when it cannot say
+    whether the host hides the other users' processes, and the answer it
+    may not give is the answer that says the group is empty. So the
+    inventory is reported as incomplete, and the group is `UNKNOWN`.
     """
-    if os.geteuid() == 0:
+    if _may_trace():
         return True
+    lines = _mount_info_lines()
+    if lines is None:
+        return False
+    return not _hides_other_users(lines)
+
+
+def _mount_info_lines() -> list[str] | None:
+    """The mount table of this process, or `None` when it cannot be read.
+
+    The table is where the kernel publishes the options the `/proc` mount
+    was mounted with, and the options are what the answer about the
+    listing is made of. A table that cannot be read is `None` and not an
+    empty list: a table that says nothing is not a table that says
+    "nothing is hidden".
+    """
     try:
         with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as handle:
-            lines = handle.read().splitlines()
+            return handle.read().splitlines()
     except OSError:
-        return True
-    return not _hides_other_users(lines)
+        return None
+
+
+def _may_trace() -> bool:
+    """May this process look at the processes of the other users?
+
+    The kernel hides them from a reader that may not trace them, and the
+    privilege of the uid is not the thing that counts: a root inside a
+    user namespace may not trace anything outside it. So the CAPABILITIES
+    of this process are read, and `CAP_SYS_PTRACE` is the one that lets a
+    reader see the processes of the other users whatever `hidepid` says.
+
+    A capability set that cannot be read is not a capability: the answer
+    is that the reader may not trace, and the listing is asked about.
+    """
+    effective = _effective_capabilities()
+    if effective is None:
+        return False
+    return bool(effective & (1 << _CAP_SYS_PTRACE))
+
+
+def _effective_capabilities() -> int | None:
+    """The effective capabilities of this process, or `None`.
+
+    The kernel publishes them in `/proc/self/status`, and `None` means the
+    question could not be answered: a reader that cannot say what it may
+    do may not do anything it cannot prove.
+    """
+    try:
+        with open("/proc/self/status", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if not line.startswith("CapEff:"):
+                    continue
+                try:
+                    return int(line.split(":", 1)[1].strip(), 16)
+                except ValueError:
+                    return None
+    except OSError:
+        return None
+    return None
 
 
 def _hides_other_users(lines: list[str]) -> bool:

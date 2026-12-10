@@ -68,6 +68,14 @@ failed. The public API does not change.
   `UNKNOWN`, the handle comes back, and nobody is told that a group nobody
   could look at was stopped. On such a host the group strategy hands the
   handle back on every run, and `capabilities()` says so before the run.
+- THE READER IS ASKED ABOUT, AND NOT BY ITS UID. The kernel hides the
+  other users' processes from a reader that may not TRACE them, so the
+  capabilities of the process are read - a root inside a user namespace may
+  not trace anything outside it - and a reader that may trace sees every
+  process whatever `hidepid` says. And a mount table that cannot be read
+  is not a proof of anything: the listing is reported as incomplete there
+  too, because the answer the library may not give is the answer that says
+  the group is empty.
 
 ## [0.2.0] - 2026-12-08
 

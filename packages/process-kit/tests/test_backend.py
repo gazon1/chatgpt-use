@@ -552,6 +552,61 @@ def test_the_hidepid_option_of_the_proc_mount_is_read() -> None:
     assert backend._hides_other_users(["this is not a mount table"]) is False
 
 
+def test_a_mount_table_that_cannot_be_read_does_not_make_the_listing_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A TABLE THAT CANNOT BE READ IS NOT A PROOF OF ANYTHING.
+
+    The library cannot say that the listing of `/proc` is the whole truth
+    when it cannot say whether the host hides the other users' processes.
+    And the answer it may not give is the answer that says the group is
+    empty: so the listing is reported as incomplete, and the group is
+    `UNKNOWN`.
+    """
+    monkeypatch.setattr(backend, "_may_trace", lambda: False)
+    monkeypatch.setattr(backend, "_mount_info_lines", lambda: None)
+    assert backend.inventory_is_complete() is False
+
+
+def test_a_reader_that_may_trace_may_look_at_the_other_users(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The KERNEL hides them from a reader that may not trace them.
+
+    A reader that may trace sees the processes of the other users
+    whatever `hidepid` says, so the listing is whole for it. The
+    privilege of the uid is not the thing that counts: a root inside a
+    user namespace may not trace anything outside it.
+    """
+    hidden = "36 25 0:32 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=2"
+    monkeypatch.setattr(backend, "_may_trace", lambda: True)
+    monkeypatch.setattr(backend, "_mount_info_lines", lambda: [hidden])
+    assert backend.inventory_is_complete() is True
+
+    monkeypatch.setattr(backend, "_may_trace", lambda: False)
+    assert backend.inventory_is_complete() is False
+
+
+def test_the_capability_that_lets_a_reader_see_the_other_users_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The capabilities are read, and a reader that cannot say may not.
+
+    `CAP_SYS_PTRACE` is the capability the kernel asks about when
+    `hidepid` is set, and a capability set that cannot be read is not a
+    capability: the answer is that the reader may not trace, and the
+    listing is asked about instead.
+    """
+    monkeypatch.setattr(backend, "_effective_capabilities", lambda: 1 << 19)
+    assert backend._may_trace() is True
+
+    monkeypatch.setattr(backend, "_effective_capabilities", lambda: 0)
+    assert backend._may_trace() is False
+
+    monkeypatch.setattr(backend, "_effective_capabilities", lambda: None)
+    assert backend._may_trace() is False
+
+
 def test_a_listing_that_hides_the_other_users_is_not_a_look_that_found_nothing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

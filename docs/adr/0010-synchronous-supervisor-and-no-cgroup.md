@@ -227,6 +227,14 @@ lost and never replaced by the leader's:
   a group nobody could look at was stopped. On such a host the group
   strategy hands the handle back on every run, and the capability report
   says so before the run is made;
+- the READER is asked about, and not by its uid: the kernel hides the other
+  users' processes from a reader that may not TRACE them, so the
+  capabilities of the process are read - a root inside a user namespace may
+  not trace anything outside it - and a reader that may trace sees every
+  process whatever `hidepid` says. And a mount table that cannot be read
+  is not a proof of anything: the listing is reported as incomplete there
+  too, because the answer the library may not give is the answer that says
+  the group is empty;
 - the look of the group is a SNAPSHOT, and a snapshot can MISS a member: the
   members are read out of `/proc`, and a member that forks while the read is
   made leaves a child the read cannot see - a new pid lands in the middle of
