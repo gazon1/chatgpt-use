@@ -46,6 +46,16 @@ The modules, their real-process tests and their contracts moved to
 ADR 0010 settled is the contract that was implemented, and there is ONE
 implementation of it - the one in the repository that owns it.
 
+The move is a PULL REQUEST, and it is read on the branch it carries: the
+package is at the root of `gazon1/pgroups` on `feat/move-process-kit-here`,
+with its `pyproject.toml`, its `src/process_kit`, its tests and its own CI,
+and it lands on the destination's default branch when #9 is merged. So the
+destination's default branch does NOT carry the package until that PR is
+merged, and the two PRs land in that order: `gazon1/pgroups` #9 first, this
+one second. A reader that looks at the destination's default branch alone
+will not find the library there yet, and that is the order of the two
+merges rather than a gap in the move.
+
 What stays here is the CONTRACT and the CONSUMERS: the ADRs that say why
 the contract is what it is, the documents that describe it, and the code of
 `chatgpt-use` and `agent-isolation` until they pin the released artifact.
@@ -91,6 +101,10 @@ own exit codes - the library owns none of that.
   and no cgroup).
 - **#95 and #96 are NOT closed by the move.** They are the design
   references for the contract, and they stay open as they are.
+- **The two PRs land in that order.** `gazon1/pgroups` #9 carries the
+  package, and this repository's PR removes the copy - so #9 merges first,
+  and the library is never absent from both repositories at once. Neither
+  repository holds a second implementation while the other one waits.
 
 ## Rejected
 
