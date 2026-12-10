@@ -104,11 +104,15 @@ SPAWNER = (
 )
 
 #: A child that starts a descendant and records BOTH pids: the child itself
-#: and the descendant it started.
+#: and the descendant it started - and the SESSION and the GROUP it was
+#: started in: the direct-child strategy starts the child as a plain child
+#: does, so the two are the caller's, and a strategy that gave the child a
+#: session of its own would answer with numbers of its own.
 SPAWNER_WITH_BOTH = (
     "import os, subprocess, sys, time; "
     "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
-    "open(sys.argv[1], 'w').write(f'{os.getpid()} {p.pid}'); sys.stdout.flush(); time.sleep(30)"
+    "open(sys.argv[1], 'w').write(f'{os.getpid()} {p.pid} {os.getsid(0)} {os.getpgid(0)}'); "
+    "sys.stdout.flush(); time.sleep(30)"
 )
 
 #: A child that starts a descendant, records its pid and EXITS: the leader
@@ -684,11 +688,18 @@ def test_the_direct_child_strategy_never_signals_a_group(tmp_path: Path) -> None
     """The DESCENDANT of a direct child survives the direct-child stop.
 
     The direct-child strategy signs the DIRECT CHILD and nothing else: a
-    descendant that stayed in the child's group is not signalled, because
-    that group is not the library's - the child was not given a group of
-    its own, so it stayed in the caller's. A regression that gave the child
-    a fresh session, or that signed the group, would take the descendant
-    with it - and this is the test that says the descendant survives.
+    descendant is not signalled, because the signal goes to the number of
+    the child and not to a group - and a descendant survives that signal
+    whether it shares the child's session or not.
+
+    AND THE CHILD WAS STARTED AS A PLAIN CHILD, which is the other half of
+    the same contract: the direct child inherits the caller's session and
+    the caller's group, exactly as a plain child does. A strategy that gave
+    the child a session of its own would change what the child's number
+    MEANS for the caller - the group it leads would be a group of its own -
+    and this is the test that says the session and the group are the
+    caller's. The numbers the child recorded are the ones it was given, and
+    they are compared with the ones this process has.
 
     AND THE DIRECT CHILD IS STOPPED, which is the other half of the same
     contract: the child is asked to end and it does not run any more. A
@@ -710,17 +721,24 @@ def test_the_direct_child_strategy_never_signals_a_group(tmp_path: Path) -> None
         streams=StreamMode.CAPTURED,
     )
     elapsed: list[float] = []
-    runs: list[tuple[RawResult, int, int]] = []
+    runs: list[tuple[RawResult, int, int, int, int]] = []
     for index in range(3):
         pidfile = tmp_path / f"pids-{index}"
         started = time.monotonic()
         result = run(python(SPAWNER_WITH_BOTH, str(pidfile)), policy)
         elapsed.append(time.monotonic() - started)
         assert isinstance(result.outcome, TimedOut)
-        leader, descendant = (int(part) for part in pidfile.read_text().split())
-        runs.append((result, leader, descendant))
+        leader, descendant, session, group = (int(part) for part in pidfile.read_text().split())
+        runs.append((result, leader, descendant, session, group))
     try:
-        for _result, leader, descendant in runs:
+        for _result, leader, descendant, session, group in runs:
+            # The child was started as a PLAIN CHILD: it is in the session
+            # and the group of the caller, and not in a session and a group
+            # of its own. A regression that started it with
+            # `start_new_session=True` would take the caller's numbers away
+            # from it, and this is the test that says they are the caller's.
+            assert session == os.getsid(0), "the direct child was given a session of its own"
+            assert group == os.getpgid(0), "the direct child was given a group of its own"
             # The descendant is still alive: the direct child was signalled
             # and nobody else was.
             assert alive(descendant), "the direct-child strategy signalled a process group"
@@ -738,7 +756,7 @@ def test_the_direct_child_strategy_never_signals_a_group(tmp_path: Path) -> None
         best = min(elapsed)
         assert best < 2.0, f"the run answered {best:.3f}s after the deadline"
     finally:
-        for result, _leader, descendant in runs:
+        for result, _leader, descendant, _session, _group in runs:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(descendant, signal.SIGKILL)
             # The direct child itself is the CALLER's now: it was asked to

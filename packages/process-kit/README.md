@@ -646,6 +646,13 @@ The report says what the strategy DOES and not what it achieves: a group
 signal reaches the members that are still IN the group, and the field is
 named after the signal for that reason.
 
+And the report is per READER, and not only per strategy: the limit of the
+LISTING belongs to the reader that does the listing. A reader that may
+trace every process sees what a reader that may not cannot see, so the
+limit of the listing is named only where the listing is not the whole truth
+for THIS process - a report that named it for a reader that sees everything
+would refuse a strategy the host supports.
+
 ## One finalization path
 
 A normal exit, a timeout, a cancellation, a byte cap that reached the child,

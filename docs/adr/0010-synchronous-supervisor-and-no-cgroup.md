@@ -153,6 +153,14 @@ who ends it. There is no second window after the deadline - not even a
 small one. A window that small is still a change to the TIMING contract,
 and the timing contract is the consumers'.
 
+AND THE DIRECT CHILD IS STARTED AS A PLAIN CHILD. It inherits the caller's
+session and the caller's group, exactly as any plain child does: a group
+the strategy did not ask for is a promise it does not make, and the number
+of the child means for the caller what it means for any other child of
+that process. The owned group is the other half of the pair, and it is
+given a FRESH SESSION - the group it leads is its own, and that is what
+makes it ours to signal.
+
 ### The host has a PRECONDITION, and it is checked
 
 The ownership of the owned group rests on the leader being waitable as our
@@ -410,7 +418,12 @@ advertise a boundary it does not keep: the mechanism is
 the group, and the limits are in words rather than in a footnote. The
 boolean is named after what the strategy DOES and not after what it
 achieves: `signals_process_group` says that a group is signalled, and
-not that every descendant is stopped.
+not that every descendant is stopped. And the report is per READER and not
+only per strategy: the limit of the LISTING belongs to the reader that
+does the listing, so it is named where the listing is not the whole truth
+for this process - a report that named it for a reader that sees every
+process would refuse a strategy the host supports, and promise a doubt that
+is not there.
 
 ### The implementation lives HERE, and it is the SOURCE of the move
 
@@ -436,6 +449,26 @@ So this repository holds the ONE implementation, and it holds it because
 the destination's own plan says it is the source. `gazon1/pgroups` has no
 source at all today - a licence and a `.gitignore` - so there is no second
 copy to drift from this one, and there is nothing to drift FROM.
+
+THE MOVE IS TRACKED, AND IT IS NOT DONE HERE. `gazon1/pgroups` #4 has
+eight steps and every one of them is still open: the modules and their
+tests move into a src-layout project there (1), the agreed API comes with
+them (2), the runtime dependencies stay empty (3), the matrix is Linux and
+Python 3.12 (4), the destination gets its own tooling, lockfile, smoke
+tests and versioning (5), the wheel and the sdist are built and installed
+in a clean environment (6), an IMMUTABLE VERSION IS PUBLISHED (7), and
+only THEN is the copy removed from here (8). Step 8 is the one that
+decides where the code lives, and it names its own condition: the copy
+comes out of this repository when both consumers use the released artifact
+and the repository test suite no longer relies on the source path.
+
+Step 7 is the gate, and it is the destination's own: a release is cut
+from the destination repository, and the credentials that publish it live
+there and not here. So the copy stays here until that release exists and
+the consumers pin it - and the repository that holds the only
+implementation in the meantime is the one whose CI builds it, installs
+it and runs its real-process tests on every change. The move is not this
+PR's work, and this PR does not pretend to have done it.
 
 WHAT THE ISSUES FORBID IS A SECOND IMPLEMENTATION, and a second
 implementation is not what this is. The package here is not a rival of

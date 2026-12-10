@@ -31,6 +31,16 @@ failed. The public API does not change.
   cleanup that took the writer for a pipe would end in an
   `AttributeError` instead of the answer, and the answer is what the
   caller is waiting for.
+- THE REPORT IS PER READER, AND NOT ONLY PER STRATEGY. The limit of
+  the LISTING belongs to the reader that does the listing: a reader that
+  may trace every process sees what a reader that may not cannot see, so
+  the limit of the listing is named only where the listing is not the whole
+  truth for THIS process. A report that named it for a reader that sees
+  everything would refuse a strategy the host supports.
+- THE DIRECT CHILD IS STARTED AS A PLAIN CHILD, and the test says so: it
+  inherits the caller's session and the caller's group, exactly as any
+  plain child does. The owned group is given a fresh session, and that is
+  what makes the group it leads ours to signal.
 - A HARD STOP THAT DID NOT GO OUT IS NOT A STOPPED GROUP. The hard stop
   between the two looks at the group is refused when the ownership cannot
   be proved or when the signal is refused, and the two empty looks that

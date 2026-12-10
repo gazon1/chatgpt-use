@@ -205,6 +205,30 @@ def test_the_report_says_what_is_checked_and_what_is_a_precondition() -> None:
     assert "does not pretend to have refused" in limits
 
 
+def test_the_report_names_the_limit_of_the_listing_only_where_it_is_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The report is per READER, and the limit of the listing is the reader's.
+
+    A reader that may TRACE sees every process whatever the mount says: the
+    member of another user is not hidden from it. So the limit of the
+    listing is not a limit for such a reader - and a report that named it
+    anyway would refuse a strategy the host supports, and promise a doubt
+    that does not exist.
+
+    So the limit is named when the listing is NOT the whole truth for this
+    process, and it is not named when it is.
+    """
+    monkeypatch.setattr(backend, "inventory_is_complete", lambda: False)
+    hidden = " ".join(capabilities(OwnedProcessGroup()).limits)
+    assert "hidepid" in hidden, "the limit of a listing that is not whole was not named"
+
+    monkeypatch.setattr(backend, "inventory_is_complete", lambda: True)
+    whole = " ".join(capabilities(OwnedProcessGroup()).limits)
+    assert "hidepid" not in whole, "a limit that is not there was named"
+    assert "not a containment mechanism" in whole, "the report lost the limits it has"
+
+
 def test_the_report_is_a_value_and_not_a_dictionary() -> None:
     report = capabilities(OwnedProcessGroup())
     assert report.limits

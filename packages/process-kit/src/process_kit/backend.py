@@ -147,55 +147,16 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
 
     The report is per STRATEGY, because the strategy is what picks the
     mechanism: the owned group is a process group and the direct child is a
-    single process, and the two make different promises.
+    single process, and the two make different promises. And it is per
+    READER: a limit that belongs to the host and not to this process is
+    not named here - a reader that may trace every process sees what a
+    reader that may not cannot see.
     """
     if isinstance(strategy, OwnedProcessGroup):
         return Capabilities(
             mechanism="posix_process_group",
             signals_process_group=True,
-            limits=(
-                "a descendant that leaves the group on its own is not stopped: "
-                "a group kill is not a containment mechanism",
-                "a group kill reaches at least one member the caller may signal, "
-                "and not every one of them: a member that changed its credentials "
-                "is not reached, and the group is asked about again - a group that "
-                "still holds a member that runs is handed back to the caller, with "
-                "its leader unreaped",
-                "the members of the group are looked for in /proc, and a member "
-                "this process may not see - another user, on a host with hidepid - "
-                "cannot be ruled out: an entry that cannot be read is a member that "
-                "cannot be ruled out, and on a host whose /proc mount hides the "
-                "processes of the other users the member is not even IN the "
-                "listing, so the group is NOT reported as empty and the handle "
-                "comes back to the caller on every run of the group strategy",
-                "the members of the group are looked for in /proc, and the look is "
-                "a snapshot: a member that forks while the snapshot is taken "
-                "leaves a child the snapshot cannot see, so the group is asked "
-                "about twice, and only two looks in a row that find nothing "
-                "running make the group empty; a look that could not be read "
-                "breaks the pair, because an unreadable entry is not an absent "
-                "one; a hard stop goes out between the two looks and is what "
-                "catches that child, and a member that forks after that stop can "
-                "still leave a child the last look cannot see: a process group "
-                "is not a containment mechanism",
-                "the group is asked to end with SIGTERM and the survivors are killed "
-                "with SIGKILL after the grace",
-                "a process that set SIGCHLD to SIG_IGN is REFUSED before the child "
-                "is started: the kernel would reap the leader, and the ownership "
-                "of the group could not be proved",
-                "the process that calls the library must not set SA_NOCLDWAIT, and "
-                "must not reap the library's children itself: it is a precondition "
-                "that cannot be checked - the library cannot see the flag, and it "
-                "does not pretend to have refused a host it cannot recognise - and "
-                "the ownership of the group rests on the leader being waitable as "
-                "our own child",
-                "the ownership of the group is proved and the signal is sent in the "
-                "same breath - two system calls apart and nothing in between - and "
-                "the proof does not reserve the leader against a reaper of the "
-                "caller's own: a reaper that took the leader in that breath could "
-                "make the number somebody else's, which is the reason the caller "
-                "must not reap the library's children",
-            ),
+            limits=_group_limits(inventory_is_complete()),
         )
     if isinstance(strategy, DirectChildOnly):
         return Capabilities(
@@ -217,6 +178,69 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
             ),
         )
     raise ValueError(f"{strategy!r} is not a termination strategy")
+
+
+def _group_limits(whole_listing: bool) -> tuple[str, ...]:
+    """The limits of the owned group, as they are on THIS host.
+
+    The report is per STRATEGY and per READER: the limits are not a
+    property of the mechanism alone but of the host it runs on and of the
+    process that asks. The one that depends on the reader is the limit of
+    the LISTING: a member that cannot be seen cannot be ruled out, and a
+    member of another user is not seen by a reader that may not trace it -
+    but a reader that MAY trace sees every process whatever the mount says.
+
+    So the limit of the listing is named only when the listing is not the
+    whole truth for this process: a report that named it for a reader that
+    sees everything would be a limit that is not there, and a caller that
+    trusts the report would refuse a strategy the host supports.
+    """
+    listing_limit = (
+        "the members of the group are looked for in /proc, and a member "
+        "this process may not see - another user, on a host with hidepid - "
+        "cannot be ruled out: an entry that cannot be read is a member that "
+        "cannot be ruled out, and on a host whose /proc mount hides the "
+        "processes of the other users the member is not even IN the "
+        "listing, so the group is NOT reported as empty and the handle "
+        "comes back to the caller on every run of the group strategy",
+    )
+    return (
+        *(() if whole_listing else listing_limit),
+        "a descendant that leaves the group on its own is not stopped: "
+        "a group kill is not a containment mechanism",
+        "a group kill reaches at least one member the caller may signal, "
+        "and not every one of them: a member that changed its credentials "
+        "is not reached, and the group is asked about again - a group that "
+        "still holds a member that runs is handed back to the caller, with "
+        "its leader unreaped",
+        "the members of the group are looked for in /proc, and the look is "
+        "a snapshot: a member that forks while the snapshot is taken "
+        "leaves a child the snapshot cannot see, so the group is asked "
+        "about twice, and only two looks in a row that find nothing "
+        "running make the group empty; a look that could not be read "
+        "breaks the pair, because an unreadable entry is not an absent "
+        "one; a hard stop goes out between the two looks and is what "
+        "catches that child, and a member that forks after that stop can "
+        "still leave a child the last look cannot see: a process group "
+        "is not a containment mechanism",
+        "the group is asked to end with SIGTERM and the survivors are killed "
+        "with SIGKILL after the grace",
+        "a process that set SIGCHLD to SIG_IGN is REFUSED before the child "
+        "is started: the kernel would reap the leader, and the ownership "
+        "of the group could not be proved",
+        "the process that calls the library must not set SA_NOCLDWAIT, and "
+        "must not reap the library's children itself: it is a precondition "
+        "that cannot be checked - the library cannot see the flag, and it "
+        "does not pretend to have refused a host it cannot recognise - and "
+        "the ownership of the group rests on the leader being waitable as "
+        "our own child",
+        "the ownership of the group is proved and the signal is sent in the "
+        "same breath - two system calls apart and nothing in between - and the "
+        "proof does not reserve the leader against a reaper of the "
+        "caller's own: a reaper that took the leader in that breath could "
+        "make the number somebody else's, which is the reason the caller "
+        "must not reap the library's children",
+    )
 
 
 class UnsupportedHost(RuntimeError):
