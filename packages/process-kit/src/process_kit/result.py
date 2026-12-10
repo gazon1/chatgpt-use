@@ -41,7 +41,8 @@ from __future__ import annotations
 
 import enum
 import subprocess
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from typing import Any
 
 __all__ = [
@@ -257,10 +258,26 @@ class LeftRunning:
     handle keeps the process itself, and the process is NOT REAPED while the
     handle holds it: the pid stays reserved, so there is nothing to reuse
     and nothing to hit by accident.
+
+    THE HANDLE IS STOPPED BY ONE THREAD AT A TIME. The handle carries a
+    lock of its own, and the whole stop - the question about the leader,
+    the signal, the wait and the reaping - happens under it. Two threads
+    that stop the same handle cannot INTERLEAVE: the second one finds the
+    state the first one left, and a group that was stopped and reaped by
+    the first is never signalled by the second - a number that was freed
+    may be somebody else's by now. The lock is the library's own; a reaper
+    OUTSIDE it is a different thing, and it is a precondition of the
+    caller (see the README): the caller's own `waitpid` would take the
+    status the proof rests on.
     """
 
     _process: subprocess.Popen[Any]
     _state: HandleState = HandleState.CHILD
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         """Refuse a handle that does not hold the process it names.

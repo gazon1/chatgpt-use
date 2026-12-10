@@ -22,6 +22,14 @@ failed. The public API does not change.
 
 ### Changed
 
+- The HANDLE IS STOPPED BY ONE THREAD AT A TIME. The handle carries a lock
+  of its own, and the whole stop - the question about the leader, the
+  signal, the wait and the reaping - runs under it, so two threads that
+  stop the same handle cannot interleave. The reaping frees the number the
+  group is identified by, and a second thread that signalled the group
+  after the first one reaped the leader could signal a group that is
+  somebody else's by now. A reaper outside the library is a different
+  thing, and it stays a precondition of the caller.
 - The PROOF OF THE OWNERSHIP AND THE SIGNAL ARE IN THE SAME BREATH.
   The ownership of the group is proved where the signal is sent -
   `waitid(WNOWAIT)` and then the kill, two system calls apart and nothing

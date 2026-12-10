@@ -364,31 +364,42 @@ def stop_left_running(child: LeftRunning) -> bool:
     that still holds something is stopped once more. The state is the one
     fact both calls agree on, and it is kept in the handle - not in a set of
     flags that may contradict each other.
+
+    AND THE HANDLE IS STOPPED BY ONE THREAD AT A TIME. The whole stop - the
+    question about the leader, the signal, the wait and the reaping - runs
+    under the lock the handle carries, so two threads that stop the same
+    handle cannot interleave: the second one finds the state the first one
+    left. That matters because the number the group is identified by is
+    FREED by the reaping: a second thread that signalled the group after
+    the first one reaped the leader could signal a group that is somebody
+    else's by now. A reaper outside the library is a different thing, and
+    it stays a precondition of the caller.
     """
     # The handle is CLOSED: the process and the state of what is left are
     # the library's, and the caller gets the one operation. Reading them
     # here is the package reading its own state, not the caller being given
     # the process to manage.
-    state = child._state
-    if state is HandleState.REAPED:
-        # Everything the handle held is gone, and the library reaped it:
-        # asking again changes nothing.
-        return True
-    if state is HandleState.LOST_GROUP:
-        # The ownership of the number was lost: the group may be another
-        # group's by now, so it is not reached for, and nothing is reported
-        # as stopped. The library cannot prove anything about a number it
-        # does not own.
-        return False
-    if state is HandleState.LOST_CHILD:
-        # The direct child was reaped by somebody else: it does not run any
-        # more, and the strategy owns no group behind it. Nothing of the
-        # invocation runs, and the answer is the same one the first call
-        # gave.
-        return True
-    if state in (HandleState.LEADER, HandleState.GROUP, HandleState.UNPROVEN):
-        return _stop_the_group(child)
-    return _stop_the_child(child)
+    with child._lock:
+        state = child._state
+        if state is HandleState.REAPED:
+            # Everything the handle held is gone, and the library reaped
+            # it: asking again changes nothing.
+            return True
+        if state is HandleState.LOST_GROUP:
+            # The ownership of the number was lost: the group may be
+            # another group's by now, so it is not reached for, and nothing
+            # is reported as stopped. The library cannot prove anything
+            # about a number it does not own.
+            return False
+        if state is HandleState.LOST_CHILD:
+            # The direct child was reaped by somebody else: it does not run
+            # any more, and the strategy owns no group behind it. Nothing of
+            # the invocation runs, and the answer is the same one the first
+            # call gave.
+            return True
+        if state in (HandleState.LEADER, HandleState.GROUP, HandleState.UNPROVEN):
+            return _stop_the_group(child)
+        return _stop_the_child(child)
 
 
 def _stop_the_group(child: LeftRunning) -> bool:

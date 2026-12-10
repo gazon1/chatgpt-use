@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -206,6 +207,61 @@ def test_a_question_that_failed_is_not_a_lost_ownership(
     monkeypatch.undo()
     assert stop_left_running(handle) is True
     assert wait_gone(handle.pid)
+
+
+def test_two_threads_that_stop_the_same_handle_do_not_both_signal_the_group(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The handle is stopped by ONE THREAD AT A TIME.
+
+    Two threads stop the same handle at the same moment. The stop is
+    serialized by the lock the handle carries, so the second thread finds
+    the state the first one left - the group is stopped and the leader is
+    reaped - and it does NOT signal the group a second time. That matters:
+    the reaping FREES the number the group is identified by, and a second
+    signal could reach a group that is somebody else's by now.
+
+    One stop signals the group more than once - the hard stop that goes
+    out between the two looks at it - so the test does not count the
+    signals: it reads which THREAD made them, and the answer is one: the
+    two stops did not interleave.
+    """
+    pidfile = tmp_path / "descendant.pid"
+    # The group's kill is REFUSED while the run goes on, so the group
+    # outlives the run and the handle stands for it.
+    monkeypatch.setattr(os, "killpg", _refuse_the_group)
+    result = run(python(LEAVES_AND_EXITS, str(pidfile)), group_policy(timeout=5.0))
+    handle = result.left_running
+    assert handle is not None, "the group that outlived the run was lost"
+    assert handle._state is HandleState.GROUP
+    signalled: list[tuple[int, int]] = []
+
+    def _record(pgid: int, sig: int) -> None:
+        signalled.append((threading.get_ident(), sig))
+        # The signal is slow on purpose: the second thread would find the
+        # group still there if the two stops were not serialized.
+        time.sleep(0.05)
+        REAL_OS_KILLPG(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", _record)
+    answers: list[bool] = []
+
+    def _stop() -> None:
+        answers.append(stop_left_running(handle))
+
+    threads = [threading.Thread(target=_stop) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert answers == [True, True], f"the two stops answered {answers}"
+    assert signalled, "the group was never signalled"
+    threads_that_signalled = {who for who, _ in signalled}
+    assert len(threads_that_signalled) == 1, (
+        f"the two stops interleaved: {len(threads_that_signalled)} threads signalled the group"
+    )
+    assert handle._state is HandleState.REAPED
 
 
 def test_a_group_that_cannot_be_looked_at_is_not_a_stopped_group(

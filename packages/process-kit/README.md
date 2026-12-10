@@ -135,6 +135,17 @@ to hit by accident. A child that died on its own is not signalled again,
 and `stop_left_running` says whether the child is really gone: `True` when
 it is, `False` when the signal was refused and the child is still running.
 
+THE HANDLE IS STOPPED BY ONE THREAD AT A TIME. The handle carries a lock of
+its own, and the whole stop - the question about the leader, the signal, the
+wait and the reaping - runs under it. Two threads that stop the same handle
+cannot interleave: the second one finds the state the first one left. That
+matters because the reaping FREES the number the group is identified by, and
+a second thread that signalled the group after the first one reaped the
+leader could signal a group that is somebody else's by now. A reaper
+OUTSIDE the library is a different thing, and it stays a precondition of the
+caller: the caller's own `waitpid` would take the status the proof rests
+on.
+
 THE HANDLE MAY STAND FOR THE GROUP, and not only for the child. A leader
 that ended is not a group that ended: the descendants of an owned group stay
 in it after the leader left it, and a group that could not be stopped - a

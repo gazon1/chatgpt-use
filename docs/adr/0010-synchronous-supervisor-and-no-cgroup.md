@@ -320,6 +320,16 @@ flags that may contradict each other. A handle whose ownership was lost is
 never signalled again, and a handle whose ownership is unproven is not
 frozen as though it were lost.
 
+AND THE HANDLE IS STOPPED BY ONE THREAD AT A TIME. The handle carries a
+lock of its own, and the whole stop - the question about the leader, the
+signal, the wait and the reaping - runs under it. Two threads that stop
+the same handle cannot interleave: the second one finds the state the
+first one left. The reaping FREES the number the group is identified by,
+so a second thread that signalled the group after the first one reaped
+the leader could signal a group that is somebody else's by now. A reaper
+OUTSIDE the library is a different thing, and it stays a precondition of
+the calling process.
+
 ### A failed cleanup is a LAST ATTEMPT, and not a surrender
 
 An error that breaks the run still ends with the group the invocation

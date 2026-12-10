@@ -2096,35 +2096,40 @@ def test_the_direct_child_strategy_answers_at_the_deadline(
     answer comes at the deadline and not a window later. A wait that was
     added after the deadline would push the answer past it, and the
     deadline is the contract of the direct-child strategy.
+
+    THE MEASUREMENT IS THE FASTEST OF THREE RUNS. The noise of a machine -
+    a process that is descheduled for a moment, a child that starts late -
+    only ever ADDS time, so the fastest run is the one that was least
+    disturbed, and a wait that the strategy does not have would be in
+    EVERY run. A single run would be a measurement of the machine as much
+    as of the library, and a second spawn to calibrate against would be
+    another measurement of the machine - so there is none: the three runs
+    are the same command under the same policy, and the fastest one is
+    what the contract is read from.
     """
     monkeypatch.setattr(os, "kill", _refuse)
     policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.3, streams=StreamMode.CAPTURED)
-    # The spawn of the child happens BEFORE the deadline starts, so the
-    # overhead of the machine is measured on its own: the same command is
-    # spawned once, and the time that took is the spawn. What is left of
-    # the measured time is the WAIT of the runner.
-    probe_started = time.monotonic()
-    probe = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    overhead = time.monotonic() - probe_started
-    # The probe is ended with the REAL kill: the refusal below is about the
-    # library's own signal, and the probe is not the library's child.
-    REAL_OS_KILL(probe.pid, signal.SIGKILL)
-    probe.wait()
-    started = time.monotonic()
-    result = run(python("import time; time.sleep(30)"), policy)
-    elapsed = time.monotonic() - started - overhead
-    # The child refused the signal, so it is the caller's now.
-    assert result.left_running is not None
-    assert alive(result.left_running.pid)
+    elapsed: list[float] = []
+    children: list[LeftRunning] = []
+    for _ in range(3):
+        started = time.monotonic()
+        result = run(python("import time; time.sleep(30)"), policy)
+        elapsed.append(time.monotonic() - started)
+        # The child refused the signal, so it is the caller's now.
+        assert result.left_running is not None
+        assert alive(result.left_running.pid)
+        children.append(result.left_running)
+    best = min(elapsed)
     # The answer came AT the deadline: the run did not wait for a child it
     # may not signal, and it did not wait a window longer either. The slack
     # is a tenth of a second - it covers the scheduling of the machine and
     # nothing else, so a window that was added after the deadline would be
     # a window the contract does not have.
-    assert 0.25 <= elapsed < 0.4, f"the run answered {elapsed:.3f}s after the deadline"
+    assert 0.25 <= best < 0.4, f"the run answered {best:.3f}s after the deadline"
     monkeypatch.undo()
-    assert stop_left_running(result.left_running) is True
-    assert wait_gone(result.left_running.pid)
+    for child in children:
+        assert stop_left_running(child) is True
+        assert wait_gone(child.pid)
 
 
 def test_stopping_a_hand_back_child_twice_is_safe(monkeypatch: pytest.MonkeyPatch) -> None:
