@@ -626,6 +626,44 @@ def test_a_capability_of_a_namespace_of_its_own_reaches_nothing_outside_it(
     assert backend._may_trace() is True
 
 
+def test_the_whole_chain_is_taken_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chain is walked for real, and not one link at a time.
+
+    The answer about the listing is made of several steps: the
+    capabilities are read, the capability that lets a reader trace is
+    looked for, the namespace is looked at, and the mount table is read.
+    A test that replaces a link in the middle proves nothing about the
+    chain, so this one replaces only the two reads of the operating
+    system and lets the rest of the way be walked.
+    """
+    hidden = "36 25 0:32 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=2"
+    plain = "36 25 0:32 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw"
+
+    # A reader that may trace, in the initial namespace: the listing is
+    # whole for it whatever the mount says.
+    monkeypatch.setattr(backend, "_effective_capabilities", lambda: 1 << 19)
+    monkeypatch.setattr(backend, "_uid_map_lines", lambda: ["0 0 4294967295"])
+    monkeypatch.setattr(backend, "_mount_info_lines", lambda: [hidden])
+    assert backend._may_trace() is True
+    assert backend.inventory_is_complete() is True
+
+    # The same capability in a namespace of its own reaches nothing
+    # outside it, so the mount table is asked instead - and it says that
+    # the listing is not the whole truth.
+    monkeypatch.setattr(backend, "_uid_map_lines", lambda: ["0 1000 1"])
+    assert backend._may_trace() is False
+    assert backend.inventory_is_complete() is False
+
+    # A reader without the capability is asked about the mount table too.
+    monkeypatch.setattr(backend, "_effective_capabilities", lambda: 0)
+    assert backend._may_trace() is False
+    assert backend.inventory_is_complete() is False
+    monkeypatch.setattr(backend, "_mount_info_lines", lambda: [plain])
+    assert backend.inventory_is_complete() is True
+
+
 def test_the_mapping_of_the_ids_says_which_namespace_this_is(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -381,7 +381,15 @@ not that every descendant is stopped.
 - **The package stays in THIS repository for now.** Moving it to
   `gazon1/pgroups` is that repository's issue #4, and it happens when the
   name and the owner are confirmed. Until then it is developed, gated and
-  built here.
+  built here. That issue names THIS directory as the source package - "Move
+  the neutral package modules and their focused real-process tests from
+  `chatgpt-use/packages/process-kit` into a conventional src-layout project
+  here", and it says "Do not reimplement the package from scratch": the move
+  is a MOVE, and this repository holds the ONE implementation until it
+  happens. The other repository holds no source at all, so there is no
+  second copy to drift from this one - and the copy is removed from here
+  only after both consumers use the released artifact (#4, step 8), which
+  is not the case yet.
 - **The documents that described the other shape are superseded.** ADR 0009
   is marked superseded, and the README, the changelog and the package's own
   tests describe the synchronous runner and the owned process group.
