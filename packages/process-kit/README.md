@@ -30,6 +30,16 @@ keeps the copy here until both consumers use the released artifact. So
 there is ONE implementation, and it moves out of here when the consumers
 are wired; nothing is implemented twice.
 
+The move plan says so in its own words: "Source package:
+`gazon1/chatgpt-use/packages/process-kit`", "Move the neutral package
+modules and their focused real-process tests from
+`chatgpt-use/packages/process-kit` into a conventional src-layout project
+here", and "Do not reimplement the package from scratch". The copy is
+removed from this repository only after both consumers use the released
+artifact (step 8), which has not happened yet - and the destination
+repository holds no source at all today, so there is no second copy that
+could drift from this one.
+
 ## The public API
 
 ```python

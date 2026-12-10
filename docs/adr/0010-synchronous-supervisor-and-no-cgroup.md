@@ -386,6 +386,47 @@ boolean is named after what the strategy DOES and not after what it
 achieves: `signals_process_group` says that a group is signalled, and
 not that every descendant is stopped.
 
+### The implementation lives HERE, and it is the SOURCE of the move
+
+Two of the issues that govern this work - #95 and #96 - carry an update
+from 2026-12-08: the implementation is tracked in `gazon1/pgroups` #2 and
+#3, and it is not to be duplicated in this repository. The move plan that
+came with them is `gazon1/pgroups` #4, and it says where the code is and
+what happens to it. Its own words:
+
+- "Source package: `gazon1/chatgpt-use/packages/process-kit`" - the source
+  of the move is THIS directory.
+- "Move the neutral package modules and their focused real-process tests
+  from `chatgpt-use/packages/process-kit` into a conventional src-layout
+  project here" - the move is a MOVE, and the same issue says "Do not
+  reimplement the package from scratch".
+- step 8: "Remove the copied package from chatgpt-use only after both
+  consumers use the released artifact and the repository test suite no
+  longer relies on its source path" - so the copy stays here until the
+  consumers are wired to the released artifact (chatgpt-use #85 and
+  agent-isolation #86), which has not happened yet.
+
+So this repository holds the ONE implementation, and it holds it because
+the destination's own plan says it is the source. `gazon1/pgroups` has no
+source at all today - a licence and a `.gitignore` - so there is no second
+copy to drift from this one, and there is nothing to drift FROM.
+
+WHAT THE ISSUES FORBID IS A SECOND IMPLEMENTATION, and a second
+implementation is not what this is. The package here is not a rival of
+`pgroups` #2 and #3: it is the code those issues describe, in the shape
+they describe, and the move plan names it as the thing that will be moved
+once the consumers use a released artifact. The copy is removed from here
+when that happens - and until then, the repository that holds the only
+implementation is the one that is gated, built and tested by CI.
+
+THE TWO ARE NOT IN CONFLICT, and the division is the destination's own:
+`pgroups` #2 and #3 own the RUNTIME MECHANICS - the two strategies, the
+deadline, the ownership and the finalization - and `pgroups` #4 owns the
+package extraction, the build and the release. The mechanics are here, in
+the shape #2 and #3 describe, and #4 says they will be MOVED, not written
+again. A second implementation would be a second copy of the mechanics in
+the other repository; there is no such copy, and #4 forbids making one.
+
 ## Consequences
 
 - **The package is synchronous and dependency-free again.** The Trio
@@ -419,7 +460,10 @@ not that every descendant is stopped.
   happens. The other repository holds no source at all, so there is no
   second copy to drift from this one - and the copy is removed from here
   only after both consumers use the released artifact (#4, step 8), which
-  is not the case yet.
+  is not the case yet. The decision above says the same thing in full: the
+  implementation lives here because the destination's own plan names this
+  directory as its source, and what #95 and #96 forbid is a SECOND
+  implementation - not the one the move plan will carry away.
 - **The documents that described the other shape are superseded.** ADR 0009
   is marked superseded, and the README, the changelog and the package's own
   tests describe the synchronous runner and the owned process group.
