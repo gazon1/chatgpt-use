@@ -45,8 +45,15 @@ def serve(selector: selectors.BaseSelector, key: selectors.SelectorKey) -> None:
     A pipe at EOF stays readable for ever, so it is taken OUT of the loop
     once it is done: a descriptor that always says "readable" would spin
     the loop while the rest of the run is waiting for something else.
+
+    ONLY A PIPE IS SERVED HERE. The selector carries the writer of the
+    payload as well, and a writer is not a reader: it has a `write`, and no
+    `read` to call. So the kind of the owner is checked, and anything that
+    is not a pipe is left alone - the drain reads pipes, and only pipes.
     """
     pipe = key.data
+    if not isinstance(pipe, Pipe):
+        return
     pipe.read()
     if pipe.done:
         unregister(selector, pipe.fd)
@@ -82,6 +89,13 @@ def drain(selector: selectors.BaseSelector | None, pipes: list[Pipe], seconds: f
     loop to read with, and there are no pipes to read - the pipes are made
     after the selector - so the capture is empty and there is nothing to
     wait for.
+
+    THE DRAIN READS PIPES, AND ONLY PIPES. The selector the runner built
+    carries the writer of the payload too, and a writer has no `read` to
+    call: so the events are taken by kind, and an event that belongs to
+    something else is not served here. The writer is out of the loop before
+    the drain begins - the runner closes it on the way out of the wait - and
+    this is the second half of that: the drain does not depend on it.
     """
     if selector is None:
         return not pipes
@@ -91,7 +105,8 @@ def drain(selector: selectors.BaseSelector | None, pipes: list[Pipe], seconds: f
             break
         remaining = max(0.0, stop - time.monotonic())
         for key, _mask in selector.select(remaining):
-            serve(selector, key)
+            if isinstance(key.data, Pipe):
+                serve(selector, key)
         if remaining <= 0:
             break
     return all(pipe.eof for pipe in pipes)

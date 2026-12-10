@@ -8,7 +8,9 @@ because what is being checked is what the operating system does.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -55,6 +57,31 @@ LEADER_AND_DESCENDANT_IGNORE_TERM = (
     "time.sleep(30)"
 )
 
+#: A leader that leaves a descendant behind and records BOTH pids: the
+#: descendant holds the pipe, so the capture cannot finish, and the test
+#: has to know which of the two numbers is the leader.
+LEAVES_AND_EXITS_PIDS = (
+    "import os, subprocess, sys; "
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+    "open(sys.argv[1], 'w').write(str(os.getpid()) + ' ' + str(p.pid)); sys.stdout.flush()"
+)
+
+#: A leader that forks a child every few milliseconds: the membership of
+#: the group changes WHILE the library is looking at it. The children are
+#: short-lived, and the leader ends at the SIGTERM, so the group is emptied
+#: by the stop and not by the children going away on their own.
+FORKER = (
+    "import os, signal, sys, time\n"
+    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+    "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+    "while True:\n"
+    "    pid = os.fork()\n"
+    "    if pid == 0:\n"
+    "        time.sleep(0.05)\n"
+    "        os._exit(0)\n"
+    "    time.sleep(0.02)\n"
+)
+
 
 def python(code: str, *args: str) -> CommandSpec:
     """A command that runs `code` in this interpreter."""
@@ -89,6 +116,61 @@ def wait_gone(pid: int, timeout: float = 5.0) -> bool:
             return True
         time.sleep(0.05)
     return not alive(pid)
+
+
+def running(pid: int) -> bool:
+    """Is the pid a process that RUNS - and not a zombie that waits to be reaped?
+
+    A zombie is dead: it is what a child that ENDED becomes until somebody
+    reaps it. The library does not reap the child it hands back - its
+    number is what the group is identified by - so a child that was
+    stopped and handed back is a zombie, and a zombie is not a process
+    that runs.
+    """
+    try:
+        line = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return False
+    end = line.rfind(b")")
+    if end < 0:
+        return False
+    fields = line[end + 1 :].split()
+    if not fields:
+        return False
+    return fields[0] not in (b"Z", b"X")
+
+
+def group_members(pgid: int) -> list[int]:
+    """The pids that are in the group with that number."""
+    members: list[int] = []
+    with os.scandir("/proc") as entries:
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                line = Path(f"/proc/{entry.name}/stat").read_bytes()
+            except OSError:
+                continue
+            end = line.rfind(b")")
+            if end < 0:
+                continue
+            fields = line[end + 1 :].split()
+            if len(fields) < 3 or not fields[2].isdigit():
+                continue
+            if int(fields[2]) == pgid:
+                members.append(int(entry.name))
+    return members
+
+
+def wait_no_running_member(pgid: int, timeout: float = 5.0) -> bool:
+    """Wait for the group to hold nothing that RUNS."""
+    stop = time.monotonic() + timeout
+    while True:
+        if not [pid for pid in group_members(pgid) if running(pid)]:
+            return True
+        if time.monotonic() >= stop:
+            return False
+        time.sleep(0.05)
 
 
 def _refuse_the_group(pgid: int, sig: int) -> None:
@@ -370,3 +452,146 @@ def test_a_descriptor_that_will_not_close_does_not_take_the_answer_away() -> Non
         stderr = None
 
     process_kit.capture.close_streams(cast("subprocess.Popen[Any]", Process()))
+
+
+def test_a_group_whose_hard_stop_was_refused_is_not_a_stopped_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hard stop that did NOT go out is not a stopped group.
+
+    The group is looked at twice, and both looks find nothing running. But
+    the hard stop between them was REFUSED: the ownership could not be
+    proved, or the signal was refused. Either way the group may still hold
+    a member that forked while a look was taken - and a look is a snapshot,
+    so it cannot see it.
+
+    So the group is not reported as stopped, and the handle comes back to
+    the caller: the group may still hold something that runs.
+    """
+    looks: list[int] = []
+
+    def _ours(proc: Any) -> bool:
+        return True
+
+    def _empty(proc: Any, deadline: float | None = None) -> Any:
+        looks.append(1)
+        return process_kit.backend.GroupState.EMPTY
+
+    def _refused(proc: Any, grace: float) -> bool:
+        return False
+
+    monkeypatch.setattr(process_kit.backend, "ours", _ours)
+    monkeypatch.setattr(process_kit.backend, "group_state", _empty)
+    monkeypatch.setattr(process_kit.lifecycle, "kill_group", _refused)
+    stopped = process_kit.lifecycle.group_stopped(cast("subprocess.Popen[Any]", object()), 0.5)
+    assert stopped is False, "a group whose hard stop was refused was called stopped"
+    assert len(looks) == 1, "the group was looked at again after the hard stop was refused"
+
+
+def test_two_empty_looks_with_a_hard_stop_that_went_out_stop_the_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same two looks, and a hard stop that DID go out: a stopped group.
+
+    The hard stop is what makes the second look worth taking: it catches
+    the child the first look could not see. So it has to go out - and when
+    it does, two empty looks in a row make the group stopped.
+    """
+    looks: list[int] = []
+
+    def _ours(proc: Any) -> bool:
+        return True
+
+    def _empty(proc: Any, deadline: float | None = None) -> Any:
+        looks.append(1)
+        return process_kit.backend.GroupState.EMPTY
+
+    def _delivered(proc: Any, grace: float) -> bool:
+        return True
+
+    monkeypatch.setattr(process_kit.backend, "ours", _ours)
+    monkeypatch.setattr(process_kit.backend, "group_state", _empty)
+    monkeypatch.setattr(process_kit.lifecycle, "kill_group", _delivered)
+    stopped = process_kit.lifecycle.group_stopped(cast("subprocess.Popen[Any]", object()), 0.5)
+    assert stopped is True, "a group that was emptied and hard stopped was not stopped"
+    assert len(looks) == 2, "the group was not looked at twice"
+
+
+def test_a_group_that_keeps_forking_leaves_no_member_behind(tmp_path: Path) -> None:
+    """The membership of the group changes WHILE it is looked at.
+
+    The members are found by walking the listing of the processes, and a
+    member that forks while the walk is made leaves a child the walk cannot
+    see. So the group is looked at twice, with a hard stop in between - and
+    the hard stop is what catches the child the walk missed.
+
+    So the run ends with a group that holds nothing that runs.
+    """
+    pidfile = tmp_path / "leader.pid"
+    result = run(python(FORKER, str(pidfile)), group_policy(timeout=0.5))
+    assert isinstance(result.outcome, TimedOut)
+    pgid = int(pidfile.read_text())
+    assert wait_no_running_member(pgid), "a member of the group outlived the run"
+
+
+def test_a_neighbour_that_reaps_the_child_keeps_the_library_from_signalling_the_group(
+    tmp_path: Path,
+) -> None:
+    """A reaper of the CALLER's own takes the status of the library's child.
+
+    The ownership of the number rests on the leader being waitable as our
+    child, and a leader somebody else reaped cannot be asked about: its
+    number may be somebody else's by now, and the group it led may be
+    another group's. So the group is NOT reached for - a signal sent to a
+    number that may be somebody else's would stop a stranger - and the run
+    does not report a cleanup that finished: the handle comes back.
+
+    The precondition is the CALLER's: the process that runs the library
+    must not reap the library's children. This is what happens when it
+    does, and the library's answer is the honest one.
+    """
+    pidfile = tmp_path / "pids"
+    stolen = threading.Event()
+
+    def _reap() -> None:
+        """The neighbour: it takes the status of the library's child."""
+        leader = 0
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if leader == 0:
+                try:
+                    leader = int(pidfile.read_text().split()[0])
+                except (OSError, ValueError, IndexError):
+                    time.sleep(0.005)
+                    continue
+            try:
+                pid, _status = os.waitpid(leader, os.WNOHANG)
+            except ChildProcessError:
+                # Somebody else took the status first: the neighbour lost
+                # the race, and the test says so.
+                return
+            if pid == leader:
+                stolen.set()
+                return
+            time.sleep(0.005)
+
+    reaper = threading.Thread(target=_reap, daemon=True)
+    reaper.start()
+    try:
+        result = run(python(LEAVES_AND_EXITS_PIDS, str(pidfile)), group_policy(timeout=20.0))
+    except ChildProcessError as error:
+        handle = left_running_of(error)
+    else:
+        handle = result.left_running
+    finally:
+        reaper.join(timeout=20.0)
+    assert stolen.is_set(), "the neighbour did not take the status of the leader"
+    assert handle is not None, "the group was lost behind the run"
+    # The ownership is LOST: the handle says so, and it is not the group.
+    assert handle._state is HandleState.LOST_GROUP
+    # The group was NOT reached for: the descendant is still there, and a
+    # number that may be somebody else's by now is not signalled.
+    descendant = int(pidfile.read_text().split()[1])
+    assert alive(descendant), "the group was signalled after the ownership was lost"
+    with contextlib.suppress(OSError):
+        os.kill(descendant, signal.SIGKILL)

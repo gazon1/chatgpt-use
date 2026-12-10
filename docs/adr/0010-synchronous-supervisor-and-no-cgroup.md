@@ -134,6 +134,15 @@ there is one implementation of every question about the operating system:
 the runner used to carry a second copy of the ownership check, the exit
 check and the group kill, and two copies of one question are two answers.
 
+THE DRAIN READS PIPES, AND ONLY PIPES. The selector the runner built
+carries the pipes of the child AND the writer of the payload, and the
+two are told apart by their kind: a pipe is read, and a writer is written
+to. The writer is taken out of the selector and closed on every way out of
+the wait - before the cleanup, and not by the cleanup - and the drain
+refuses an event that does not belong to a pipe. A cleanup that took the
+writer for a pipe would end in an `AttributeError` instead of the answer,
+and the answer is what the caller is waiting for.
+
 ### The direct child is ASKED, and never waited for
 
 The direct-child strategy promises that the deadline ends the WAITING, and
@@ -183,6 +192,16 @@ process, and the library does not pretend to check what it cannot see:
   child it no longer owns, so the group is not reached for - its number may
   be somebody else's by now - and a lost ownership is never reported as a
   cleanup that finished: the handle comes back to the caller instead.
+
+That last one is a PRECONDITION of the calling process, and it is part of
+the contract and not only of this document: the process that runs the
+library must not reap the library's children. It is pinned by an
+integration test with a real neighbour - a component of the same process
+takes the status of the library's child while the run goes on - and the
+library neither signals the group id it saved nor reports a cleanup that
+finished. Sharing one process with an arbitrary reaper is not supported,
+and the library says so instead of signalling a number that may be
+somebody else's by now.
 
 So the states are kept apart, and there are FOUR of them: "the child runs",
 "the child ended, and we KNOW it", "somebody else REAPED it, and the
@@ -263,6 +282,13 @@ lost and never replaced by the leader's:
   mechanism, and the promise is the narrow honest one - the group is not
   left behind on purpose, and a group that could not be stopped comes back
   to the caller with its handle;
+- AND A HARD STOP THAT DID NOT GO OUT IS NOT A STOPPED GROUP. The hard
+  stop is refused when the ownership cannot be proved or when the signal
+  is refused, and the two empty looks that follow do not take that away:
+  a look is a snapshot, and a member that forked while one of them was
+  taken is not in it. So a group whose hard stop was refused is not
+  reported as stopped, and the handle comes back to the caller - who may
+  stop the group itself;
 - AND THE LOOK IS BOUNDED. The members are found by walking the listing
   of `/proc`, and the walk is work: on a host with a great many processes it
   is work that can outlast the window it belongs to. So the walk is given

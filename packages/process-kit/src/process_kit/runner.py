@@ -3,20 +3,22 @@
 THIS MODULE IS THE COMPOSITION, and not the machinery. It starts the child,
 owns the wait loop, and hands the run to the lifecycle - which is where the
 child is stopped, the output is drained, the group is settled and the
-leader is reaped. The capture - the pipes, the byte cap, the payload - is
+leader is reaped. The capture - the pipes, the payload, the byte cap - is
 in `capture.py`, and the questions about the operating system are in
 `backend.py`. One thing in one place, and the places do not reach into each
 other: the backend answers, the lifecycle decides, and this module is the
 one that puts them together.
 
+THE GUARANTEES ARE WRITTEN DOWN ONCE. The reasoning is in ADR 0010, the
+guarantees and the limits a caller may rely on are in the README, and the
+docstring of a function says the contract of that function. This module
+says how it works, and not a second copy of why.
+
 ONE THREAD OWNS EVERY DESCRIPTOR. The runner multiplexes the child's pipes
 with `selectors.DefaultSelector` instead of running a reader thread and a
-writer thread per stream. A thread per pipe is the obvious way to write this,
-and it is why a thread-based runner needs a watchdog for its own watchdog: a
-writer blocked on a pipe nobody reads cannot be stopped, only waited for, and
-a reader blocked on a pipe a descendant holds open cannot be joined either.
-One loop owns the descriptors, so there is nothing to leak: when `run`
-returns, every descriptor is closed and no thread outlives the call.
+writer thread per stream. One loop owns the descriptors, so there is
+nothing to leak: when `run` returns, every descriptor is closed and no
+thread outlives the call.
 
 THE DEADLINE IS THE BUDGET, AND IT IS CHECKED FIRST. The wait loop asks
 three questions in an order, and the order is the contract: was this run
@@ -52,99 +54,22 @@ that outlived its leader, an ownership that was lost, or a thing the library
 reaped. A handle whose ownership was lost is never signalled again: the
 number may be somebody else's by now.
 
-THE LEADER IS NOT REAPED UNTIL THE CLEANUP IS DONE. The exit of the child is
-noticed WITHOUT reaping it, and the leader is reaped after the pipes are
-drained and the group is settled. A reaped leader's pid may be handed to
-another process, and the group it led may be handed to another group - so a
-group kill sent after the reap can land on a stranger's group. While the
-leader is ours - a zombie keeps its pid - the group id is ours too. And the
-ownership is PROVED before the signal goes out: the leader has to be
-waitable as our child, and a leader we cannot ask about is a leader whose
-number may be somebody else's by now - the group is then left alone, and the
-run says so instead of reaching for it. There is no fallback to the
-poll, which reaps: the package supports Linux only, and a fallback that
-quietly gave the ownership up would put the group back in the hands of a
-number that may belong to somebody else.
+THE WRITER LEAVES THE LOOP BEFORE THE CLEANUP. The payload is written by
+the same loop that reads the output, and the writer is taken out of the
+selector and closed on every way out of the wait: the cleanup that follows
+reads the PIPES, and a writer is not a pipe - it has a `write` and no
+`read` - so it is gone before the drain can see it.
 
-THE HOST HAS A PRECONDITION, AND IT IS CHECKED. The proof above rests on
-the leader being waitable as our child, and a process that set SIGCHLD to
-SIG_IGN has its children reaped by the kernel: the leader is not waitable,
-its exit status cannot be taken, and the number of the group may be handed
-to somebody else. Such a host is REFUSED before the child is started, and
-the refusal says why - a group kill that cannot be proven is a group kill
-that may land on a stranger.
-
-THE OTHER TWO WAYS OF LOSING THAT PROOF ARE PRECONDITIONS, AND THEY ARE NOT
-CHECKED. `SA_NOCLDWAIT` is `SIG_IGN` set from C, and Python cannot see it;
-a reaper of the caller's own takes the status of the library's children at
-runtime, and the library cannot ask about a child it no longer owns. So the
-library does not pretend to have refused a host it cannot recognise: it says
-what the caller must not do, and when the ownership is lost anyway the run
-does not report a cleanup that finished - the group is not reached for, and
-the handle comes back to the caller.
-
-THE DEADLINE BOUNDS THE CHILD, AND TWO WINDOWS MAY ANSWER LATER. The
-deadline is the budget for the child's own execution, and nothing the
-runner does to the child may push the answer past it. The CAPTURE is one
-thing that may answer later: a child that ends on its own may leave a
-descendant holding the pipe, and the readers are given the strategy's drain
-grace to reach EOF. That window is a separate, bounded budget - the drain
-grace, or the settle window where the strategy has none - and it is not
-taken away from a run that was STOPPED: a run that spent its budget has
-its readers closed at once.
-
-The ESCALATION has a window of its own, and it belongs to the GROUP: the
-owned group is asked to end and is given the terminate grace to do it, and
-the whole window passes whatever the leader does. A leader that ends the
-moment it is asked does not shorten it - the descendant that is shutting
-itself down cleanly is what the grace is for, and a grace that ended with
-the leader would be a grace the descendant never had. The window is bounded
-too, and a run that was STOPPED gets no second one: the group was already
-asked to end and already waited, so the cleanup that settles the group a
-second time is the hard stop.
-
-AN EXCEPTION DOES NOT LOSE THE CHILD. A run that ends in an exception still
-owns the child it started, and the cleanup stops it the way the strategy
-promised. A child that REFUSED the signal is not lost with the error: the
-handle travels with the error, and the caller owns the child from then on.
-The error that propagates is the one that broke the run - a
-`KeyboardInterrupt` stays a `KeyboardInterrupt` - and a failure of the
-cleanup is reported beside it, never over it.
-
-A CLEANUP THAT FAILED is a last attempt and not a surrender. A leader that
-is gone is not a group that is gone - the descendants of an owned group stay
-in it after the leader left it - so the group is asked to end once more,
-hard, and while the leader is still ours. A group that could not be reached
-comes back with the error, and the leader stays UNREAPED: its number is
-what the group is identified by, and a group that outlives the run is a
-group nobody owns.
-
-AN EMPTY GROUP IS ASKED ABOUT TWICE, AND STOPPED IN BETWEEN. The members of
-the group are read out of `/proc`, and the read is a SNAPSHOT: a member
-that forks while the read is made leaves a child the read cannot see. So a
-group that looks empty is asked about again, and only two looks in a row
-that find nothing running make the group empty - and a group that is not
-confirmed empty is not a stopped group, whatever the leader did. A LOOK
-THAT COULD NOT BE READ IS NOT AN EMPTY LOOK: an entry this process may not
-read cannot be ruled out, so the group is not reported as stopped and the
-handle comes back.
-
-A HARD STOP goes out between the two looks, and that is what catches the
-child a look could not see: it is killed before the next look has to find
-it. The hard stop goes out while the OWNERSHIP can still be proved, and it
-goes out ONCE - stopping the group again says nothing the first stop did
-not. The look is still a look and not a proof: a member that forks after
-that stop can still leave a child the last look cannot see. A process
-group is not a containment mechanism, and the promise is the narrow honest
-one - the group is not left behind on purpose, and a group that could not
-be stopped comes back to the caller with its handle.
-
-THE GROUP IS SETTLED ON EVERY ENDING, AND NOT ONLY ON THE BAD ONES. A run
-that finished on its own may still own a member: a descendant that closed
-the pipes it inherited and went on working belongs to this invocation, and
-a group that outlives the run is a group nobody owns. So the owned group is
-settled after the capture - whether the capture finished or not - and the
-direct-child strategy owns no group and asks nothing.
+THE HOST HAS A PRECONDITION, AND IT IS CHECKED. The proof of the ownership
+of the group rests on the leader being waitable as our child, and a process
+that set SIGCHLD to SIG_IGN has its children reaped by the kernel: the
+leader is not waitable and the ownership cannot be proved. Such a host is
+REFUSED before the child is started, and the refusal says why. The other
+two ways of losing that proof - SA_NOCLDWAIT and a reaper of the caller's
+own - cannot be seen from Python, and they are PRECONDITIONS of the calling
+process: the run does not pretend to have refused a host it cannot
+recognise, and it does not report a cleanup that finished when the
+ownership is lost anyway.
 
 THE EXIT STATUS IS THE CHILD'S OWN, OR IT IS NOTHING. The status is taken
 from the operating system with `waitpid`, and not with `Popen.wait()` or
@@ -623,7 +548,15 @@ def _supervise(
         )
         if feeder is not None:
             selector.register(feeder.fd, selectors.EVENT_WRITE, feeder)
-        reason = _wait(proc, policy, selector, pipes, feeder, cancelled)
+        try:
+            reason = _wait(proc, policy, selector, pipes, feeder, cancelled)
+        finally:
+            # The writer goes out of the loop BEFORE anything else happens,
+            # on EVERY way out of the wait: the cleanup that follows reads
+            # the pipes, and the writer is not a pipe - it has a `write` and
+            # no `read` - so it is taken out of the selector and closed
+            # before the drain can see it.
+            _drop_feeder(selector, feeder)
         return _finalize(proc, policy, reason, selector, out, err)
     except BaseException as error:
         # The child was started and the run cannot answer for it. The run
@@ -770,62 +703,56 @@ def _wait(
     carries no exit status at all.
     """
     deadline = None if policy.timeout is None else lifecycle.now() + policy.timeout
-    try:
-        while True:
-            for key, _mask in selector.select(_timeout(deadline)):
-                if feeder is not None and key.data is feeder:
-                    feeder.write()
-                    if feeder.done:
-                        capture.unregister(selector, feeder.fd)
-                        feeder.close()
-                else:
-                    capture.serve(selector, key)
-            # The cancel flag and the deadline are asked BEFORE the child is
-            # looked at. The child is not reaped when the exit is noticed,
-            # and a reaped child's pid may be handed to another process - so
-            # a signal sent after a reap can land on somebody else's work,
-            # and a group kill can land on somebody else's group. While the
-            # child is ours, its pid is ours too, and the signal goes out
-            # while that is still true.
-            if cancelled is not None and cancelled.is_set():
-                return _Reason.CANCELLED
-            if deadline is not None and lifecycle.now() >= deadline:
-                return _Reason.TIMED_OUT
-            try:
-                ended = backend.exited(proc)
-            except ChildProcessError as error:
-                # SOMEBODY ELSE REAPED THE LEADER. The question cannot be
-                # asked any more - the child is gone, and the ownership of
-                # its number is lost with it - so the group it led may be
-                # another group's by now, and the library neither reaches
-                # for it nor reports it as stopped. The run says so, and
-                # the handle of the group comes back with the error.
-                raise ChildProcessError(
-                    "the child was reaped by another reaper: the library cannot "
-                    "ask about it any more, and cannot prove that the group it "
-                    "led is still its own"
-                ) from error
-            if ended:
-                # The child is done, and it is NOT reaped: the leader keeps
-                # its pid - and the group it leads - until the cleanup is
-                # over, so the group kill cannot land on a stranger's group.
-                return _Reason.EXITED
-            if any(pipe.failed for pipe in pipes):
-                # The pipe FAILED under the reader, so it cannot be read again.
-                # The child may be writing to it right now, and a pipe nobody
-                # reads blocks the writer for ever - so the capture failure
-                # stops the child instead of waiting for a child that may never
-                # finish. It is not a cap and not a timeout: it is its own fact.
-                return _Reason.CAPTURE_FAILED
-            if any(pipe.capped for pipe in pipes):
-                # The cap is the point of this call: stop the child rather than
-                # keep draining output nobody will read.
-                return _Reason.CAPPED
-    finally:
-        # The writer goes out of the loop on EVERY way out of it, including
-        # the ones that stopped the run: a write end left registered is a
-        # descriptor the drain would then take for a pipe to read.
-        _drop_feeder(selector, feeder)
+    while True:
+        for key, _mask in selector.select(_timeout(deadline)):
+            if feeder is not None and key.data is feeder:
+                feeder.write()
+                if feeder.done:
+                    capture.unregister(selector, feeder.fd)
+                    feeder.close()
+            else:
+                capture.serve(selector, key)
+        # The cancel flag and the deadline are asked BEFORE the child is
+        # looked at. The child is not reaped when the exit is noticed,
+        # and a reaped child's pid may be handed to another process - so
+        # a signal sent after a reap can land on somebody else's work,
+        # and a group kill can land on somebody else's group. While the
+        # child is ours, its pid is ours too, and the signal goes out
+        # while that is still true.
+        if cancelled is not None and cancelled.is_set():
+            return _Reason.CANCELLED
+        if deadline is not None and lifecycle.now() >= deadline:
+            return _Reason.TIMED_OUT
+        try:
+            ended = backend.exited(proc)
+        except ChildProcessError as error:
+            # SOMEBODY ELSE REAPED THE LEADER. The question cannot be
+            # asked any more - the child is gone, and the ownership of
+            # its number is lost with it - so the group it led may be
+            # another group's by now, and the library neither reaches
+            # for it nor reports it as stopped. The run says so, and
+            # the handle of the group comes back with the error.
+            raise ChildProcessError(
+                "the child was reaped by another reaper: the library cannot "
+                "ask about it any more, and cannot prove that the group it "
+                "led is still its own"
+            ) from error
+        if ended:
+            # The child is done, and it is NOT reaped: the leader keeps
+            # its pid - and the group it leads - until the cleanup is
+            # over, so the group kill cannot land on a stranger's group.
+            return _Reason.EXITED
+        if any(pipe.failed for pipe in pipes):
+            # The pipe FAILED under the reader, so it cannot be read again.
+            # The child may be writing to it right now, and a pipe nobody
+            # reads blocks the writer for ever - so the capture failure
+            # stops the child instead of waiting for a child that may never
+            # finish. It is not a cap and not a timeout: it is its own fact.
+            return _Reason.CAPTURE_FAILED
+        if any(pipe.capped for pipe in pipes):
+            # The cap is the point of this call: stop the child rather than
+            # keep draining output nobody will read.
+            return _Reason.CAPPED
 
 
 def _drop_feeder(selector: selectors.BaseSelector, feeder: Feeder | None) -> None:

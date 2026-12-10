@@ -22,6 +22,35 @@ failed. The public API does not change.
 
 ### Changed
 
+- THE DRAIN READS PIPES, AND ONLY PIPES. The selector the runner built
+  carries the pipes of the child AND the writer of the payload, and the
+  two are told apart by their kind: a pipe is read, and a writer is
+  written to. The writer is taken out of the selector and closed on every
+  way out of the wait - before the cleanup, and not by the cleanup - and
+  the bounded drain refuses an event that does not belong to a pipe. A
+  cleanup that took the writer for a pipe would end in an
+  `AttributeError` instead of the answer, and the answer is what the
+  caller is waiting for.
+- A HARD STOP THAT DID NOT GO OUT IS NOT A STOPPED GROUP. The hard stop
+  between the two looks at the group is refused when the ownership cannot
+  be proved or when the signal is refused, and the two empty looks that
+  follow do not take that away: a look is a snapshot, and a member that
+  forked while one of them was taken is not in it. So a group whose hard
+  stop was refused is not reported as stopped, and the handle comes back
+  to the caller - who may stop the group itself.
+- The PRECONDITION OF THE CALLING PROCESS IS PART OF THE CONTRACT. The
+  process that runs the library must not reap the library's children: a
+  neighbour that takes the status of the library's child takes the
+  ownership of its number with it, and the group it led may be another
+  group's by now. The library neither signals the group id it saved nor
+  reports a cleanup that finished, and the handle comes back. It is
+  pinned by an integration test with a real neighbour, and sharing one
+  process with an arbitrary reaper is not supported.
+- The reasoning is written down ONCE. The guarantees and their limits are
+  in ADR 0010 and in the README, and the docstring of a function says the
+  contract of that function - so a change of the contract does not have to
+  be made in half a dozen texts at the same time.
+
 - The HANDLE IS STOPPED BY ONE THREAD AT A TIME. The handle carries a lock
   of its own, and the whole stop - the question about the leader, the
   signal, the wait and the reaping - runs under it, so two threads that

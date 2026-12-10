@@ -246,6 +246,21 @@ def wait_gone(pid: int, timeout: float = 5.0) -> bool:
     return not alive(pid)
 
 
+def open_descriptors() -> set[int]:
+    """The descriptors this process holds, without the one the listing uses.
+
+    The listing opens the directory of the descriptors, and that handle is
+    one of them - so it is taken out of the answer, or every listing would
+    differ from the one before it.
+    """
+    directory = os.open("/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        names = os.listdir(directory)
+    finally:
+        os.close(directory)
+    return {int(name) for name in names} - {directory}
+
+
 def wait_not_running(pid: int, timeout: float = 5.0) -> bool:
     """Wait for a pid to stop RUNNING - a zombie is not running.
 
@@ -1862,6 +1877,52 @@ def test_a_deadline_during_a_large_stdin_transfer_ends_the_run() -> None:
     )
     assert isinstance(result.outcome, TimedOut)
     assert time.monotonic() - began < 10
+
+
+def test_a_payload_the_child_never_reads_does_not_break_the_cleanup() -> None:
+    """The drain reads PIPES, and the writer of the payload is not one.
+
+    The payload is bigger than the pipe, and the child never reads it: the
+    writer is still in the selector when the deadline ends the run, and the
+    cleanup that follows reads the pipes. A writer has a `write` and no
+    `read`, so a cleanup that took the writer for a pipe would end in an
+    AttributeError instead of the answer - and the answer is what the
+    caller is waiting for.
+
+    So the run ends the way it ended before, nothing of it is left behind,
+    and not one descriptor of it is left open.
+    """
+    before = open_descriptors()
+    result = run(
+        python("import time; time.sleep(30)"),
+        group_policy(timeout=0.5),
+        stdin=b"x" * (4 * 1024 * 1024),
+    )
+    assert isinstance(result.outcome, TimedOut)
+    assert result.left_running is None, "the run left the child behind"
+    assert open_descriptors() == before, "the run left a descriptor open"
+
+
+def test_a_cancelled_payload_transfer_ends_as_a_cancellation() -> None:
+    """The same run, cancelled instead of timed out: the same answer.
+
+    The cancel flag and the deadline are two ways of ending a run, and the
+    cleanup after them is the same one. So the writer of a payload that was
+    never read is out of the way before the cleanup reads the pipes - and
+    the answer is a cancellation, and not an exception.
+    """
+    flag = threading.Event()
+    threading.Timer(0.3, flag.set).start()
+    before = open_descriptors()
+    result = run(
+        python("import time; time.sleep(30)"),
+        group_policy(),
+        cancelled=flag,
+        stdin=b"x" * (4 * 1024 * 1024),
+    )
+    assert isinstance(result.outcome, Cancelled)
+    assert result.left_running is None, "the run left the child behind"
+    assert open_descriptors() == before, "the run left a descriptor open"
 
 
 def test_a_run_after_a_broken_one_still_answers() -> None:

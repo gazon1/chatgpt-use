@@ -77,6 +77,11 @@ child that is still running.
 
 ## The rules
 
+These rules are the CONTRACT, and they are written down once: the reasoning
+behind them is in ADR 0010, and the docstring of a function says the contract
+of that function. A change of a rule changes this file and the ADR - and not
+half a dozen copies of the same paragraph.
+
 ### The library owns the child
 
 `run` creates the process and owns its whole lifecycle: the streams, the
@@ -345,7 +350,16 @@ pinned in the mode itself: the test sets the flag from C, the run starts
 - the library cannot see the flag - and when the leader ends, the
 ownership is lost with it. The group is NOT reached for, the run says the
 status was taken by another reaper, and the handle of the group comes back
-with the error.
+with the error. The reaper of the caller's own is pinned by a neighbour:
+a component of the SAME process takes the status of the library's child
+while the run goes on, and the library neither signals the group id it
+saved nor reports a cleanup that finished.
+
+That neighbour is the PRECONDITION, and it is part of the contract: the
+process that runs the library must not reap the library's children.
+Sharing one process with an arbitrary reaper is not supported, and the
+library says so instead of signalling a number that may be somebody else's
+by now.
 
 A descendant that LEFT the group on its own is not stopped by the group
 kill, and that is the documented limit of a group, not a containment
@@ -359,6 +373,12 @@ loop, where the deadline and the cancel flag are looked at. A write that
 took the whole payload would keep the runner inside the write, and a run
 that used up its budget has to be able to end it: the deadline and the
 flag are limits on the RUN, not on the write.
+
+The writer of the payload and the pipes of the child live in ONE selector,
+and the two are told apart by their kind: a pipe is read, and a writer is
+written to. The writer is taken out of the selector and closed on every
+way out of the wait - before the cleanup, and not by the cleanup - and the
+bounded drain that follows reads PIPES, and only pipes.
 
 ### The output is bytes
 
@@ -546,6 +566,13 @@ member that forks after that stop can still leave a child the last look
 cannot see. A process group is not a containment mechanism, and the
 library says what it does instead: the group is not left behind on
 purpose, and a group that could not be stopped comes back with its handle.
+
+AND A HARD STOP THAT DID NOT GO OUT IS NOT A STOPPED GROUP. The hard stop
+is refused when the ownership cannot be proved or when the signal is
+refused, and the two empty looks that follow do not take that away: a look
+is a snapshot, and a member that forked while one of them was taken is not
+in it. So a group whose hard stop was refused is not reported as stopped,
+and the handle comes back to the caller - who may stop the group itself.
 
 A pipe that FAILS under the reader stops the child too, in both strategies: a
 pipe nobody reads blocks the child that writes to it, so waiting for that

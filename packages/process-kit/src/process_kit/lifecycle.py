@@ -163,6 +163,13 @@ def group_stopped(proc: subprocess.Popen[Any], window: float) -> bool:
     else's by now, and the group is then left alone - and it is not called
     stopped either. A lost ownership is not a cleanup that finished.
 
+    AND A HARD STOP THAT DID NOT GO OUT IS NOT A STOPPED GROUP. The hard
+    stop is refused when the ownership cannot be proved or when the signal
+    is refused, and the two empty looks that follow do not take that away:
+    a look is a snapshot, and a member that forked while it was taken is
+    not in it. So a group whose hard stop was refused is not reported as
+    stopped, and the handle comes back to the caller.
+
     A look that found a member is not remembered: the group is asked about
     until it looks empty twice, and the answer is not given while the
     window lasts.
@@ -198,7 +205,15 @@ def group_stopped(proc: subprocess.Popen[Any], window: float) -> bool:
             # a look could not see: it is killed here, before the next look
             # has to find it. It goes out ONCE - the group is stopped, and
             # stopping it again says nothing that the first one did not.
-            kill_group(proc, 0.0)
+            if not kill_group(proc, 0.0):
+                # The HARD STOP WAS NOT DELIVERED: the ownership could not
+                # be proved, or the signal was refused. Either way the group
+                # may still hold a member that runs, and two empty looks do
+                # not take that away: the looks are snapshots, and a member
+                # that forked while one of them was taken is not in it. So
+                # the group is NOT called stopped, and the handle comes back
+                # to the caller - who may stop the group itself.
+                return False
             stopped = True
         if now() >= stop:
             # The window is over, and the group was NOT seen empty twice: it
