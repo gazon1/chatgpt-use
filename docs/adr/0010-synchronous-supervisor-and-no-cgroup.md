@@ -537,9 +537,11 @@ and it does not leave one here.
   CONTRACT.** The move is that repository's issue #4, and it is DONE:
   `gazon1/pgroups` #9 carries the modules, their real-process tests and
   their contracts as they were - "Do not reimplement the package from
-  scratch" - and the package is built, tested and released there. There
-  is ONE implementation and it is in the repository that owns it, which is
-  what #95's update asked for and what it forbids here: a SECOND copy.
+  scratch" - and the package is built and tested there, and the release is
+  published from there (`gazon1/pgroups` #4 step 7, which is still to be
+  done). There is ONE implementation and it is in the repository that owns
+  it, which is what #95's update asked for and what it forbids here: a
+  SECOND copy.
   This repository keeps the ADRs, the documents and the consumers' own
   code, and it opens no mechanics backlog of its own - the backlog is
   `pgroups` #2 and #3, and the release is `pgroups` #4 step 7.
