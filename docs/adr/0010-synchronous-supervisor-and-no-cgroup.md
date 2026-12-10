@@ -444,6 +444,9 @@ what happens to it. Its own words:
   longer relies on its source path" - and the repository test suite does
   not rely on the source path any more: the tests moved with the modules
   they test, and this repository's gate does not reach into the package.
+  The step was AMENDED on 2026-12-10: the removal waits for the
+  destination to carry the library and for nothing here to need the copy,
+  and ADR 0011 records the decision and the reason.
 
 AND THE MOVE IS DONE. `gazon1/pgroups` #9 carries the modules, their
 real-process tests and their contracts as they were - a MOVE and not a
@@ -494,8 +497,10 @@ between now and the move, and who moves it. The answer is the destination's
 own plan (`gazon1/pgroups` #4), and it is a plan, not an opinion: this
 directory is the SOURCE package of the move, the move is a move ("Do not
 reimplement the package from scratch"), and step 8 of #4 keeps the copy
-here until both consumers use the released artifact - chatgpt-use #85 and
-agent-isolation #86, which are not done.
+here until the destination carries the library and nothing here needs the
+copy - the step was amended on 2026-12-10, and ADR 0011 records the
+decision. The consumers wire themselves to the released artifact on their
+own: chatgpt-use #85 and agent-isolation #86, which are not done.
 
 SO THE TWO DECISIONS MEET LIKE THIS: the IMPLEMENTATION OWNERSHIP is
 `gazon1/pgroups`'s, and it stays there; the CODE is here until #4 moves it;
