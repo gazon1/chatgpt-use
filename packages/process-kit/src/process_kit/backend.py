@@ -495,10 +495,13 @@ def state(proc: subprocess.Popen[Any]) -> ChildState:
 
     The question is `waitid(WNOWAIT)`: it answers without reaping, so a
     leader that has ended stays a zombie that keeps its number - and the
-    group it leads - reserved. The answer is one of the three states, and
-    the state that is not a plain liveness answer is `UNKNOWN`: somebody
-    else reaped the child, so the library cannot ask about it any more and
-    cannot prove that its number is still its own.
+    group it leads - reserved. The answer is one of the four states, and
+    the two that are not plain liveness answers are the ones the ownership
+    model turns on: `LOST` is somebody else having reaped the child, so
+    the library cannot ask about it any more and cannot prove that its
+    number is still its own, and `UNKNOWN` is the question itself having
+    failed, so the number is unproven rather than lost and the question
+    may be asked again.
     """
     try:
         info = _ask(proc, os.WEXITED)
