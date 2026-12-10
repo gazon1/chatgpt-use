@@ -93,6 +93,14 @@ SPAWNER = (
     "open(sys.argv[1], 'w').write(str(p.pid)); sys.stdout.flush(); time.sleep(30)"
 )
 
+#: A child that starts a descendant and records BOTH pids: the child itself
+#: and the descendant it started.
+SPAWNER_WITH_BOTH = (
+    "import os, subprocess, sys, time; "
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+    "open(sys.argv[1], 'w').write(f'{os.getpid()} {p.pid}'); sys.stdout.flush(); time.sleep(30)"
+)
+
 #: A child that starts a descendant, records its pid and EXITS: the leader
 #: is gone, and the descendant is still there - holding the pipe open.
 LEAVES_AND_EXITS = (
@@ -194,6 +202,28 @@ def alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def running(pid: int) -> bool:
+    """Is the pid a process that RUNS - and not a zombie that waits to be reaped?
+
+    A zombie is dead: it is what a child that ENDED becomes until somebody
+    reaps it. The library does not reap the child it hands back - its
+    number is what the group is identified by - so a child that was
+    stopped and handed back is a zombie, and a zombie is not a process
+    that runs.
+    """
+    try:
+        line = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return False
+    end = line.rfind(b")")
+    if end < 0:
+        return False
+    fields = line[end + 1 :].split()
+    if not fields:
+        return False
+    return fields[0] not in (b"Z", b"X")
 
 
 def wait_gone(pid: int, timeout: float = 5.0) -> bool:
@@ -565,25 +595,39 @@ def test_the_direct_child_strategy_never_signals_a_group(tmp_path: Path) -> None
     its own, so it stayed in the caller's. A regression that gave the child
     a fresh session, or that signed the group, would take the descendant
     with it - and this is the test that says the descendant survives.
+
+    AND THE DIRECT CHILD IS STOPPED, which is the other half of the same
+    contract: the child is asked to end and it does not run any more. A
+    regression that stopped signalling the child would leave it running,
+    and the descendant alone would not notice it.
     """
-    pidfile = tmp_path / "pid"
+    pidfile = tmp_path / "pids"
     policy = ProcessPolicy(
         strategy=DirectChildOnly(),
         timeout=1.0,
         streams=StreamMode.CAPTURED,
     )
     started = time.monotonic()
-    result = run(python(SPAWNER, str(pidfile)), policy)
+    result = run(python(SPAWNER_WITH_BOTH, str(pidfile)), policy)
     assert isinstance(result.outcome, TimedOut)
     # The answer comes back on time, and the descendant is still alive: the
     # direct child was signalled and nobody else was.
     assert time.monotonic() - started < 10
-    pid = int(pidfile.read_text())
+    leader, descendant = (int(part) for part in pidfile.read_text().split())
     try:
-        assert alive(pid), "the direct-child strategy signalled a process group"
+        assert alive(descendant), "the direct-child strategy signalled a process group"
+        # AND THE DIRECT CHILD IS STOPPED: the strategy signs the child, and
+        # the child is really gone - a run that asked the child to end and
+        # left it RUNNING would have stopped nothing. The child is gone, or
+        # it is a zombie that waits to be reaped: the library does not reap
+        # the child it hands back.
+        stop = time.monotonic() + 5.0
+        while running(leader) and time.monotonic() < stop:
+            time.sleep(0.02)
+        assert not running(leader), "the direct child was not stopped"
     finally:
         with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
+            os.kill(descendant, signal.SIGKILL)
         # The direct child itself is the CALLER's now: it was asked to end
         # and the answer came before it was gone, so the caller ends it.
         if result.left_running is not None:

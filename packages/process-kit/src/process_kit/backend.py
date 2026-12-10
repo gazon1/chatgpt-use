@@ -53,12 +53,6 @@ _DEAD_STATES = ("Z", "X")
 #: users - the one the kernel asks about when `hidepid` is set.
 _CAP_SYS_PTRACE = 19
 
-#: How many entries of the listing are walked between two looks at the
-#: clock. The clock is read every so often rather than every time, because
-#: the walk of a host with many processes is the work that has to be
-#: bounded - and a clock read for every entry is work of its own.
-_LOOK_CHECK = 32
-
 
 class ChildState(enum.Enum):
     """What the operating system says about the leader, asked WITHOUT reaping it.
@@ -447,24 +441,21 @@ def group_state(proc: subprocess.Popen[Any], deadline: float | None = None) -> G
     belongs to. So the walk is given the deadline of the phase it serves,
     and a look that runs out of time is NOT a look that found nothing: it
     is `UNKNOWN`, and the group is not confirmed empty because of it. The
-    library would rather hand a handle back than promise a bound it does
-    not keep.
+    clock is read for every entry - the read of an entry costs far more
+    than the read of the clock - and it is read once more when the walk is
+    over, so a walk that ended LATE is not a walk that found nothing
+    running either. The library would rather hand a handle back than
+    promise a bound it does not keep.
     """
     pgid = proc.pid
     unknown = False
-    seen = 0
     try:
         # The listing is walked, and not collected: the walk of a host with
         # a great many processes is work, and work that is not bounded is
         # work that can outlast the cleanup it belongs to.
         with os.scandir("/proc") as entries:
             for entry in entries:
-                seen += 1
-                if (
-                    deadline is not None
-                    and (seen - 1) % _LOOK_CHECK == 0
-                    and time.monotonic() >= deadline
-                ):
+                if deadline is not None and time.monotonic() >= deadline:
                     # The look was NOT FINISHED: a look that ran out of
                     # time found nothing that proves the group is empty,
                     # and the group is not confirmed empty because of
@@ -501,6 +492,12 @@ def group_state(proc: subprocess.Popen[Any], deadline: float | None = None) -> G
         # The members cannot be looked for, so the group cannot be
         # confirmed empty: nobody is told a group that was not looked at was
         # stopped.
+        return GroupState.UNKNOWN
+    if deadline is not None and time.monotonic() >= deadline:
+        # The walk is over, but it is over LATE: the look did not finish
+        # inside the window it was given, and a look that ran out of time is
+        # not a look that found nothing running. The group is not confirmed
+        # empty because of it.
         return GroupState.UNKNOWN
     if unknown:
         return GroupState.UNKNOWN

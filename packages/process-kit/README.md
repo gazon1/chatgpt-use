@@ -204,9 +204,9 @@ AND THE LOOK IS BOUNDED, because the cleanup is. The walk of the listing
 is work, and on a host with a great many processes it is work that could
 outlast the window it belongs to: so the walk is given the deadline of the
 phase it serves and stops when the deadline is past. A look that ran out of
-time is `UNKNOWN` and not an empty group - a look that did not finish is
-not a look that found nothing running - and the handle comes back instead
-of a bound that is not kept.
+time is `UNKNOWN` and not an empty group - a look that did not finish, and
+a walk that ended late, is not a look that found nothing running - and the
+handle comes back instead of a bound that is not kept.
 
 `stop_left_running` answers about BOTH, and it says `True` only when
 everything the handle holds is gone. A group that could not be reached is

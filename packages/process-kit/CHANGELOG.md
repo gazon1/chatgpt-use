@@ -28,7 +28,8 @@ failed. The public API does not change.
   belongs to. The walk is now given the deadline of the phase it serves
   and stops when the deadline is past, and a look that ran out of time is
   `UNKNOWN` - a look that did not finish is NOT a look that found nothing
-  running - so the cleanup keeps the bound it promises.
+  running, and neither is a walk that ended late - so the cleanup keeps the
+  bound it promises.
 - The runner is COMPOSITION, and the lifecycle is its own module. The
   capture - the pipes, the payload, the byte cap and the bounded drain -
   lives in `process_kit.capture`, and the ONE lifecycle - the stop, the

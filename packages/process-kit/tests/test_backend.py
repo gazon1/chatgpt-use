@@ -485,11 +485,22 @@ def test_a_look_that_runs_out_of_time_is_not_a_look_that_found_nothing(
         def __exit__(self, *exc: object) -> bool:
             return False
 
+    class OneEntry:
+        def __enter__(self) -> Iterator[FakeEntry]:
+            return iter([FakeEntry("1000")])
+
+        def __exit__(self, *exc: object) -> bool:
+            return False
+
     reads: list[str] = []
+
+    slow = [False]
 
     def slow_read(name: str) -> bytes:
         reads.append(name)
-        time.sleep(0.01)
+        # The read of the ONE entry of the last listing crosses the
+        # deadline: the walk ends AFTER the window it was given.
+        time.sleep(0.03 if slow[0] else 0.01)
         # A process of ANOTHER group: the walk goes on, and the deadline is
         # what ends it.
         return f"1 (x) S 1 {4242 + int(name)}".encode()
@@ -512,6 +523,15 @@ def test_a_look_that_runs_out_of_time_is_not_a_look_that_found_nothing(
         reads.clear()
         assert backend.group_state(proc, time.monotonic() + 0.05) is backend.GroupState.UNKNOWN
         assert len(reads) < 300, f"the walk did not stop at the deadline: {len(reads)}"
+
+        # A walk that ENDS LATE is not a walk that found nothing either:
+        # the last entry is read after the deadline, and the verdict is
+        # taken when the walk is over.
+        monkeypatch.setattr(backend.os, "scandir", lambda path: OneEntry())
+        slow[0] = True
+        reads.clear()
+        assert backend.group_state(proc, time.monotonic() + 0.02) is backend.GroupState.UNKNOWN
+        assert len(reads) == 1, f"the walk did not finish at the entry: {len(reads)}"
     finally:
         stop_the_tree(proc)
 
