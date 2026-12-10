@@ -212,6 +212,7 @@ dev = [
     { name = "import-linter" },
     { name = "mutmut" },
     { name = "pip-audit" },
+    { name = "process-kit" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pytest-randomly" },
@@ -243,6 +244,7 @@ dev = [
     { name = "import-linter", specifier = ">=2" },
     { name = "mutmut", specifier = ">=2.4" },
     { name = "pip-audit", specifier = ">=2.7" },
+    { name = "process-kit", url = "https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-cov", specifier = ">=6,<7" },
     { name = "pytest-randomly", specifier = "==5.1.0" },
@@ -1170,6 +1172,14 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/65/19/cc8f17f7778d52a8b930622fc0bb8dd450c1d6d8ed4bdb5b2b7703c85dc4/polyfactory-3.5.0.tar.gz", hash = "sha256:78a1e4cf8f317be7da7c111d661f39db35080ec9c12b8df7c01dfbbc1c17250f", size = 381522, upload-time = "2026-10-21T07:13:31.664Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d6/bb/8667413181bfac2fee81b6f80710356222bf438df1eff6b3c12ab39480a8/polyfactory-3.5.0-py3-none-any.whl", hash = "sha256:2051105650e82ea7046afbab9ad4a7bf579fb6fd80ef65a51a7feaef3396d278", size = 63644, upload-time = "2026-10-21T07:13:30.009Z" },
+]
+
+[[package]]
+name = "process-kit"
+version = "0.3.0"
+source = { url = "https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl" }
+wheels = [
+    { url = "https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl", hash = "sha256:b89255d90edb8e21ecad65ea9c7d886819dc8b56efd5a0e6e3ed2c19402bea9f" },
 ]
 
 [[package]]
