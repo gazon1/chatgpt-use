@@ -133,11 +133,12 @@ held, and the process warned about it on the way out. It is fixed at the
 source — the readers are closed there, not silenced in the tests.
 
 The shared process library lives in its own repository (`gazon1/pgroups`,
-ADR 0011), and it has its own contract suite and its own gate: every test in
-it starts a real child and carries the `os` marker, and its wheel is built
-and installed outside that checkout, so the package is proved to work
-without either consumer. This repository's gate does not reach into it any
-more, and it does not have to: the library is gated where it lives.
+ADR 0011), and it has its own contract suite and its own gate: the tests
+that start a real child process carry the `os` marker there as well, the
+rest are unit and packaging tests, and its wheel is built and installed
+outside that checkout, so the package is proved to work without either
+consumer. This repository's gate does not reach into it any more, and it
+does not have to: the library is gated where it lives.
 
 ## The coverage baseline
 
