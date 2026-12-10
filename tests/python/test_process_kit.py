@@ -12,6 +12,7 @@ today.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -101,15 +102,24 @@ def test_the_cap_is_the_same_number_of_bytes(tmp_path: Path) -> None:
 def test_the_command_runs_in_a_group_of_its_own(tmp_path: Path) -> None:
     # The shell starts every command in a fresh session, so one signal reaches
     # the whole tree. The library's group strategy does the same, and the
-    # child's own session and group are its own.
+    # command's session and group are its own.
+    #
+    # The session and the group are the SAME id, and that id is not the
+    # caller's: that is what makes one signal reach the tree. The id is NOT
+    # compared to the command's own pid: a shell may exec the command or fork
+    # it, and which one it does is the shell's business, not a promise that
+    # either side makes.
     command = f"{sys.executable} -c 'import os; print(os.getpid(), os.getsid(0), os.getpgid(0))'"
     theirs = run_oneshot(command, cwd=tmp_path, mode=PermissionMode.safe)
     ours = _through_the_library(command, cwd=tmp_path, mode=PermissionMode.safe)
+    caller_session = os.getsid(0)
 
     for answer in (theirs.stdout, ours.stdout.decode()):
-        pid, session, group = (int(part) for part in answer.split())
-        assert session == pid
-        assert group == pid
+        _pid, session, group = (int(part) for part in answer.split())
+        # One signal reaches the whole tree: the group IS the session.
+        assert session == group
+        # And the group is the command's own, not the caller's.
+        assert session != caller_session
 
 
 def test_the_child_gets_the_environment_the_shell_builds(tmp_path: Path) -> None:
