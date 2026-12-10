@@ -34,6 +34,7 @@ from process_kit.result import (
     Exited,
     IncompleteCapture,
     LeftRunning,
+    RawResult,
     SpawnFailed,
     SpawnFailureKind,
     TimedOut,
@@ -678,38 +679,58 @@ def test_the_direct_child_strategy_never_signals_a_group(tmp_path: Path) -> None
     contract: the child is asked to end and it does not run any more. A
     regression that stopped signalling the child would leave it running,
     and the descendant alone would not notice it.
+
+    THE ANSWER COMES AT THE DEADLINE, and the bound says so. A run that
+    waited for the child or for the pipe to close would answer a window
+    later, and the descendant that holds the pipe would make that window
+    long - so the bound is the deadline and a slack, and not a number
+    loose enough to hide it. The measurement is the FASTEST OF THREE RUNS,
+    for the reason the other timing test gives: the noise of a machine only
+    ever ADDS time, and a wait that the strategy does not have would be in
+    EVERY run.
     """
-    pidfile = tmp_path / "pids"
     policy = ProcessPolicy(
         strategy=DirectChildOnly(),
         timeout=1.0,
         streams=StreamMode.CAPTURED,
     )
-    started = time.monotonic()
-    result = run(python(SPAWNER_WITH_BOTH, str(pidfile)), policy)
-    assert isinstance(result.outcome, TimedOut)
-    # The answer comes back on time, and the descendant is still alive: the
-    # direct child was signalled and nobody else was.
-    assert time.monotonic() - started < 10
-    leader, descendant = (int(part) for part in pidfile.read_text().split())
+    elapsed: list[float] = []
+    runs: list[tuple[RawResult, int, int]] = []
+    for index in range(3):
+        pidfile = tmp_path / f"pids-{index}"
+        started = time.monotonic()
+        result = run(python(SPAWNER_WITH_BOTH, str(pidfile)), policy)
+        elapsed.append(time.monotonic() - started)
+        assert isinstance(result.outcome, TimedOut)
+        leader, descendant = (int(part) for part in pidfile.read_text().split())
+        runs.append((result, leader, descendant))
     try:
-        assert alive(descendant), "the direct-child strategy signalled a process group"
-        # AND THE DIRECT CHILD IS STOPPED: the strategy signs the child, and
-        # the child is really gone - a run that asked the child to end and
-        # left it RUNNING would have stopped nothing. The child is gone, or
-        # it is a zombie that waits to be reaped: the library does not reap
-        # the child it hands back.
-        stop = time.monotonic() + 5.0
-        while running(leader) and time.monotonic() < stop:
-            time.sleep(0.02)
-        assert not running(leader), "the direct child was not stopped"
+        for _result, leader, descendant in runs:
+            # The descendant is still alive: the direct child was signalled
+            # and nobody else was.
+            assert alive(descendant), "the direct-child strategy signalled a process group"
+            # AND THE DIRECT CHILD IS STOPPED: the strategy signs the child,
+            # and the child is really gone - a run that asked the child to
+            # end and left it RUNNING would have stopped nothing. The child
+            # is gone, or it is a zombie that waits to be reaped: the
+            # library does not reap the child it hands back.
+            stop = time.monotonic() + 5.0
+            while running(leader) and time.monotonic() < stop:
+                time.sleep(0.02)
+            assert not running(leader), "the direct child was not stopped"
+        # And the answer came AT the deadline: a run that waited for the
+        # child or for the pipe the descendant holds would answer later.
+        best = min(elapsed)
+        assert best < 2.0, f"the run answered {best:.3f}s after the deadline"
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(descendant, signal.SIGKILL)
-        # The direct child itself is the CALLER's now: it was asked to end
-        # and the answer came before it was gone, so the caller ends it.
-        if result.left_running is not None:
-            stop_left_running(result.left_running)
+        for result, _leader, descendant in runs:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(descendant, signal.SIGKILL)
+            # The direct child itself is the CALLER's now: it was asked to
+            # end and the answer came before it was gone, so the caller ends
+            # it.
+            if result.left_running is not None:
+                stop_left_running(result.left_running)
 
 
 def test_the_readers_are_all_gone_when_the_run_returns() -> None:
