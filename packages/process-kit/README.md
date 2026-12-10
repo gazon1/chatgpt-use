@@ -171,6 +171,17 @@ not be read - a fact is a fact - and a process that went away by the time
 its entry was read is not a survivor either: that is the one read failure
 that IS an answer.
 
+AND A LISTING THAT IS NOT THE WHOLE TRUTH IS NOT A LOOK THAT FOUND NOTHING.
+On a host whose `/proc` mount hides the processes of the other users
+(`hidepid`), a member of the group that changed its credentials is not an
+entry that could not be READ - it is an entry that is NOT THERE, and the
+walk finds nothing because the member was never in the listing. The host
+says so in the options of the mount, and the library reads them: the answer
+is then `UNKNOWN`, the handle comes back, and nobody is told that a group
+nobody could look at was stopped. On such a host the group strategy hands
+the handle back on EVERY run - the group cannot be confirmed empty there -
+and `capabilities()` says so before a run is made.
+
 THE LOOK IS A SNAPSHOT, AND A SNAPSHOT CAN MISS A MEMBER: the members are
 read out of `/proc`, and a member that forks while the read is made leaves
 a child the read cannot see - a new pid lands in the middle of the range,

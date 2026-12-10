@@ -59,6 +59,15 @@ failed. The public API does not change.
   their own that they may spend on top of the others: the phase has one
   monotonic deadline, every stage inside it is given what is LEFT of it,
   and the cleanup cannot take longer than the bound the package documents.
+- A LISTING THAT IS NOT THE WHOLE TRUTH IS NOT AN EMPTY GROUP. On a host
+  whose `/proc` mount hides the processes of the other users (`hidepid`),
+  a member of the group that changed its credentials is not an entry that
+  could not be READ - it is an entry that is NOT THERE, and the walk finds
+  nothing because the member was never in the listing. The host says so in
+  the options of the mount, and the library reads them: the answer is then
+  `UNKNOWN`, the handle comes back, and nobody is told that a group nobody
+  could look at was stopped. On such a host the group strategy hands the
+  handle back on every run, and `capabilities()` says so before the run.
 
 ## [0.2.0] - 2026-12-08
 

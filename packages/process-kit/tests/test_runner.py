@@ -486,6 +486,54 @@ def test_a_command_that_cannot_be_executed_is_not_a_missing_one(tmp_path: Path) 
     assert result.outcome.errno is not None
 
 
+def children_of_this_process() -> set[int]:
+    """The pids of the children this process has right now."""
+    mine = os.getpid()
+    found: set[int] = set()
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            line = Path(f"/proc/{entry.name}/stat").read_bytes()
+        except OSError:
+            continue
+        end = line.rfind(b")")
+        if end < 0:
+            continue
+        fields = line[end + 1 :].split()
+        if len(fields) < 2:
+            continue
+        try:
+            parent = int(fields[1])
+        except ValueError:
+            continue
+        if parent == mine:
+            found.add(int(entry.name))
+    return found
+
+
+def test_a_spawn_that_failed_leaves_no_child_behind(tmp_path: Path) -> None:
+    """A child that never started is a child that is not there.
+
+    The spawn may fail before the child exists - there is no such command,
+    the working directory is not there, the file may not be executed - and
+    a failure of the setup must not leave a process behind that nobody
+    owns. The children of this process are counted before and after, and
+    the two must be the same.
+    """
+    before = children_of_this_process()
+    result = run(CommandSpec("there-is-no-such-command"), group_policy())
+    assert isinstance(result.outcome, SpawnFailed)
+    assert children_of_this_process() == before, "a failed spawn left a child behind"
+
+    result = run(
+        CommandSpec(sys.executable, cwd=tmp_path / "there-is-no-such-directory"),
+        group_policy(),
+    )
+    assert isinstance(result.outcome, SpawnFailed)
+    assert children_of_this_process() == before, "a failed setup left a child behind"
+
+
 def test_the_owned_group_takes_the_descendants_with_it(tmp_path: Path) -> None:
     pidfile = tmp_path / "pid"
     result = run(python(SPAWNER, str(pidfile)), group_policy(timeout=1.0))
@@ -2233,16 +2281,32 @@ def test_the_descendant_that_left_the_group_is_not_stopped() -> None:
 
     The descendant called `setsid()`, so it leads a group of its own. The
     owned group cannot reach it - and the cleanup must not reach for a
-    group that is not ours either.
+    group that is not ours either. And it is not handed back to the
+    caller either: it left the group on its own, so the library does not
+    own it, and a handle that says the library owns it would be a lie.
     """
     result = run(python(LEAVES), group_policy())
     assert isinstance(result.outcome, IncompleteCapture)
+    assert result.left_running is None, "a descendant that left the group was handed back as ours"
     pid = int(result.stdout.strip())
     try:
         assert alive(pid), "the descendant that left the group was stopped anyway"
     finally:
         with contextlib.suppress(ProcessLookupError, OSError):
             os.kill(pid, signal.SIGKILL)
+
+
+def test_the_report_says_that_a_descendant_that_leaves_the_group_is_not_stopped() -> None:
+    """The guarantee is said out loud, and not only in the tests.
+
+    A caller that reads the capabilities of the strategy has to be told
+    that the group does not stop a descendant that walked out of it - the
+    promise is the narrow one, and a report that hid it would be a claim
+    the library does not make.
+    """
+    limits = " ".join(backend.capabilities(OwnedProcessGroup()).limits)
+    assert "leaves the group" in limits
+    assert "not a containment mechanism" in limits
 
 
 def test_the_owned_group_is_signalled_while_it_is_still_ours(

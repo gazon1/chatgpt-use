@@ -531,6 +531,55 @@ def test_a_stat_that_does_not_parse_leaves_the_group_unknown(
         stop_the_tree(proc)
 
 
+def test_the_hidepid_option_of_the_proc_mount_is_read() -> None:
+    """The mount table says whether the listing of `/proc` is the whole truth.
+
+    A host with `hidepid` does not LIST the processes of the other users:
+    they are not entries that cannot be read, they are entries that are not
+    there at all, and a member of our group that changed its credentials is
+    one of them. The option is in the options of the `/proc` mount, and the
+    library reads it from there.
+    """
+    hidden = "36 25 0:32 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=2"
+    assert backend._hides_other_users([hidden]) is True
+    assert backend._hides_other_users([hidden.replace("hidepid=2", "hidepid=1")]) is True
+    assert backend._hides_other_users([hidden.replace("hidepid=2", "hidepid=0")]) is False
+    # A mount of something else says nothing about the processes.
+    other = "36 25 0:32 / /mnt rw,relatime - tmpfs tmpfs rw,hidepid=2"
+    assert backend._hides_other_users([other]) is False
+    # And a mount table that says nothing at all hides nothing.
+    assert backend._hides_other_users([]) is False
+    assert backend._hides_other_users(["this is not a mount table"]) is False
+
+
+def test_a_listing_that_hides_the_other_users_is_not_a_look_that_found_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A LISTING THAT IS NOT THE WHOLE TRUTH IS NOT AN EMPTY GROUP.
+
+    The members of the group are found in `/proc`, and on a host that
+    hides the processes of the other users the member that changed its
+    credentials is not in the listing at all. The walk finds nothing,
+    and the nothing is not a proof: the group is `UNKNOWN`, and nobody is
+    told that a group nobody could look at was stopped.
+    """
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        child = wait_for_pid(base)
+        os.kill(child, signal.SIGKILL)
+        stop = time.monotonic() + 5.0
+        while backend.group_state(proc) is backend.GroupState.ALIVE and time.monotonic() < stop:
+            time.sleep(0.02)
+        monkeypatch.setattr(backend, "inventory_is_complete", lambda: False)
+        assert backend.group_state(proc) is backend.GroupState.UNKNOWN, (
+            "a group nobody could look at was reported as empty"
+        )
+    finally:
+        stop_the_tree(proc)
+
+
 def test_a_member_that_runs_is_found_even_when_another_entry_cannot_be_read(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

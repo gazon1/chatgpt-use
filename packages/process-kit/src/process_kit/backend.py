@@ -37,6 +37,7 @@ __all__ = [
     "UnsupportedHost",
     "capabilities",
     "group_state",
+    "inventory_is_complete",
     "sigchld_ignored",
 ]
 
@@ -158,9 +159,11 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
                 "its leader unreaped",
                 "the members of the group are looked for in /proc, and a member "
                 "this process may not see - another user, on a host with hidepid - "
-                "cannot be read: an entry that cannot be read is a member that "
-                "cannot be ruled out, so the group is NOT reported as empty and "
-                "the handle comes back to the caller",
+                "cannot be ruled out: an entry that cannot be read is a member that "
+                "cannot be ruled out, and on a host whose /proc mount hides the "
+                "processes of the other users the member is not even IN the "
+                "listing, so the group is NOT reported as empty and the handle "
+                "comes back to the caller on every run of the group strategy",
                 "the members of the group are looked for in /proc, and the look is "
                 "a snapshot: a member that forks while the snapshot is taken "
                 "leaves a child the snapshot cannot see, so the group is asked "
@@ -417,6 +420,16 @@ def group_state(proc: subprocess.Popen[Any]) -> GroupState:
     cannot see - a new pid lands in the middle of the range, and the walk
     has already passed it. So the caller asks the group TWICE, and only two
     looks in a row that find nothing running make the group empty.
+
+    AND A LISTING THAT IS NOT THE WHOLE TRUTH IS NOT A LOOK THAT FOUND
+    NOTHING. On a host whose `/proc` mount hides the processes of the other
+    users, a member that changed its credentials is not an entry that could
+    not be read - it is an entry that is NOT THERE, and the walk finds
+    nothing because the member was never in the listing. The host says so
+    in the options of the mount, and the answer is then `UNKNOWN`: the
+    group cannot be confirmed empty, and the caller keeps the handle rather
+    than take a group that could not be looked at for a group that was
+    stopped.
     """
     pgid = proc.pid
     try:
@@ -454,7 +467,16 @@ def group_state(proc: subprocess.Popen[Any]) -> GroupState:
         if group != pgid or state in _DEAD_STATES:
             continue
         return GroupState.ALIVE
-    return GroupState.UNKNOWN if unknown else GroupState.EMPTY
+    if unknown:
+        return GroupState.UNKNOWN
+    if not inventory_is_complete():
+        # The listing of /proc is INCOMPLETE on this host: the processes of
+        # other users are not in it at all, so a member that changed its
+        # credentials is not an entry that could not be read - it is an
+        # entry that is NOT THERE. The group cannot be confirmed empty, and
+        # a group that cannot be confirmed empty is not a stopped group.
+        return GroupState.UNKNOWN
+    return GroupState.EMPTY
 
 
 def _read_stat(name: str) -> bytes:
@@ -467,6 +489,64 @@ def _read_stat(name: str) -> bytes:
     """
     with open(f"/proc/{name}/stat", "rb") as handle:
         return handle.read()
+
+
+def inventory_is_complete() -> bool:
+    """Is the listing of `/proc` the whole truth about the processes?
+
+    The members of a group are found by READING `/proc`, and the reading is
+    only as good as the listing it walks. A host with `hidepid` does not
+    list the processes of the other users at all - they are not entries
+    that could not be read, they are entries that are NOT THERE - and a
+    member of our group that changed its credentials is one of them.
+
+    So the inventory has to be asked about: on such a host the group cannot
+    be confirmed empty, and the answer is `UNKNOWN` rather than `EMPTY`.
+    The host says so in the options of the `/proc` mount itself, which is
+    where the kernel publishes the setting it was mounted with.
+
+    A PRIVILEGED reader sees every process whatever `hidepid` says, so the
+    question is not asked for a reader that may look at all of them. A
+    mount table that cannot be read is not a reason to distrust the
+    listing: the listing is the ordinary case, and the library does not
+    turn a host it cannot read into a host it cannot support.
+    """
+    if os.geteuid() == 0:
+        return True
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return True
+    return not _hides_other_users(lines)
+
+
+def _hides_other_users(lines: list[str]) -> bool:
+    """Does the `/proc` mount hide the processes of the other users?
+
+    The mount table says where `/proc` is mounted and with which options,
+    and the `hidepid` option is one of them. The parsing is its own step,
+    so the ways the mount table can look are visible and can be tried.
+    """
+    for line in lines:
+        head, _, tail = line.partition(" - ")
+        if not tail:
+            continue
+        fields = head.split()
+        if len(fields) < 6 or fields[4] != "/proc":
+            continue
+        super_fields = tail.split()
+        if not super_fields or super_fields[0] != "proc":
+            continue
+        options = fields[5].split(",")
+        if len(super_fields) > 2:
+            options += super_fields[2].split(",")
+        for option in options:
+            if not option.startswith("hidepid="):
+                continue
+            if option.split("=", 1)[1] != "0":
+                return True
+    return False
 
 
 def _member(line: bytes) -> tuple[str, int] | None:
