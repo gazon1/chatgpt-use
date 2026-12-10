@@ -294,6 +294,16 @@ supports Linux only, and a fallback that quietly gave the ownership up
 would put the group back in the hands of a number that may belong to
 somebody else.
 
+THE PROOF AND THE SIGNAL ARE IN THE SAME BREATH. The ownership is
+proved where the signal is sent - `waitid(WNOWAIT)` and then the kill,
+two system calls apart and nothing in between: no work, no wait, no other
+question. The proof does not RESERVE the leader against a reaper of the
+caller's own, though: a reaper that took the leader in that breath could
+make the number somebody else's by now. There is no narrower window to be
+had - a process group has no handle of its own that the kernel could
+refuse to reuse - so the window is as small as the operating system allows
+and the precondition below is the condition the proof rests on.
+
 The proof rests on ONE thing, and it is the host's own: the leader has to
 be waitable as our child. A process that set `SIGCHLD` to `SIG_IGN` has its
 children reaped by the kernel the moment they end, and nobody may wait for

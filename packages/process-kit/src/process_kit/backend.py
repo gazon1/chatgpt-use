@@ -189,6 +189,12 @@ def capabilities(strategy: TerminationStrategy) -> Capabilities:
                 "does not pretend to have refused a host it cannot recognise - and "
                 "the ownership of the group rests on the leader being waitable as "
                 "our own child",
+                "the ownership of the group is proved and the signal is sent in the "
+                "same breath - two system calls apart and nothing in between - and "
+                "the proof does not reserve the leader against a reaper of the "
+                "caller's own: a reaper that took the leader in that breath could "
+                "make the number somebody else's, which is the reason the caller "
+                "must not reap the library's children",
             ),
         )
     if isinstance(strategy, DirectChildOnly):
@@ -335,7 +341,11 @@ def stop_group(proc: subprocess.Popen[Any], grace: float) -> bool:
     The ownership is PROVED AGAIN before the kill: the grace is a DELAY,
     and a leader that somebody else reaped in the meantime has a number
     that may be somebody else's now. The group is then left alone rather
-    than reached for - a late kill must never land on a stranger.
+    than reached for - a late kill must never land on a stranger. The proof
+    is taken where the signal is sent - in the same breath, two system
+    calls apart and nothing in between - and not here, so that there is
+    nothing between the proof and the signal that could take the leader
+    away.
 
     It says whether the GROUP was STOPPED: True when every member the
     caller may signal took the final signal - or the group was empty, and
@@ -351,14 +361,10 @@ def stop_group(proc: subprocess.Popen[Any], grace: float) -> bool:
     alone or whether it still has to be handed back - and a leader that
     ended is never the proof that the group ended.
     """
-    if not ours(proc):
-        return False
     if grace > 0:
         if not _signal_group(proc, signal.SIGTERM):
             return False
         _wait_the_grace(grace)
-    if not ours(proc):
-        return False
     return _signal_group(proc, signal.SIGKILL)
 
 
@@ -827,6 +833,24 @@ _WAIT = os.WEXITED | os.WNOWAIT | os.WNOHANG
 def _signal_group(proc: subprocess.Popen[Any], sig: int) -> bool:
     """Signal the group the child leads, and fall back to the child itself.
 
+    THE PROOF AND THE SIGNAL ARE AS CLOSE AS THE OPERATING SYSTEM ALLOWS.
+    The ownership of the group is proved HERE, in the same breath as the
+    signal: the proof is `waitid(WNOWAIT)`, and the signal follows it with
+    nothing in between - no work, no wait, no other question. The proof
+    says that the leader is still our child and still holds its number,
+    and a number that is still held cannot be handed to somebody else.
+
+    AND THE PROOF DOES NOT RESERVE THE CHILD AGAINST ANOTHER WAITER.
+    `waitid(WNOWAIT)` leaves the child where it is - and a reaper of the
+    CALLER's own that takes the status in the breath between the proof and
+    the signal could make the number somebody else's by now. That is the
+    reason the calling process must not reap the library's children: the
+    precondition is not a formality, it is the condition the proof rests
+    on, and the proof is the reason a group kill does not land on a
+    stranger's processes. There is no narrower window to be had - a group
+    has no handle of its own that the kernel could refuse to reuse - so
+    the window is as small as it can be and the precondition is stated.
+
     The group is gone and the child is not - a group whose members all left
     it - and then the child is signalled directly. The fallback is
     `os.kill` and not `Popen.kill()`, because the poll that `Popen.kill()`
@@ -835,9 +859,14 @@ def _signal_group(proc: subprocess.Popen[Any], sig: int) -> bool:
 
     True when the GROUP was reached - the signal went to the group, or the
     group is empty and there is nothing of ours left in it - and False when
-    it was not: the group may still hold processes, and the caller has to
+    it was not: the ownership could not be proved, or the signal was
+    refused - the group may still hold processes, and the caller has to
     hear about it rather than believe the group is gone.
     """
+    if not ours(proc):
+        # The ownership could not be proved: the number may be somebody
+        # else's by now, so the group is left alone rather than reached for.
+        return False
     try:
         os.killpg(proc.pid, sig)
     except ProcessLookupError:

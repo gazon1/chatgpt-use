@@ -16,6 +16,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -407,6 +408,53 @@ def test_every_signal_goes_out_while_the_group_is_still_ours(
     # The group is asked to end and then killed, and both signals go out
     # while the leader is still ours.
     assert signalled == [True, True], f"the group was signalled {signalled}"
+
+
+def test_the_proof_of_the_ownership_is_taken_just_before_the_signal(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """THE PROOF AND THE SIGNAL ARE IN THE SAME BREATH.
+
+    The ownership of the group is proved where the signal is sent: the
+    question about the leader is asked, and the kill follows it with
+    nothing in between - no work, no wait, no other question. The proof
+    does not reserve the leader against a reaper of the caller's own, so
+    the window it leaves is the window there is - and it is as small as the
+    operating system allows.
+
+    The order is the contract, and it is checked here as it happens: every
+    signal is preceded by a proof, and nothing stands between the two.
+    """
+    events: list[str] = []
+    real_ask = backend._ask
+    real_killpg = os.killpg
+
+    def _ask(proc: subprocess.Popen[Any], options: int) -> object:
+        events.append("proof")
+        return real_ask(proc, options)
+
+    def _killpg(pgid: int, sig: int) -> None:
+        events.append("signal")
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(backend, "_ask", _ask)
+    monkeypatch.setattr(os, "killpg", _killpg)
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        wait_for_pid(base)
+        backend.stop_group(proc, 0.5)
+        order = list(events)
+    finally:
+        stop_the_tree(proc)
+
+    signals = [index for index, event in enumerate(order) if event == "signal"]
+    assert len(signals) == 2, f"the group was not asked to end and then killed: {order}"
+    for index in signals:
+        assert index > 0 and order[index - 1] == "proof", (
+            f"the signal went out without a proof just before it: {order}"
+        )
 
 
 def test_the_members_of_the_group_are_found_while_they_run(tmp_path: Path) -> None:

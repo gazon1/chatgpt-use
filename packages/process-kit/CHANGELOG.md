@@ -22,6 +22,15 @@ failed. The public API does not change.
 
 ### Changed
 
+- The PROOF OF THE OWNERSHIP AND THE SIGNAL ARE IN THE SAME BREATH.
+  The ownership of the group is proved where the signal is sent -
+  `waitid(WNOWAIT)` and then the kill, two system calls apart and nothing
+  in between - and not somewhere earlier, so that there is nothing between
+  the proof and the signal that could take the leader away. The proof does
+  not reserve the leader against a reaper of the caller's own, and the
+  window it leaves is as small as the operating system allows: the caller
+  must not reap the library's children, and that precondition is the
+  condition the proof rests on.
 - The LOOK at the group is BOUNDED. The members of a group are found by
   walking the listing of `/proc`, and that walk is work: on a host with a
   great many processes it is work that could outlast the window it

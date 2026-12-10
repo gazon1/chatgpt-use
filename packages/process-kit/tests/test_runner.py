@@ -2099,15 +2099,29 @@ def test_the_direct_child_strategy_answers_at_the_deadline(
     """
     monkeypatch.setattr(os, "kill", _refuse)
     policy = ProcessPolicy(strategy=DirectChildOnly(), timeout=0.3, streams=StreamMode.CAPTURED)
+    # The spawn of the child happens BEFORE the deadline starts, so the
+    # overhead of the machine is measured on its own: the same command is
+    # spawned once, and the time that took is the spawn. What is left of
+    # the measured time is the WAIT of the runner.
+    probe_started = time.monotonic()
+    probe = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    overhead = time.monotonic() - probe_started
+    # The probe is ended with the REAL kill: the refusal below is about the
+    # library's own signal, and the probe is not the library's child.
+    REAL_OS_KILL(probe.pid, signal.SIGKILL)
+    probe.wait()
     started = time.monotonic()
     result = run(python("import time; time.sleep(30)"), policy)
-    elapsed = time.monotonic() - started
+    elapsed = time.monotonic() - started - overhead
     # The child refused the signal, so it is the caller's now.
     assert result.left_running is not None
     assert alive(result.left_running.pid)
-    # The answer came at the deadline: the run did not wait for a child it
-    # may not signal.
-    assert elapsed < 1.0, f"the run answered {elapsed:.3f}s after it started"
+    # The answer came AT the deadline: the run did not wait for a child it
+    # may not signal, and it did not wait a window longer either. The slack
+    # is a tenth of a second - it covers the scheduling of the machine and
+    # nothing else, so a window that was added after the deadline would be
+    # a window the contract does not have.
+    assert 0.25 <= elapsed < 0.4, f"the run answered {elapsed:.3f}s after the deadline"
     monkeypatch.undo()
     assert stop_left_running(result.left_running) is True
     assert wait_gone(result.left_running.pid)

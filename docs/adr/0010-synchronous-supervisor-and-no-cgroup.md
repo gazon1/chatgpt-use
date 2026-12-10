@@ -154,6 +154,17 @@ children reaped by the kernel the moment they end, and nobody may wait for
 them: the leader is not waitable, its exit status cannot be taken, and the
 ownership of the group cannot be proved.
 
+AND THE PROOF AND THE SIGNAL ARE IN THE SAME BREATH. The ownership is
+proved where the signal is sent - `waitid(WNOWAIT)` and then the kill, two
+system calls apart and nothing in between - and not somewhere earlier, so
+that there is nothing between the proof and the signal that could take the
+leader away. The proof does not reserve the leader against a reaper of the
+caller's own: a reaper that took the leader in that breath could make the
+number somebody else's by now. There is no narrower window to be had - a
+process group has no handle of its own that the kernel could refuse to
+reuse - so the window is as small as the operating system allows, and the
+precondition of the calling process is the condition the proof rests on.
+
 Such a host is NOT supported, and the library says so instead of guessing:
 `run` refuses a process that set `SIGCHLD` to `SIG_IGN` with
 `UnsupportedHost` BEFORE the child is started. The alternative - ignoring
