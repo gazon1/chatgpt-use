@@ -79,6 +79,15 @@ HOLDER_OF_ONE = (
     "sys.stdout.write(str(p.pid)); sys.stdout.flush()"
 )
 
+#: A child that starts a descendant that holds the OTHER pipe - stderr -
+#: and exits: stdout reaches its end, and stderr does not.
+HOLDER_OF_STDERR = (
+    "import subprocess, sys; "
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+    "stdout=subprocess.DEVNULL); "
+    "sys.stdout.write(str(p.pid)); sys.stdout.flush()"
+)
+
 #: A child that starts a descendant and exits, leaving the pipe open.
 HOLDER = (
     "import subprocess, sys; "
@@ -2481,6 +2490,25 @@ def test_a_descendant_that_holds_one_pipe_leaves_the_other_alone() -> None:
     result = run(python(HOLDER_OF_ONE), group_policy())
     assert isinstance(result.outcome, IncompleteCapture)
     # The pipe nobody held reached its end, and the other one did not.
+    assert result.stderr == b""
+    pid = int(result.stdout.strip())
+    assert wait_gone(pid), "the descendant outlived the group it belonged to"
+
+
+def test_a_descendant_that_holds_the_stderr_leaves_that_capture_incomplete() -> None:
+    """The STDERR pipe alone is held, and the capture is incomplete.
+
+    The other direction of the same case: the descendant holds stderr and
+    not stdout, so stdout reaches its end and stderr does not. A reader
+    that treated the end of ONE pipe as the end of the capture would call
+    this a complete run, and it is not one.
+    """
+    result = run(python(HOLDER_OF_STDERR), group_policy())
+    assert isinstance(result.outcome, IncompleteCapture)
+    assert result.partial is True
+    assert result.complete is False
+    # The pipe nobody held reached its end, and the other one did not.
+    assert result.stdout.strip().isdigit()
     assert result.stderr == b""
     pid = int(result.stdout.strip())
     assert wait_gone(pid), "the descendant outlived the group it belonged to"
