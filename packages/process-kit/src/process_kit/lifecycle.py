@@ -175,7 +175,7 @@ def group_stopped(proc: subprocess.Popen[Any], window: float) -> bool:
             # The ownership is LOST: the group may be another group's by
             # now, so it is not reached for, and it is not called stopped.
             return False
-        state = backend.group_state(proc)
+        state = backend.group_state(proc, stop)
         if state is backend.GroupState.ALIVE:
             # Something is still running in the group: the answer is not
             # given, and the next look has to find the group empty twice.
@@ -700,7 +700,7 @@ def stop_the_rest(
     rather than believe the cleanup finished.
     """
     if isinstance(policy.strategy, OwnedProcessGroup):
-        state = backend.group_state(proc)
+        state = backend.group_state(proc, deadline)
         if state is backend.GroupState.EMPTY:
             # Nothing of ours is RUNNING in the group: there is nothing to
             # stop, and nothing left running either. The grace is not paid

@@ -1409,12 +1409,14 @@ def test_a_group_that_only_looked_empty_once_is_not_an_empty_group(
     real = process_kit.backend.group_state
     looks: list[subprocess.Popen[Any]] = []
 
-    def the_first_look_misses_the_member(proc: subprocess.Popen[Any]) -> backend.GroupState:
+    def the_first_look_misses_the_member(
+        proc: subprocess.Popen[Any], deadline: float | None = None
+    ) -> backend.GroupState:
         looks.append(proc)
         if len(looks) == 1:
             # The answer of a snapshot that missed the member.
             return backend.GroupState.EMPTY
-        return real(proc)
+        return real(proc, deadline)
 
     monkeypatch.setattr(process_kit.backend, "group_state", the_first_look_misses_the_member)
     result = run(
@@ -1455,9 +1457,11 @@ def test_the_group_is_hard_stopped_between_the_two_looks(
     real_group_state = process_kit.backend.group_state
     real_killpg = os.killpg
 
-    def _group_state(proc: subprocess.Popen[Any]) -> backend.GroupState:
+    def _group_state(
+        proc: subprocess.Popen[Any], deadline: float | None = None
+    ) -> backend.GroupState:
         events.append("look")
-        return real_group_state(proc)
+        return real_group_state(proc, deadline)
 
     def _killpg(pgid: int, sig: int) -> None:
         events.append(f"signal {sig}")

@@ -200,6 +200,14 @@ and the walk has already passed it. So the group is asked about TWICE, and
 only two looks in a row that find nothing running make the group empty. A
 member that forked between the two looks is found by the second one.
 
+AND THE LOOK IS BOUNDED, because the cleanup is. The walk of the listing
+is work, and on a host with a great many processes it is work that could
+outlast the window it belongs to: so the walk is given the deadline of the
+phase it serves and stops when the deadline is past. A look that ran out of
+time is `UNKNOWN` and not an empty group - a look that did not finish is
+not a look that found nothing running - and the handle comes back instead
+of a bound that is not kept.
+
 `stop_left_running` answers about BOTH, and it says `True` only when
 everything the handle holds is gone. A group that could not be reached is
 not a stopped group - whatever happened to the leader - so the answer is

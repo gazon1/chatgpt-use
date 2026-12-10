@@ -252,6 +252,14 @@ lost and never replaced by the leader's:
   mechanism, and the promise is the narrow honest one - the group is not
   left behind on purpose, and a group that could not be stopped comes back
   to the caller with its handle;
+- AND THE LOOK IS BOUNDED. The members are found by walking the listing
+  of `/proc`, and the walk is work: on a host with a great many processes it
+  is work that can outlast the window it belongs to. So the walk is given
+  the deadline of the phase it serves and stops when the deadline is past,
+  and a look that ran out of time is `UNKNOWN` and not an empty group: a
+  look that did not finish is not a look that found nothing running. The
+  bound the library promises is a bound of the cleanup as a whole, and a
+  look that could break it would break the promise.
 - the group is settled on EVERY ending, and not only on the bad ones: a run
   that finished on its own and whose capture was complete may still own a
   member - a descendant that closed the pipes it inherited and went on

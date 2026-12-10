@@ -22,6 +22,13 @@ failed. The public API does not change.
 
 ### Changed
 
+- The LOOK at the group is BOUNDED. The members of a group are found by
+  walking the listing of `/proc`, and that walk is work: on a host with a
+  great many processes it is work that could outlast the window it
+  belongs to. The walk is now given the deadline of the phase it serves
+  and stops when the deadline is past, and a look that ran out of time is
+  `UNKNOWN` - a look that did not finish is NOT a look that found nothing
+  running - so the cleanup keeps the bound it promises.
 - The runner is COMPOSITION, and the lifecycle is its own module. The
   capture - the pipes, the payload, the byte cap and the bounded drain -
   lives in `process_kit.capture`, and the ONE lifecycle - the stop, the

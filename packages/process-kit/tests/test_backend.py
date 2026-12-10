@@ -14,7 +14,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -452,6 +452,66 @@ def test_the_look_of_the_group_is_a_fresh_snapshot_every_time(tmp_path: Path) ->
         assert backend.group_state(proc) is backend.GroupState.EMPTY, (
             "the member was found after it died"
         )
+    finally:
+        stop_the_tree(proc)
+
+
+def test_a_look_that_runs_out_of_time_is_not_a_look_that_found_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """THE WALK IS BOUNDED, and a look that was not finished found nothing.
+
+    The members of the group are found by walking the listing of `/proc`,
+    and the walk is work: on a host with a great many processes - or with
+    a great many processes coming and going - it is work that can outlast
+    the window it belongs to. So the walk is given the deadline of the
+    phase, and it stops when the deadline is past.
+
+    A look that ran out of time is NOT a look that found nothing running:
+    it is a look that did not finish, and the group is `UNKNOWN` - the
+    group is not confirmed empty, and nobody is told that a group nobody
+    could look at was stopped.
+    """
+
+    class FakeEntry:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class FakeListing:
+        def __enter__(self) -> Iterator[FakeEntry]:
+            return iter(FakeEntry(str(number)) for number in range(1000, 4000))
+
+        def __exit__(self, *exc: object) -> bool:
+            return False
+
+    reads: list[str] = []
+
+    def slow_read(name: str) -> bytes:
+        reads.append(name)
+        time.sleep(0.01)
+        # A process of ANOTHER group: the walk goes on, and the deadline is
+        # what ends it.
+        return f"1 (x) S 1 {4242 + int(name)}".encode()
+
+    monkeypatch.setattr(backend.os, "scandir", lambda path: FakeListing())
+    monkeypatch.setattr(backend, "_read_stat", slow_read)
+    monkeypatch.setattr(backend, "inventory_is_complete", lambda: True)
+
+    base = tmp_path / "tree"
+    proc = spawn_tree(LEADER, base, 30.0, "stay")
+    try:
+        wait_for_pid(base)
+        # A look with time to spare reads the whole listing and finds a
+        # group that holds nothing that runs.
+        assert backend.group_state(proc, time.monotonic() + 60.0) is backend.GroupState.EMPTY
+        assert len(reads) == 3000, f"the whole listing was not read: {len(reads)}"
+
+        # A look with no time to spare stops, and a look that did not
+        # finish is not an empty group.
+        reads.clear()
+        assert backend.group_state(proc, time.monotonic() + 0.05) is backend.GroupState.UNKNOWN
+        assert len(reads) < 300, f"the walk did not stop at the deadline: {len(reads)}"
     finally:
         stop_the_tree(proc)
 

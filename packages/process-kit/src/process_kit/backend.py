@@ -53,6 +53,12 @@ _DEAD_STATES = ("Z", "X")
 #: users - the one the kernel asks about when `hidepid` is set.
 _CAP_SYS_PTRACE = 19
 
+#: How many entries of the listing are walked between two looks at the
+#: clock. The clock is read every so often rather than every time, because
+#: the walk of a host with many processes is the work that has to be
+#: bounded - and a clock read for every entry is work of its own.
+_LOOK_CHECK = 32
+
 
 class ChildState(enum.Enum):
     """What the operating system says about the leader, asked WITHOUT reaping it.
@@ -380,7 +386,7 @@ def ours(proc: subprocess.Popen[Any]) -> bool:
     return True
 
 
-def group_state(proc: subprocess.Popen[Any]) -> GroupState:
+def group_state(proc: subprocess.Popen[Any], deadline: float | None = None) -> GroupState:
     """What does the group this invocation owns still hold?
 
     The group kill says that the signal was DELIVERED - to at least one
@@ -434,43 +440,68 @@ def group_state(proc: subprocess.Popen[Any]) -> GroupState:
     group cannot be confirmed empty, and the caller keeps the handle rather
     than take a group that could not be looked at for a group that was
     stopped.
+    THE LOOK IS BOUNDED, because the cleanup is. The members are found by
+    walking the listing of `/proc`, and the walk of a host with a great many
+    processes - or with a great many processes coming and going - is work,
+    and work that is not bounded is work that can outlast the window it
+    belongs to. So the walk is given the deadline of the phase it serves,
+    and a look that runs out of time is NOT a look that found nothing: it
+    is `UNKNOWN`, and the group is not confirmed empty because of it. The
+    library would rather hand a handle back than promise a bound it does
+    not keep.
     """
     pgid = proc.pid
+    unknown = False
+    seen = 0
     try:
-        entries = list(os.scandir("/proc"))
+        # The listing is walked, and not collected: the walk of a host with
+        # a great many processes is work, and work that is not bounded is
+        # work that can outlast the cleanup it belongs to.
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                seen += 1
+                if (
+                    deadline is not None
+                    and (seen - 1) % _LOOK_CHECK == 0
+                    and time.monotonic() >= deadline
+                ):
+                    # The look was NOT FINISHED: a look that ran out of
+                    # time found nothing that proves the group is empty,
+                    # and the group is not confirmed empty because of
+                    # it.
+                    return GroupState.UNKNOWN
+                name = entry.name
+                if not name.isdigit() or int(name) == pgid:
+                    # The leader is the runner's own child, and it is asked
+                    # about apart: it is not a member that outlived the
+                    # group.
+                    continue
+                try:
+                    line = _read_stat(name)
+                except FileNotFoundError:
+                    # The process went away while the group was read: it is
+                    # not a member that is still running.
+                    continue
+                except OSError:
+                    # The entry could not be READ: the member cannot be
+                    # ruled out, so the group is not confirmed empty.
+                    unknown = True
+                    continue
+                member = _member(line)
+                if member is None:
+                    # The line does not parse: the group of that process
+                    # cannot be told, so it cannot be ruled out either.
+                    unknown = True
+                    continue
+                state, group = member
+                if group != pgid or state in _DEAD_STATES:
+                    continue
+                return GroupState.ALIVE
     except OSError:
         # The members cannot be looked for, so the group cannot be
         # confirmed empty: nobody is told a group that was not looked at was
         # stopped.
         return GroupState.UNKNOWN
-    unknown = False
-    for entry in entries:
-        name = entry.name
-        if not name.isdigit() or int(name) == pgid:
-            # The leader is the runner's own child, and it is asked about
-            # apart: it is not a member that outlived the group.
-            continue
-        try:
-            line = _read_stat(name)
-        except FileNotFoundError:
-            # The process went away while the group was read: it is not a
-            # member that is still running.
-            continue
-        except OSError:
-            # The entry could not be READ: the member cannot be ruled out,
-            # so the group is not confirmed empty.
-            unknown = True
-            continue
-        member = _member(line)
-        if member is None:
-            # The line does not parse: the group of that process cannot be
-            # told, so it cannot be ruled out either.
-            unknown = True
-            continue
-        state, group = member
-        if group != pgid or state in _DEAD_STATES:
-            continue
-        return GroupState.ALIVE
     if unknown:
         return GroupState.UNKNOWN
     if not inventory_is_complete():
