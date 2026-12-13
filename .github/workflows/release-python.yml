@@ -67,8 +67,19 @@ jobs:
             echo "error: tag '$RELEASE_TAG' does not match the package version '$version'" >&2
             exit 1
           fi
+      - name: point the metadata at the published distribution
+        # The development tree pins the shared library by URL and by hash,
+        # and an index refuses to serve an artifact whose metadata declares a
+        # direct dependency (ADR 0012). The published metadata names the
+        # distribution PyPI serves instead. The checkout is disposable, so
+        # the rewrite happens here and nowhere else.
+        run: python3 scripts/prepare-pypi-build.py
       - name: build the wheel and the sdist
         run: uv build --out-dir dist
+      - name: the artifact must be one the index can serve
+        # A wheel that still carries the direct reference would fail the
+        # upload with a 400; here it fails the release with the reason.
+        run: python3 scripts/prepare-pypi-build.py --check-wheel "$(ls dist/*.whl)"
       - name: publish to PyPI
         # Trusted publishing: no API token in the repository. The PyPI project
         # must trust this repository and this workflow.

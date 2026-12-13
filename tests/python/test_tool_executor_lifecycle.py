@@ -1,0 +1,510 @@
+"""The lifecycle of the tool executor: the calls in flight, and the processes.
+
+Everything here goes through the PUBLIC surface: `execute()` and `close()`.
+The executor's own fields are not read, and nothing inside it is
+monkeypatched: the promise being tested is the one a caller sees.
+
+The one thing that IS substituted is the shell adapter's RESULT, and only
+where the operating system has to say something a test may not make it say:
+a process whose ownership was LOST is handed back by the library as a handle
+that cannot be stopped any more, and a test cannot make a real child lose
+its ownership. The handle is the library's own type, over a real child.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from process_kit import LeftRunning
+from process_kit.result import HandleState
+
+from chatgpt_use.adapters.tools import shell as shell_tool
+from chatgpt_use.adapters.tools.executor import ToolExecutor
+from chatgpt_use.domain.enums import PermissionMode
+
+
+def _executor(tmp_path: Path, **kwargs: Any) -> ToolExecutor:
+    return ToolExecutor(
+        cwd=tmp_path,
+        permission_mode=PermissionMode.trusted,
+        auto_approve=True,
+        **kwargs,
+    )
+
+
+def _child(tmp_path: Path) -> subprocess.Popen[bytes]:
+    """A real child that runs until it is stopped.
+
+    It is a real process, so the tests that say a process is still running
+    are saying it about the operating system and not about a stub.
+    """
+    script = tmp_path / "sleeper.py"
+    script.write_text("import time\nwhile True:\n    time.sleep(0.05)\n", encoding="utf-8")
+    return subprocess.Popen(
+        [sys.executable, str(script)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _handle(child: subprocess.Popen[bytes], state: HandleState) -> LeftRunning:
+    """The library's own handle for a child that is still running."""
+    return LeftRunning(child, state)
+
+
+def _answers_with(monkeypatch: pytest.MonkeyPatch, result: shell_tool.ShellResult) -> None:
+    """The shell adapter answers with `result`, whatever the command was."""
+
+    def fake_run_oneshot(command: str, **kwargs: Any) -> shell_tool.ShellResult:
+        del command, kwargs
+        return result
+
+    monkeypatch.setattr(shell_tool, "run_oneshot", fake_run_oneshot)
+
+
+def test_close_waits_for_a_call_that_is_still_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A close that answers while a call is running is a close that lies.
+
+    The call is still running, so the executor still owns whatever that call
+    may start: a close that says "nothing is left" would be a promise the
+    executor cannot keep.
+    """
+    executor = _executor(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+
+    def fake_run_oneshot(command: str, **kwargs: Any) -> shell_tool.ShellResult:
+        del command, kwargs
+        started.set()
+        assert release.wait(30), "the call was never released"
+        order.append("call-finished")
+        return shell_tool.ShellResult(stdout="done", stderr="", exit_code=0)
+
+    monkeypatch.setattr(shell_tool, "run_oneshot", fake_run_oneshot)
+    call = threading.Thread(
+        target=lambda: executor.execute("bash", {"command": "true"}), daemon=True
+    )
+    call.start()
+    assert started.wait(30), "the call never started"
+
+    closed: list[bool] = []
+    closing = threading.Event()
+
+    def close() -> None:
+        closing.set()
+        closed.append(executor.close())
+        order.append("close-returned")
+
+    closer = threading.Thread(target=close, daemon=True)
+    closer.start()
+    assert closing.wait(30), "the close never started"
+    # The call is still running, so the close cannot have answered yet, and
+    # it cannot have answered "yes" either.
+    assert closed == [], closed
+    release.set()
+    call.join(60)
+    closer.join(60)
+    assert not call.is_alive(), "the call did not finish"
+    assert not closer.is_alive(), "the close did not finish"
+    assert closed == [True]
+    assert order == ["call-finished", "close-returned"], order
+
+
+def test_a_close_while_a_call_runs_fails_and_a_later_close_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed close does not poison the executor: the next attempt works.
+
+    The close waits for the call in flight, and the wait is bounded: a call
+    that does not end is a failure of the close, not a reason to hang. The
+    executor is not broken by that failure - once the call has ended, the
+    next close succeeds.
+    """
+    executor = _executor(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_run_oneshot(command: str, **kwargs: Any) -> shell_tool.ShellResult:
+        del command, kwargs
+        started.set()
+        assert release.wait(60), "the call was never released"
+        return shell_tool.ShellResult(stdout="done", stderr="", exit_code=0)
+
+    monkeypatch.setattr(shell_tool, "run_oneshot", fake_run_oneshot)
+    call = threading.Thread(
+        target=lambda: executor.execute("bash", {"command": "true"}), daemon=True
+    )
+    call.start()
+    assert started.wait(30), "the call never started"
+
+    # The call is running, so this close cannot succeed.
+    assert executor.close() is False
+    release.set()
+    call.join(60)
+    assert not call.is_alive(), "the call did not finish"
+    # The executor is not broken: the next close has nothing left to stop.
+    assert executor.close() is True
+
+
+def test_a_call_that_ended_with_a_process_nobody_could_stop_keeps_the_close_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call that ended, but whose process is still owned, is not a close.
+
+    The call is over and its answer says so, but the process it left behind
+    is still the executor's: a close that says "nothing is left" would be
+    claiming a process it has not stopped.
+    """
+    executor = _executor(tmp_path)
+    child = _child(tmp_path)
+    try:
+        _answers_with(
+            monkeypatch,
+            shell_tool.ShellResult(
+                stdout="", stderr="", left_running=_handle(child, HandleState.LOST_GROUP)
+            ),
+        )
+        outcome = executor.execute("bash", {"command": "true"})
+        assert outcome.ok is True
+        assert outcome.complete is False, "the call owns a process it could not stop"
+        assert "could not be stopped" in outcome.partial_reason, outcome.partial_reason
+        # The call is over, and the process is still running: the close says
+        # so, because the executor still owns it.
+        assert child.poll() is None, "the process is not running any more"
+        assert executor.close() is False
+        # And it stays that way: the close is safe to repeat.
+        assert executor.close() is False
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=30)
+
+
+def test_a_process_that_could_not_be_stopped_keeps_the_executor_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process nobody could stop is not bypassed by the next call.
+
+    The next call is refused rather than started beside a process the
+    executor owns and cannot resolve: the ownership is not lost by the
+    failure to stop it.
+    """
+    executor = _executor(tmp_path)
+    child = _child(tmp_path)
+    try:
+        _answers_with(
+            monkeypatch,
+            shell_tool.ShellResult(
+                stdout="", stderr="", left_running=_handle(child, HandleState.LOST_GROUP)
+            ),
+        )
+        executor.execute("bash", {"command": "true"})
+
+        # A new call does not start beside a process nobody owns.
+        refused = executor.execute("bash", {"command": "true"})
+        assert refused.ok is False
+        assert "still running" in refused.content, refused.content
+
+        # The executor still owns the process: the close cannot claim it.
+        assert executor.close() is False
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=30)
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        pytest.param(
+            {"timed_out": True, "timeout": 7},
+            "the command timed out after 7s",
+            id="timeout",
+        ),
+        pytest.param(
+            {"cancelled": True},
+            "the command was cancelled",
+            id="cancellation",
+        ),
+        pytest.param(
+            {"pipe_held": True},
+            "a descendant of the command kept the output pipe open",
+            id="held-pipe",
+        ),
+    ],
+)
+def test_the_reason_of_the_call_and_the_ownership_are_both_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result: dict[str, Any], expected: str
+) -> None:
+    """The reason the call was partial and the process it owns are two facts.
+
+    A call that timed out, was cancelled, or lost the pipe AND left a child
+    behind has two things to say. The second one must not swallow the first:
+    the answer names the reason the call was partial AND the process that is
+    still running, and the executor still owns that process.
+    """
+    executor = _executor(tmp_path)
+    child = _child(tmp_path)
+    try:
+        _answers_with(
+            monkeypatch,
+            shell_tool.ShellResult(
+                stdout="",
+                stderr="",
+                left_running=_handle(child, HandleState.LOST_GROUP),
+                **result,
+            ),
+        )
+        outcome = executor.execute("bash", {"command": "true"})
+        assert outcome.complete is False
+        assert expected in outcome.partial_reason, outcome.partial_reason
+        assert "could not be stopped" in outcome.partial_reason, outcome.partial_reason
+        # The process is still running, and the executor still owns it.
+        assert child.poll() is None, "the process is not running any more"
+        assert executor.close() is False
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=30)
+
+
+def test_a_stopped_process_is_not_held_by_the_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process the library stopped is not the executor's any more."""
+    executor = _executor(tmp_path)
+    child = _child(tmp_path)
+    try:
+        _answers_with(
+            monkeypatch,
+            shell_tool.ShellResult(
+                stdout="", stderr="", left_running=_handle(child, HandleState.CHILD)
+            ),
+        )
+        # The child stops when it is told to, so the stop succeeds and the
+        # executor has nothing left to own.
+        outcome = executor.execute("bash", {"command": "true"})
+        assert outcome.complete is True, outcome.partial_reason
+        assert executor.close() is True
+        assert child.poll() is not None, "the process is still running"
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=30)
+
+
+def test_a_call_after_the_close_is_refused(tmp_path: Path) -> None:
+    """A closed executor starts nothing new."""
+    executor = _executor(tmp_path)
+    assert executor.close() is True
+    outcome = executor.execute("bash", {"command": "true"})
+    assert outcome.ok is False
+    assert "closed" in outcome.content, outcome.content
+
+
+def test_a_call_while_the_close_is_running_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A close that has begun takes no new calls.
+
+    The close waits for the call in flight; a call that starts after it has
+    begun would be a call the close never waited for.
+    """
+    executor = _executor(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    closing = threading.Event()
+
+    def fake_run_oneshot(command: str, **kwargs: Any) -> shell_tool.ShellResult:
+        del command, kwargs
+        started.set()
+        assert release.wait(60), "the call was never released"
+        return shell_tool.ShellResult(stdout="done", stderr="", exit_code=0)
+
+    monkeypatch.setattr(shell_tool, "run_oneshot", fake_run_oneshot)
+    call = threading.Thread(
+        target=lambda: executor.execute("bash", {"command": "true"}), daemon=True
+    )
+    call.start()
+    assert started.wait(30), "the call never started"
+
+    closer = threading.Thread(target=lambda: (closing.set(), executor.close()), daemon=True)
+    closer.start()
+    assert closing.wait(30), "the close never started"
+    try:
+        refused = executor.execute("bash", {"command": "true"})
+        assert refused.ok is False
+        assert "closed" in refused.content, refused.content
+    finally:
+        release.set()
+        call.join(60)
+        closer.join(60)
+
+
+def test_two_one_shot_calls_do_not_interfere(tmp_path: Path) -> None:
+    """Two calls at once are two calls: each answers with its own result."""
+    executor = _executor(tmp_path)
+    results: dict[str, str] = {}
+    failures: list[BaseException] = []
+    ready = threading.Barrier(2, timeout=30)
+
+    def worker(marker: str) -> None:
+        try:
+            ready.wait()
+            outcome = executor.execute("bash", {"command": f"printf {marker}"})
+            results[marker] = outcome.content
+        except BaseException as exc:  # the failure belongs to the test thread
+            failures.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(marker,), daemon=True) for marker in ("a", "b")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert not failures, f"a call raised: {failures[0]!r}"
+    assert results == {"a": "a", "b": "b"}
+    assert executor.close() is True
+
+
+def test_the_persistent_shell_serializes_its_calls(tmp_path: Path) -> None:
+    """The persistent calls are serialized, and each keeps its own state."""
+    executor = ToolExecutor.persistent(
+        cwd=tmp_path,
+        permission_mode=PermissionMode.trusted,
+        auto_approve=True,
+        state_dir=tmp_path / "state",
+        bash_timeout=30,
+    )
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    results: dict[str, str] = {}
+    failures: list[BaseException] = []
+    ready = threading.Barrier(2, timeout=30)
+
+    def worker(name: str) -> None:
+        try:
+            ready.wait()
+            outcome = executor.execute("bash", {"command": f"cd {tmp_path / name} && pwd"})
+            results[name] = outcome.content
+        except BaseException as exc:  # the failure belongs to the test thread
+            failures.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(name,), daemon=True) for name in ("one", "two")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert not failures, f"a call raised: {failures[0]!r}"
+    # Each call saw its own directory: the cycle is serialized, so one
+    # call's `cd` is not overwritten by the other one's.
+    assert results["one"].strip().endswith("one"), results["one"]
+    assert results["two"].strip().endswith("two"), results["two"]
+    assert executor.close() is True
+
+
+def test_the_persistent_shell_keeps_its_cwd_and_env(tmp_path: Path) -> None:
+    """The persistent shell carries its state from one call to the next."""
+    executor = ToolExecutor.persistent(
+        cwd=tmp_path,
+        permission_mode=PermissionMode.trusted,
+        auto_approve=True,
+        state_dir=tmp_path / "state",
+        bash_timeout=30,
+    )
+    (tmp_path / "where").mkdir()
+    first = executor.execute(
+        "bash", {"command": f"cd {tmp_path / 'where'} && export CGU_MARK=42 && pwd"}
+    )
+    assert first.ok is True, first.content
+    assert first.content.strip().endswith("where"), first.content
+    second = executor.execute("bash", {"command": "pwd; echo $CGU_MARK"})
+    assert second.ok is True, second.content
+    assert second.content.strip().startswith(str(tmp_path / "where")), second.content
+    assert "42" in second.content, second.content
+    assert executor.close() is True
+
+
+def _heartbeat(tmp_path: Path) -> tuple[Path, str]:
+    """A command that writes to a file for as long as it runs."""
+    beat = tmp_path / "beat"
+    script = tmp_path / "beat.py"
+    script.write_text(
+        "import sys, time\n"
+        "beat = open(sys.argv[1], 'a')\n"
+        "while True:\n"
+        "    beat.write('x')\n"
+        "    beat.flush()\n"
+        "    time.sleep(0.02)\n",
+        encoding="utf-8",
+    )
+    return beat, f"{sys.executable} {script} {beat}"
+
+
+def _stopped(beat: Path) -> bool:
+    """Did the child stop? Its heartbeat does not grow any more."""
+    if not beat.exists():
+        return True
+    settled = beat.stat().st_size
+    time.sleep(0.3)
+    return beat.stat().st_size == settled
+
+
+def test_a_cancelled_call_stops_its_child(tmp_path: Path) -> None:
+    """A cancelled call kills the process, and not merely the waiting."""
+    executor = _executor(tmp_path)
+    beat, command = _heartbeat(tmp_path)
+    cancelled = threading.Event()
+    outcome: dict[str, Any] = {}
+
+    def worker() -> None:
+        outcome["result"] = executor.execute("bash", {"command": command}, cancelled=cancelled)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 30
+    while not beat.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert beat.exists(), "the child never started"
+    cancelled.set()
+    thread.join(60)
+    assert not thread.is_alive()
+    result = outcome["result"]
+    assert result.partial_reason == "the command was cancelled", result.partial_reason
+    assert _stopped(beat), "the child is still working after the cancellation"
+    assert executor.close() is True
+
+
+def test_a_timed_out_call_stops_its_child(tmp_path: Path) -> None:
+    """A timed-out call kills the process group, and not only the shell."""
+    executor = _executor(tmp_path, shell_timeout=2)
+    beat, command = _heartbeat(tmp_path)
+    outcome = executor.execute("bash", {"command": command})
+    assert "timed out" in outcome.partial_reason, outcome.partial_reason
+    assert _stopped(beat), "the child is still working after the timeout"
+    assert executor.close() is True
+
+
+def test_the_executor_owns_nothing_after_a_clean_run(tmp_path: Path) -> None:
+    """A run that stopped everything of its own closes cleanly."""
+    executor = _executor(tmp_path)
+    outcome = executor.execute("bash", {"command": "printf hello"})
+    assert outcome.ok is True
+    assert outcome.content == "hello"
+    assert executor.close() is True
+    assert executor.close() is True
+    assert not list(Path(tmp_path).glob("*.tmp"))
+    assert os.getpid() > 0

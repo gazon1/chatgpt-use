@@ -24,6 +24,7 @@ from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.packets import DelegationPacket, DelegationVerdict
 from . import delegation
 from .agent_loop import RUN_EVIDENCE, AgentPorts, Send, review_evidence, run_agent_loop
+from .cleanup import Cleanup
 from .ports import ProcessRunner, ReviewWorkspace, ReviewWorkspacePort
 from .requests import validate_chat_title
 from .tool_protocol import system_prompt
@@ -69,6 +70,16 @@ class ChannelLike(Protocol):
 class ToolRunner(Protocol):
     def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> Any: ...
 
+    def close(self) -> bool:
+        """Stop everything the runner owns, and say whether anything is left.
+
+        The runner OWNS the processes its tool calls started, and the owner
+        of a resource closes it: the workflow closes the executor on every
+        path out of the run - the run finished, the run failed, the run was
+        cancelled - and the answer says whether a process is still running.
+        """
+        ...
+
 
 class ToolExecutorFactory(Protocol):
     def __call__(
@@ -103,6 +114,8 @@ async def run_run(
     """Mode 2: ChatGPT drives local tools until it answers."""
     cwd = Path(request.cwd) if request.cwd is not None else Path.cwd()
     auto_approve = not request.approve
+    #: The executor THIS run owns. It is closed on every path out of this
+    #: function, and the close says whether it still owns a process.
     executor = tool_executor(
         cwd=cwd,
         permission_mode=request.permission_mode,
@@ -111,12 +124,14 @@ async def run_run(
     )
     specs = specs_for_profile("full")
     execute = _threaded(executor)
-    try:
-        channel = channel_factory(request.channel)
-    except Exception as exc:
-        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
-    had_exception = False
-    try:
+    cleanup = Cleanup()
+
+    async def _scenario() -> CommandOutcome:
+        """The run itself. A channel that could not be built is a failed run."""
+        try:
+            channel = channel_factory(request.channel)
+        except Exception as exc:
+            return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
         async with channel.hold() as session:
             return await run_agent_loop(
                 request.task,
@@ -129,19 +144,21 @@ async def run_run(
                     evidence=RUN_EVIDENCE,
                 ),
             )
-    except BaseException as exc:
-        had_exception = True
-        if isinstance(exc, Exception):
-            return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
-        raise
+
+    try:
+        outcome = await _scenario()
+    except Exception as exc:
+        outcome = CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
     finally:
-        cleanup_ok = True
-        if "executor" in locals():
-            closer = getattr(executor, "close", None)
-            if callable(closer):
-                cleanup_ok = bool(closer())
-        if not cleanup_ok and not had_exception:
-            raise RuntimeError("bash: could not stop all processes")
+        # The executor is closed on EVERY path out of this function: the run
+        # finished, the run failed, the run was cancelled. The close does not
+        # raise over the failure of the run - the two are separate facts, and
+        # the failure of the run is the one the caller is told about.
+        cleanup.part("bash: could not stop all processes", executor.close)
+    if not cleanup.ok:
+        _note(say, cleanup.reason)
+        return _cleanup_failure(outcome, cleanup.failures, _submission_state(outcome))
+    return outcome
 
 
 # -- review -----------------------------------------------------------------
@@ -226,17 +243,42 @@ async def run_review(
     #: every exit path, and the outcome has to know what it left behind --
     #: so it happens once, and the outcome is built from what it said.
     cleaned = False
+    #: The executor THIS review owns. It is `None` until the review builds
+    #: one, and `None` again once it is closed: the executor is closed
+    #: exactly once, on whichever path leaves the review first.
+    executor: ToolRunner | None = None
+
+    def _close_executor() -> list[str]:
+        """Close the executor, and report what it could not stop.
+
+        The executor is closed ONCE: the first close is the one that counts,
+        and the executor is forgotten afterwards, so the cleanup can run it
+        on every path without stopping a process twice.
+        """
+        nonlocal executor
+        if executor is None:
+            return []
+        runner = executor
+        executor = None
+        cleanup = Cleanup()
+        cleanup.part("bash: could not stop all processes", runner.close)
+        return cleanup.failures
 
     def _finish(outcome: CommandOutcome, submitted: Submitted) -> CommandOutcome:
-        """Remove the worktree, and report what that left behind."""
+        """Remove the worktree, close the executor, and report what is left.
+
+        The two are INDEPENDENT: a worktree that could not be removed does
+        not keep the executor open, and a process that could not be stopped
+        does not keep the worktree on the disk.
+        """
         nonlocal cleaned
-        failures = _cleanup([ws], request.keep, say, workspace)
+        failures = list(_cleanup([ws], request.keep, say, workspace))
         cleaned = True
+        failures.extend(_close_executor())
         return _cleanup_failure(outcome, failures, submitted)
 
     #: What the title of the conversation is doing.
     title_state = _Title()
-    had_exception = False
     try:
         _note(
             say,
@@ -264,12 +306,13 @@ async def run_review(
                 _dry_run(request, ws, specs_for_profile, say),
                 Submitted.no,
             )
-        executor = tool_executor(
+        runner = tool_executor(
             cwd=ws.dir,
             permission_mode=PermissionMode.safe,
             auto_approve=True,
             profile="read-only",
         )
+        executor = runner
         channel = channel_factory(request.channel)
         #: When the window was opened. Everything the run does shares the
         #: caller's budget, and what is left of it is what a later step
@@ -309,7 +352,7 @@ async def run_review(
                 specs_for_profile("read-only"),
                 AgentPorts(
                     send=_sender(session),
-                    execute=_threaded(executor),
+                    execute=_threaded(runner),
                     max_steps=request.max_steps,
                     say=say,
                     evidence=review_evidence(_readable_paths(ws)),
@@ -354,7 +397,6 @@ async def run_review(
             )
         return _finish(outcome, _submission_state(outcome))
     except BaseException as exc:
-        had_exception = True
         if isinstance(exc, Exception):
             outcome = CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
             if title_state.error is not None:
@@ -368,15 +410,12 @@ async def run_review(
         # `finally`, not an except arm: a cancelled run raises
         # `asyncio.CancelledError`, which is a `BaseException` and would slip
         # past `except Exception`, leaving the worktree registered on disk.
+        # The worktree and the executor are released INDEPENDENTLY: one that
+        # fails must not skip the other. The cleanup of a path that already
+        # went through `_finish` has nothing left to do - both are done.
         if not cleaned:
             _cleanup([ws], request.keep, say, workspace)
-        cleanup_ok = True
-        if "executor" in locals():
-            closer = getattr(executor, "close", None)
-            if callable(closer):
-                cleanup_ok = bool(closer())
-        if not cleanup_ok and not had_exception:
-            raise RuntimeError("bash: could not stop all processes")
+        _close_executor()
 
 
 def _dry_run(
@@ -604,15 +643,23 @@ def _note(say: Callable[[str], None], line: str) -> None:
 def _cleanup_failure(
     outcome: CommandOutcome, failures: Sequence[str], submitted: Submitted
 ) -> CommandOutcome:
-    """The outcome of a run whose worktree could not be removed.
+    """The outcome of a run whose cleanup did not finish.
 
     The result of the run is kept -- the payload of a dry run is still the
     payload, byte for byte -- but the run is reported as failed: a clean
-    preview is never claimed over a directory that is still on the disk.
+    preview is never claimed over a directory that is still on the disk, and
+    a run that left a process running is never claimed as clean.
+
+    A failure that came BEFORE the cleanup is KEPT: the message of the
+    primary failure is the message, and what the cleanup could not do is
+    added to it. A cleanup that failed does not get to replace the reason
+    the run failed in the first place.
     """
     if not failures:
         return outcome
     message = "; ".join(failures)
+    if outcome.error is not None:
+        message = f"{outcome.error.message}; {message}"
     return CommandOutcome(
         status=RequestStatus.failed,
         result=outcome.result,

@@ -279,6 +279,10 @@ _OPERATIONS = {"read_file": "read", "git_diff": "diff"}
 
 
 class RecordingExecutor:
+    def close(self) -> bool:
+        """The fake owns nothing, so closing it always succeeds."""
+        return True
+
     def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult:
         path = arguments.get("path") if name == "read_file" else None
         return ToolOutcome(

@@ -120,6 +120,10 @@ def _paths_of(name: str, arguments: dict[str, Any]) -> tuple[str, ...]:
 class RecordingExecutor:
     seen: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
 
+    def close(self) -> bool:
+        """The fake owns nothing, so closing it always succeeds."""
+        return True
+
     def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> ToolResult:
         """The synchronous tool, as the adapter exposes it.
 

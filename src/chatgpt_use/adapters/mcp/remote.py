@@ -46,6 +46,7 @@ from pydantic import Field
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ...application.cleanup import Cleanup
 from ...domain.enums import PermissionMode
 from ...domain.packets import ToolResult as ExecutorResult
 from ...domain.packets import ToolSpec
@@ -179,6 +180,16 @@ class ToolExecutorPort(Protocol):
         cancelled: threading.Event | None = None,
     ) -> ExecutorResult:
         """Run one tool. `cancelled` is set when the caller stops waiting."""
+        ...
+
+    def close(self) -> bool:
+        """Stop everything the executor owns, and say whether anything is left.
+
+        The executor owns the processes its tool calls started, so the server
+        that holds it closes it on the way out - and the answer says whether
+        a process is still running, which a shutdown has to report rather
+        than assume.
+        """
         ...
 
 
@@ -1031,23 +1042,52 @@ async def serve_http(
         # The server task is registered with the lifecycle, so a SIGTERM
         # reaches it: the coordinator cancels it, and the cleanup below runs.
         lifecycle.register(task)
+    #: The error that stopped the server, if anything did. The cleanup that
+    #: follows must not replace it: the first failure is the one that says
+    #: what went wrong.
+    primary: BaseException | None = None
+    cleanup = Cleanup()
     try:
         await server.serve()
-    finally:
+    except BaseException as exc:
+        primary = exc
+    try:
         # Whatever stopped the server, the calls in flight stop with it: the
         # flag kills their children, and the drain waits for the children to
         # be reaped before the process is allowed to go.
-        active.cancel_all()
-        drained = await active.drain(CALL_DRAIN_TIMEOUT)
-        executor = getattr(catalog, "executor", None)
-        if not drained:
-            raise RuntimeError("bash: remote tool calls did not finish before shutdown")
-        if executor is not None and hasattr(executor, "close"):
-            closer = getattr(executor, "close", None)
-            if callable(closer) and not bool(closer()):
-                raise RuntimeError("bash: could not stop all processes")
+        try:
+            active.cancel_all()
+            drained = await active.drain(CALL_DRAIN_TIMEOUT)
+        except asyncio.CancelledError as exc:
+            # A cancellation landed on the drain. The cleanup is not over:
+            # the calls were cancelled, and the executor still has to be
+            # closed - so the cancellation is kept and the cleanup goes on.
+            drained = False
+            if primary is None:
+                primary = exc
+        cleanup.part(
+            "bash: remote tool calls did not finish before shutdown",
+            lambda: drained,
+        )
+        # The executor is closed even when the drain did not finish: it is
+        # the thing that owns the children, and a close that reports what it
+        # could not stop is better than an executor nobody closed.
+        cleanup.part("bash: could not stop all processes", catalog.executor.close)
+    except Exception as exc:
+        # A cleanup that raises must not replace the error that stopped the
+        # server: the error that says what went wrong is kept, and the
+        # failure of the cleanup is recorded beside it.
+        cleanup.failures.append(f"bash: the shutdown cleanup failed: {exc}")
+    finally:
+        # The registration is dropped on EVERY path: a task that is still
+        # registered would keep the shutdown waiting for a server that has
+        # already gone.
         if lifecycle is not None and task is not None:
             lifecycle.unregister(task)
+    if primary is not None:
+        raise primary
+    if not cleanup.ok:
+        raise RuntimeError(cleanup.reason)
 
 
 def _install_token_redaction(token: str | None) -> None:
