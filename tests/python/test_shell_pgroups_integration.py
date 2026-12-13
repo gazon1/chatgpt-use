@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -16,6 +17,38 @@ import pytest
 from chatgpt_use.adapters.tools import shell as shell_tool
 from chatgpt_use.adapters.tools.executor import ToolExecutor
 from chatgpt_use.domain.enums import PermissionMode
+
+
+def _file_state(path: Path) -> str:
+    """What a file the descendant writes holds, for a diagnostic."""
+    if not path.exists():
+        return "missing"
+    size = path.stat().st_size
+    return "empty" if size == 0 else f"{size} bytes"
+
+
+def _ready(pid_file: Path, beat: Path, *, timeout: float = 20.0) -> int:
+    """Wait until the descendant says it is ready: its pid and its first beat.
+
+    A descendant writes its pid and its heartbeat one after the other, so a
+    file that is not there yet is a descendant that is still STARTING, not
+    a failed test: the wait is bounded and a missing file is simply not
+    ready yet. The answer on failure names what was seen.
+    """
+    deadline = time.monotonic() + timeout
+    pid = 0
+    while time.monotonic() < deadline:
+        text = pid_file.read_text().strip() if pid_file.exists() else ""
+        pid = int(text) if text.isdigit() else 0
+        size = beat.stat().st_size if beat.exists() else 0
+        if pid and size > 0:
+            return pid
+        time.sleep(0.01)
+    raise AssertionError(
+        f"the descendant never started: the pid is {pid or 'unknown'}, "
+        f"the pid file is {_file_state(pid_file)}, "
+        f"the heartbeat file is {_file_state(beat)}"
+    )
 
 
 def test_normal_exit_and_streams(tmp_path: Path) -> None:
@@ -179,10 +212,9 @@ def test_held_pipe(tmp_path: Path, stopped_process: Callable[..., tuple[bool, st
     try:
         assert result.pipe_held is True
         assert result.stdout == "x"
-        pid = int(pid_file.read_text())
-        # The handshake: the heartbeat file exists and has content, because
-        # the descendant writes to it before it writes the pid file.
-        assert beat_file.stat().st_size > 0, "the descendant never started"
+        # The handshake: the descendant wrote its pid and its heartbeat, so
+        # the pipe is held by a process that is certainly running.
+        pid = _ready(pid_file, beat_file)
         # The descendant was stopped: the kernel does not know it any more,
         # and its heartbeat has stopped growing.
         stopped, diagnostics = stopped_process(pid, beat=beat_file)

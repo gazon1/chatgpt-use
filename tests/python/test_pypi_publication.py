@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -94,6 +95,57 @@ def test_a_pin_that_names_another_distribution_is_refused() -> None:
     with pytest.raises(SystemExit) as failure:
         script.check_pin(text)
     assert "names stranger-kit" in str(failure.value), str(failure.value)
+
+
+def _pinned_line(text: str) -> str:
+    """The line of the tree that pins the shared library."""
+    for line in text.splitlines():
+        if "process-kit @" in line:
+            return line
+    raise AssertionError("the tree does not pin the shared library")
+
+
+def test_a_pin_that_is_declared_twice_is_refused() -> None:
+    """One pin, declared once: two of them are two different artifacts."""
+    script = _script()
+    text = PYPROJECT.read_text(encoding="utf-8")
+    line = _pinned_line(text)
+    doubled = text.replace(line, f"{line}\n{line}", 1)
+    with pytest.raises(SystemExit) as failure:
+        script.check_pin(doubled)
+    assert "exactly one" in str(failure.value), str(failure.value)
+
+
+def test_a_pin_that_points_at_another_version_is_refused() -> None:
+    """The pin and the published requirement are the same version."""
+    script = _script()
+    text = PYPROJECT.read_text(encoding="utf-8").replace(
+        "process_kit-0.3.0-py3-none-any.whl", "process_kit-0.2.0-py3-none-any.whl", 1
+    )
+    with pytest.raises(SystemExit) as failure:
+        script.check_pin(text)
+    assert "versions have to be the same" in str(failure.value), str(failure.value)
+
+
+def test_a_pin_without_its_hash_is_refused() -> None:
+    """A pin by URL alone is not a pin: the artifact could change."""
+    script = _script()
+    text = PYPROJECT.read_text(encoding="utf-8")
+    line = _pinned_line(text)
+    unhashed = line.split("#sha256=")[0] + '",'
+    with pytest.raises(SystemExit) as failure:
+        script.check_pin(text.replace(line, unhashed, 1))
+    assert "pinned by its hash" in str(failure.value), str(failure.value)
+
+
+def test_a_tree_without_the_shared_library_is_refused() -> None:
+    """The dependency that moved has to be followed, not dropped."""
+    script = _script()
+    text = PYPROJECT.read_text(encoding="utf-8")
+    line = _pinned_line(text)
+    with pytest.raises(SystemExit) as failure:
+        script.rewrite(text.replace(line, "", 1))
+    assert "no requirement on the shared library" in str(failure.value), str(failure.value)
 
 
 def test_the_published_metadata_names_the_distribution_the_index_serves() -> None:
@@ -244,3 +296,64 @@ def test_the_rewrite_does_not_touch_the_developers_checkout(tmp_path: Path) -> N
     rewritten = copy.read_text(encoding="utf-8")
     assert _script().PUBLISHED_REQUIREMENT in rewritten
     assert " @ " not in rewritten, "a direct reference survived the rewrite"
+
+
+def test_the_release_build_carries_the_published_requirement(tmp_path: Path) -> None:
+    """The REAL build, in a disposable checkout, carries the requirement.
+
+    The rewrite and the build are what the release does, so the artifact
+    they produce is what the index is asked to serve. A wheel that carried
+    anything else would be refused by the index - or, worse, served. The
+    wheel is therefore built here, from a checkout that is thrown away
+    afterwards, and the developer's own checkout is left exactly as it
+    was.
+    """
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not installed; the pinned toolchain installs it")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    shutil.copytree(ROOT / "src", checkout / "src")
+    for name in ("pyproject.toml", "README.md", "LICENSE", "SKILL.md"):
+        shutil.copy2(ROOT / name, checkout / name)
+    before = PYPROJECT.read_text(encoding="utf-8")
+
+    rewritten = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "prepare-pypi-build.py"),
+            str(checkout / "pyproject.toml"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert rewritten.returncode == 0, rewritten.stderr
+
+    built = subprocess.run(
+        [uv, "build", "--wheel", "--out-dir", str(checkout / "dist"), str(checkout)],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert built.returncode == 0, built.stdout + built.stderr
+    wheels = list((checkout / "dist").glob("*.whl"))
+    assert len(wheels) == 1, f"the build produced {len(wheels)} wheels"
+
+    script = _script()
+    # The release's own check, on the artifact the release would upload.
+    script.check_wheel(wheels[0])
+    requirements = script.requirements_of(wheels[0])
+    shared = [
+        item
+        for item in requirements
+        if script.requirement_name(item)
+        in {script.normalize(script.DISTRIBUTION), script.normalize(script.PINNED_NAME)}
+    ]
+    assert shared == [script.PUBLISHED_REQUIREMENT], shared
+    assert not [item for item in requirements if " @ " in item], requirements
+
+    # And the developer's checkout is untouched by the release's rewrite.
+    assert PYPROJECT.read_text(encoding="utf-8") == before, "the checkout was rewritten"

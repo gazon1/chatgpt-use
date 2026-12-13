@@ -13,6 +13,9 @@ its ownership. The handle is the library's own type, over a real child.
 
 from __future__ import annotations
 
+import contextlib
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -69,6 +72,25 @@ def _answers_with(monkeypatch: pytest.MonkeyPatch, result: shell_tool.ShellResul
     monkeypatch.setattr(shell_tool, "run_oneshot", fake_run_oneshot)
 
 
+def _call_in_a_thread(executor: ToolExecutor, failures: list[BaseException]) -> threading.Thread:
+    """The call runs in a thread of its own, and its failure is the test's.
+
+    A thread that raises is a thread nobody hears: the exception is lost,
+    and the test would judge a call that never happened. So the failure is
+    collected here and the test reads it.
+    """
+
+    def worker() -> None:
+        try:
+            executor.execute("bash", {"command": "true"})
+        except BaseException as exc:  # the failure belongs to the test thread
+            failures.append(exc)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return thread
+
+
 def test_close_waits_for_a_call_that_is_still_running(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -98,10 +120,8 @@ def test_close_waits_for_a_call_that_is_still_running(
         return shell_tool.ShellResult(stdout="done", stderr="", exit_code=0)
 
     monkeypatch.setattr(shell_tool, "run_oneshot", fake_run_oneshot)
-    call = threading.Thread(
-        target=lambda: executor.execute("bash", {"command": "true"}), daemon=True
-    )
-    call.start()
+    failures: list[BaseException] = []
+    call = _call_in_a_thread(executor, failures)
     assert started.wait(30), "the call never started"
 
     def release_later() -> None:
@@ -122,6 +142,7 @@ def test_close_waits_for_a_call_that_is_still_running(
     releaser.join(60)
     assert not call.is_alive(), "the call did not finish"
     assert not releaser.is_alive(), "the call was never released"
+    assert not failures, f"the call raised: {failures[0]!r}"
     # The close answered only after the call ended, and it answered "yes":
     # there was nothing left to own.
     assert closed is True, "the close did not succeed"
@@ -149,10 +170,8 @@ def test_a_call_after_the_close_began_is_refused(
         return shell_tool.ShellResult(stdout="done", stderr="", exit_code=0)
 
     monkeypatch.setattr(shell_tool, "run_oneshot", fake_run_oneshot)
-    call = threading.Thread(
-        target=lambda: executor.execute("bash", {"command": "true"}), daemon=True
-    )
-    call.start()
+    failures: list[BaseException] = []
+    call = _call_in_a_thread(executor, failures)
     assert started.wait(30), "the call never started"
 
     try:
@@ -167,6 +186,7 @@ def test_a_call_after_the_close_began_is_refused(
         release.set()
         call.join(60)
     assert not call.is_alive(), "the call did not finish"
+    assert not failures, f"the call raised: {failures[0]!r}"
 
 
 def test_a_close_while_a_call_runs_fails_and_a_later_close_succeeds(
@@ -190,10 +210,8 @@ def test_a_close_while_a_call_runs_fails_and_a_later_close_succeeds(
         return shell_tool.ShellResult(stdout="done", stderr="", exit_code=0)
 
     monkeypatch.setattr(shell_tool, "run_oneshot", fake_run_oneshot)
-    call = threading.Thread(
-        target=lambda: executor.execute("bash", {"command": "true"}), daemon=True
-    )
-    call.start()
+    failures: list[BaseException] = []
+    call = _call_in_a_thread(executor, failures)
     assert started.wait(30), "the call never started"
 
     # The call is running, so this close cannot succeed.
@@ -201,6 +219,7 @@ def test_a_close_while_a_call_runs_fails_and_a_later_close_succeeds(
     release.set()
     call.join(60)
     assert not call.is_alive(), "the call did not finish"
+    assert not failures, f"the call raised: {failures[0]!r}"
     # The executor is not broken: the next close has nothing left to stop.
     assert executor.close() is True
 
@@ -290,6 +309,16 @@ def test_a_process_that_could_not_be_stopped_keeps_the_executor_open(
             "a descendant of the command kept the output pipe open",
             id="held-pipe",
         ),
+        pytest.param(
+            {"truncated": True},
+            f"the output stopped at the {shell_tool.BASH_OUTPUT_CAP} byte cap",
+            id="truncation",
+        ),
+        pytest.param(
+            {"capture_failed": True},
+            "the output pipe could not be read",
+            id="capture-failure",
+        ),
     ],
 )
 def test_the_reason_of_the_call_and_the_ownership_are_both_reported(
@@ -352,6 +381,26 @@ def test_a_stopped_process_is_not_held_by_the_executor(
         child.wait(timeout=30)
 
 
+def test_a_shell_that_never_started_is_not_an_empty_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shell that could not start has said nothing at all.
+
+    An answer that looks like a successful run with no output would hide
+    the failure: the caller would read "the command printed nothing"
+    where the truth is "the command never ran".
+    """
+    executor = _executor(tmp_path)
+    _answers_with(
+        monkeypatch,
+        shell_tool.ShellResult(stdout="", stderr="", spawn_failed=True, spawn_error="no shell"),
+    )
+    outcome = executor.execute("bash", {"command": "true"})
+    assert outcome.ok is False, outcome.content
+    assert "could not start a shell" in outcome.content, outcome.content
+    assert executor.close() is True
+
+
 def test_a_call_after_the_close_is_refused(tmp_path: Path) -> None:
     """A closed executor starts nothing new."""
     executor = _executor(tmp_path)
@@ -362,7 +411,12 @@ def test_a_call_after_the_close_is_refused(tmp_path: Path) -> None:
 
 
 def test_two_one_shot_calls_do_not_interfere(tmp_path: Path) -> None:
-    """Two calls at once are two calls: each answers with its own result."""
+    """Two calls at once are two calls: each answers with its own streams.
+
+    The calls run side by side, so the output of one could end up in the
+    answer of the other. It does not: each answer carries its own stdout
+    and its own stderr, and nothing of the other call.
+    """
     executor = _executor(tmp_path)
     results: dict[str, str] = {}
     failures: list[BaseException] = []
@@ -371,7 +425,9 @@ def test_two_one_shot_calls_do_not_interfere(tmp_path: Path) -> None:
     def worker(marker: str) -> None:
         try:
             ready.wait()
-            outcome = executor.execute("bash", {"command": f"printf {marker}"})
+            outcome = executor.execute(
+                "bash", {"command": f"printf out-{marker}; printf err-{marker} >&2"}
+            )
             results[marker] = outcome.content
         except BaseException as exc:  # the failure belongs to the test thread
             failures.append(exc)
@@ -386,7 +442,11 @@ def test_two_one_shot_calls_do_not_interfere(tmp_path: Path) -> None:
     for thread in threads:
         assert not thread.is_alive(), "a call did not finish"
     assert not failures, f"a call raised: {failures[0]!r}"
-    assert results == {"a": "a", "b": "b"}
+    # Each answer holds its own two streams, and nothing of the other call.
+    assert "out-a" in results["a"] and "err-a" in results["a"], results["a"]
+    assert "out-b" in results["b"] and "err-b" in results["b"], results["b"]
+    assert "out-b" not in results["a"] and "err-b" not in results["a"], results["a"]
+    assert "out-a" not in results["b"] and "err-a" not in results["b"], results["b"]
     assert executor.close() is True
 
 
@@ -478,15 +538,55 @@ def _heartbeat(tmp_path: Path) -> tuple[Path, Path, str]:
 def _started(beat: Path, pid_file: Path) -> bool:
     """Did the child start? It wrote its pid, and its heartbeat has content.
 
-    The file existing is not enough: the child opens it before it writes
-    to it, so an empty file is a child that has not started working yet.
+    The child writes its pid BEFORE it creates the heartbeat file, so the
+    heartbeat file is not there yet in the first moments of the child's
+    life: a missing file is a child that is still starting, not a failed
+    test, and the test must not trip over it.
+
+    The wait is bounded, and the answer when the child did not start says
+    what was seen: the pid it managed to write, and the state of both
+    files.
     """
     deadline = time.monotonic() + 30
+    pid = ""
     while time.monotonic() < deadline:
-        if pid_file.exists() and pid_file.read_text().strip() and beat.stat().st_size > 0:
+        pid = pid_file.read_text().strip() if pid_file.exists() else ""
+        size = beat.stat().st_size if beat.exists() else 0
+        if pid and size > 0:
             return True
         time.sleep(0.01)
-    return False
+    raise AssertionError(
+        f"the child never started: the pid is {pid or 'unknown'}, "
+        f"the pid file is {_file_state(pid_file)}, "
+        f"the heartbeat file is {_file_state(beat)}"
+    )
+
+
+def _file_state(path: Path) -> str:
+    """What a file the child writes holds, for a diagnostic."""
+    if not path.exists():
+        return "missing"
+    size = path.stat().st_size
+    return "empty" if size == 0 else f"{size} bytes"
+
+
+def _kill(pid: int) -> None:
+    """Stop a child the test left running, without hiding anything.
+
+    The assertions above are what judge the library; this only makes sure
+    the machine is clean afterwards, and it is silent about its own
+    errors, so it can never turn a failure into a pass.
+    """
+    if pid <= 0:
+        return
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.kill(pid, signal.SIGKILL)
+
+
+def _pid_of(pid_file: Path) -> int:
+    """The pid the child wrote, or 0 when it wrote none."""
+    text = pid_file.read_text().strip() if pid_file.exists() else ""
+    return int(text) if text else 0
 
 
 def test_a_cancelled_call_stops_its_child(
@@ -507,17 +607,23 @@ def test_a_cancelled_call_stops_its_child(
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
-    assert _started(beat, pid_file), "the child never started"
-    cancelled.set()
-    thread.join(60)
-    assert not thread.is_alive(), "the call did not finish"
-    assert not failures, f"the call raised: {failures[0]!r}"
-    assert "result" in outcome, "the call answered nothing"
-    result = outcome["result"]
-    assert result.partial_reason == "the command was cancelled", result.partial_reason
-    stopped, diagnostics = stopped_process(int(pid_file.read_text()), beat=beat)
-    assert stopped, f"the child is still working after the cancellation: {diagnostics}"
-    assert executor.close() is True
+    try:
+        _started(beat, pid_file)
+        cancelled.set()
+        thread.join(60)
+        assert not thread.is_alive(), "the call did not finish"
+        assert not failures, f"the call raised: {failures[0]!r}"
+        assert "result" in outcome, "the call answered nothing"
+        result = outcome["result"]
+        assert result.partial_reason == "the command was cancelled", result.partial_reason
+        # The child is GONE, not merely un-waited-for: the process itself
+        # says so, and the heartbeat says it stopped writing.
+        stopped, diagnostics = stopped_process(_pid_of(pid_file), beat=beat)
+        assert stopped, f"the child is still working after the cancellation: {diagnostics}"
+        assert executor.close() is True
+    finally:
+        # The safety net: a failed assertion must not leave the child behind.
+        _kill(_pid_of(pid_file))
 
 
 def test_a_timed_out_call_stops_its_child(
@@ -529,15 +635,20 @@ def test_a_timed_out_call_stops_its_child(
     # The command waits for the descendant to be ready before it idles, so
     # the deadline fires on a child that is certainly running: a heartbeat
     # that never grew would prove nothing.
-    outcome = executor.execute(
-        "bash",
-        {"command": f"{command} & while [ ! -s {pid_file} ]; do sleep 0.05; done; sleep 30"},
-    )
-    assert "timed out" in outcome.partial_reason, outcome.partial_reason
-    assert _started(beat, pid_file), "the child never started"
-    stopped, diagnostics = stopped_process(int(pid_file.read_text()), beat=beat)
-    assert stopped, f"the child is still working after the timeout: {diagnostics}"
-    assert executor.close() is True
+    try:
+        outcome = executor.execute(
+            "bash",
+            {"command": f"{command} & while [ ! -s {pid_file} ]; do sleep 0.05; done; sleep 30"},
+        )
+        assert "timed out" in outcome.partial_reason, outcome.partial_reason
+        _started(beat, pid_file)
+        # The process group is gone: the process itself says so, and the
+        # heartbeat says it stopped writing.
+        stopped, diagnostics = stopped_process(_pid_of(pid_file), beat=beat)
+        assert stopped, f"the child is still working after the timeout: {diagnostics}"
+        assert executor.close() is True
+    finally:
+        _kill(_pid_of(pid_file))
 
 
 def test_the_executor_owns_nothing_after_a_clean_run(tmp_path: Path) -> None:
