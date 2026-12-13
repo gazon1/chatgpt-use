@@ -1038,8 +1038,14 @@ async def serve_http(
         # flag kills their children, and the drain waits for the children to
         # be reaped before the process is allowed to go.
         active.cancel_all()
-        with contextlib.suppress(asyncio.CancelledError):
-            await active.drain(CALL_DRAIN_TIMEOUT)
+        drained = await active.drain(CALL_DRAIN_TIMEOUT)
+        executor = getattr(catalog, "executor", None)
+        if not drained:
+            raise RuntimeError("bash: remote tool calls did not finish before shutdown")
+        if executor is not None and hasattr(executor, "close"):
+            closer = getattr(executor, "close", None)
+            if callable(closer) and not bool(closer()):
+                raise RuntimeError("bash: could not stop all processes")
         if lifecycle is not None and task is not None:
             lifecycle.unregister(task)
 

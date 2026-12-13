@@ -115,6 +115,7 @@ async def run_run(
         channel = channel_factory(request.channel)
     except Exception as exc:
         return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+    had_exception = False
     try:
         async with channel.hold() as session:
             return await run_agent_loop(
@@ -128,8 +129,19 @@ async def run_run(
                     evidence=RUN_EVIDENCE,
                 ),
             )
-    except Exception as exc:
-        return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+    except BaseException as exc:
+        had_exception = True
+        if isinstance(exc, Exception):
+            return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+        raise
+    finally:
+        cleanup_ok = True
+        if "executor" in locals():
+            closer = getattr(executor, "close", None)
+            if callable(closer):
+                cleanup_ok = bool(closer())
+        if not cleanup_ok and not had_exception:
+            raise RuntimeError("bash: could not stop all processes")
 
 
 # -- review -----------------------------------------------------------------
@@ -224,6 +236,7 @@ async def run_review(
 
     #: What the title of the conversation is doing.
     title_state = _Title()
+    had_exception = False
     try:
         _note(
             say,
@@ -340,20 +353,30 @@ async def run_review(
                 _submission_state(outcome),
             )
         return _finish(outcome, _submission_state(outcome))
-    except Exception as exc:
-        outcome = CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
-        if title_state.error is not None:
-            return _finish(
-                _title_failure(outcome, title_state.error, _submission_state(outcome)),
-                _submission_state(outcome),
-            )
-        return _finish(outcome, _submission_state(outcome))
+    except BaseException as exc:
+        had_exception = True
+        if isinstance(exc, Exception):
+            outcome = CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+            if title_state.error is not None:
+                return _finish(
+                    _title_failure(outcome, title_state.error, _submission_state(outcome)),
+                    _submission_state(outcome),
+                )
+            return _finish(outcome, _submission_state(outcome))
+        raise
     finally:
         # `finally`, not an except arm: a cancelled run raises
         # `asyncio.CancelledError`, which is a `BaseException` and would slip
         # past `except Exception`, leaving the worktree registered on disk.
         if not cleaned:
             _cleanup([ws], request.keep, say, workspace)
+        cleanup_ok = True
+        if "executor" in locals():
+            closer = getattr(executor, "close", None)
+            if callable(closer):
+                cleanup_ok = bool(closer())
+        if not cleanup_ok and not had_exception:
+            raise RuntimeError("bash: could not stop all processes")
 
 
 def _dry_run(

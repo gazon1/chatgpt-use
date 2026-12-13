@@ -1,57 +1,72 @@
 """The shell tools: one-shot and persistent.
 
-The review of PR #52 found that cancellation did not stop a running command.
-`anyio.to_thread(abandon_on_cancel=True)` stops *waiting* for the thread; the
-thread keeps running, and so does the shell and everything it started. So the
-shell is now killable from outside the thread:
-
-- every command runs as a **process-group leader** (`start_new_session`), so
-  the whole tree is one `killpg` away;
-- a **deadline** applies to every mode, not only the persistent one;
-- a `cancel` event the caller can set makes a running command die at once —
-  the thread polls it and signals the group;
-- output is written to files that are **capped**, and the tail is labelled
-  when a cap is hit, so a chatty command cannot fill the disk or the reply.
+Both paths delegate process supervision to the shared ``process-kit`` package.
+chatgpt-use keeps its own policy here: permissions, environment filtering,
+persistent shell state and ownership of any process that could not be stopped.
 """
 
 from __future__ import annotations
 
-import subprocess
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+
+from process_kit import (
+    Cancelled,
+    Capped,
+    CaptureFailed,
+    CommandSpec,
+    IncompleteCapture,
+    LeftRunning,
+    OwnedProcessGroup,
+    ProcessPolicy,
+    RawResult,
+    SpawnFailed,
+    StreamMode,
+    TimedOut,
+    left_running_of,
+    run,
+    stop_left_running,
+)
 
 from ...domain.enums import PermissionMode
-from ..process.output import End, wait_bounded
+from ..process.output import DRAIN_GRACE
 from .policy import filtered_env
 
 __all__ = [
     "BASH_OUTPUT_CAP",
     "DEFAULT_BASH_TIMEOUT",
     "ShellResult",
+    "left_running_of",
     "persistent_shell",
     "run_oneshot",
+    "stop_left_running",
 ]
 
 #: How long a shell command may run when the caller names no limit.
 DEFAULT_BASH_TIMEOUT = 300
 #: How many bytes of the child's stdout *and* stderr are kept, per stream.
 BASH_OUTPUT_CAP = 1_000_000
-#: How often a running command checks the deadline and the cancel flag.
-_POLL = 0.05
 
 
 @dataclass(frozen=True, slots=True)
 class ShellResult:
     stdout: str
     stderr: str
-    exit_code: int
+    exit_code: int | None = None
     timed_out: bool = False
     cancelled: bool = False
     truncated: bool = False
     #: The shell exited but a DESCENDANT kept the pipe; the text is a prefix.
     pipe_held: bool = False
+    #: The pipe could not be read (a read error, distinct from a cap or a held pipe).
+    capture_failed: bool = False
+    #: The shell never started at all.
+    spawn_failed: bool = False
+    #: Why the spawn failed, when it did.
+    spawn_error: str = ""
+    #: A child that refused to stop and is still owned by the caller.
+    left_running: LeftRunning | None = None
     #: The deadline that stopped it, for the message.
     timeout: int = 0
 
@@ -69,6 +84,8 @@ class ShellResult:
                 f"\n[bash: PARTIAL — timed out after {self.timeout}s, so the command "
                 "was killed; this is what it printed before that.]"
             )
+        elif self.spawn_failed:
+            footer = f"\n[bash: FAILED — could not start a shell: {self.spawn_error}]"
         out = ""
         if self.stdout:
             out += self.stdout
@@ -77,18 +94,16 @@ class ShellResult:
                 out += "\n"
             out += "[stderr]\n" + self.stderr
         if self.pipe_held:
-            # Not the cap: a process the command started outlived the shell and
-            # kept stdout open, so the read stopped at the grace limit.
-            # The unified footer shape (review R29 audit): `[<kind>: PARTIAL —`
-            # `…]`, so `_cap` recognises this one too and it survives a cut.
             out += (
                 "\n[bash: PARTIAL — a descendant of the command held stdout open "
                 "after it exited, so the capture stopped early.]"
             )
         elif self.truncated:
-            out += f"\n[bash: PARTIAL — output stopped at {BASH_OUTPUT_CAP} characters.]"
+            out += f"\n[bash: PARTIAL — output stopped at {BASH_OUTPUT_CAP} bytes.]"
+        elif self.capture_failed:
+            out += "\n[bash: PARTIAL — the output pipe could not be read.]"
         out += footer
-        if self.exit_code != 0 and not self.cancelled:
+        if self.exit_code is not None and self.exit_code != 0 and not self.cancelled:
             out += f"\n[exit code: {self.exit_code}]"
         return out or "(no output)"
 
@@ -102,23 +117,7 @@ def run_oneshot(
     cancelled: threading.Event | None = None,
 ) -> ShellResult:
     """One command in a fresh platform shell, killable as a group."""
-    argv = _shell_argv(command)
-    env = filtered_env(mode)
-    kwargs: dict[str, Any] = {"cwd": str(cwd)}
-    if env is not None:
-        kwargs["env"] = env
-    # Its own session, so one signal reaches the whole tree.
-    kwargs["start_new_session"] = True
-    try:
-        proc = subprocess.Popen(  # noqa: S603
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **kwargs,
-        )
-    except FileNotFoundError as exc:
-        raise ValueError(f"bash: could not start a shell: {exc}") from None
-    return _collect(proc, timeout=timeout, cancelled=cancelled)
+    return _run_shell(command, cwd=cwd, mode=mode, timeout=timeout, cancelled=cancelled)
 
 
 def persistent_shell(
@@ -136,30 +135,46 @@ def persistent_shell(
     shell is still a fresh process per call — nothing is left running between
     calls, and a cancelled call leaves no session behind.
     """
+    script = _persistent_command(command, cwd, state_dir)
+    return _run_shell(script, cwd=cwd, mode=mode, timeout=timeout, cancelled=cancelled)
+
+
+def _run_shell(
+    script: str,
+    *,
+    cwd: Path,
+    mode: PermissionMode,
+    timeout: int = DEFAULT_BASH_TIMEOUT,
+    cancelled: threading.Event | None = None,
+) -> ShellResult:
+    """One private execution helper shared by one-shot and persistent shells."""
     env = filtered_env(mode)
-    kwargs: dict[str, Any] = {"cwd": str(cwd)}
-    if env is not None:
-        kwargs["env"] = env
-    kwargs["start_new_session"] = True
-    try:
-        proc = subprocess.Popen(  # noqa: S603
-            _shell_argv(_persistent_command(command, cwd, state_dir)),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **kwargs,
-        )
-    except FileNotFoundError as exc:
-        raise ValueError(f"bash: could not start a shell: {exc}") from None
-    return _collect(proc, timeout=timeout, cancelled=cancelled)
-
-
-def _shell_argv(command: str) -> list[str]:
-    """The argv of one shell command: POSIX `sh`, always.
-
-    Linux-only is a stated platform model (README), so there is no PowerShell
-    branch to keep in step with this one.
-    """
-    return ["sh", "-c", command]
+    spec = CommandSpec("sh", ("-c", script), cwd=cwd, env=env)
+    policy = ProcessPolicy(
+        strategy=OwnedProcessGroup(drain_grace=DRAIN_GRACE),
+        timeout=_deadline(timeout),
+        streams=StreamMode.CAPTURED,
+        stdout_cap=BASH_OUTPUT_CAP,
+        stderr_cap=BASH_OUTPUT_CAP,
+    )
+    raw: RawResult = run(spec, policy, cancelled=cancelled, inherit_stdin=True)
+    outcome = raw.outcome
+    spawn_failed = isinstance(outcome, SpawnFailed)
+    spawn_error = outcome.message if spawn_failed else ""
+    return ShellResult(
+        stdout=raw.stdout.decode("utf-8", errors="replace"),
+        stderr=raw.stderr.decode("utf-8", errors="replace"),
+        exit_code=raw.returncode,
+        timed_out=isinstance(outcome, TimedOut),
+        cancelled=isinstance(outcome, Cancelled),
+        truncated=isinstance(outcome, Capped),
+        pipe_held=isinstance(outcome, IncompleteCapture),
+        capture_failed=isinstance(outcome, CaptureFailed),
+        spawn_failed=spawn_failed,
+        spawn_error=spawn_error,
+        left_running=raw.left_running,
+        timeout=timeout or 0,
+    )
 
 
 def _persistent_command(command: str, cwd: Path, state_dir: Path) -> str:
@@ -192,48 +207,6 @@ def _quote(path: Path) -> str:
     return "'" + str(path).replace("'", "'\\''") + "'"
 
 
-def _collect(
-    proc: subprocess.Popen[Any],
-    *,
-    timeout: int,
-    cancelled: threading.Event | None,
-) -> ShellResult:
-    """Wait for `proc` through the SHARED wait loop, and map it to the shell result.
-
-    This function used to be a second implementation of
-    `adapters/process/output.py`: its own drain, its own cap, its own copy of
-    `kill_tree` — and, fatally, an unbounded `out.join()`. A grandchild that
-    inherited the pipe kept it open after the shell exited, so the join waited
-    for an EOF that never came and `bash` hung for ever with the deadline
-    already passed (review P1.2). The child is still started here, because the
-    shell owns its argv and its filtered environment, but the waiting is not
-    shell-specific: `wait_bounded` bounds the drain, kills the tree and closes
-    the read ends, exactly as it does for git and ripgrep.
-    """
-    waited = wait_bounded(
-        proc, timeout=_deadline(timeout), cancelled=cancelled, cap=BASH_OUTPUT_CAP, poll=_POLL
-    )
-    return ShellResult(
-        stdout=waited.stdout,
-        stderr=waited.stderr,
-        exit_code=waited.returncode,
-        timed_out=waited.end is End.timed_out,
-        cancelled=waited.end is End.cancelled,
-        # `pipe_held` is a PARTIAL result too: the shell exited, but a
-        # descendant kept stdout open, so what was captured is only what
-        # arrived before the grace ran out. Reporting it without saying so
-        # reads as the command's complete answer (review R7).
-        # `truncated` means ONE thing: the byte cap was hit. A held pipe ends
-        # the read for a different reason and has its own field, so folding the
-        # two together would leave a caller unable to tell "the output was cut
-        # at 1 MB" from "a descendant outlived the shell". `render` reports
-        # both, each in its own words.
-        truncated=waited.end is End.capped,
-        pipe_held=waited.end is End.pipe_held,
-        timeout=timeout or 0,
-    )
-
-
 def _deadline(timeout: int) -> float | None:
     """This consumer's budget, in the library's words.
 
@@ -248,3 +221,7 @@ def _deadline(timeout: int) -> float | None:
     stays, no deadline.
     """
     return float(timeout) if timeout > 0 else None
+
+
+# Re-exported from the shared library for callers that need to stop a
+# child a run could not stop.

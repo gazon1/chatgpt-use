@@ -22,6 +22,7 @@ import contextvars
 import re
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -167,6 +168,13 @@ class ToolExecutor:
     _facade: Any = field(default=None, repr=False)
     #: The workspace's held root descriptor, opened on first use.
     _tree: Any = field(default=None, repr=False)
+    #: Processes a shell call could not stop; owned until close().
+    _left_running_handles: list[Any] = field(default_factory=list, repr=False)
+    _left_running_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    #: Shell calls currently running against this executor.
+    _active_shell_calls: int = field(default=0, repr=False)
+    #: Once set, no new shell call may start.
+    _closing: bool = field(default=False, repr=False)
 
     @classmethod
     def persistent(
@@ -439,26 +447,41 @@ class ToolExecutor:
             )
         self._approve(f"bash: run command: {command}")
         timeout = self.shell_timeout
-        if self.shell is None:
-            result = shell_tool.run_oneshot(
-                command,
-                cwd=self.cwd,
-                mode=self.permission_mode,
-                timeout=timeout,
-                cancelled=self._cancel,
-            )
-        else:
-            # Serialized: `cwd` and `env` are shared files, and two concurrent
-            # calls would overwrite each other's state.
-            with self.shell.lock:
-                result = shell_tool.persistent_shell(
+
+        self._begin_shell_call()
+        try:
+            if self.shell is None:
+                result = shell_tool.run_oneshot(
                     command,
                     cwd=self.cwd,
                     mode=self.permission_mode,
-                    state_dir=self.shell.state_dir,
                     timeout=timeout,
                     cancelled=self._cancel,
                 )
+            else:
+                # Serialized: `cwd` and `env` are shared files, and two concurrent
+                # calls would overwrite each other's state.
+                with self.shell.lock:
+                    result = shell_tool.persistent_shell(
+                        command,
+                        cwd=self.cwd,
+                        mode=self.permission_mode,
+                        state_dir=self.shell.state_dir,
+                        timeout=timeout,
+                        cancelled=self._cancel,
+                    )
+        except BaseException as exc:
+            handle = shell_tool.left_running_of(exc)
+            if handle is not None:
+                self._register_left_running(handle)
+            raise
+        finally:
+            self._end_shell_call()
+
+        if hasattr(result, "spawn_failed") and result.spawn_failed:
+            detail = result.spawn_error if hasattr(result, "spawn_error") else ""
+            raise ValueError(f"bash: could not start a shell: {detail}")
+
         reason = ""
         if result.truncated:
             reason = f"the output stopped at the {shell_tool.BASH_OUTPUT_CAP} byte cap"
@@ -468,12 +491,86 @@ class ToolExecutor:
             reason = f"the command timed out after {result.timeout}s"
         elif result.cancelled:
             reason = "the command was cancelled"
+        elif hasattr(result, "capture_failed") and result.capture_failed:
+            reason = "the output pipe could not be read"
+
+        if hasattr(result, "left_running") and result.left_running is not None:
+            handle = result.left_running
+            self._register_left_running(handle)
+            stopped = False
+            try:
+                stopped = shell_tool.stop_left_running(handle)
+            except Exception:
+                stopped = False
+            if stopped:
+                self._drop_left_running(handle)
+            else:
+                reason = "a child process could not be stopped"
         return _Facts(
             result.render(),
             "exec",
             complete=not reason,
             partial_reason=reason,
         )
+
+    def _stop_handles(self, handles: list[Any]) -> list[Any]:
+        remaining: list[Any] = []
+        for handle in handles:
+            try:
+                if not shell_tool.stop_left_running(handle):
+                    remaining.append(handle)
+            except Exception:
+                remaining.append(handle)
+        return remaining
+
+    def _register_left_running(self, handle: Any) -> None:
+        with self._left_running_lock:
+            self._left_running_handles.append(handle)
+
+    def _drop_left_running(self, handle: Any) -> None:
+        with self._left_running_lock:
+            for index in range(len(self._left_running_handles) - 1, -1, -1):
+                if self._left_running_handles[index] is handle:
+                    del self._left_running_handles[index]
+                    return
+
+    def _resolve_left_running(self) -> None:
+        with self._left_running_lock:
+            remaining = self._stop_handles(list(self._left_running_handles))
+            self._left_running_handles = remaining
+            if remaining:
+                raise RuntimeError("bash: a previously un-stopped process is still running")
+
+    def _begin_shell_call(self) -> None:
+        with self._left_running_lock:
+            if self._closing:
+                raise RuntimeError("bash: executor is closed")
+            remaining = self._stop_handles(list(self._left_running_handles))
+            self._left_running_handles = remaining
+            if remaining:
+                raise RuntimeError("bash: a previously un-stopped process is still running")
+            self._active_shell_calls += 1
+
+    def _end_shell_call(self) -> None:
+        with self._left_running_lock:
+            if self._active_shell_calls > 0:
+                self._active_shell_calls -= 1
+
+    def close(self) -> bool:
+        with self._left_running_lock:
+            self._closing = True
+        deadline = time.monotonic() + 5.0
+        while True:
+            with self._left_running_lock:
+                active = self._active_shell_calls
+            if active == 0 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        with self._left_running_lock:
+            remaining = self._stop_handles(list(self._left_running_handles))
+            self._left_running_handles = remaining
+            active = self._active_shell_calls
+            return active == 0 and not remaining
 
     # -- git -----------------------------------------------------------------
 
