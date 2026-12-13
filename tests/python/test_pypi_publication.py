@@ -195,6 +195,24 @@ def test_the_release_rewrites_the_metadata_and_checks_the_artifact() -> None:
     assert rewrite < build < check, "the rewrite, the build and the check are out of order"
 
 
+def test_the_release_checks_the_dependency_before_it_publishes() -> None:
+    """The dependency is checked BEFORE the upload, not after it.
+
+    The `verify` job runs after the upload, so it cannot keep an
+    uninstallable artifact off the index: it can only report a release that
+    already happened. The check that keeps the index clean has to be in the
+    publish job, and it has to run before `uv publish` - and it has to be
+    the dependency itself, installed and imported, not a name in a file.
+    """
+    text = WORKFLOW.read_text(encoding="utf-8")
+    dependency = text.find("gazon-process-kit==0.3.0")
+    publish = text.find("uv publish")
+    assert dependency != -1, "the release does not check the dependency it publishes with"
+    assert publish != -1, "the release does not publish"
+    assert dependency < publish, "the dependency is checked after the upload"
+    assert "import process_kit" in text, "the dependency is not proved to be usable"
+
+
 def test_the_published_metadata_is_not_built_from_a_range() -> None:
     """The dependency the index serves is pinned by version, not by range."""
     project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))

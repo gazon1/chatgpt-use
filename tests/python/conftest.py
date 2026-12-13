@@ -191,6 +191,86 @@ def wait_for_file() -> Callable[..., None]:
     return wait
 
 
+def _state_of(pid: int) -> str:
+    """The state of a process: 'running', 'zombie' or 'gone'.
+
+    A pid that still answers does NOT say that the process is running: a
+    zombie answers too, and a zombie has stopped. So the kernel's own view
+    is asked, and the state letter is read from it.
+
+    `/proc` is the only place that tells a zombie from a live process, so
+    it is read HERE, where the difference matters, and not spread over the
+    tests. Where there is no `/proc`, the pid is asked instead: a pid the
+    kernel still knows is a process that is still there.
+    """
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.parent.is_dir():
+        try:
+            data = stat.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "gone"
+        try:
+            fields = data[data.rindex(")") + 1 :].split()
+        except ValueError:
+            return "gone"
+        if not fields:
+            return "gone"
+        return "zombie" if fields[0] == "Z" else "running"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "gone"
+    except OSError:
+        return "gone"
+    return "running"
+
+
+@pytest.fixture
+def stopped_process() -> Callable[..., tuple[bool, str]]:
+    """Did a process stop? The operating system says so, not a guess.
+
+    A file that stops growing proves nothing: the operating system may
+    deschedule a live process for exactly the moment the test looks, and
+    the test would take the pause for the end of the work. So the PROCESS
+    is the judge - a pid the kernel still knows is a process that is still
+    there, and a ZOMBIE has stopped running even though nobody read its
+    exit status yet.
+
+    The heartbeat is the second witness, and it is only asked for when the
+    test wants it: a process that is gone cannot write any more, so a
+    heartbeat that still grows after the process is gone is a fact worth
+    failing on.
+
+    The answer is (stopped, diagnostics). The diagnostics name the pid and
+    the last state that was seen, so a failure says what it saw.
+    """
+
+    def stopped(
+        pid: int, *, beat: Path | None = None, timeout: float = 20.0, settle: float = 0.3
+    ) -> tuple[bool, str]:
+        deadline = time.monotonic() + timeout
+        state = "unknown"
+        while True:
+            state = _state_of(pid)
+            if state in {"gone", "zombie"}:
+                break
+            if time.monotonic() > deadline:
+                return False, f"pid {pid} is still {state}"
+            time.sleep(0.05)
+        if beat is None:
+            return True, f"pid {pid} is {state}"
+        size = beat.stat().st_size if beat.exists() else 0
+        while time.monotonic() < deadline:
+            time.sleep(settle)
+            current = beat.stat().st_size if beat.exists() else 0
+            if current == size:
+                return True, f"pid {pid} is {state}"
+            size = current
+        return False, f"pid {pid} is {state}, but its heartbeat still grows ({size} bytes)"
+
+    return stopped
+
+
 @pytest.fixture
 def child() -> Iterator[Callable[..., subprocess.Popen[Any]]]:
     """A child process whose pipes are closed when the test ends.

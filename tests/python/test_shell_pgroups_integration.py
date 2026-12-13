@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 import threading
-import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -16,24 +16,6 @@ import pytest
 from chatgpt_use.adapters.tools import shell as shell_tool
 from chatgpt_use.adapters.tools.executor import ToolExecutor
 from chatgpt_use.domain.enums import PermissionMode
-
-
-def _stopped_writing(beat: Path, *, settle: float = 0.3, timeout: float = 30.0) -> bool:
-    """Did the child stop working? Its heartbeat does not grow any more.
-
-    A heartbeat that is still growing is a child that is still doing what
-    it was told to do, and that is the proof that matters: a zombie is not
-    a proof that anything stopped, and neither is the absence of an exit
-    status.
-    """
-    deadline = time.monotonic() + timeout
-    while True:
-        size = beat.stat().st_size
-        time.sleep(settle)
-        if beat.stat().st_size == size:
-            return True
-        if time.monotonic() > deadline:
-            return False
 
 
 def test_normal_exit_and_streams(tmp_path: Path) -> None:
@@ -157,7 +139,7 @@ def test_unlimited_timeout(tmp_path: Path) -> None:
     assert "done" in result.stdout
 
 
-def test_held_pipe(tmp_path: Path) -> None:
+def test_held_pipe(tmp_path: Path, stopped_process: Callable[..., tuple[bool, str]]) -> None:
     """A descendant that holds the pipe is a partial capture, and it is stopped.
 
     The descendant says when it is ready, so the shell does not exit before
@@ -167,8 +149,12 @@ def test_held_pipe(tmp_path: Path) -> None:
     for. So a pid file that exists means the heartbeat file exists and has
     content - the test never has to ask about a file that may not be there.
 
-    The proof that it was STOPPED is its heartbeat: a process that is still
-    working keeps writing, and one that is gone does not.
+    The proof that it was STOPPED is the PROCESS: a pid the kernel still
+    knows is a process that is still there. The heartbeat is the second
+    witness - a process that is gone cannot write any more - but it is not
+    the judge on its own: a heartbeat that pauses for a moment is a live
+    process that the operating system descheduled, not a process that
+    stopped.
     """
     pid_file = tmp_path / "pid"
     beat_file = tmp_path / "beat"
@@ -197,8 +183,10 @@ def test_held_pipe(tmp_path: Path) -> None:
         # The handshake: the heartbeat file exists and has content, because
         # the descendant writes to it before it writes the pid file.
         assert beat_file.stat().st_size > 0, "the descendant never started"
-        # The descendant was stopped: its heartbeat does not grow any more.
-        assert _stopped_writing(beat_file), "the descendant is still working"
+        # The descendant was stopped: the kernel does not know it any more,
+        # and its heartbeat has stopped growing.
+        stopped, diagnostics = stopped_process(pid, beat=beat_file)
+        assert stopped, f"the descendant is still working: {diagnostics}"
     finally:
         # The test cleans up after itself, so a defect does not leave a
         # process behind. The assertions above are what judge the library:
