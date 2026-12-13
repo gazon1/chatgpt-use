@@ -496,16 +496,22 @@ def test_a_cancelled_call_stops_its_child(tmp_path: Path) -> None:
     beat, command = _heartbeat(tmp_path)
     cancelled = threading.Event()
     outcome: dict[str, Any] = {}
+    failures: list[BaseException] = []
 
     def worker() -> None:
-        outcome["result"] = executor.execute("bash", {"command": command}, cancelled=cancelled)
+        try:
+            outcome["result"] = executor.execute("bash", {"command": command}, cancelled=cancelled)
+        except BaseException as exc:  # the failure belongs to the test thread
+            failures.append(exc)
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
     assert _started(beat), "the child never started"
     cancelled.set()
     thread.join(60)
-    assert not thread.is_alive()
+    assert not thread.is_alive(), "the call did not finish"
+    assert not failures, f"the call raised: {failures[0]!r}"
+    assert "result" in outcome, "the call answered nothing"
     result = outcome["result"]
     assert result.partial_reason == "the command was cancelled", result.partial_reason
     assert _stopped(beat), "the child is still working after the cancellation"
