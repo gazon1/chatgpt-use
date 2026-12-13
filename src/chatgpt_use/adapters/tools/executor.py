@@ -153,6 +153,12 @@ class _ShellSession:
 #: How long `close()` waits for the shell calls in flight to finish.
 CLOSE_TIMEOUT = 5.0
 
+#: How long a shell call waits for a process an EARLIER call could not stop.
+#:
+#: The wait is bounded: a process that refuses every stop is a failure of
+#: the call that wanted to start, not a reason to hang for ever.
+OWNERSHIP_TIMEOUT = 2.0
+
 
 @dataclass(slots=True)
 class _ShellLifecycle:
@@ -197,16 +203,42 @@ class _ShellLifecycle:
                 raise RuntimeError("bash: executor is closed")
             self.active += 1
         try:
-            remaining = self.stop_owned()
+            self._resolve_ownership()
         except BaseException:
             self.end()
             raise
-        if remaining:
-            # A process the executor could not stop is NOT bypassed by the
-            # next call: the call is refused instead, so the ownership is
-            # resolved (or reported) before anything else runs.
-            self.end()
-            raise RuntimeError("bash: a previously un-stopped process is still running")
+
+    def _resolve_ownership(self) -> None:
+        """Refuse to start beside a process the executor still owns.
+
+        A process the executor could not stop is NOT bypassed by the next
+        call: the call is refused instead, so the ownership is resolved (or
+        reported) before anything else runs.
+
+        The REGISTRY is asked, and not a snapshot of it: a process may be
+        registered by another call WHILE this preflight runs - that call
+        registers its handle before it stops it - and a preflight that
+        concluded from its own snapshot that everything was handled would
+        let this call start beside a process it knows nothing about.
+
+        So the wait is for the OTHER call to finish its own stop: the
+        registry is asked again, and the wait ends as soon as it is empty.
+        It is bounded, because a process that nobody can stop must not hold
+        every later call for ever.
+        """
+        deadline = time.monotonic() + OWNERSHIP_TIMEOUT
+        while True:
+            self.stop_owned()
+            with self.condition:
+                if not self.owned:
+                    return
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise RuntimeError("bash: a previously un-stopped process is still running")
+                # The condition is notified when a handle is registered and
+                # when one is given back, so the wait ends with the news
+                # and not with a poll.
+                self.condition.wait(timeout=left)
 
     def end(self) -> None:
         """Give the slot back: the call and everything it owned are handled."""

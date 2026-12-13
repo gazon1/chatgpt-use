@@ -18,6 +18,24 @@ from chatgpt_use.adapters.tools.executor import ToolExecutor
 from chatgpt_use.domain.enums import PermissionMode
 
 
+def _stopped_writing(beat: Path, *, settle: float = 0.3, timeout: float = 30.0) -> bool:
+    """Did the child stop working? Its heartbeat does not grow any more.
+
+    A heartbeat that is still growing is a child that is still doing what
+    it was told to do, and that is the proof that matters: a zombie is not
+    a proof that anything stopped, and neither is the absence of an exit
+    status.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        size = beat.stat().st_size
+        time.sleep(settle)
+        if beat.stat().st_size == size:
+            return True
+        if time.monotonic() > deadline:
+            return False
+
+
 def test_normal_exit_and_streams(tmp_path: Path) -> None:
     result = shell_tool.run_oneshot(
         "printf out; printf err >&2; exit 7",
@@ -143,18 +161,25 @@ def test_held_pipe(tmp_path: Path) -> None:
     """A descendant that holds the pipe is a partial capture, and it is stopped.
 
     The descendant says when it is ready, so the shell does not exit before
-    the pipe is held by a process that is certainly running. The proof that
-    it was STOPPED is its heartbeat: a process that is still working keeps
-    writing, and one that is gone does not.
+    the pipe is held by a process that is certainly running. The READINESS
+    is a handshake and not a guess: the descendant opens its heartbeat
+    file, writes to it, and only THEN writes the pid file the shell waits
+    for. So a pid file that exists means the heartbeat file exists and has
+    content - the test never has to ask about a file that may not be there.
+
+    The proof that it was STOPPED is its heartbeat: a process that is still
+    working keeps writing, and one that is gone does not.
     """
     pid_file = tmp_path / "pid"
     beat_file = tmp_path / "beat"
     script = tmp_path / "hold.py"
     script.write_text(
         "import os, time\n"
-        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
-        "os.write(1, b'x')\n"
         f"beat = open({str(beat_file)!r}, 'a')\n"
+        "beat.write('x')\n"
+        "beat.flush()\n"
+        "os.write(1, b'x')\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
         "while True:\n"
         "    beat.write('x')\n"
         "    beat.flush()\n"
@@ -169,10 +194,11 @@ def test_held_pipe(tmp_path: Path) -> None:
         assert result.pipe_held is True
         assert result.stdout == "x"
         pid = int(pid_file.read_text())
+        # The handshake: the heartbeat file exists and has content, because
+        # the descendant writes to it before it writes the pid file.
+        assert beat_file.stat().st_size > 0, "the descendant never started"
         # The descendant was stopped: its heartbeat does not grow any more.
-        settled = beat_file.stat().st_size
-        time.sleep(0.3)
-        assert beat_file.stat().st_size == settled, "the descendant is still working"
+        assert _stopped_writing(beat_file), "the descendant is still working"
     finally:
         # The test cleans up after itself, so a defect does not leave a
         # process behind. The assertions above are what judge the library:

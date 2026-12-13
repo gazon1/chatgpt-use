@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import subprocess
+import sys
 import tomllib
 import zipfile
 from pathlib import Path
@@ -68,6 +70,32 @@ def test_the_development_tree_pins_the_shared_library_by_hash() -> None:
     assert match.group("hash") in lock, "the lockfile does not record the pinned hash"
 
 
+def test_the_pin_names_the_distribution_of_the_artifact_it_points_at() -> None:
+    """The requirement and the wheel have to be the same distribution.
+
+    A direct reference names a distribution AND an artifact, and the file
+    name of the wheel says which distribution and which version that
+    artifact is. A pin that names one and points at the other installs
+    something else, and the hash would not save it.
+    """
+    script = _script()
+    script.check_pin(PYPROJECT.read_text(encoding="utf-8"))
+    match = _DIRECT_REFERENCE.search(PYPROJECT.read_text(encoding="utf-8"))
+    assert match is not None
+    filename = match.group("url").rsplit("/", 1)[-1]
+    assert filename.startswith("process_kit-"), filename
+    assert script.normalize("process-kit") == script.normalize("process_kit")
+
+
+def test_a_pin_that_names_another_distribution_is_refused() -> None:
+    """A pin that points at the wheel of another distribution is refused."""
+    script = _script()
+    text = PYPROJECT.read_text(encoding="utf-8").replace('"process-kit @ ', '"stranger-kit @ ', 1)
+    with pytest.raises(SystemExit) as failure:
+        script.check_pin(text)
+    assert "names stranger-kit" in str(failure.value), str(failure.value)
+
+
 def test_the_published_metadata_names_the_distribution_the_index_serves() -> None:
     """The rewritten requirement is a plain, exact requirement."""
     script = _script()
@@ -108,6 +136,44 @@ def test_a_wheel_that_names_the_distribution_is_accepted(tmp_path: Path) -> None
     assert script.requirements_of(wheel) == [script.PUBLISHED_REQUIREMENT]
 
 
+def test_a_wheel_that_declares_the_library_twice_is_refused(tmp_path: Path) -> None:
+    """One dependency, declared once: a duplicate is a different install."""
+    script = _script()
+    wheel = _wheel(
+        tmp_path / "chatgpt_use-0.0.0-py3-none-any.whl",
+        [script.PUBLISHED_REQUIREMENT, script.PUBLISHED_REQUIREMENT],
+    )
+    with pytest.raises(SystemExit) as failure:
+        script.check_wheel(wheel)
+    assert "2 times" in str(failure.value), str(failure.value)
+
+
+def test_a_wheel_that_names_the_library_by_its_pinned_name_is_refused(
+    tmp_path: Path,
+) -> None:
+    """The published metadata names the distribution the index serves."""
+    script = _script()
+    wheel = _wheel(
+        tmp_path / "chatgpt_use-0.0.0-py3-none-any.whl",
+        [f"{script.PINNED_NAME}=={script.VERSION}"],
+    )
+    with pytest.raises(SystemExit) as failure:
+        script.check_wheel(wheel)
+    assert script.PUBLISHED_REQUIREMENT in str(failure.value), str(failure.value)
+
+
+def test_a_wheel_that_pins_another_version_is_refused(tmp_path: Path) -> None:
+    """The published metadata pins one version, and it is this one."""
+    script = _script()
+    wheel = _wheel(
+        tmp_path / "chatgpt_use-0.0.0-py3-none-any.whl",
+        [f"{script.DISTRIBUTION}==0.2.0"],
+    )
+    with pytest.raises(SystemExit) as failure:
+        script.check_wheel(wheel)
+    assert script.PUBLISHED_REQUIREMENT in str(failure.value), str(failure.value)
+
+
 def test_a_wheel_without_the_shared_library_is_refused(tmp_path: Path) -> None:
     """A wheel that dropped the library would install without it."""
     script = _script()
@@ -136,3 +202,27 @@ def test_the_published_metadata_is_not_built_from_a_range() -> None:
     pinned = [item for item in dependencies if item.startswith("process-kit @")]
     assert len(pinned) == 1, "the shared library is not pinned exactly once"
     assert "#sha256=" in pinned[0]
+
+
+def test_the_rewrite_does_not_touch_the_developers_checkout(tmp_path: Path) -> None:
+    """The rewrite happens in the disposable checkout of the release.
+
+    The tree that is developed and tested keeps the pinned artifact: the
+    tests run against exactly the wheel the pin names, and a rewrite here
+    would break that.
+    """
+    before = PYPROJECT.read_text(encoding="utf-8")
+    copy = tmp_path / "pyproject.toml"
+    copy.write_text(before, encoding="utf-8")
+    finished = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "prepare-pypi-build.py"), str(copy)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert finished.returncode == 0, finished.stderr
+    assert PYPROJECT.read_text(encoding="utf-8") == before, "the checkout was rewritten"
+    rewritten = copy.read_text(encoding="utf-8")
+    assert _script().PUBLISHED_REQUIREMENT in rewritten
+    assert " @ " not in rewritten, "a direct reference survived the rewrite"

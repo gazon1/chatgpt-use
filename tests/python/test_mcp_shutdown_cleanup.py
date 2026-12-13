@@ -26,12 +26,15 @@ from chatgpt_use.adapters.tools.catalog import catalog_for_profile
 class _FakeExecutor:
     """An executor that says whether it could stop what it owns."""
 
-    def __init__(self, closes: bool = True) -> None:
+    def __init__(self, closes: bool = True, error: BaseException | None = None) -> None:
         self.closes = closes
+        self.error = error
         self.closes_seen = 0
 
     def close(self) -> bool:
         self.closes_seen += 1
+        if self.error is not None:
+            raise self.error
         return self.closes
 
     def execute(self, name: str, arguments: dict[str, Any], **kwargs: Any) -> Any:
@@ -42,15 +45,26 @@ class _FakeExecutor:
 class _FakeActiveCalls:
     """The calls in flight: they are cancelled, and the drain may fail."""
 
-    def __init__(self, drained: bool = True) -> None:
+    def __init__(
+        self,
+        drained: bool = True,
+        cancel_error: BaseException | None = None,
+        drain_error: BaseException | None = None,
+    ) -> None:
         self.drained = drained
+        self.cancel_error = cancel_error
+        self.drain_error = drain_error
         self.cancelled = 0
 
     def cancel_all(self) -> None:
         self.cancelled += 1
+        if self.cancel_error is not None:
+            raise self.cancel_error
 
     async def drain(self, timeout: float) -> bool:
         del timeout
+        if self.drain_error is not None:
+            raise self.drain_error
         return self.drained
 
     def add(self, cancelled: Any, task: Any) -> int | None:
@@ -204,4 +218,124 @@ def test_a_clean_shutdown_reports_nothing(tmp_path: Path, monkeypatch: pytest.Mo
     )
     assert executor.closes_seen == 1
     assert registry.registered, "the task was never registered"
+    assert registry.unregistered, "the task is still registered"
+
+
+def test_a_cancellation_that_raised_does_not_skip_the_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stage that raised does not skip the stages after it.
+
+    The executor owns the children, so it is closed whatever the stage
+    before it did.
+    """
+    executor = _FakeExecutor()
+    calls = _FakeActiveCalls(cancel_error=RuntimeError("the flag could not be set"))
+    registry = _RecordingRegistry()
+    with pytest.raises(RuntimeError) as failure:
+        _serve(
+            monkeypatch,
+            tmp_path,
+            server=_FakeServer(),
+            executor=executor,
+            calls=calls,
+            registry=registry,
+        )
+    assert executor.closes_seen == 1, "the executor was not closed"
+    assert registry.unregistered, "the task is still registered"
+    assert "could not be cancelled" in str(failure.value), str(failure.value)
+
+
+def test_a_drain_that_raised_does_not_skip_the_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The drain is one stage of the shutdown, not the whole of it."""
+    executor = _FakeExecutor()
+    calls = _FakeActiveCalls(drain_error=RuntimeError("the drain broke"))
+    registry = _RecordingRegistry()
+    with pytest.raises(RuntimeError) as failure:
+        _serve(
+            monkeypatch,
+            tmp_path,
+            server=_FakeServer(),
+            executor=executor,
+            calls=calls,
+            registry=registry,
+        )
+    assert executor.closes_seen == 1, "the executor was not closed"
+    assert registry.unregistered, "the task is still registered"
+    assert "did not finish" in str(failure.value), str(failure.value)
+
+
+def test_a_drain_that_did_not_finish_still_closes_the_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drain that did not finish is not a clean shutdown."""
+    executor = _FakeExecutor()
+    calls = _FakeActiveCalls(drained=False)
+    registry = _RecordingRegistry()
+    with pytest.raises(RuntimeError, match="did not finish"):
+        _serve(
+            monkeypatch,
+            tmp_path,
+            server=_FakeServer(),
+            executor=executor,
+            calls=calls,
+            registry=registry,
+        )
+    assert executor.closes_seen == 1, "the executor was not closed"
+    assert registry.unregistered, "the task is still registered"
+
+
+def test_every_failure_of_the_shutdown_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two stages that failed are both named.
+
+    A report that names only the first failure hides the second one: whoever
+    reads it fixes the first thing and finds the second waiting.
+    """
+    executor = _FakeExecutor(error=RuntimeError("the executor broke"))
+    calls = _FakeActiveCalls(drained=False)
+    registry = _RecordingRegistry()
+    with pytest.raises(RuntimeError) as failure:
+        _serve(
+            monkeypatch,
+            tmp_path,
+            server=_FakeServer(),
+            executor=executor,
+            calls=calls,
+            registry=registry,
+        )
+    message = str(failure.value)
+    assert "did not finish" in message, message
+    assert "could not stop all processes" in message, message
+    assert "the executor broke" in message, message
+    assert executor.closes_seen == 1, "the executor was not closed"
+    assert registry.unregistered, "the task is still registered"
+
+
+def test_the_failure_of_the_cleanup_does_not_hide_the_error_of_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The error that stopped the server is the error the caller is told about.
+
+    The cleanup failures are said BESIDE it, so neither of the two is lost.
+    """
+    executor = _FakeExecutor(closes=False)
+    calls = _FakeActiveCalls(drained=False)
+    registry = _RecordingRegistry()
+    with pytest.raises(RuntimeError) as failure:
+        _serve(
+            monkeypatch,
+            tmp_path,
+            server=_FakeServer(error=RuntimeError("the server stopped")),
+            executor=executor,
+            calls=calls,
+            registry=registry,
+        )
+    assert "the server stopped" in str(failure.value), str(failure.value)
+    notes = getattr(failure.value, "__notes__", [])
+    assert any("could not stop all processes" in note for note in notes), notes
+    assert executor.closes_seen == 1, "the executor was not closed"
     assert registry.unregistered, "the task is still registered"

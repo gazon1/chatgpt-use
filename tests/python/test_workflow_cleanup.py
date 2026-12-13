@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +22,7 @@ import pytest
 
 from chatgpt_use.adapters.tools import worktree
 from chatgpt_use.application import workflows
+from chatgpt_use.application.cleanup import unclosed_executors
 from chatgpt_use.application.requests import ReviewRequest, RunRequest
 from chatgpt_use.domain.errors import ErrorKind, RequestStatus
 from chatgpt_use.domain.packets import ToolOutcome
@@ -214,6 +217,66 @@ def test_the_cleanup_failure_does_not_hide_the_failure_of_the_run(tmp_path: Path
     assert "could not stop all processes" in outcome.error.message, outcome.error.message
 
 
+def test_the_executor_is_closed_when_the_specs_could_not_be_built(tmp_path: Path) -> None:
+    """A preparation that raises still closes what it created.
+
+    The executor exists before the catalog of the profile is built, so a
+    preparation that raises would leave it open - and an executor nobody
+    closed owns processes nobody stops.
+    """
+    executor = _Executor()
+
+    def broken_specs(profile: str) -> list[dict[str, Any]]:
+        del profile
+        raise RuntimeError("the catalog could not be built")
+
+    outcome = asyncio.run(
+        workflows.run_run(
+            RunRequest(task="do it", cwd=tmp_path),
+            channel_factory=lambda _options: _Channel(_Turn(["done"])),
+            tool_executor=lambda **_kw: executor,
+            specs_for_profile=broken_specs,
+            say=lambda _line: None,
+        )
+    )
+    assert outcome.status is RequestStatus.failed
+    assert executor.closes_seen == 1, "the executor was not closed exactly once"
+
+
+class _StubbornExecutor(_Executor):
+    """An executor whose process refuses the first stops.
+
+    The process is a REAL child: what is under test is the workflow's
+    handling of an executor that could not stop it, and that handling has
+    to end with the process really gone.
+    """
+
+    def __init__(self, failures: int) -> None:
+        super().__init__(closes=True)
+        self.failures = failures
+        self.child = subprocess.Popen(
+            [sys.executable, "-c", "import time\nwhile True:\n    time.sleep(0.05)\n"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def close(self) -> bool:
+        self.closes_seen += 1
+        if self.closes_seen <= self.failures:
+            # The stop did not take: the process is still running.
+            return False
+        if self.child.poll() is None:
+            self.child.kill()
+            self.child.wait(timeout=30)
+        return True
+
+    def stop(self) -> None:
+        """End the child, whatever the workflow did with the executor."""
+        if self.child.poll() is None:
+            self.child.kill()
+            self.child.wait(timeout=30)
+
+
 # -- review ------------------------------------------------------------------
 
 
@@ -317,3 +380,54 @@ def test_the_review_keeps_the_payload_of_a_dry_run_over_a_failed_cleanup(
     assert outcome.error is not None
     assert outcome.error.kind is ErrorKind.error
     assert outcome.text == "the review", "the payload of the review is still the payload"
+
+
+def test_a_close_that_failed_once_is_tried_again_and_the_process_stops(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A close that could not stop the process is tried again.
+
+    A stop that did not take is not the end of the story: the process may
+    be gone by the next attempt, and the review that could not close its
+    executor must not report a clean run over a process that is still
+    running. The process here is a REAL child, and it is really gone.
+    """
+    executor = _StubbornExecutor(failures=1)
+    workspace = _Workspace()
+    try:
+        outcome = _review(repo, executor, workspace, monkeypatch)
+        assert outcome.status is RequestStatus.completed, outcome.error
+        assert executor.closes_seen >= 2, "the close was not tried again"
+        assert executor.child.poll() is not None, "the process is still running"
+    finally:
+        executor.stop()
+
+
+def test_an_executor_that_could_not_be_closed_is_not_left_without_an_owner(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process nobody could stop keeps an owner that can still stop it.
+
+    The close of the review does not make the process go away, and the
+    executor is the only thing that can stop it. So the executor is not
+    forgotten: it is kept by the owner of the leftovers, and the outcome
+    says honestly that the cleanup did not finish.
+    """
+    executor = _StubbornExecutor(failures=workflows.CLOSE_ATTEMPTS)
+    workspace = _Workspace()
+    before = unclosed_executors().pending
+    try:
+        outcome = _review(repo, executor, workspace, monkeypatch)
+        assert outcome.status is RequestStatus.failed
+        assert outcome.error is not None
+        assert "could not stop all processes" in outcome.error.message, outcome.error.message
+        assert executor.child.poll() is None, "the process is not running any more"
+        # The executor was not forgotten: the owner of the leftovers has it.
+        assert unclosed_executors().pending == before + 1, "the owner does not have the executor"
+
+        # And the owner can still stop what it owns.
+        unclosed_executors().close_all()
+        assert executor.child.poll() is not None, "the process is still running"
+        assert unclosed_executors().pending == before, "the owner kept a closed executor"
+    finally:
+        executor.stop()

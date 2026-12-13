@@ -39,6 +39,9 @@ from pathlib import Path
 #: `process_kit` and does not change (ADR 0010); this is the name the
 #: distribution is published under (ADR 0012).
 DISTRIBUTION = "gazon-process-kit"
+#: The name of the PINNED artifact's own distribution: the wheel that is
+#: downloaded and hashed is the wheel of `process-kit`.
+PINNED_NAME = "process-kit"
 #: The version, exact: a range would make the behaviour of an installation a
 #: function of the day it was installed.
 VERSION = "0.3.0"
@@ -47,7 +50,43 @@ PUBLISHED_REQUIREMENT = f"{DISTRIBUTION}=={VERSION}"
 
 #: The pinned direct reference in the development tree: the requirement that
 #: names the artifact, by URL and by hash.
-DIRECT_REFERENCE = re.compile(r'"process-kit @ [^"]+"')
+DIRECT_REFERENCE = re.compile(
+    r'"(?P<name>[A-Za-z0-9._-]+) @ (?P<url>[^"#]+)(?:#sha256=(?P<hash>[0-9a-f]{64}))?"'
+)
+
+#: The file name of a wheel says which distribution and which version it is.
+WHEEL_NAME = re.compile(r"^(?P<name>[A-Za-z0-9_.]+)-(?P<version>[0-9][A-Za-z0-9.]*?)(-\d[^-]*)?-")
+
+#: The name of a requirement, as an index compares names.
+REQUIREMENT_NAME = re.compile(r"^\s*(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def normalize(name: str) -> str:
+    """The name of a distribution, the way an index compares names.
+
+    `process_kit`, `process-kit` and `Process.Kit` are one distribution:
+    the name is compared with the runs of `-`, `_` and `.` folded into one
+    `-` and the case folded away.
+    """
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def requirement_name(requirement: str) -> str:
+    """The distribution a requirement names."""
+    found = REQUIREMENT_NAME.match(requirement)
+    return normalize(found.group("name")) if found else ""
+
+
+def requirement_version(requirement: str) -> str:
+    """The version a requirement pins, or an empty string.
+
+    Only an EXACT pin counts: a range is a different promise, and the
+    published metadata promises one version.
+    """
+    base = requirement.split(";", 1)[0].strip()
+    if "==" not in base:
+        return ""
+    return base.split("==", 1)[1].strip()
 
 
 def rewrite(text: str) -> str:
@@ -69,7 +108,47 @@ def rewrite(text: str) -> str:
             f"error: {len(found)} requirements on the shared library were found; "
             "the script rewrites exactly one"
         )
+    check_pin(text)
     return DIRECT_REFERENCE.sub(f'"{PUBLISHED_REQUIREMENT}"', text)
+
+
+def check_pin(text: str) -> None:
+    """The pinned artifact must be the one the requirement names.
+
+    A direct reference names a distribution AND an artifact: the file name
+    of the wheel says which distribution and which version that artifact
+    is. So the two have to agree - a pin that names one distribution and
+    points at the wheel of another installs something else, and the hash
+    would not save it.
+    """
+    found = DIRECT_REFERENCE.findall(text)
+    if len(found) != 1:
+        raise SystemExit(
+            f"error: {len(found)} pinned references on the shared library were found; "
+            "there is exactly one"
+        )
+    name, url, digest = found[0]
+    filename = url.rsplit("/", 1)[-1]
+    match = WHEEL_NAME.match(filename)
+    if match is None:
+        raise SystemExit(
+            f"error: the pinned artifact is not a wheel this script can read: {filename}"
+        )
+    if normalize(match.group("name")) != normalize(name):
+        raise SystemExit(
+            f"error: the requirement names {name}, and the pinned artifact is {filename}; "
+            "the pin has to name the distribution the artifact belongs to"
+        )
+    if match.group("version") != VERSION:
+        raise SystemExit(
+            f"error: the pinned artifact is {filename}, and the published requirement is "
+            f"{PUBLISHED_REQUIREMENT}; the versions have to be the same"
+        )
+    if not digest:
+        raise SystemExit(
+            f"error: the pinned artifact {filename} is not pinned by its hash; "
+            "the artifact has to be the one the tree was tested against"
+        )
 
 
 def requirements_of(wheel: Path) -> list[str]:
@@ -91,7 +170,10 @@ def check_wheel(wheel: Path) -> None:
 
     The index serves a wheel only if its metadata declares no direct
     dependency, and the dependency on the shared library must be the one the
-    index can serve.
+    index can serve - EXACTLY one requirement, under the published name,
+    at the published version. A wheel that declares the library twice, or
+    under another name, or at another version, installs something else than
+    the tree was tested against.
     """
     requirements = requirements_of(wheel)
     direct = [item for item in requirements if " @ " in item]
@@ -100,10 +182,28 @@ def check_wheel(wheel: Path) -> None:
             f"error: {wheel} declares a direct dependency: {direct[0]}; "
             "the index refuses to serve such an artifact"
         )
-    if PUBLISHED_REQUIREMENT not in requirements:
+    shared = [
+        item
+        for item in requirements
+        if requirement_name(item) in {normalize(DISTRIBUTION), normalize(PINNED_NAME)}
+    ]
+    if not shared:
         raise SystemExit(
             f"error: {wheel} does not require {PUBLISHED_REQUIREMENT}; "
             "the shared library is missing from the published metadata"
+        )
+    if len(shared) > 1:
+        raise SystemExit(
+            f"error: {wheel} requires the shared library {len(shared)} times: {shared}; "
+            f"the published metadata requires it exactly once, as {PUBLISHED_REQUIREMENT}"
+        )
+    if (
+        requirement_name(shared[0]) != normalize(DISTRIBUTION)
+        or requirement_version(shared[0]) != VERSION
+    ):
+        raise SystemExit(
+            f"error: {wheel} requires {shared[0]}; the published metadata requires exactly "
+            f"{PUBLISHED_REQUIREMENT}"
         )
 
 

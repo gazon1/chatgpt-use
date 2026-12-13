@@ -24,7 +24,7 @@ from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.packets import DelegationPacket, DelegationVerdict
 from . import delegation
 from .agent_loop import RUN_EVIDENCE, AgentPorts, Send, review_evidence, run_agent_loop
-from .cleanup import Cleanup
+from .cleanup import Cleanup, unclosed_executors
 from .ports import ProcessRunner, ReviewWorkspace, ReviewWorkspacePort
 from .requests import validate_chat_title
 from .tool_protocol import system_prompt
@@ -42,6 +42,17 @@ __all__ = [
 #: The seconds a title operation may spend on its own. It never exceeds
 #: what is left of the operation the title belongs to.
 TITLE_BUDGET = 30.0
+
+#: What a close that could not stop everything is reported as.
+CLOSE_FAILURE = "bash: could not stop all processes"
+
+#: How many times a close is tried. A process that refused the first stop
+#: may be gone by the next one, and a close that gives up after one attempt
+#: leaves a process behind that nobody owns.
+CLOSE_ATTEMPTS = 3
+
+#: The seconds between two close attempts.
+CLOSE_RETRY_DELAY = 0.2
 
 
 class Session(Protocol):
@@ -122,30 +133,35 @@ async def run_run(
         auto_approve=auto_approve,
         profile="full",
     )
-    specs = specs_for_profile("full")
-    execute = _threaded(executor)
     cleanup = Cleanup()
-
-    async def _scenario() -> CommandOutcome:
-        """The run itself. A channel that could not be built is a failed run."""
-        try:
-            channel = channel_factory(request.channel)
-        except Exception as exc:
-            return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
-        async with channel.hold() as session:
-            return await run_agent_loop(
-                request.task,
-                specs,
-                AgentPorts(
-                    send=_sender(session),
-                    execute=execute,
-                    max_steps=request.max_steps,
-                    say=say,
-                    evidence=RUN_EVIDENCE,
-                ),
-            )
-
     try:
+        # Everything that follows the executor's creation happens INSIDE the
+        # protected lifecycle: the catalog of the profile, the callback the
+        # tool calls run through. A preparation that raises leaves an
+        # executor behind, and an executor nobody closes owns processes
+        # nobody stops.
+        specs = specs_for_profile("full")
+        execute = _threaded(executor)
+
+        async def _scenario() -> CommandOutcome:
+            """The run itself. A channel that could not be built is a failed run."""
+            try:
+                channel = channel_factory(request.channel)
+            except Exception as exc:
+                return CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
+            async with channel.hold() as session:
+                return await run_agent_loop(
+                    request.task,
+                    specs,
+                    AgentPorts(
+                        send=_sender(session),
+                        execute=execute,
+                        max_steps=request.max_steps,
+                        say=say,
+                        evidence=RUN_EVIDENCE,
+                    ),
+                )
+
         outcome = await _scenario()
     except Exception as exc:
         outcome = CommandOutcome(status=RequestStatus.failed, error=_error_from_exc(exc))
@@ -154,9 +170,9 @@ async def run_run(
         # finished, the run failed, the run was cancelled. The close does not
         # raise over the failure of the run - the two are separate facts, and
         # the failure of the run is the one the caller is told about.
-        cleanup.part("bash: could not stop all processes", executor.close)
+        cleanup.failures.extend(_close_runner(executor))
     if not cleanup.ok:
-        _note(say, cleanup.reason)
+        _note(say, cleanup.reasons)
         return _cleanup_failure(outcome, cleanup.failures, _submission_state(outcome))
     return outcome
 
@@ -244,25 +260,38 @@ async def run_review(
     #: so it happens once, and the outcome is built from what it said.
     cleaned = False
     #: The executor THIS review owns. It is `None` until the review builds
-    #: one, and `None` again once it is closed: the executor is closed
-    #: exactly once, on whichever path leaves the review first.
+    #: one, and `None` again once it is closed AND nothing is left: a close
+    #: that could not stop a process keeps the executor, because the
+    #: executor is the only thing that can stop it.
     executor: ToolRunner | None = None
+    #: Whether the executor was closed already. The close happens once per
+    #: path out of the review: a second attempt on the same path would stop
+    #: the same process twice.
+    closed = False
 
     def _close_executor() -> list[str]:
         """Close the executor, and report what it could not stop.
 
         The executor is closed ONCE: the first close is the one that counts,
-        and the executor is forgotten afterwards, so the cleanup can run it
-        on every path without stopping a process twice.
+        and the cleanup can run it on every path without stopping a process
+        twice.
+
+        A close that could not stop everything does NOT make the executor
+        go away: it still owns the processes it could not stop, so it is
+        kept, and the owner of the leftovers has it too and tries again. The
+        reference is only dropped when the close CONFIRMED that nothing is
+        left - otherwise a process would be left running with nobody able
+        to stop it.
         """
-        nonlocal executor
-        if executor is None:
+        nonlocal executor, closed
+        if executor is None or closed:
             return []
         runner = executor
-        executor = None
-        cleanup = Cleanup()
-        cleanup.part("bash: could not stop all processes", runner.close)
-        return cleanup.failures
+        failures = _close_runner(runner)
+        closed = True
+        if not failures:
+            executor = None
+        return failures
 
     def _finish(outcome: CommandOutcome, submitted: Submitted) -> CommandOutcome:
         """Remove the worktree, close the executor, and report what is left.
@@ -415,7 +444,8 @@ async def run_review(
         # went through `_finish` has nothing left to do - both are done.
         if not cleaned:
             _cleanup([ws], request.keep, say, workspace)
-        _close_executor()
+        if not closed:
+            _close_executor()
 
 
 def _dry_run(
@@ -626,6 +656,34 @@ def _cleanup(
             # the directory that is still on the disk (review, round
             # fourteen).
             _note(say, failures[-1])
+    return failures
+
+
+def _close_runner(runner: ToolRunner) -> list[str]:
+    """Close the runner, and report what it could not stop.
+
+    The close is tried a few times: a process that refused the first stop
+    may be gone by the next one, and a close that gives up after a single
+    attempt leaves a process behind.
+
+    When every attempt fails, the runner is NOT forgotten: it still owns the
+    processes it could not stop, and it is the only thing that can stop
+    them. So it is handed to the owner of the leftovers, which keeps it and
+    tries again. A process nobody owns is a process nobody will ever stop.
+
+    The failures are RETURNED, not raised: the failure of a cleanup is a
+    fact about the cleanup, and it never replaces the failure of the run.
+    """
+    failures: list[str] = []
+    for attempt in range(CLOSE_ATTEMPTS):
+        cleanup = Cleanup()
+        cleanup.part(CLOSE_FAILURE, runner.close)
+        if cleanup.ok:
+            return []
+        failures = cleanup.failures
+        if attempt + 1 < CLOSE_ATTEMPTS:
+            time.sleep(CLOSE_RETRY_DELAY)
+    unclosed_executors().adopt(runner)
     return failures
 
 

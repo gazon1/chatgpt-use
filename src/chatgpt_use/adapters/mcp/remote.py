@@ -1052,27 +1052,43 @@ async def serve_http(
     except BaseException as exc:
         primary = exc
     try:
+        # The shutdown has THREE stages, and they are INDEPENDENT: the flag
+        # that cancels the calls in flight, the drain that waits for them to
+        # end, and the close that stops what the executor owns. A stage that
+        # fails must not skip the next one - the executor is the thing that
+        # owns the children, and a stage that raised is not a reason to leave
+        # it open.
+        #
         # Whatever stopped the server, the calls in flight stop with it: the
         # flag kills their children, and the drain waits for the children to
         # be reaped before the process is allowed to go.
         try:
             active.cancel_all()
+        except Exception as exc:
+            cleanup.fail("bash: the tool calls in flight could not be cancelled", str(exc))
+        drained = False
+        try:
             drained = await active.drain(CALL_DRAIN_TIMEOUT)
         except asyncio.CancelledError as exc:
             # A cancellation landed on the drain. The cleanup is not over:
             # the calls were cancelled, and the executor still has to be
             # closed - so the cancellation is kept and the cleanup goes on.
-            drained = False
             if primary is None:
                 primary = exc
-        cleanup.part(
-            "bash: remote tool calls did not finish before shutdown",
-            lambda: drained,
-        )
+        except Exception as exc:
+            cleanup.fail("bash: remote tool calls did not finish before shutdown", str(exc))
+        if not drained:
+            cleanup.fail("bash: remote tool calls did not finish before shutdown")
         # The executor is closed even when the drain did not finish: it is
         # the thing that owns the children, and a close that reports what it
         # could not stop is better than an executor nobody closed.
-        cleanup.part("bash: could not stop all processes", catalog.executor.close)
+        try:
+            closed = bool(catalog.executor.close())
+        except Exception as exc:
+            cleanup.fail("bash: could not stop all processes", str(exc))
+        else:
+            if not closed:
+                cleanup.fail("bash: could not stop all processes")
     except Exception as exc:
         # A cleanup that raises must not replace the error that stopped the
         # server: the error that says what went wrong is kept, and the
@@ -1085,9 +1101,16 @@ async def serve_http(
         if lifecycle is not None and task is not None:
             lifecycle.unregister(task)
     if primary is not None:
+        if not cleanup.ok:
+            # The failure of the cleanup does not replace the failure that
+            # stopped the server - it is said BESIDE it, so neither of the
+            # two is lost.
+            primary.add_note(f"shutdown cleanup: {cleanup.reasons}")
         raise primary
     if not cleanup.ok:
-        raise RuntimeError(cleanup.reason)
+        # EVERY failure of the shutdown is named: a report that names only
+        # the first of them hides the others.
+        raise RuntimeError(cleanup.reasons)
 
 
 def _install_token_redaction(token: str | None) -> None:
