@@ -7,6 +7,8 @@
   (the synchronous supervisor and no cgroup)
 - **Amends:** ADR 0007, in ONE decision only - where the package lives. Every
   other decision of ADR 0007 stands as it was written.
+- **Amended by:** ADR 0012 - in ONE decision only: the dependency of this
+  package on the library, and the name the library is published under.
 
 ## Context
 
@@ -92,7 +94,9 @@ repository holds a second implementation while the other one waits.
   the destination keeps changing.
 - **A dependency on the package from this repository** - the package is not
   published yet, and a published wheel that declared an unpublished
-  dependency would break the installation of the published wheel.
+  dependency would break the installation of the published wheel. (ADR 0012
+  is the answer: the dependency exists, and the library is published to the
+  index under the name `gazon-process-kit` before this package is.)
 
 ## Next
 

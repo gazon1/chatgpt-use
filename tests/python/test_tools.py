@@ -788,27 +788,20 @@ def test_the_persistent_shell_lock_serializes_the_whole_cycle(tmp_path: Path) ->
     peak = [0]
     guard = threading.Lock()
 
-    class _Noop:
-        # The shape of the shell result the executor reads: a result that was
-        # cut short says so, and one that was not says nothing.
-        truncated = False
-        pipe_held = False
-        timed_out = False
-        cancelled = False
-
-        def render(self) -> str:
-            with guard:
-                inside[0] -= 1
-            return "ok"
-
     original = shell_tool.persistent_shell
 
     def slow(*args: Any, **kwargs: Any) -> Any:
         with guard:
             inside[0] += 1
             peak[0] = max(peak[0], inside[0])
-        time.sleep(0.05)
-        return _Noop()
+        try:
+            time.sleep(0.05)
+            # The real result shape: a result that was not cut short says
+            # nothing, and owns no process.
+            return shell_tool.ShellResult(stdout="ok", stderr="", exit_code=0)
+        finally:
+            with guard:
+                inside[0] -= 1
 
     shell_tool.persistent_shell = slow  # ty: ignore[invalid-assignment]
     try:

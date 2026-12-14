@@ -60,6 +60,7 @@ dependencies = [
     # that inherited the pid. psutil reads it on every platform, so the
     # project does not hand-roll `/proc` and `tasklist` (PR #48 review).
     "psutil>=5.9,<8",
+    "process-kit @ https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl#sha256=b89255d90edb8e21ecad65ea9c7d886819dc8b56efd5a0e6e3ed2c19402bea9f",
 ]
 # Linux-only, and only the Python version CI actually runs is claimed. The
 # classifiers used to list Windows, macOS and 3.12–3.15 while the test job ran
@@ -94,21 +95,15 @@ dev = [
     "pytest-cov>=6,<7",
     "pytest-randomly==5.1.0",
     "pytest-timeout>=2.4,<3",
-    # The shared process library, pinned to the immutable release: the wheel of
-    # the release tag, with its digest. The shell facade will use it (issue #85),
-    # and the parity tests in tests/python/test_process_kit.py use it NOW. A
-    # branch or a checkout would make every answer the answer of whatever that
-    # branch said today, and a dependency that floats would make two installs of
-    # one commit disagree. It is a dev dependency and not a runtime one until
-    # the facade imports it: a published wheel must not carry a dependency the
-    # published code does not use.
-    "process-kit @ https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl#sha256=b89255d90edb8e21ecad65ea9c7d886819dc8b56efd5a0e6e3ed2c19402bea9f",
     "ty>=1",
 ]
 
 [build-system]
 requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.version]
 path = "src/chatgpt_use/__init__.py"

@@ -401,9 +401,18 @@ def test_a_plain_exception_during_the_review_removes_the_worktree(
     monkeypatch.chdir(repo)
     seen: list[Path] = []
 
+    class _Executor:
+        """A runner that owns nothing, so closing it is a no-op."""
+
+        def execute(self, name: str, arguments: dict[str, Any], *, call_id: str = "") -> Any:
+            raise AssertionError("no tool may run")
+
+        def close(self) -> bool:
+            return True
+
     def _executor(**kwargs: Any) -> Any:
         seen.append(kwargs["cwd"])
-        return object()
+        return _Executor()
 
     outcome = asyncio.run(
         workflows.run_review(

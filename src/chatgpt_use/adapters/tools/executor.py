@@ -22,6 +22,7 @@ import contextvars
 import re
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -149,6 +150,194 @@ class _ShellSession:
                 (self.state_dir / name).unlink()
 
 
+#: How long `close()` waits for the shell calls in flight to finish.
+CLOSE_TIMEOUT = 5.0
+
+#: How long a shell call waits for a process an EARLIER call could not stop.
+#:
+#: The wait is bounded: a process that refuses every stop is a failure of
+#: the call that wanted to start, not a reason to hang for ever.
+OWNERSHIP_TIMEOUT = 2.0
+
+
+@dataclass(slots=True)
+class _ShellLifecycle:
+    """The one protocol for the shell calls in flight and the processes they own.
+
+    The executor owns a shell call from the moment it starts until its
+    result has been handled in full, and it owns a process from the moment
+    the library hands it back until the process is provably gone. Both are
+    facts about ONE state, so they live in ONE place and are changed under
+    ONE lock - and the promise `close()` makes is kept by that lock: a
+    successful close means the executor owns nothing that runs.
+
+    The lock is a CONDITION and not a plain lock, because `close()` has to
+    WAIT for the calls in flight: the call that ends wakes the waiter, so
+    there is no polling and no sleep between the two.
+
+    The processes are stopped under a lock of their own, so two threads
+    never stop one handle at the same time. The handle is kept in the
+    registry until the stop is CONFIRMED: a handle that is being stopped is
+    still owned, and a `close()` that ran in between has to see it.
+    """
+
+    condition: threading.Condition = field(default_factory=threading.Condition)
+    #: The shell calls that are running against the executor right now.
+    active: int = 0
+    #: Set by `close()`. No new shell call may start after it.
+    closing: bool = False
+    #: The processes the executor still owns.
+    owned: list[Any] = field(default_factory=list)
+    #: Held while a handle is being stopped.
+    stopping: threading.Lock = field(default_factory=threading.Lock)
+
+    def begin(self) -> None:
+        """Take a slot for a shell call that is about to start.
+
+        The slot is taken BEFORE the call runs and is given back only when
+        its result has been handled in full, so `close()` can never see an
+        idle executor while a call still owns a process.
+        """
+        with self.condition:
+            if self.closing:
+                raise RuntimeError("bash: executor is closed")
+            self.active += 1
+        try:
+            self._resolve_ownership()
+        except BaseException:
+            self.end()
+            raise
+
+    def _resolve_ownership(self) -> None:
+        """Refuse to start beside a process the executor still owns.
+
+        A process the executor could not stop is NOT bypassed by the next
+        call: the call is refused instead, so the ownership is resolved (or
+        reported) before anything else runs.
+
+        The REGISTRY is asked, and not a snapshot of it: a process may be
+        registered by another call WHILE this preflight runs - that call
+        registers its handle before it stops it - and a preflight that
+        concluded from its own snapshot that everything was handled would
+        let this call start beside a process it knows nothing about.
+
+        So the wait is for the OTHER call to finish its own stop: the
+        registry is asked again, and the wait ends as soon as it is empty.
+        It is bounded, because a process that nobody can stop must not hold
+        every later call for ever.
+        """
+        deadline = time.monotonic() + OWNERSHIP_TIMEOUT
+        while True:
+            self.stop_owned()
+            with self.condition:
+                if not self.owned:
+                    return
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise RuntimeError("bash: a previously un-stopped process is still running")
+                # The condition is notified when a handle is registered and
+                # when one is given back, so the wait ends with the news
+                # and not with a poll.
+                self.condition.wait(timeout=left)
+
+    def end(self) -> None:
+        """Give the slot back: the call and everything it owned are handled."""
+        with self.condition:
+            if self.active > 0:
+                self.active -= 1
+            self.condition.notify_all()
+
+    def own(self, handle: Any) -> None:
+        """Take a process the library handed back into the registry."""
+        with self.condition:
+            self.owned.append(handle)
+            self.condition.notify_all()
+
+    def stop(self, handle: Any) -> bool:
+        """Stop one owned process, and give it back when it is gone.
+
+        The stop happens under the stopping lock, so two threads never stop
+        the same handle at the same time, and a handle another thread has
+        already stopped is not stopped again: it is simply gone, and the
+        answer says so.
+        """
+        with self.stopping:
+            with self.condition:
+                if not any(item is handle for item in self.owned):
+                    return True
+            stopped = _stop_handle(handle)
+            if stopped:
+                self.release(handle)
+            return stopped
+
+    def release(self, handle: Any) -> None:
+        """Give a process back: it is gone, and the executor keeps nothing."""
+        with self.condition:
+            for index in range(len(self.owned) - 1, -1, -1):
+                if self.owned[index] is handle:
+                    del self.owned[index]
+                    break
+            self.condition.notify_all()
+
+    def stop_owned(self) -> list[Any]:
+        """Stop every process the executor owns; return the ones that survived.
+
+        A handle is removed from the registry only after its stop was
+        CONFIRMED, so an un-stopped process stays owned - for the next
+        attempt, and for `close()` to report.
+
+        The list of handles is taken UNDER the stopping lock, so two
+        threads never stop the same handle: the second one waits for the
+        first, and then finds the handle either gone from the registry or
+        still there to try again.
+        """
+        with self.stopping:
+            with self.condition:
+                handles = list(self.owned)
+            stopped: list[Any] = []
+            remaining: list[Any] = []
+            for handle in handles:
+                if _stop_handle(handle):
+                    stopped.append(handle)
+                else:
+                    remaining.append(handle)
+            for handle in stopped:
+                self.release(handle)
+        return remaining
+
+    def close(self) -> bool:
+        """Stop what the executor owns. True when nothing of it is left.
+
+        The wait for the calls in flight is bounded: a call that does not
+        end is a failure of the close, not a reason to hang for ever.
+        """
+        with self.condition:
+            self.closing = True
+            deadline = time.monotonic() + CLOSE_TIMEOUT
+            while self.active > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.condition.wait(timeout=left)
+            idle = self.active == 0
+        # The processes are stopped even when a call is still running: the
+        # close failed, and stopping what it can is the best it can do.
+        self.stop_owned()
+        with self.condition:
+            # The REGISTRY is the answer, not the return of the stop: a
+            # handle that was stopped meanwhile is gone, and one that was
+            # not is still owned.
+            return idle and not self.owned
+
+
+def _stop_handle(handle: Any) -> bool:
+    """Stop one owned process, and say whether it is gone."""
+    try:
+        return bool(shell_tool.stop_left_running(handle))
+    except Exception:
+        return False
+
+
 @dataclass(slots=True)
 class ToolExecutor:
     """Execute the frozen local tool catalog against one workspace."""
@@ -167,6 +356,8 @@ class ToolExecutor:
     _facade: Any = field(default=None, repr=False)
     #: The workspace's held root descriptor, opened on first use.
     _tree: Any = field(default=None, repr=False)
+    #: The shell calls in flight and the processes they own.
+    _lifecycle: _ShellLifecycle = field(default_factory=_ShellLifecycle, repr=False)
 
     @classmethod
     def persistent(
@@ -439,26 +630,62 @@ class ToolExecutor:
             )
         self._approve(f"bash: run command: {command}")
         timeout = self.shell_timeout
-        if self.shell is None:
-            result = shell_tool.run_oneshot(
-                command,
-                cwd=self.cwd,
-                mode=self.permission_mode,
-                timeout=timeout,
-                cancelled=self._cancel,
-            )
-        else:
-            # Serialized: `cwd` and `env` are shared files, and two concurrent
-            # calls would overwrite each other's state.
-            with self.shell.lock:
-                result = shell_tool.persistent_shell(
+
+        self._lifecycle.begin()
+        try:
+            if self.shell is None:
+                result = shell_tool.run_oneshot(
                     command,
                     cwd=self.cwd,
                     mode=self.permission_mode,
-                    state_dir=self.shell.state_dir,
                     timeout=timeout,
                     cancelled=self._cancel,
                 )
+            else:
+                # Serialized: `cwd` and `env` are shared files, and two concurrent
+                # calls would overwrite each other's state.
+                with self.shell.lock:
+                    result = shell_tool.persistent_shell(
+                        command,
+                        cwd=self.cwd,
+                        mode=self.permission_mode,
+                        state_dir=self.shell.state_dir,
+                        timeout=timeout,
+                        cancelled=self._cancel,
+                    )
+            return self._shell_facts(result)
+        except BaseException as exc:
+            # A run that ended in an exception may have left a child behind.
+            # The library hands it back with the error, and the executor owns
+            # it from this moment on - the ownership is registered BEFORE the
+            # call is finished, so a `close()` in between sees it.
+            handle = shell_tool.left_running_of(exc)
+            if handle is not None:
+                self._lifecycle.own(handle)
+                # The stop is confirmed, so the executor keeps nothing: the
+                # process is gone and there is nothing to retry.
+                self._lifecycle.stop(handle)
+            raise
+        finally:
+            # The slot is given back only now: the result has been turned
+            # into the answer, and every process it owned has been
+            # registered (and, where it could be, stopped). A call that is
+            # "finished" while it still owns a process is a call that
+            # `close()` would miss.
+            self._lifecycle.end()
+
+    def _shell_facts(self, result: shell_tool.ShellResult) -> _Facts:
+        """The answer of one shell call, and the facts beside it.
+
+        A process the library could not stop is OWNED by the executor: it is
+        registered before the stop is attempted, and it is given back only
+        when the stop was confirmed. The fact that it is still running is
+        reported beside the reason the call was partial - the two are
+        different facts, and one of them must not swallow the other.
+        """
+        if result.spawn_failed:
+            raise ValueError(f"bash: could not start a shell: {result.spawn_error}")
+
         reason = ""
         if result.truncated:
             reason = f"the output stopped at the {shell_tool.BASH_OUTPUT_CAP} byte cap"
@@ -468,12 +695,34 @@ class ToolExecutor:
             reason = f"the command timed out after {result.timeout}s"
         elif result.cancelled:
             reason = "the command was cancelled"
+        elif result.capture_failed:
+            reason = "the output pipe could not be read"
+
+        if result.left_running is not None:
+            handle = result.left_running
+            self._lifecycle.own(handle)
+            if not self._lifecycle.stop(handle):
+                reason = (
+                    f"{reason}; a child process could not be stopped"
+                    if reason
+                    else "a child process could not be stopped"
+                )
         return _Facts(
             result.render(),
             "exec",
             complete=not reason,
             partial_reason=reason,
         )
+
+    def close(self) -> bool:
+        """Stop everything this executor owns. True when nothing is left.
+
+        A successful close is a promise: the executor owns no process that
+        runs any more, and no shell call is in flight. A close that could
+        not keep that promise says so, and keeps the processes it owns, so
+        that a later attempt can stop them.
+        """
+        return self._lifecycle.close()
 
     # -- git -----------------------------------------------------------------
 

@@ -76,6 +76,10 @@ class _BlockingExecutor:
         self.max_running = 0
         self.released = threading.Event()
 
+    def close(self) -> bool:
+        """The fake owns nothing, so closing it always succeeds."""
+        return True
+
     def execute(
         self,
         name: str,

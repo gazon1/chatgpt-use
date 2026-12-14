@@ -564,6 +564,10 @@ def test_the_concurrent_calls_are_capped_and_queue_rather_than_fail(tmp_path: Pa
     peak = [0]
 
     class _Counting:
+        def close(self) -> bool:
+            """The fake owns nothing, so closing it always succeeds."""
+            return True
+
         def execute(
             self,
             name: str,
