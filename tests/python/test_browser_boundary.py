@@ -53,6 +53,7 @@ from chatgpt_use.composition import Runtime
 from chatgpt_use.domain.errors import ErrorKind, RequestStatus, Submitted
 from chatgpt_use.domain.models import CommandOutcome
 from chatgpt_use.domain.turn import (
+    CloseOutcome,
     ComposerState,
     Fingerprint,
     PageReading,
@@ -296,6 +297,10 @@ class FakeSession:
         # The title flow is not on this path either: a rename cannot be seen
         # here, and a fake that said it could would be believing its own word.
         return False
+
+    async def close(self, *, timeout: float) -> CloseOutcome:
+        """The tab goes away when the work is done (issue #99)."""
+        return CloseOutcome.closed
 
 
 class FakeOpener:

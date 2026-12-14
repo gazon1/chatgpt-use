@@ -33,6 +33,7 @@ from typing import Any, Literal, Protocol
 from ...domain.errors import AppError, ErrorKind
 from ...domain.turn import (
     ChatLoading,
+    CloseOutcome,
     ComposerState,
     Fingerprint,
     LoginProbe,
@@ -443,8 +444,30 @@ class Page(Protocol):
         """Open a URL in this tab."""
         ...
 
-    async def close(self, timeout: float) -> None:
-        """Close this tab."""
+    async def close(self, timeout: float) -> CloseOutcome:
+        """Close the tabs of this session, and say what was proved.
+
+        Exact: every tab is closed by its own handle, and the answer says
+        whether the tab was read back and is gone.
+
+        This is the cleanup of a session that belongs to the run: the shared
+        session is never closed this way, and neither is a session another
+        consumer may be using.
+        """
+        ...
+
+    async def close_owned(self, timeout: float) -> CloseOutcome:
+        """Close the tab THIS RUN owns, and say what was proved.
+
+        Exact: the one tab is closed by its own handle, and the answer says
+        whether the tab was read back and is gone. A run that cannot name
+        its tab closes nothing — the tabs of another consumer of the same
+        session are not this run's to close.
+
+        The recovery of a lost browser binding uses this, and it honours the
+        caller's cancellation: it is part of the work, not a cleanup that
+        follows it.
+        """
         ...
 
 
@@ -713,8 +736,17 @@ class ChromeUsePage:
     async def open(self, url: str, timeout: float, *, profile: str | None = None) -> None:
         await self.chrome.open(url, timeout=timeout, profile=profile)
 
-    async def close(self, timeout: float) -> None:
-        await self.chrome.close(timeout)
+    async def close(self, timeout: float) -> CloseOutcome:
+        # `ignore_cancel`: this close is the cleanup that follows the work,
+        # and a cleanup the cancellation marker kills half-way is not a
+        # cleanup (issue #99). The recovery of a lost binding is a
+        # different thing, and goes through `close_owned` below.
+        return await self.chrome.close_tabs(timeout=timeout, ignore_cancel=True)
+
+    async def close_owned(self, timeout: float) -> CloseOutcome:
+        # No `ignore_cancel` here: the recovery is part of the work it
+        # belongs to, and a cancellation of the work has to reach it.
+        return await self.chrome.close_owned(timeout=timeout)
 
     async def refresh(self, connector: str, url: str, *, timeout: float) -> RefreshOutcome:
         """Open the connector's settings page and click its Refresh button.

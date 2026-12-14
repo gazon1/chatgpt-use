@@ -1547,7 +1547,10 @@ def test_the_cleanup_can_run_twice(
             (sys.executable, str(script), "hang", str(pid_file)), env=None, cwd=None
         )
         collect = asyncio.ensure_future(process_adapter._collect_output(proc))
-        await asyncio.sleep(0.3)
+        # The child publishes its pid when it starts: the wait is for the
+        # file, not for a fixed slice of time — a slow start used to kill
+        # the child before it could stamp itself.
+        await _await_file(pid_file)
 
         first = await process_adapter._stop(proc, collect)
         second = await process_adapter._stop(proc, collect)

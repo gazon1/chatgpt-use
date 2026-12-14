@@ -19,7 +19,7 @@ import pytest
 
 from chatgpt_use.adapters.browser.conversation import Conversation
 from chatgpt_use.domain.errors import AppError, ErrorKind
-from chatgpt_use.domain.turn import ComposerState, Deadline
+from chatgpt_use.domain.turn import CloseOutcome, ComposerState, Deadline
 
 
 class FakePage:
@@ -39,6 +39,8 @@ class FakePage:
         self.open_error: AppError | None = None
         #: How often the browser session was closed.
         self.closed = 0
+        #: How often the ONE tab this run owns was closed.
+        self.closed_owned = 0
 
     async def convo_id(self, timeout: float) -> str:
         return "chat-1"
@@ -60,8 +62,13 @@ class FakePage:
         if self.open_error is not None:
             raise self.open_error
 
-    async def close(self, timeout: float) -> None:
+    async def close(self, timeout: float) -> CloseOutcome:
         self.closed += 1
+        return CloseOutcome.closed
+
+    async def close_owned(self, timeout: float) -> CloseOutcome:
+        self.closed_owned += 1
+        return CloseOutcome.closed
 
     async def composer(self, timeout: float) -> ComposerState:
         return ComposerState(composer=self.has_composer)
@@ -122,9 +129,9 @@ def test_an_ordinary_failure_still_falls_back_to_a_navigation() -> None:
 
 def test_a_lost_browser_binding_is_retried_once_and_never_again() -> None:
     """The one case where the URL is opened twice: the browser lost the tab, so
-    the first open never loaded a page. The session is closed and the URL is
-    opened once more — and there is no third attempt, because the recovery's
-    budget is ONE navigation."""
+    the first open never loaded a page. The ONE tab this run owns is closed and
+    the URL is opened once more — and there is no third attempt, because the
+    recovery's budget is ONE navigation."""
     page = FakePage()
     page.open_error = AppError(ErrorKind.error, "the session is gone: driving is gone")
     conversation = _conversation(page)
@@ -134,7 +141,8 @@ def test_a_lost_browser_binding_is_retried_once_and_never_again() -> None:
         asyncio.run(conversation.reopen_pinned(Deadline.in_seconds(30.0)))
 
     assert caught.value.kind is ErrorKind.error
-    assert page.closed == 1, "the dead binding was dropped"
+    assert page.closed_owned == 1, "the dead binding was dropped"
+    assert page.closed == 0, "the tabs of the session were left alone"
     assert page.navigations == [
         "https://chatgpt.com/c/chat-A",
         "https://chatgpt.com/c/chat-A",

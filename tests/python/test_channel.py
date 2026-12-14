@@ -22,8 +22,9 @@ import pytest
 from chatgpt_use.application.channel import Channel
 from chatgpt_use.application.requests import RefreshRequest
 from chatgpt_use.application.use_cases import execute
+from chatgpt_use.domain.enums import CleanupScope
 from chatgpt_use.domain.errors import AppError, ErrorKind, RequestStatus, Submitted
-from chatgpt_use.domain.turn import RefreshOutcome
+from chatgpt_use.domain.turn import CloseOutcome, RefreshOutcome
 from chatgpt_use.infrastructure.surface_lock import SurfaceLock
 
 #: A fake holder of the surface lock: it takes the lock, says so, and holds
@@ -102,13 +103,23 @@ class FakeTurn:
 class FakeSession:
     """A live window: a turn, and the refresh side flow."""
 
-    def __init__(self, turn: FakeTurn, outcome: RefreshOutcome | None = None) -> None:
+    def __init__(
+        self,
+        turn: FakeTurn,
+        outcome: RefreshOutcome | None = None,
+        *,
+        close_error: BaseException | None = None,
+    ) -> None:
         self.turn = turn
         self.outcome = outcome or RefreshOutcome()
         self.refreshed: list[tuple[str, str]] = []
         #: The conversations `resume` waited on, and `cancel` stopped.
         self.waited: list[str] = []
         self.stopped: list[str] = []
+        #: How often the cleanup closed this session's tab.
+        self.closed: list[float] = []
+        #: What the close raised, when it was told to raise something.
+        self.close_error = close_error
 
     async def await_reply(self, conversation_id: str, *, budget: float) -> str:
         self.waited.append(conversation_id)
@@ -124,6 +135,26 @@ class FakeSession:
     async def set_title(self, title: str, *, timeout: float) -> bool:
         raise AssertionError("not used")
 
+    async def close(self, *, timeout: float) -> CloseOutcome:
+        self.closed.append(timeout)
+        if self.close_error is not None:
+            raise self.close_error
+        return CloseOutcome.closed
+
+
+class BlockingSession(FakeSession):
+    """A session whose close waits — and is cancelled with the caller."""
+
+    def __init__(self, turn: FakeTurn, started: asyncio.Event) -> None:
+        super().__init__(turn)
+        self.started = started
+
+    async def close(self, *, timeout: float) -> CloseOutcome:
+        self.closed.append(timeout)
+        self.started.set()
+        await asyncio.sleep(3600)
+        raise AssertionError("the close was not cancelled")
+
 
 class FakeOpener:
     """What opens the session — and what says whether it was asked to."""
@@ -138,11 +169,15 @@ class FakeOpener:
 
 
 def _channel(
-    turn: FakeTurn, *, outcome: RefreshOutcome | None = None
+    turn: FakeTurn,
+    *,
+    outcome: RefreshOutcome | None = None,
+    cleanup: CleanupScope = CleanupScope.off,
+    session: FakeSession | None = None,
 ) -> tuple[Channel, FakeSurface, FakeOpener]:
     surface = FakeSurface()
-    opener = FakeOpener(FakeSession(turn, outcome))
-    channel = Channel(surface=surface, opener=opener, timeout=30.0)
+    opener = FakeOpener(session or FakeSession(turn, outcome))
+    channel = Channel(surface=surface, opener=opener, timeout=30.0, cleanup=cleanup)
     return channel, surface, opener
 
 
@@ -223,6 +258,81 @@ def test_a_cancellation_is_not_turned_into_a_failure() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(channel.send("hello"))
+
+
+# ---------------------------------------------------------------------------
+# The cleanup and the cancellation
+# ---------------------------------------------------------------------------
+
+
+def test_a_cancellation_of_the_work_is_not_lost_by_the_cleanup() -> None:
+    """The work was cancelled: the cleanup runs on the way out, and the
+    cancellation keeps travelling."""
+    turn = FakeTurn(error=asyncio.CancelledError())
+    session = FakeSession(turn)
+    channel, surface, _ = _channel(turn, cleanup=CleanupScope.request, session=session)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(channel.send("hello"))
+
+    assert len(session.closed) == 1
+    assert surface.exited == 1
+
+
+def test_a_cancellation_during_the_cleanup_does_not_replace_the_answer() -> None:
+    """The work is done and the answer is in hand: a cancellation that
+    arrives while the tab is being closed does not take the answer away."""
+
+    async def scenario() -> tuple[str, int]:
+        started = asyncio.Event()
+        surface = FakeSurface()
+        session = BlockingSession(FakeTurn("the reply"), started)
+        channel = Channel(
+            surface=surface,
+            opener=FakeOpener(session),
+            timeout=30.0,
+            cleanup=CleanupScope.request,
+        )
+        task = asyncio.ensure_future(channel.send("hello"))
+        await started.wait()
+        task.cancel()
+        try:
+            return await task, surface.exited
+        except asyncio.CancelledError:
+            return "cancelled", surface.exited
+
+    answer, exited = asyncio.run(scenario())
+
+    assert answer == "the reply"
+    assert exited == 1
+
+
+def test_a_cancellation_during_the_cleanup_does_not_replace_the_failure() -> None:
+    """The work failed and the cleanup was cancelled too: the work's
+    failure is the one the caller has to hear."""
+    turn = FakeTurn(error=AppError(ErrorKind.error, "the composer was gone"))
+    session = FakeSession(turn, close_error=asyncio.CancelledError())
+    channel, surface, _ = _channel(turn, cleanup=CleanupScope.request, session=session)
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(channel.send("hello"))
+
+    assert caught.value.kind is ErrorKind.not_submitted
+    assert len(session.closed) == 1
+    assert surface.exited == 1
+
+
+def test_the_cleanup_is_not_run_twice() -> None:
+    """One close per session: the second cleanup has nothing left to close."""
+    turn = FakeTurn()
+    session = FakeSession(turn)
+    channel, _, _ = _channel(turn, cleanup=CleanupScope.shutdown, session=session)
+
+    asyncio.run(channel.send("hello"))
+    asyncio.run(channel.close())
+    asyncio.run(channel.close())
+
+    assert len(session.closed) == 1
 
 
 def test_the_refresh_flow_leaves_the_tab_open() -> None:

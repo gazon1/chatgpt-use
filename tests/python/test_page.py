@@ -41,6 +41,7 @@ from chatgpt_use.adapters.browser.page import (
 from chatgpt_use.domain.errors import AppError, ErrorKind
 from chatgpt_use.domain.turn import (
     ChatLoading,
+    CloseOutcome,
     ComposerState,
     Fingerprint,
     LoginProbe,
@@ -113,8 +114,10 @@ class FakeChrome:
     async def open(self, url: str, *, timeout: float, profile: str | None = None) -> None:
         return None
 
-    async def close(self, timeout: float = 15.0) -> None:
-        return None
+    async def close_tabs(
+        self, *, timeout: float = 15.0, ignore_cancel: bool = False
+    ) -> CloseOutcome:
+        return CloseOutcome.closed
 
 
 def _page(**payloads: Any) -> ChromeUsePage:

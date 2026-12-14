@@ -30,11 +30,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ...domain.enums import CleanupScope
 from ...domain.errors import AppError, ErrorKind, Submitted
 from ...domain.models import validate_conversation_id
 from ...domain.turn import Deadline, convo_drift
 from ...infrastructure.projects import ProjectState
-from .chrome_use import ChromeUse, is_explicit_profile, profile_candidates
+from .chrome_use import CLOSE_TIMEOUT, ChromeUse, is_explicit_profile, profile_candidates
 from .page import ChromeUsePage, Page
 from .profiles import detect_logged_in_profiles
 from .project_ui import Creation, Membership
@@ -163,8 +164,11 @@ class Conversation:
             if "driving is gone" not in exc.message:
                 raise
             # The session is bound to a tab chrome-use has lost. Closing the
-            # session drops the dead binding; the next open gets a fresh tab.
-            await self.page.close(15.0)
+            # ONE tab this run created drops the dead binding; the next open
+            # gets a fresh tab. The tabs of another consumer of the same
+            # session are not this run's to close, so a run that cannot name
+            # its tab closes nothing (issue #101).
+            await self.page.close_owned(15.0)
             await self.page.open(url, deadline.bounded(30.0, "reopening the conversation"))
         if not await self.wait_composer(deadline, 30):
             raise AppError(
@@ -248,6 +252,9 @@ async def connect(
     conversation_id: str | None = None,
     on_latch: Callable[[str], None] | None = None,
     projects: ProjectState | None = None,
+    exclusive: bool = False,
+    cleanup: CleanupScope = CleanupScope.off,
+    diagnostic: Callable[[str], None] | None = None,
 ) -> Connected:
     """Open ChatGPT in the session's tab and make sure it is usable.
 
@@ -265,11 +272,56 @@ async def connect(
     `projects` is what the project flow remembers about a creation it could
     not confirm. It is passed in rather than built here, so that the note
     lives in the state directory the whole tool shares.
+
+    `exclusive` says that the session is this run's own: a tab that appears
+    in it is this run's, and it may be closed. A session another consumer
+    may be using proves neither (issue #101).
+
+    `cleanup` is the policy: when it says the tab may be closed, an open
+    that FAILED still closes the tab it created. The caller never got a
+    session, so nobody else would close it.
     """
     say = progress or (lambda _message: None)
-    chrome = ChromeUse(binary, session, cancelled=cancelled)
+    chrome = ChromeUse(binary, session, cancelled=cancelled, exclusive=exclusive)
     page = ChromeUsePage(chrome, projects)
     conversation = Conversation(page, project=project, on_latch=on_latch)
+    try:
+        return await _connect(
+            page=page,
+            chrome=chrome,
+            conversation=conversation,
+            profile=profile,
+            timeout=timeout,
+            project=project,
+            conversation_id=conversation_id,
+            say=say,
+        )
+    except BaseException as exc:
+        # The open failed, and it may have left a tab behind: the caller
+        # never got a session, so there is nobody else to close it. It is
+        # closed here, at the boundary that owns it.
+        await _discard_failed_open(
+            page,
+            exc,
+            exclusive=exclusive,
+            cleanup=cleanup,
+            diagnostic=diagnostic,
+        )
+        raise
+
+
+async def _connect(
+    *,
+    page: ChromeUsePage,
+    chrome: ChromeUse,
+    conversation: Conversation,
+    profile: str,
+    timeout: float,
+    project: str,
+    conversation_id: str | None,
+    say: Callable[[str], None],
+) -> Connected:
+    """The connect path itself: reuse the tab that is open, or open one."""
     deadline = Deadline.in_seconds(timeout)
     convo_id = validate_conversation_id(conversation_id) if conversation_id else None
 
@@ -318,7 +370,7 @@ async def connect(
             # rerun seconds later worked. So a candidate whose page merely
             # failed to render gets one more try before we move on.
             say("the ChatGPT page never showed its composer; retrying once")
-            await page.close(min(15.0, deadline.left()))
+            await page.close_owned(min(15.0, deadline.left()))
             await asyncio.sleep(min(RETRY_PAUSE, deadline.left()))
             opened = await _open_candidate(page, conversation, deadline, candidate, convo_id)
         if opened.ready:
@@ -329,7 +381,7 @@ async def connect(
             else:
                 await enter_project(conversation, page, project, deadline, say)
             return Connected(chrome=chrome, page=page, conversation=conversation)
-        await page.close(min(15.0, deadline.left()))
+        await page.close_owned(min(15.0, deadline.left()))
         if opened.login:
             saw_login = True
         else:
@@ -346,6 +398,41 @@ async def connect(
         f"could not open ChatGPT through chrome-use (tried {len(candidates)} "
         f"candidate(s)). Last failure — {last_failure}\n\n  Check:  chrome-use status",
     )
+
+
+async def _discard_failed_open(
+    page: Page,
+    exc: BaseException,
+    *,
+    exclusive: bool,
+    cleanup: CleanupScope,
+    diagnostic: Callable[[str], None] | None,
+) -> None:
+    """Close what a failed open left behind.
+
+    An open that created a tab and then failed leaves that tab behind, and
+    the caller never got a session: nobody else is going to close it. It is
+    closed here, with the same close contract every other close uses, and
+    only when the policy allows it — a session of the run's own may be
+    swept, and a session another consumer may be using may not.
+
+    A cancellation is left alone: the caller asked to stop, and the cleanup
+    must not hold the stop up. And a cleanup that fails says so where
+    diagnostics belong: it never replaces the failure that brought it here.
+    """
+    note = diagnostic or (lambda _message: None)
+    if not exclusive or cleanup is CleanupScope.off:
+        return
+    if isinstance(exc, asyncio.CancelledError):
+        return
+    if isinstance(exc, AppError) and exc.kind is ErrorKind.cancelled:
+        return
+    try:
+        outcome = await page.close(CLOSE_TIMEOUT)
+    except Exception as close_exc:
+        note(f"cleanup: the tab of the failed open was not closed ({close_exc})")
+        return
+    note(f"cleanup: the tab of the failed open is {outcome.value}")
 
 
 async def check_reuse_project(
@@ -416,9 +503,12 @@ async def _open_candidate(
         if "driving is gone" not in exc.message:
             _raise_for_open_failure(exc)
             return _Open(detail=exc.message)
-        # The session is bound to a tab chrome-use has lost. Closing the
-        # session drops the dead binding; the next open gets a fresh tab.
-        await page.close(min(15.0, deadline.left()))
+        # The session is bound to a tab chrome-use has lost. Closing the ONE
+        # tab this run created drops the dead binding; the next open gets a
+        # fresh tab. A run that cannot name its tab closes nothing: the tabs
+        # of another consumer of the same session are not its own (issue
+        # #101).
+        await page.close_owned(min(15.0, deadline.left()))
         try:
             await page.open(target, deadline.bounded(30.0, "opening ChatGPT"), profile=profile)
         except AppError as again:

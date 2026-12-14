@@ -32,6 +32,7 @@ __all__ = [
     "LOST_POLLS_BEFORE_REATTACH",
     "UNPINNED_DIPS_BEFORE_LOST",
     "ChatLoading",
+    "CloseOutcome",
     "ComposerState",
     "Deadline",
     "Fingerprint",
@@ -702,6 +703,26 @@ class LoginProbe:
         if not self.readable:
             return "page unreadable"
         return f'path "{self.path}", title "{self.title}"'
+
+
+class CloseOutcome(StrEnum):
+    """What a close attempt proved, as the caller has to tell it apart.
+
+    Five answers, and none of them is "probably":
+
+    - `closed` — the tab was read back and is gone;
+    - `open` — the tab is still there, or its absence could not be
+      confirmed;
+    - `unsupported` — the CLI cannot close one exact tab at all;
+    - `timeout` — the attempt ran out of time;
+    - `failed` — the command itself failed.
+    """
+
+    closed = "closed"
+    open = "open"
+    unsupported = "unsupported"
+    timeout = "timeout"
+    failed = "failed"
 
 
 @dataclass(frozen=True, slots=True)

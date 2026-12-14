@@ -224,6 +224,21 @@
             "required": false,
             "short": null,
             "value_name": "BUSY"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Close the tab this run opened when the work is done, to bound Chrome's memory. The run drives a chrome-use session of its own, so the tab is provably ours; cannot be combined with --session, whose tab may be shared with another process",
+            "id": "close_tab",
+            "long": "close-tab",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "CLOSE_TAB"
           }
         ],
         "name": "ask",
@@ -383,6 +398,21 @@
             "required": false,
             "short": null,
             "value_name": "BUSY"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Close the tab this run opened when the work is done, to bound Chrome's memory. The run drives a chrome-use session of its own, so the tab is provably ours; cannot be combined with --session, whose tab may be shared with another process",
+            "id": "close_tab",
+            "long": "close-tab",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "CLOSE_TAB"
           }
         ],
         "name": "run",
@@ -523,6 +553,21 @@
             "required": false,
             "short": null,
             "value_name": "BUSY"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Close the tab this run opened when the work is done, to bound Chrome's memory. The run drives a chrome-use session of its own, so the tab is provably ours; cannot be combined with --session, whose tab may be shared with another process",
+            "id": "close_tab",
+            "long": "close-tab",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "CLOSE_TAB"
           },
           {
             "action": "Set",
@@ -687,6 +732,21 @@
             "required": false,
             "short": null,
             "value_name": "BUSY"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Close the tab this run opened when the work is done, to bound Chrome's memory. The run drives a chrome-use session of its own, so the tab is provably ours; cannot be combined with --session, whose tab may be shared with another process",
+            "id": "close_tab",
+            "long": "close-tab",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "CLOSE_TAB"
           }
         ],
         "name": "serve",
@@ -1065,6 +1125,21 @@
             "required": false,
             "short": null,
             "value_name": "BUSY"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Close the tab this run opened when the work is done, to bound Chrome's memory. The run drives a chrome-use session of its own, so the tab is provably ours; cannot be combined with --session, whose tab may be shared with another process",
+            "id": "close_tab",
+            "long": "close-tab",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "CLOSE_TAB"
           }
         ],
         "name": "work",
@@ -1181,6 +1256,21 @@
             "required": false,
             "short": null,
             "value_name": "BUSY"
+          },
+          {
+            "action": "SetTrue",
+            "default": "false",
+            "effective_default": null,
+            "help": "Close the tab this run opened when the work is done, to bound Chrome's memory. The run drives a chrome-use session of its own, so the tab is provably ours; cannot be combined with --session, whose tab may be shared with another process",
+            "id": "close_tab",
+            "long": "close-tab",
+            "possible_values": [
+              "true",
+              "false"
+            ],
+            "required": false,
+            "short": null,
+            "value_name": "CLOSE_TAB"
           }
         ],
         "name": "refresh",

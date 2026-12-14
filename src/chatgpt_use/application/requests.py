@@ -32,6 +32,7 @@ from ..domain.defaults import (
 from ..domain.enums import (
     AuthMode,
     BusyPolicy,
+    CleanupScope,
     DelegationMode,
     Executor,
     McpProfile,
@@ -99,12 +100,23 @@ class ChannelOptions:
     connector: str | None = None
     #: How patient the turn observation is (`work` waits minutes, not seconds).
     patient: bool = False
+    #: When the tab this run opened may be closed (issue #99). `off` keeps
+    #: every tab open, which is what a shared session always gets.
+    cleanup: CleanupScope = CleanupScope.off
+    #: Whether `--session` was given: a named session may be shared by
+    #: another process, so it is never closed automatically.
+    session_named: bool = False
 
     def __post_init__(self) -> None:
         # `--session` with no value is not "no session": every run reuses ONE
         # ChatGPT window (`contract.json` → `effective_default`).
         if self.session is None:
             object.__setattr__(self, "session", DEFAULT_SESSION)
+
+    @property
+    def close_tab(self) -> bool:
+        """Whether this run may close the tab it opened."""
+        return self.cleanup is not CleanupScope.off
 
 
 @dataclass(frozen=True, slots=True)

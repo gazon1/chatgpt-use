@@ -137,6 +137,25 @@ including after CLI restarts. Different names map to independent conversations. 
 Chrome/chrome-use session (tab). Named conversations still follow the same global ChatGPT surface
 lock: they do not permit parallel ChatGPT turns.
 
+#### Closing the tab afterwards — `--close-tab`
+
+Chrome keeps the ChatGPT tab alive and its memory with it. `ask`, `run`, `review`, `work` and
+`refresh` accept `--close-tab`, which closes the tab once the work is done:
+
+```bash
+chatgpt-use ask --close-tab "Review the architecture"
+```
+
+The flag is opt-in and off by default. With it, the run drives a chrome-use session of its own
+(`chatgpt-use-<random>`), so the tab is provably ours: only tabs this run created are closed, by
+handle, and only after chrome-use confirms the tab is gone. A tab you opened yourself is never
+touched — so `--close-tab` cannot be combined with `--session`, and a shared session is never
+closed, and never swept: a session another process may be using is not the run's to close.
+`serve` closes its tab when the server shuts down, not before.
+
+The details of the ownership rules and of what the close does *not* do are in
+[`docs/browser-ownership.md`](docs/browser-ownership.md).
+
 #### Request receipts — `--request-id`, `status`, `--busy`
 
 A caller that might lose track of a request (a timeout, a crash, a kill) should name it:

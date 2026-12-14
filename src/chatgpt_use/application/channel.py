@@ -22,16 +22,26 @@ wired in the composition root, so this module stays free of Chrome, of
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+import asyncio
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Protocol
 
+from ..domain.enums import CleanupScope
 from ..domain.errors import AppError, ErrorKind, RequestStatus, Submitted
 from ..domain.models import CommandOutcome, ErrorInfo
 from ..domain.reduction import PromptRejectedTooLong
-from ..domain.turn import Deadline, RefreshOutcome, classify
+from ..domain.turn import CloseOutcome, Deadline, RefreshOutcome, classify
 
 __all__ = ["Channel", "PacingPort", "Session", "SessionOpener", "SurfacePort", "TurnPort"]
+
+#: How long the cleanup of one request may take. It follows the work, so it
+#: must not outlive it: a close that hangs is a close nobody waits for.
+CLEANUP_TIMEOUT = 15.0
+
+#: The outer bound of one cleanup: a hair longer than the close's own
+#: budget, so the close is the one that decides when it is over.
+CLEANUP_DEADLINE = CLEANUP_TIMEOUT + 1.0
 
 
 class PacingPort(Protocol):
@@ -116,6 +126,15 @@ class Session(Protocol):
         """
         ...
 
+    async def close(self, *, timeout: float) -> CloseOutcome:
+        """Close the tabs this session owns, and say what was proved.
+
+        The one lifecycle operation of a session (issue #99): the tab goes
+        away when the work is done, and the answer says whether it really
+        did.
+        """
+        ...
+
 
 class SessionOpener(Protocol):
     """What opens a session."""
@@ -140,13 +159,22 @@ class Channel:
         opener: SessionOpener,
         timeout: float,
         pacing: PacingPort | None = None,
+        cleanup: CleanupScope = CleanupScope.off,
+        say: Callable[[str], None] | None = None,
     ) -> None:
         self.surface = surface
         self.opener = opener
         self.timeout = timeout
         self.pacing = pacing
+        #: When the tab this channel opens may be closed (issue #99).
+        self.cleanup = cleanup
+        #: Where a diagnostic about the cleanup goes: stderr, never the
+        #: envelope.
+        self.say = say
         #: The turn of the last `send`, so its conversation can be recorded.
         self.last_turn: TurnPort | None = None
+        #: The session of the last open, so the cleanup can close its tab.
+        self.last_session: Session | None = None
 
     def hold(self) -> AbstractAsyncContextManager[Session]:
         """Hold the surface and one session for a whole multi-turn workflow.
@@ -181,7 +209,10 @@ class Channel:
             # `_open_session` reads the cooldown again, inside the lock: the
             # run we waited for is the one that may have recorded it.
             await self._open()
-            return await self._attempt(message, images=images, budget=budget)
+            try:
+                return await self._attempt(message, images=images, budget=budget)
+            finally:
+                await self._cleanup(scope=CleanupScope.request)
 
     async def send_attempts(
         self,
@@ -213,24 +244,27 @@ class Channel:
             # The re-check inside the lock belongs to `_open_session`, so every
             # door to the browser has it rather than just this one.
             await self._open()
-            attempt = await anext(messages)
-            while True:
-                try:
-                    return await self._attempt(
-                        attempt, images=images, budget=_left(deadline, "sending the message")
-                    )
-                except PromptRejectedTooLong:
-                    # The retry policy owns what happens next; this only keeps
-                    # the tab and the lock for it. A spent budget is not a
-                    # reason to spend another: it is the turn's own timeout.
-                    if deadline is not None and deadline.expired():
-                        raise AppError(
-                            ErrorKind.timeout,
-                            "the turn's budget is spent; the message was rejected as too long "
-                            "and there is no time left to retry with less context",
-                            submitted=Submitted.no,
-                        ) from None
-                    attempt = await anext(messages)
+            try:
+                attempt = await anext(messages)
+                while True:
+                    try:
+                        return await self._attempt(
+                            attempt, images=images, budget=_left(deadline, "sending the message")
+                        )
+                    except PromptRejectedTooLong:
+                        # The retry policy owns what happens next; this only keeps
+                        # the tab and the lock for it. A spent budget is not a
+                        # reason to spend another: it is the turn's own timeout.
+                        if deadline is not None and deadline.expired():
+                            raise AppError(
+                                ErrorKind.timeout,
+                                "the turn's budget is spent; the message was rejected as too long "
+                                "and there is no time left to retry with less context",
+                                submitted=Submitted.no,
+                            ) from None
+                        attempt = await anext(messages)
+            finally:
+                await self._cleanup(scope=CleanupScope.request)
 
     async def _open(self) -> None:
         """Open the session for this logical request, once."""
@@ -257,7 +291,63 @@ class Channel:
             self._refuse_if_cooling()
         if self.pacing is not None:
             self.pacing.page_load()
-        return await self.opener.open()
+        session = await self.opener.open()
+        self.last_session = session
+        return session
+
+    async def _cleanup(self, *, scope: CleanupScope) -> None:
+        """Close the tab this run opened, when the scope says so.
+
+        The close happens inside the surface lock, so no other chatgpt-use
+        run can race it, and it never replaces the result of the work it
+        follows: a cleanup that fails says so on stderr and the answer
+        stands (issue #99).
+
+        It is also idempotent: the session is forgotten before the close
+        starts, so a second cleanup does nothing rather than closing twice.
+
+        And it is bounded: the close gets a deadline of its own, and a
+        cancellation that arrives while it runs does not replace the answer
+        of the work it follows. A cancellation of the WORK is a different
+        thing, and it is not swallowed here: it keeps travelling through the
+        `finally` this runs in.
+        """
+        session = self.last_session
+        if self.cleanup is not scope or session is None:
+            return
+        self.last_session = None
+        try:
+            outcome = await asyncio.wait_for(
+                session.close(timeout=CLEANUP_TIMEOUT), CLEANUP_DEADLINE
+            )
+        except asyncio.CancelledError:
+            # The cleanup was cancelled: the caller stopped us while the
+            # close was running. The work the close follows has its own
+            # answer, and that answer stands — the cleanup does not take it
+            # away. The close itself was bounded, so nothing is left running.
+            self._note("cleanup: the close was cancelled")
+            return
+        except Exception as exc:
+            self._note(f"cleanup: the tab was not closed ({exc})")
+            return
+        self._note(f"cleanup: the tab is {outcome.value}")
+
+    async def close(self) -> None:
+        """Close the tab, when the host is done with it.
+
+        The long-lived case: a server keeps its tab while it serves and
+        closes it when it stops, never between requests.
+        """
+        await self._cleanup(scope=CleanupScope.shutdown)
+
+    def _note(self, line: str) -> None:
+        """Say something about the cleanup, where diagnostics belong.
+
+        stderr: the envelope is the command's output, and a note about a
+        cleanup is not part of the answer the caller asked for.
+        """
+        if self.say is not None:
+            self.say(line)
 
     async def _attempt(self, message: str, *, images: Sequence[str], budget: float | None) -> str:
         """One turn in the session this logical request already holds."""
@@ -333,6 +423,8 @@ class Channel:
                         ),
                     )
                 raise
+            finally:
+                await self._cleanup(scope=CleanupScope.request)
         return CommandOutcome(status=RequestStatus.already_finished, extra={"outcome": "completed"})
 
     async def await_reply(self, conversation_id: str, *, budget: float) -> str:
@@ -348,16 +440,23 @@ class Channel:
                 return await session.await_reply(conversation_id, budget=budget)
             except AppError as exc:
                 raise classify(exc, True) from None
+            finally:
+                await self._cleanup(scope=CleanupScope.request)
 
     async def refresh(self, connector: str, url: str) -> RefreshOutcome:
         """Re-sync a connector in the ChatGPT settings page.
 
-        The tab is deliberately left open: closing it costs about 45 backend
-        requests per run and trips the account's throttle.
+        The tab is deliberately left open: opening it costs about 45 backend
+        requests per run and trips the account's throttle. A run that asked
+        for the tab to be closed (`--close-tab`) still closes it afterwards,
+        by handle and with proof (issue #99).
         """
         async with self.surface:
             session = await self._open_session()
-            return await session.refresh(connector, url, timeout=self.timeout)
+            try:
+                return await session.refresh(connector, url, timeout=self.timeout)
+            finally:
+                await self._cleanup(scope=CleanupScope.request)
 
     @property
     def conversation_id(self) -> str | None:
@@ -385,4 +484,11 @@ class _Hold:
         return session
 
     async def __aexit__(self, *_exc: object) -> None:
-        await self._surface.__aexit__(None, None, None)
+        try:
+            # One cleanup for the whole hold, before the lock is released:
+            # the tab goes away when the workflow is done, never between its
+            # turns, and no other run can slip in between the close and the
+            # release (issue #99).
+            await self._channel._cleanup(scope=CleanupScope.request)
+        finally:
+            await self._surface.__aexit__(None, None, None)

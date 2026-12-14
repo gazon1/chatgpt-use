@@ -32,6 +32,7 @@ from chatgpt_use.domain.errors import AppError, ErrorKind, Submitted
 from chatgpt_use.domain.turn import (
     LOST_POLLS_BEFORE_REATTACH,
     ChatLoading,
+    CloseOutcome,
     ComposerState,
     Deadline,
     Fingerprint,
@@ -710,8 +711,11 @@ class FakePage:
             # A navigation to a conversation shows that conversation.
             self.convo = url.rsplit("/c/", 1)[1]
 
-    async def close(self, timeout: float) -> None:
-        return None
+    async def close(self, timeout: float) -> CloseOutcome:
+        return CloseOutcome.closed
+
+    async def close_owned(self, timeout: float) -> CloseOutcome:
+        return CloseOutcome.closed
 
     # -- the script ---------------------------------------------------------
 
