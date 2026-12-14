@@ -51,6 +51,14 @@ class Answers(Protocol):
         """Send `message` and return the reply."""
         ...
 
+    async def close(self) -> None:
+        """Close the tab this server opened, when it is allowed to.
+
+        The long-lived case (issue #99): the tab is kept while the server
+        serves and closed when it stops, never between two requests.
+        """
+        ...
+
 
 class ServePorts(Protocol):
     """What a `serve` is handed: a channel factory, and the server."""
@@ -112,13 +120,18 @@ async def run(request: ServeRequest, ports: ServePorts) -> CommandOutcome:
         # its message is the one the caller needs.
         channel = ports.channel(request.channel)
         say(f"{BANNER}\nserving on http://{request.host}:{request.port}")
-        await ports.run_server(
-            host=request.host,
-            port=request.port,
-            endpoint=channel.send,
-            say=say,
-            token=token,
-        )
+        try:
+            await ports.run_server(
+                host=request.host,
+                port=request.port,
+                endpoint=channel.send,
+                say=say,
+                token=token,
+            )
+        finally:
+            # Orderly shutdown: the tab goes away with the server, and only
+            # then (issue #99).
+            await channel.close()
     except AppError as exc:
         return CommandOutcome(
             status=exc.status,

@@ -3,7 +3,8 @@
 - **Status:** the investigation #6 asked for, written against the code that exists.
 - **Issue:** #6 (parent #21); it is the design input for #14, #15 and #16.
 - **Scope:** who owns what, where the one lock is taken, what may happen while a
-  turn is running, and how a cancellation reaches its owner.
+  turn is running, and how a cancellation reaches its owner. §10 adds the tab
+  side: which tab may be closed, and when (issues #101 and #99).
 
 Everything below describes the **actual implementation**:
 `src/chatgpt_use/adapters/browser/process.py` and
@@ -396,7 +397,199 @@ reference this document describes.
 | The owner takes the disposition on POSIX **and on the main thread only** | implicit decision — `signal.signal` may only be called from the main thread | a run started from another thread has no signal bridge | a SIGTERM in that case stops the parent without stopping the child | needed — #15 owns the signal wiring |
 | The signal handler is **process-scoped and counted**, not per run | implicit decision — a handler is process-wide, so two runs would otherwise fight over it and restore a stale one | concurrent runs share one coordinator: a SIGTERM cancels all of them, and the host's shutdown runs only once the last child-owning run is done | a run in a process that embeds the adapter must accept that the handler belongs to the process | needed — #15 owns the signal wiring |
 
-## 10. Running the tests
+## 10. Tab ownership and the retention policy (issues #101, #99)
+
+### 10.1 What a close is
+
+| Question | Answer |
+|---|---|
+| Which chrome-use release? | **1.5.184 or newer** (`MIN_EXACT_CLOSE_VERSION` in `src/chatgpt_use/adapters/browser/chrome_use.py`). 1.5.183 taught the CLI to read a closed tab back (`verifiedAbsent`); 1.5.184 taught it to name the owner of every tab it lists. A CLI that cannot say its version is not trusted with a tab — and a version probe that FAILED is not that: see [10.7](#107-how-the-close-decides). |
+| Which command? | `chrome-use tab close <handle>` — ONE tab, by the handle the session's own tab list named. The bare `chrome-use close` ends the whole session and every tab it created; it is never called from here. |
+| Which tabs? | two different questions, two different answers. The **cleanup of a private session** closes the rows `chrome-use tab list` marks `created` **and names by a handle**. The **recovery of a lost browser binding** closes ONE tab: the one the run itself opened and can name. A tab the session only adopted (`adopted`) or one that belongs to the user (`foreign`) is left alone — and so is a row the CLI attributes to nobody at all, or a row that cannot be read: see [10.7](#107-how-the-close-decides). |
+| What proves it? | the reply's `verifiedAbsent: true`, **inside an envelope that says the command succeeded**: `success: true` and a `data` object. A reply that says `success: false`, a reply with no `success` at all and a reply that is not JSON are not confirmations: `verifiedAbsent` inside them proves nothing. An exit-0 reply without the proof means the tab may still be there: the answer is `open`, not `closed`. |
+| What is the outcome? | `closed`, `open`, `unsupported`, `timeout` or `failed` — `CloseOutcome` in `src/chatgpt_use/domain/turn.py`. |
+
+No title matching, no URL matching, no profile-wide enumeration and no
+process-name matching stands in for ownership: the tab is named by the handle
+the CLI itself gave it, and the CLI's own `created` mark says whose it is.
+
+**The `created` mark speaks for the session, not for the run.** A session may
+be shared: another process can use the same session name and create tabs of
+its own, and the CLI marks those `created` too. So the mark is never on its
+own a proof that a given tab belongs to the run that is closing it.
+
+**Run-level ownership needs a session of the run's own.** The CLI does not
+name the tab an `open` created — its reply carries the navigation, not a
+handle — so the only evidence there is is the difference between the
+session's tab list before the open and after it. In a session another
+consumer may be using, that difference may hold a tab that ANOTHER process
+created while the open was running. The surface lock does not help here: it
+serialises `chatgpt-use` runs, not the other consumers of a session.
+
+So the run-level claim is made only in a session of the run's own — one whose
+name chatgpt-use made for it (`chatgpt-use-<uuid>`), that nothing else can
+be using. There the difference between the two lists IS proof: a tab id is
+never reused within a session, and nobody else is in this one. Everywhere
+else the run claims nothing, and the recovery of a lost browser binding
+closes **nothing at all** rather than closing a tab of somebody else. A run
+that cannot name its tab — because its open reused a tab instead of creating
+one, or because the tab list could not be read — closes nothing either.
+
+There is one close contract in the project, and a tab that cannot be
+attributed to the run is left alone.
+
+### 10.2 Which session may be closed
+
+| Session | Closed automatically? |
+|---|---|
+| the default `chatgpt-web` | **no** — it is shared with every other run and every other agent on the machine |
+| a `--session` the user chose | **no** — a name is not an ownership token; `--close-tab` together with `--session` is refused |
+| a session chatgpt-use generated for the run (`chatgpt-use-<uuid>`) | **yes**, when `--close-tab` was asked for: the name is one nothing else can be using |
+
+The middle column is about the **cleanup of the session** — the sweep that
+closes every tab the session created. That sweep happens only in a session of
+the run's own: the adapter refuses it in any other session, closes nothing
+there, and answers `open`.
+
+The recovery of a lost browser binding is a different operation: it closes the
+ONE tab the run itself opened, and only that one — and it can only name that
+tab in a session of the run's own. In a shared session it closes nothing, and
+the run reports the failure instead of closing a tab that may be somebody
+else's. That is the remaining limitation of the current chrome-use contract:
+`open` does not name the tab it created, so there is nothing else to close
+by.
+
+### 10.3 When the tab is closed
+
+| Command | When |
+|---|---|
+| `ask`, `refresh` | after the request is done, inside the surface lock |
+| `run`, `review`, `work` | once, when the workflow's hold ends — never between its turns |
+| `serve` | when the server stops — never between two requests |
+
+The cleanup is bounded (one budget for the whole close), idempotent, and
+never replaces the answer of the work it follows: a cleanup that fails says
+so on stderr and the envelope stands. The close runs inside the surface lock,
+so no other chatgpt-use run can slip in between the close and the release.
+
+An open that FAILED is closed too: it may have created a tab, and the caller
+never got a session, so nobody else would close it. The open closes it with
+the same close contract, inside the same surface lock, and only in a session
+of the run's own and only when the policy allows it. A cancellation is left
+alone — the caller asked to stop, and the cleanup does not hold the stop up
+— and a cleanup that fails says so on stderr and never replaces the failure
+that brought it here.
+
+Cancellation is split in two. A cancellation of the **work** is not swallowed
+by the cleanup that follows it — it keeps travelling, and the request that
+was cancelled stays cancelled. A cancellation that arrives **while the
+cleanup itself runs** does not replace the result of the work either: the
+answer that was already obtained stands. The cleanup is bounded by a deadline
+of its own, so nothing is left running after it, and the surface lock is
+released once it is over.
+
+### 10.4 What the lock does, and what it does not
+
+The surface lock serialises **chatgpt-use runs only**. It is not a
+synchronisation with other chrome-use consumers: an external agent using the
+same session is outside it, and no amount of locking here changes that. The
+ownership guarantee is what protects the cleanup, and it comes from the
+session name — a name nothing else can be using — and not from the lock. The
+`created` mark is a session-level fact: neither the lock nor the mark can
+make it a run-level one.
+
+### 10.5 The memory-vs-reload trade-off
+
+A tab left open keeps its page, its DOM and its listeners alive in Chrome:
+that is memory, and it is why a long-lived Chrome grows. Closing the tab
+frees that memory — and costs a **page load** the next time the conversation
+is opened: about 45 backend requests, which is what trips the account's
+throttle. So the default keeps the tab open (one window, one load, no
+surprises), and `--close-tab` trades that load for the memory: the run gets a
+tab of its own and gives it back.
+
+### 10.6 The manual live-Chrome checklist (CI never runs this)
+
+CI is offline: it uses a fake CLI and fake sessions. A human checks the rest,
+once, against a real Chrome:
+
+1. `chatgpt-use ask "hello" --close-tab` — the reply arrives, and the tab is
+   gone afterwards (`chrome-use tab list` in that session shows no tab of
+   ours).
+2. The same run without `--close-tab` — the tab is still there.
+3. A tab you opened yourself, in the same Chrome, survives both runs.
+4. `chatgpt-use serve --close-tab` — the tab is there while the server serves
+   and gone after it stops.
+5. A run against a chrome-use older than 1.5.184 — the tab stays open and the
+   cleanup says the capability is missing.
+
+### 10.7 How the close decides
+
+**One budget for the whole close.** The version check, the tab list and every
+single tab close share ONE deadline (`CLOSE_TIMEOUT`, 15 s). When the budget is
+spent, no new command is started at all — the tab that is still open is
+reported as `open`, or the cleanup as `timeout`. A timeout of one command
+never buys the next command a timeout of its own.
+
+**The version probe is classified, not guessed.** A CLI that answered with no
+version, or with one that cannot be read, has no capability: `unsupported`. A
+version below 1.5.184 is `unsupported` too. But a probe that TIMED OUT is
+`timeout`, and a probe that FAILED to run is `failed`: a missing capability and
+a broken probe are different facts, and only the first one means the CLI is
+too old.
+
+**Every row of the tab list is classified.**
+
+| Row | Action |
+|---|---|
+| `created` with a handle | closed by that handle |
+| `adopted` | left alone — not an error |
+| `foreign` | left alone — not an error |
+| no ownership at all | not closed, reported as unproven |
+| an ownership this CLI never defined | not closed, reported as unproven |
+| `created` without a usable handle | not closed, reported as unproven |
+| a row that is not a row | not closed, reported as unproven |
+
+Tabs whose ownership is proven are still closed when other rows are
+unreadable — but the cleanup then does not claim `closed`: an unproven tab may
+still be open, so the outcome is at least `open`.
+
+**The ownership is proved, not assumed.** Two questions, two answers:
+
+| Question | Evidence | Where |
+|---|---|---|
+| Is this tab the SESSION's? | the CLI's own `ownership` mark on the row of `chrome-use tab list` | `ChromeUse.owned_tabs` |
+| Is this tab the RUN's? | the session is one of the run's own — a name chatgpt-use made for it — and the tab appeared in its tab list when the run opened it | `ChromeUse.open` |
+
+The second answer is only ever given in a session of the run's own. In a
+session another consumer may be using, the same difference between two tab
+lists may hold a tab of THEIRS, so the run claims nothing and closes
+nothing. The rule lives in one place — the adapter — and the composition root
+tells it which kind of session it is driving.
+
+**The worst outcome wins.** When several tabs are closed in one cleanup, the
+reported outcome is the worst of them — a later, milder close does not make a
+failed one go away. `closed` is reported only when every proven tab was closed
+and nothing was left unproven.
+
+**The envelope is the answer.** The CLI answers `{success, data, error}`, and
+the envelope has to say the command succeeded before its `data` means
+anything: only `success: true` with a `data` object is read. A reply that
+says `success: false` — with `verifiedAbsent: true` inside it or not — is not
+a confirmation of anything, and it is reported as `failed`. A reply with no
+`success` at all, and a reply that is not JSON, are the same fact: the CLI
+did not confirm the close.
+
+**A recovery closes one tab, and only once.** The recovery of a lost browser
+binding closes the ONE tab the run opened, by its handle. It is not the
+session's sweep: the tabs of another consumer of the same session are left
+alone, however the CLI marks them. And the run does not close its tab twice:
+after the close was attempted — whether it was proved, refused or cut off —
+the run opens a fresh tab instead of trying again. The recovery honours the
+cancellation of the work it belongs to: a cancellation that reaches it
+travels on, and it is not swallowed into a close that failed.
+
+## 11. Running the tests
 
 ```bash
 mise run test-os     # the OS process and lock tests only

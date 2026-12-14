@@ -12,20 +12,37 @@ live in this module and nowhere else:
   cancellation, and a non-zero exit is a failure with the child's own last
   lines in the message — never one vague "the command failed".
 
+And one thing it owns since issue #101: **how a tab is closed.** A close is
+an exact operation on one tab, never a session-wide sweep, and it says what
+it proved:
+
+- `chrome-use tab list` names the tabs the session holds and says, per tab,
+  whether the session created it (`ownership`);
+- `chrome-use tab close <handle>` closes exactly that tab and reads it back
+  (`verifiedAbsent`);
+- the bare `chrome-use close` — which ends the whole session and every tab
+  it created — is never called from here.
+
+The contract those commands follow was read from chrome-use
+`MIN_EXACT_CLOSE_VERSION`; an older CLI cannot prove a close, so a cleanup
+does nothing and says so.
+
 The process lifecycle itself is `process.py`'s: one deadline that covers the
 whole invocation, one cleanup path, one child stopped.
 """
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
+import re
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ...domain.errors import AppError, ErrorKind, Submitted
+from ...domain.turn import CloseOutcome
 from .process import (
     ProcessCancelled,
     ProcessFailed,
@@ -38,13 +55,18 @@ __all__ = [
     "BIN_CANDIDATES",
     "BIN_SUFFIXES",
     "CLOSE_TIMEOUT",
+    "MIN_EXACT_CLOSE_VERSION",
     "ChromeUse",
+    "OwnedTabs",
     "build_argv",
     "decode_eval_output",
     "find_binary",
     "is_explicit_profile",
+    "json_data",
+    "parse_version",
     "pick_binary",
     "profile_candidates",
+    "version_at_least",
 ]
 
 #: The names `chrome-use` is known under, newest first.
@@ -60,6 +82,97 @@ BIN_SUFFIXES: tuple[str, ...] = ("",)
 
 #: Closing the session's tab is best effort and never raises.
 CLOSE_TIMEOUT = 15.0
+
+#: The chrome-use release whose close contract this adapter was written
+#: against.
+#:
+#: In 1.5.183 `close` stopped reporting tabs it had not proved gone: it reads
+#: every tab back and answers `tabsClosed` and `verifiedAbsent`, and `tab close
+#: <handle>` closes ONE tab the session created and answers `verifiedAbsent`
+#: for it. In 1.5.184 `tab list` names the owner of every tab it lists. Those
+#: two facts together are what this adapter needs: a tab it can name, a tab
+#: it can prove is its own, and a close that proves the tab is gone. An
+#: older CLI cannot, so a cleanup against it does nothing.
+MIN_EXACT_CLOSE_VERSION = "1.5.184"
+
+#: A version number in whatever the CLI printed.
+_VERSION = re.compile(r"(\d+(?:\.\d+)+)")
+
+
+def parse_version(text: str) -> tuple[int, ...] | None:
+    """The version numbers in whatever the CLI printed, or `None`."""
+    match = _VERSION.search(text)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def version_at_least(text: str, minimum: str) -> bool:
+    """Is the version in `text` at least `minimum`?
+
+    False when the text holds no version at all: a CLI that cannot say what
+    it is is not a CLI whose contract is known.
+    """
+    found = parse_version(text)
+    floor = parse_version(minimum)
+    if found is None or floor is None:
+        return False
+    return found >= floor
+
+
+def json_data(raw: str) -> dict[str, Any]:
+    """The `data` object of a `--json` reply.
+
+    The envelope is `{success, data, error, ...}`, and the envelope is the
+    answer: a reply is only a confirmation when it says it succeeded. A
+    reply that is not JSON at all, one that carries no `success`, and one
+    that says `success: false` all have no data to read — and a reply that
+    failed is not an empty one (issue #101).
+    """
+    payload: Any = None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                continue
+            break
+    if not isinstance(payload, dict):
+        raise AppError(
+            ErrorKind.error,
+            f"could not read chrome-use's JSON reply: {raw[:200]!r}",
+        )
+    if payload.get("success") is not True:
+        error = payload.get("error")
+        detail = error if isinstance(error, str) and error else raw[:200]
+        raise AppError(
+            ErrorKind.error,
+            f"chrome-use reported a failure: {detail}",
+        )
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise AppError(
+            ErrorKind.error,
+            f"could not read chrome-use's JSON reply: {raw[:200]!r}",
+        )
+    return data
+
+
+class OwnedTabs(NamedTuple):
+    """What a session's own tab list proves about its tabs.
+
+    `handles` are the tabs the session created — the only ones a close may
+    touch. `unproven` says a tab was listed that nobody could attribute to
+    anyone: the cleanup cannot claim that tab is gone.
+    """
+
+    handles: list[str]
+    unproven: bool
 
 
 def binary_tiers() -> tuple[tuple[Path, ...], ...]:
@@ -199,10 +312,27 @@ class ChromeUse:
         session: str,
         *,
         cancelled: Callable[[], bool] | None = None,
+        exclusive: bool = False,
     ) -> None:
         self.binary = binary
         self.session = session
         self.cancelled = cancelled
+        #: Is this session the run's own?
+        #:
+        #: A session of the run's own is one whose name was made FOR this
+        #: run (`chatgpt-use-<uuid>`): nothing else can be using it, so a
+        #: tab that appears in it is this run's. A session another consumer
+        #: may be using -- the shared `chatgpt-web`, or a name the user
+        #: chose -- proves nothing of the sort: the `created` mark the CLI
+        #: puts on a tab speaks for the SESSION, not for the run, and the
+        #: surface lock does not cover the other consumers of a session
+        #: (issue #101).
+        self.exclusive = exclusive
+        #: The handle of the tab THIS RUN owns, when the CLI's own tab lists
+        #: prove which one that is. A recovery closes exactly this tab: the
+        #: `created` mark the CLI puts on a tab speaks for the session, not
+        #: for the run, and a session may be shared (issue #101).
+        self.tab_handle: str | None = None
 
     async def run(
         self,
@@ -250,17 +380,262 @@ class ChromeUse:
         return decode_eval_output(raw)
 
     async def open(self, url: str, *, timeout: float, profile: str | None = None) -> None:
-        """Open a URL in the session's tab."""
-        await self.run(["open", url], timeout=timeout, profile=profile)
+        """Open a URL in the session's tab, and remember the tab it created.
 
-    async def close(self, timeout: float = CLOSE_TIMEOUT) -> None:
-        """Close the session's tab — best effort, never raises.
+        The tab this run owns is learned here — but only in a session of the
+        run's own. There the CLI's own tab lists are proof: a tab id is
+        never reused within a session, and nobody else can be in this
+        session, so the tab that APPEARED between the two lists is the tab
+        this open created. An open that reused a tab instead creates
+        nothing, and then no tab is claimed — a tab this run cannot name is
+        a tab this run may not close.
 
-        The timeout is the caller's: a close that is cleanup must not outlive
-        the budget the caller gave the whole call.
+        A session another consumer may be using proves nothing of the sort:
+        the very same difference between two lists may hold a tab that
+        ANOTHER process created while this open was running. So no tab is
+        claimed there, and the recovery of a lost binding closes nothing
+        rather than closing a tab of somebody else (issue #101).
+
+        Both lists are best effort: a list that cannot be read proves
+        nothing, and the open is never held up for it.
         """
-        with contextlib.suppress(AppError):
-            await self.run(["close"], timeout=timeout)
+        if not self.exclusive:
+            # A session that is not this run's own: the open is done, and no
+            # tab is claimed. What the run already proved — if anything —
+            # stays proved.
+            await self.run(["open", url], timeout=timeout, profile=profile)
+            return
+        deadline = time.monotonic() + timeout
+        before = await self._created_handles(budget=_share(deadline))
+        remaining = _left(deadline)
+        if remaining <= 0:
+            raise AppError(
+                ErrorKind.timeout,
+                f"chrome-use open {url} timed out",
+                submitted=Submitted.no,
+            )
+        await self.run(["open", url], timeout=remaining, profile=profile)
+        after = await self._created_handles(budget=_share(deadline))
+        self.tab_handle = _claimed(before, after, self.tab_handle)
+
+    async def version(self, *, timeout: float = 10.0) -> str:
+        """What the CLI says its version is.
+
+        The probe's own failures are raised, not swallowed: a CLI that
+        cannot say what it is and a probe that timed out are different
+        facts, and the caller has to tell them apart.
+        """
+        return (await self.run(["--version"], timeout=timeout)).strip()
+
+    async def supports_exact_close(self, *, timeout: float = 10.0) -> bool:
+        """Can this CLI close ONE exact tab and prove that it is gone?
+
+        True only when the CLI answered with a version at or above the one
+        the close contract was read from (`MIN_EXACT_CLOSE_VERSION`). A CLI
+        that answered with no version, or with an older one, is not trusted
+        with a tab: the answer is False.
+
+        A probe that FAILED is raised, not answered: a timeout and a CLI
+        that cannot say what it is are different facts, and only the second
+        one is a missing capability.
+        """
+        return version_at_least(await self.version(timeout=timeout), MIN_EXACT_CLOSE_VERSION)
+
+    async def owned_tabs(self, *, timeout: float) -> OwnedTabs:
+        """What the session's own tab list proves about its tabs.
+
+        The session's own list, never the profile's: chrome-use answers with
+        the tabs it holds and says, per tab, whether the session created it
+        (`ownership`). A tab the session only adopted, or one that belongs to
+        the user, is not ours and is left alone.
+
+        A row the CLI attributes to nobody is left alone too, and reported
+        as unproven: a browser chrome-use launched itself reports no
+        ownership at all, and a tab nobody can prove is ours is not closed.
+        The same goes for a row that cannot be read at all, and for a row
+        that says `created` without naming the tab: the ownership of a tab
+        we cannot name is not a proof.
+        """
+        data = await self._data(["tab", "list"], timeout=timeout)
+        rows = data.get("tabs")
+        if not isinstance(rows, list):
+            raise AppError(
+                ErrorKind.error,
+                "chrome-use tab list did not answer with a tab list",
+            )
+        handles: list[str] = []
+        unproven = False
+        for row in rows:
+            if not isinstance(row, dict):
+                # A row that is not a row says nothing about any tab: the
+                # list holds something we cannot read, and the cleanup does
+                # not claim that it is gone.
+                unproven = True
+                continue
+            ownership = row.get("ownership")
+            if ownership == "created":
+                handle = row.get("tabId")
+                if _is_handle(handle):
+                    handles.append(handle)
+                else:
+                    # `created` without a handle we can close by: the tab is
+                    # ours, and we cannot say which one it is.
+                    unproven = True
+            elif ownership in ("adopted", "foreign"):
+                # Not ours, and not an error either: the session holds the
+                # tab, but it did not create it.
+                continue
+            else:
+                # No ownership at all, or one this CLI never defined:
+                # nobody can attribute the tab, so it is not closed.
+                unproven = True
+        return OwnedTabs(handles, unproven)
+
+    async def close_tab(self, handle: str, *, timeout: float) -> CloseOutcome:
+        """Close one tab by its handle, and say what was proved.
+
+        The CLI closes the tab and reads it back: `verifiedAbsent` is the
+        proof that it is gone. A reply without that proof is `open` — the
+        tab may still be there.
+        """
+        try:
+            data = await self._data(["tab", "close", handle], timeout=timeout)
+        except AppError as exc:
+            if exc.kind is ErrorKind.cancelled:
+                # A cancellation is not a close that failed: it is the
+                # caller's own stop, and it travels on.
+                raise
+            return _close_failure(exc)
+        if data.get("verifiedAbsent") is True:
+            return CloseOutcome.closed
+        return CloseOutcome.open
+
+    async def close_owned(self, *, timeout: float = CLOSE_TIMEOUT) -> CloseOutcome:
+        """Close the tab this run owns — that one tab, if it can name it.
+
+        The recovery of a lost browser binding closes ONE tab: the one this
+        run created and named. A run that cannot name its tab closes
+        nothing: the tabs of another consumer of the same session are not
+        this run's to close, however the CLI marks them.
+
+        The close honours the caller's cancellation: the recovery is part
+        of the work, not a cleanup that follows it.
+        """
+        handle = self.tab_handle
+        if handle is None:
+            # Nothing is known to be ours, so nothing is closed — and
+            # nothing is claimed either.
+            return CloseOutcome.open
+        try:
+            deadline = time.monotonic() + timeout
+            remaining = _left(deadline)
+            if remaining <= 0:
+                return CloseOutcome.timeout
+            try:
+                supported = await self.supports_exact_close(timeout=remaining)
+            except AppError as exc:
+                if exc.kind is ErrorKind.cancelled:
+                    raise
+                return _close_failure(exc)
+            if not supported:
+                return CloseOutcome.unsupported
+            remaining = _left(deadline)
+            if remaining <= 0:
+                return CloseOutcome.timeout
+            return await self.close_tab(handle, timeout=remaining)
+        finally:
+            # The tab is either gone or its state is unknown, and an unknown
+            # state is not a reason to close it again: the run does not try a
+            # second time, it opens a fresh tab instead. A close that was cut
+            # off counts as tried too.
+            self.tab_handle = None
+
+    async def close_tabs(
+        self, *, timeout: float = CLOSE_TIMEOUT, ignore_cancel: bool = False
+    ) -> CloseOutcome:
+        """Close the tabs this session created, by handle, and say what was proved.
+
+        Exact, bounded and idempotent: every tab is closed with `tab close
+        <handle>` and the reply has to say the tab is gone. Nothing is closed
+        by title, by URL or by position, no tab of another session is touched,
+        and no process is killed.
+
+        Only a session of the run's own is swept. The `created` mark the CLI
+        puts on a tab speaks for the SESSION: in a session another consumer
+        may be using, those tabs may be theirs, and a run closes nothing
+        there (issue #101).
+
+        A CLI that cannot close an exact tab is not asked to: the answer is
+        `unsupported` and nothing is closed.
+
+        The whole cleanup has ONE budget: the version check, the list and
+        every close share it, so a cleanup cannot outlive the work it
+        follows. When the budget is spent, no new command is started — the
+        tab that is still open is reported as open, not as closed.
+
+        `ignore_cancel` runs the close without the caller's cancel flag: a
+        cleanup that a cancellation kills half-way is not a cleanup.
+        """
+        if not self.exclusive:
+            # A session that is not this run's own is never swept: nothing is
+            # closed, and nothing is claimed.
+            return CloseOutcome.open
+        deadline = time.monotonic() + timeout
+        cleaner = ChromeUse(self.binary, self.session, exclusive=True) if ignore_cancel else self
+
+        remaining = _left(deadline)
+        if remaining <= 0:
+            return CloseOutcome.timeout
+        try:
+            supported = await cleaner.supports_exact_close(timeout=remaining)
+        except AppError as exc:
+            # The probe itself failed: a timeout is a timeout and a broken
+            # CLI is a failure. Neither of them is a missing capability.
+            return _close_failure(exc)
+        if not supported:
+            return CloseOutcome.unsupported
+
+        remaining = _left(deadline)
+        if remaining <= 0:
+            return CloseOutcome.timeout
+        try:
+            owned = await cleaner.owned_tabs(timeout=remaining)
+        except AppError as exc:
+            return _close_failure(exc)
+        outcome = CloseOutcome.closed
+        for handle in owned.handles:
+            remaining = _left(deadline)
+            if remaining <= 0:
+                # The budget is spent: this tab stays open, and the cleanup
+                # says so instead of claiming a tab it did not close.
+                return CloseOutcome.timeout
+            outcome = _worse(outcome, await cleaner.close_tab(handle, timeout=remaining))
+        if owned.unproven:
+            # A tab was listed that nobody could attribute to anyone: it may
+            # still be open, so the cleanup does not claim it is gone.
+            outcome = _worse(outcome, CloseOutcome.open)
+        return outcome
+
+    async def _data(self, args: Sequence[str], *, timeout: float) -> dict[str, Any]:
+        """The `data` object of one `--json` reply."""
+        return json_data(await self.run(["--json", *args], timeout=timeout))
+
+    async def _created_handles(self, *, budget: float) -> set[str] | None:
+        """The handles of the tabs the session created, or `None`.
+
+        `None` when the CLI cannot say: a list that cannot be read proves
+        nothing about which tab is new, and a tab nobody can name is not a
+        tab this run may close.
+        """
+        try:
+            owned = await self.owned_tabs(timeout=budget)
+        except AppError:
+            return None
+        if owned.unproven:
+            # A row nobody could attribute to anyone: the list is not
+            # complete, so it cannot say which tab appeared.
+            return None
+        return set(owned.handles)
 
     async def click(self, selector: str, *, timeout: float) -> None:
         """Click the first element matching `selector`."""
@@ -281,6 +656,88 @@ class ChromeUse:
     async def upload(self, paths: Sequence[str], *, timeout: float) -> None:
         """Upload files into the composer."""
         await self.run(["upload", *paths], timeout=timeout)
+
+
+def _close_failure(exc: AppError) -> CloseOutcome:
+    """What a close attempt that raised was.
+
+    A timeout is a timeout, a command the CLI does not know is an
+    unsupported capability, and everything else is a failure.
+    """
+    if exc.kind is ErrorKind.timeout:
+        return CloseOutcome.timeout
+    message = exc.message.lower()
+    if "unknown command" in message or "unrecognized" in message:
+        return CloseOutcome.unsupported
+    return CloseOutcome.failed
+
+
+def _left(deadline: float) -> float:
+    """What is left of the cleanup's budget, in seconds.
+
+    Zero or less when the budget is spent. The caller checks it before
+    every external operation, so an expired deadline stops the cleanup
+    instead of buying every tab a timeout of its own.
+    """
+    return deadline - time.monotonic()
+
+
+def _share(deadline: float) -> float:
+    """What a probe may spend of what is left of a budget.
+
+    A fifth of it, and never more than five seconds: the probe is a
+    nicety, and the work it follows is the point.
+    """
+    return max(0.1, min(5.0, _left(deadline) / 5.0))
+
+
+def _claimed(before: set[str] | None, after: set[str] | None, previous: str | None) -> str | None:
+    """The handle of the tab this run owns, if the CLI's lists prove it.
+
+    A tab id is never reused within a session, so the tab that appeared
+    between the two lists is the one this run created. When nothing
+    appeared, the open reused a tab instead — and a reused tab is not this
+    run's to close, unless it is the one this run claimed before.
+
+    This is proof only in a session of the run's own: in a session another
+    consumer may be using, the tab that appeared may be theirs. The caller
+    decides that, and never calls this for a shared session.
+    """
+    if after is None:
+        return previous
+    if before is not None:
+        appeared = after - before
+        if len(appeared) == 1:
+            return appeared.pop()
+    if previous is not None and previous in after:
+        return previous
+    return None
+
+
+def _is_handle(value: Any) -> bool:
+    """Is this a handle the CLI could name a tab by?
+
+    A handle is a name: not empty, and nothing but the name itself. A row
+    whose handle cannot be a handle does not name a tab we may close.
+    """
+    return isinstance(value, str) and bool(value) and not any(char.isspace() for char in value)
+
+
+#: How bad each outcome is. The cleanup reports the worst thing that
+#: happened, not the last one: a later, milder close does not make a failed
+#: one go away.
+_SEVERITY: dict[CloseOutcome, int] = {
+    CloseOutcome.closed: 0,
+    CloseOutcome.open: 1,
+    CloseOutcome.unsupported: 2,
+    CloseOutcome.timeout: 3,
+    CloseOutcome.failed: 4,
+}
+
+
+def _worse(first: CloseOutcome, second: CloseOutcome) -> CloseOutcome:
+    """The worse of two outcomes."""
+    return first if _SEVERITY[first] >= _SEVERITY[second] else second
 
 
 def _detail(stdout: str, stderr: str) -> str:

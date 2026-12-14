@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .adapters.auth.token_store import FileTokenStore
 from .adapters.browser.chrome_use import find_binary
@@ -44,7 +45,7 @@ from .application.use_cases import (
     Ports,
     execute,
 )
-from .domain.enums import AuthMode, BusyPolicy, McpProfile, PermissionMode
+from .domain.enums import AuthMode, BusyPolicy, CleanupScope, McpProfile, PermissionMode
 from .domain.errors import AppError, ErrorKind, RequestStatus
 from .domain.models import CommandOutcome
 from .domain.turn import SendOptions
@@ -57,7 +58,18 @@ from .infrastructure.surface_lock import SurfaceLock
 from .infrastructure.throttle import Throttle
 from .infrastructure.upgrade import SystemUpgrade
 
-__all__ = ["EXECUTOR_TIMEOUT", "Runtime", "build_channel", "build_runtime"]
+__all__ = [
+    "EXECUTOR_TIMEOUT",
+    "PRIVATE_SESSION_PREFIX",
+    "Runtime",
+    "build_channel",
+    "build_runtime",
+    "session_for",
+    "session_is_exclusive",
+]
+
+#: The prefix of a session name this tool makes for a run of its own.
+PRIVATE_SESSION_PREFIX = "chatgpt-use-"
 
 #: How long a `handoff --execute` run may take before it is killed.
 EXECUTOR_TIMEOUT = 7200.0
@@ -100,7 +112,13 @@ def build_channel(
     )
     opener = BrowserOpener(
         binary=binary,
-        session=options.session or "",
+        session=session_for(options),
+        # A session of the run's own is the only one whose tabs may be
+        # closed, and the only one in which a tab that appears is this
+        # run's (issue #101).
+        exclusive=session_is_exclusive(options),
+        cleanup=options.cleanup,
+        diagnostic=_diagnostic,
         profile=options.profile,
         project=options.project,
         timeout=float(options.timeout),
@@ -118,7 +136,44 @@ def build_channel(
         opener=opener,
         timeout=float(options.timeout),
         pacing=Throttle(paths.throttle_file, paths.ledger_file),
+        cleanup=options.cleanup,
+        say=_diagnostic,
     )
+
+
+def session_for(options: ChannelOptions) -> str:
+    """The chrome-use session this run drives.
+
+    The shared `chatgpt-web` session is the default and stays shared: a
+    session another process may be using is never closed behind its back.
+
+    A run that may close its tab gets a session of its own instead. A name
+    nobody else can be using is what makes the ownership provable, and a
+    name the USER chose is not: it may be shared with another agent, so
+    `--close-tab` and `--session` cannot be combined (issue #101).
+    """
+    if options.cleanup is CleanupScope.off:
+        return options.session or ""
+    if options.session_named:
+        raise AppError(
+            ErrorKind.error,
+            "--close-tab cannot be combined with --session: a named session may be "
+            "shared with another process, so its tab is never closed automatically",
+        )
+    return f"{PRIVATE_SESSION_PREFIX}{uuid4().hex}"
+
+
+def session_is_exclusive(options: ChannelOptions) -> bool:
+    """Is the session this run drives one that nobody else can be using?
+
+    A session of the run's own is made for it — a name of this tool's own
+    shape, with a uuid in it — and only when the run may close its tab. The
+    shared `chatgpt-web` session and a name the user chose are both
+    sessions another consumer may be using, and a session is not a run: the
+    `created` mark the CLI puts on a tab speaks for the session, not for the
+    run that closes it (issue #101).
+    """
+    return options.cleanup is not CleanupScope.off
 
 
 class _ServePorts:

@@ -59,6 +59,7 @@ from .domain.defaults import (
 from .domain.enums import (
     AuthMode,
     BusyPolicy,
+    CleanupScope,
     DelegationMode,
     Executor,
     McpProfile,
@@ -87,6 +88,11 @@ MODEL_HELP = (
 BUSY_HELP = (
     "When another run is using the ChatGPT window: wait for it, or fail at once "
     '(error kind "busy") without touching the browser'
+)
+CLOSE_TAB_HELP = (
+    "Close the tab this run opened when the work is done, to bound Chrome's memory. The run "
+    "drives a chrome-use session of its own, so the tab is provably ours; cannot be "
+    "combined with --session, whose tab may be shared with another process"
 )
 
 app = typer.Typer(
@@ -176,6 +182,8 @@ def _channel(
     timeout: int,
     model: str | None,
     busy: BusyPolicy,
+    close_tab: bool = False,
+    cleanup: CleanupScope = CleanupScope.request,
 ) -> ChannelOptions:
     return ChannelOptions(
         profile=profile,
@@ -184,6 +192,8 @@ def _channel(
         timeout=timeout,
         model=model,
         busy=busy,
+        session_named=session is not None,
+        cleanup=cleanup if close_tab else CleanupScope.off,
     )
 
 
@@ -339,6 +349,7 @@ def ask(
     timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
     busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    close_tab: bool = typer.Option(False, "--close-tab", help=CLOSE_TAB_HELP, metavar="CLOSE_TAB"),
 ) -> None:
     """Mode 1 · sidekick — one-shot question with optional file context, no tools"""
     _dispatch(
@@ -354,7 +365,7 @@ def ask(
             output_schema=output_schema,
             request_id=_request_id(request_id),
             conversation=_conversation_name(conversation),
-            channel=_channel(profile, session, project, timeout, model, busy),
+            channel=_channel(profile, session, project, timeout, model, busy, close_tab),
         ),
     )
 
@@ -391,6 +402,7 @@ def run(
     timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
     busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    close_tab: bool = typer.Option(False, "--close-tab", help=CLOSE_TAB_HELP, metavar="CLOSE_TAB"),
 ) -> None:
     """Mode 2 · brain — ChatGPT drives local tools in an agent loop until done"""
     _dispatch(
@@ -401,7 +413,7 @@ def run(
             approve=approve,
             max_steps=max_steps,
             permission_mode=permission_mode,
-            channel=_channel(profile, session, project, timeout, model, busy),
+            channel=_channel(profile, session, project, timeout, model, busy, close_tab),
         ),
     )
 
@@ -467,6 +479,7 @@ def review(
     timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
     busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    close_tab: bool = typer.Option(False, "--close-tab", help=CLOSE_TAB_HELP, metavar="CLOSE_TAB"),
 ) -> None:
     """Code review by ChatGPT that explores the repository itself: starting from the
     change against --base, it reads whatever code it needs (read-only tools, in a
@@ -481,7 +494,7 @@ def review(
             conversation=_conversation_name(conversation),
             chat_title=_chat_title(chat_title),
             dry_run=dry_run,
-            channel=_channel(profile, session, project, timeout, model, busy),
+            channel=_channel(profile, session, project, timeout, model, busy, close_tab),
         ),
         exact_stdout=dry_run,
     )
@@ -502,6 +515,7 @@ def serve(
     timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
     busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    close_tab: bool = typer.Option(False, "--close-tab", help=CLOSE_TAB_HELP, metavar="CLOSE_TAB"),
     token: str | None = typer.Option(
         None,
         "--token",
@@ -522,7 +536,9 @@ def serve(
             port=port,
             host=host,
             token=token,
-            channel=_channel(profile, session, project, timeout, model, busy),
+            channel=_channel(
+                profile, session, project, timeout, model, busy, close_tab, CleanupScope.shutdown
+            ),
         ),
     )
 
@@ -696,6 +712,7 @@ def work(
     timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
     busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    close_tab: bool = typer.Option(False, "--close-tab", help=CLOSE_TAB_HELP, metavar="CLOSE_TAB"),
 ) -> None:
     """Closed loop — dispatch a task to ChatGPT which DOES it on the local project via
     its chatgpt-use MCP connector (read/build/test/logs), then reports back. Requires
@@ -710,7 +727,7 @@ def work(
             loop=loop,
             max_turns=max_turns,
             connector=connector,
-            channel=_channel(profile, session, project, timeout, model, busy),
+            channel=_channel(profile, session, project, timeout, model, busy, close_tab),
         ),
     )
 
@@ -735,6 +752,7 @@ def refresh(
     timeout: int = typer.Option(DEFAULT_TIMEOUT, "--timeout", help=TIMEOUT_HELP, metavar="TIMEOUT"),
     model: str | None = typer.Option(None, "--model", help=MODEL_HELP, metavar="MODEL"),
     busy: BusyPolicy = typer.Option(DEFAULT_BUSY, "--busy", help=BUSY_HELP, metavar="BUSY"),
+    close_tab: bool = typer.Option(False, "--close-tab", help=CLOSE_TAB_HELP, metavar="CLOSE_TAB"),
 ) -> None:
     """Refresh the chatgpt-use connector in ChatGPT settings (re-runs tools/list). Run
     this after restarting the `mcp` server so ChatGPT re-discovers the tools"""
@@ -743,7 +761,7 @@ def refresh(
         RefreshRequest(
             connector=connector,
             url=url,
-            channel=_channel(profile, session, project, timeout, model, busy),
+            channel=_channel(profile, session, project, timeout, model, busy, close_tab),
         ),
     )
 

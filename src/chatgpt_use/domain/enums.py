@@ -7,6 +7,7 @@ from enum import StrEnum
 __all__ = [
     "AuthMode",
     "BusyPolicy",
+    "CleanupScope",
     "DelegationMode",
     "Executor",
     "McpProfile",
@@ -29,6 +30,23 @@ class BusyPolicy(StrEnum):
 
     wait = "wait"
     fail = "fail"
+
+
+class CleanupScope(StrEnum):
+    """When a run may close the tab it opened (issue #99).
+
+    Three answers, and the middle one is the point:
+
+    - `off` — the tab stays open. The default, and what every shared
+      session gets.
+    - `request` — the tab is closed when the logical request is done.
+    - `shutdown` — the tab is closed when the host stops, never
+      before: a long-lived server keeps its tab while it serves.
+    """
+
+    off = "off"
+    request = "request"
+    shutdown = "shutdown"
 
 
 class PermissionMode(StrEnum):

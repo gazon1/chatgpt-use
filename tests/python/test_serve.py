@@ -41,12 +41,18 @@ class FakeChannel:
         self.reply = reply
         self.error = error
         self.prompts: list[str] = []
+        #: Whether the channel closed its tab when the server stopped.
+        self.closed = False
 
     async def send(self, message: str) -> str:
         self.prompts.append(message)
         if self.error is not None:
             raise self.error
         return self.reply
+
+    async def close(self) -> None:
+        """The server stopped: the tab goes away with it (issue #99)."""
+        self.closed = True
 
 
 class FakeServer:
@@ -127,6 +133,17 @@ def test_serve_hands_the_server_the_endpoint_over_the_channel(
     printed = capsys.readouterr().out
     assert BANNER in printed
     assert "127.0.0.1:9999" in printed
+
+
+def test_the_tab_goes_away_with_the_server() -> None:
+    """A long-lived host keeps its tab while it serves and closes it when it
+    stops (issue #99)."""
+    channel = FakeChannel()
+    ports = FakePorts(channel)
+
+    asyncio.run(run(ServeRequest(port=9999, host="127.0.0.1"), ports))
+
+    assert channel.closed is True
 
 
 def test_a_server_that_cannot_start_is_a_typed_failure() -> None:

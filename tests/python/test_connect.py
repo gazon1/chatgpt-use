@@ -26,6 +26,7 @@ from chatgpt_use.adapters.browser import project_ui as project_ui_module
 from chatgpt_use.adapters.browser import scripts as scripts_module
 from chatgpt_use.adapters.browser.conversation import WEB_NEW_CHAT_URL, connect
 from chatgpt_use.domain.errors import AppError, ErrorKind, Submitted
+from chatgpt_use.domain.turn import CloseOutcome
 
 
 @dataclass
@@ -54,9 +55,18 @@ class World:
 class FakeChrome:
     """A `chrome-use` that records what it was asked to do."""
 
-    def __init__(self, binary: Any, session: str, *, cancelled: Any = None) -> None:
+    def __init__(
+        self,
+        binary: Any,
+        session: str,
+        *,
+        cancelled: Any = None,
+        exclusive: bool = False,
+    ) -> None:
         self.binary = binary
         self.session = session
+        #: Whether the connect path said the session is this run's own.
+        self.exclusive = exclusive
         self.calls: list[tuple[Any, ...]] = []
         #: The timeout every script was given, in order.
         self.timeouts: list[tuple[str, float]] = []
@@ -87,9 +97,19 @@ class FakeChrome:
         if error is not None:
             raise error
 
-    async def close(self, timeout: float = 15.0) -> None:
+    async def close_tabs(
+        self, *, timeout: float = 15.0, ignore_cancel: bool = False
+    ) -> CloseOutcome:
+        """The cleanup: the tabs this session created, closed by handle."""
         self.calls.append(("close",))
         self.close_timeouts.append(timeout)
+        return CloseOutcome.closed
+
+    async def close_owned(self, *, timeout: float = 15.0) -> CloseOutcome:
+        """The recovery: the ONE tab this run owns, closed by handle."""
+        self.calls.append(("close_owned",))
+        self.close_timeouts.append(timeout)
+        return CloseOutcome.closed
 
     async def click(self, selector: str, *, timeout: float) -> None:
         self.calls.append(("click", selector))
@@ -134,8 +154,10 @@ def rig(monkeypatch: pytest.MonkeyPatch) -> Rig:
     """The connect path, wired to a fake browser."""
     made = Rig()
 
-    def factory(binary: Any, session: str, *, cancelled: Any = None) -> FakeChrome:
-        chrome = FakeChrome(binary, session, cancelled=cancelled)
+    def factory(
+        binary: Any, session: str, *, cancelled: Any = None, exclusive: bool = False
+    ) -> FakeChrome:
+        chrome = FakeChrome(binary, session, cancelled=cancelled, exclusive=exclusive)
         chrome.world = made.world
         made.chromes.append(chrome)
         return chrome
@@ -411,8 +433,15 @@ class ProjectAwareChrome(FakeChrome):
     the step it answers.
     """
 
-    def __init__(self, binary: Any, session: str, *, cancelled: Any = None) -> None:
-        super().__init__(binary, session, cancelled=cancelled)
+    def __init__(
+        self,
+        binary: Any,
+        session: str,
+        *,
+        cancelled: Any = None,
+        exclusive: bool = False,
+    ) -> None:
+        super().__init__(binary, session, cancelled=cancelled, exclusive=exclusive)
         #: The in-place switches the page was asked for.
         self.opened: list[str] = []
 
@@ -443,8 +472,10 @@ class ProjectAwareChrome(FakeChrome):
 def project_rig(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Rig:
     """The connect path, wired to a browser whose page answers the project steps."""
 
-    def factory(binary: Any, session: str, *, cancelled: Any = None) -> ProjectAwareChrome:
-        chrome = ProjectAwareChrome(binary, session, cancelled=cancelled)
+    def factory(
+        binary: Any, session: str, *, cancelled: Any = None, exclusive: bool = False
+    ) -> ProjectAwareChrome:
+        chrome = ProjectAwareChrome(binary, session, cancelled=cancelled, exclusive=exclusive)
         chrome.world = rig.world
         rig.chromes.append(chrome)
         return chrome

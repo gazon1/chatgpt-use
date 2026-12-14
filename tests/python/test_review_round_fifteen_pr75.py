@@ -35,6 +35,7 @@ from chatgpt_use.application.use_cases import execute as execute_request
 from chatgpt_use.domain.errors import RequestStatus
 from chatgpt_use.domain.models import ConversationStoreError
 from chatgpt_use.domain.packets import ToolOutcome, ToolResult
+from chatgpt_use.domain.turn import CloseOutcome
 from chatgpt_use.infrastructure import receipts as receipts_module
 from chatgpt_use.infrastructure.receipts import ReceiptStore
 
@@ -112,6 +113,9 @@ class FakeSession:
         raise AssertionError("not used")
 
     async def set_title(self, title: str, *, timeout: float) -> bool:
+        raise AssertionError("not used")
+
+    async def close(self, *, timeout: float) -> CloseOutcome:
         raise AssertionError("not used")
 
 

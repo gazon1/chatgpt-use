@@ -34,7 +34,13 @@ from chatgpt_use.domain.defaults import (
     WORK_MODEL,
     WORK_TIMEOUT_FLOOR,
 )
-from chatgpt_use.domain.enums import BusyPolicy, DelegationMode, Executor, PermissionMode
+from chatgpt_use.domain.enums import (
+    BusyPolicy,
+    CleanupScope,
+    DelegationMode,
+    Executor,
+    PermissionMode,
+)
 from chatgpt_use.domain.errors import RequestStatus
 from chatgpt_use.domain.models import CommandOutcome
 
@@ -141,6 +147,39 @@ def test_ask_without_a_session_uses_the_shared_window(monkeypatch: pytest.Monkey
     request = run_command("ask", "hello", monkeypatch=monkeypatch)
     assert isinstance(request, AskRequest)
     assert request.channel.session == DEFAULT_SESSION
+
+
+def test_the_close_tab_flag_asks_for_the_tab_to_be_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = run_command("ask", "hello", "--close-tab", monkeypatch=monkeypatch)
+    assert isinstance(request, AskRequest)
+    assert request.channel.cleanup is CleanupScope.request
+    assert request.channel.close_tab is True
+
+
+def test_without_the_flag_every_tab_stays_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shared window is somebody else's tab too: it stays open unless the
+    run asks otherwise."""
+    request = run_command("ask", "hello", monkeypatch=monkeypatch)
+    assert isinstance(request, AskRequest)
+    assert request.channel.cleanup is CleanupScope.off
+    assert request.channel.close_tab is False
+
+
+def test_the_server_closes_its_tab_when_it_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    request = run_command("serve", "--close-tab", monkeypatch=monkeypatch)
+    assert isinstance(request, ServeRequest)
+    assert request.channel.cleanup is CleanupScope.shutdown
+
+
+def test_a_named_session_is_remembered_as_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A name the user chose may be shared with another process: the request
+    has to remember that it was given."""
+    request = run_command("ask", "hello", "--session", "other-tab", monkeypatch=monkeypatch)
+    assert isinstance(request, AskRequest)
+    assert request.channel.session_named is True
+    assert request.channel.session == "other-tab"
 
 
 def test_run_carries_its_arguments_into_the_request(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -28,6 +28,7 @@ from chatgpt_use.adapters.browser.recovery import ChatLoadRecovery
 from chatgpt_use.domain.errors import AppError, ErrorKind
 from chatgpt_use.domain.turn import (
     ChatLoading,
+    CloseOutcome,
     ComposerState,
     Deadline,
     LoginProbe,
@@ -138,6 +139,7 @@ class FakePage:
         self.on_in_place = self._clear
         self.opened: list[str] = []
         self.closed = 0
+        self.closed_owned = 0
 
     def _clear(self) -> None:
         self.limit = ChatLoading()
@@ -170,8 +172,13 @@ class FakePage:
     async def open(self, url: str, timeout: float, *, profile: str | None = None) -> None:
         self.opened.append(url)
 
-    async def close(self, timeout: float) -> None:
+    async def close(self, timeout: float) -> CloseOutcome:
         self.closed += 1
+        return CloseOutcome.closed
+
+    async def close_owned(self, timeout: float) -> CloseOutcome:
+        self.closed_owned += 1
+        return CloseOutcome.closed
 
 
 def _recovery(page: FakePage, conversation: Conversation | None = None, **kwargs: object):

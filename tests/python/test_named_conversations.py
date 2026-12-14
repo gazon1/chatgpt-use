@@ -17,7 +17,7 @@ from chatgpt_use.application.use_cases import Ports
 from chatgpt_use.application.use_cases import execute as execute_request
 from chatgpt_use.domain.errors import RequestStatus, Submitted
 from chatgpt_use.domain.models import ConversationStoreError, ErrorInfo
-from chatgpt_use.domain.turn import Deadline
+from chatgpt_use.domain.turn import CloseOutcome, Deadline
 from chatgpt_use.infrastructure import atomic
 from chatgpt_use.infrastructure.conversations import ConversationStore, validate_conversation_name
 from chatgpt_use.infrastructure.filelock import LockTimeoutError
@@ -95,6 +95,9 @@ class FakeSession:
         raise AssertionError("not used")
 
     async def set_title(self, title: str, *, timeout: float) -> bool:
+        raise AssertionError("not used")
+
+    async def close(self, *, timeout: float) -> CloseOutcome:
         raise AssertionError("not used")
 
 
