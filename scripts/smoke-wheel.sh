@@ -51,6 +51,38 @@ package_version="$(uv run --active --no-project python -c \
   'import importlib.metadata as m; print(m.version("chatgpt-use"))')"
 test "$version" = "chatgpt-use $package_version"
 
+# The persistent shell's wrapper is a runtime resource too: the shell program
+# is a file of the package, and a wheel without it has no persistent terminal.
+uv run --active --no-project python -c '
+import pathlib, chatgpt_use
+p = pathlib.Path(chatgpt_use.__file__).parent / "adapters" / "tools" / "persistent_shell.sh"
+assert p.is_file(), p
+'
+
+# The persistent shell has to work from the installed wheel, not only from the
+# source tree: it is the one tool whose program lives in a file.
+uv run --active --no-project python -c '
+import pathlib
+import tempfile
+
+from chatgpt_use.adapters.tools.executor import ToolExecutor
+from chatgpt_use.domain.enums import PermissionMode
+
+root = pathlib.Path(tempfile.mkdtemp())
+(root / "sub").mkdir()
+executor = ToolExecutor.persistent(
+    cwd=root,
+    state_dir=root / "state",
+    bash_timeout=30,
+    permission_mode=PermissionMode.trusted,
+)
+try:
+    executor.execute("bash", {"command": "cd sub"})
+    assert executor.execute("bash", {"command": "pwd"}).content.strip().endswith("sub")
+finally:
+    executor.close()
+'
+
 # The packaged skill is a runtime resource, not documentation.
 uv run --active --no-project python -c \
   'import pathlib, chatgpt_use; p = pathlib.Path(chatgpt_use.__file__).parent / "skill" / "SKILL.md"; assert p.is_file(), p'

@@ -116,6 +116,29 @@ This does not change the isolation story: the search is still confined to the
 workspace, and a symlink out of it is not followed. `grep` is a read-only tool
 and never a way to execute anything.
 
+## The persistent terminal keeps two files, and they are private
+
+The MCP server runs one persistent terminal: `bash` calls in that server
+share a working directory and an exported environment. The state is TWO FILES
+under the server's own state directory - `cwd` and `env` - and nothing else:
+there is no long-lived shell, and every command is a fresh `sh` process that
+restores the two files, runs, and saves them again.
+
+The `env` file holds the EXPORTED ENVIRONMENT, which in the `dangerous` mode
+carries every secret the server inherited. So the state directory is made
+owner-only (0700) before anything is written into it, the two files are
+written with a umask that leaves nobody but the owner able to read them
+(0600), and a state directory that is not private is refused rather than
+used.
+
+The state directory reaches the shell as DATA, in one reserved environment
+variable (`CHATGPT_USE_SHELL_STATE_DIR`), and the shell program that reads it
+is a static script: nothing dynamic is interpolated into shell source. The
+variable is taken out of the environment before the command runs, so it never
+reaches the command and never becomes one of the user's exports - a value the
+user exports under that name is kept aside and put back, and it never decides
+where the state lives.
+
 ## What would make it a sandbox
 
 Real isolation is an OS concern, not a string-matching one: `bubblewrap` on

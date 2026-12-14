@@ -3,12 +3,21 @@
 Both paths delegate process supervision to the shared ``process-kit`` package.
 chatgpt-use keeps its own policy here: permissions, environment filtering,
 persistent shell state and ownership of any process that could not be stopped.
+
+The persistent path runs a STATIC wrapper (``persistent_shell.sh``): the
+state directory travels to it as DATA, in a reserved environment variable,
+and the command travels as DATA, in the first positional parameter. Nothing
+dynamic is ever interpolated into shell source.
 """
 
 from __future__ import annotations
 
+import os
+import stat
 import threading
 from dataclasses import dataclass
+from functools import cache
+from importlib.resources import files
 from pathlib import Path
 
 from process_kit import (
@@ -36,6 +45,7 @@ from .policy import filtered_env
 __all__ = [
     "BASH_OUTPUT_CAP",
     "DEFAULT_BASH_TIMEOUT",
+    "STATE_DIR_ENV",
     "ShellResult",
     "left_running_of",
     "persistent_shell",
@@ -47,6 +57,17 @@ __all__ = [
 DEFAULT_BASH_TIMEOUT = 300
 #: How many bytes of the child's stdout *and* stderr are kept, per stream.
 BASH_OUTPUT_CAP = 1_000_000
+
+#: The reserved environment variable that carries the state directory to the
+#: persistent shell's wrapper.
+#:
+#: It is INTERNAL, and the wrapper treats it as such: it is taken out of the
+#: environment before the command runs, so it never reaches the command, never
+#: becomes one of the user's exports and never decides where the state lives
+#: (the wrapper reads the state directory BEFORE it sources the saved
+#: environment). The name is reserved: a user who exports it keeps their own
+#: value, and the wrapper puts it back.
+STATE_DIR_ENV = "CHATGPT_USE_SHELL_STATE_DIR"
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +138,13 @@ def run_oneshot(
     cancelled: threading.Event | None = None,
 ) -> ShellResult:
     """One command in a fresh platform shell, killable as a group."""
-    return _run_shell(command, cwd=cwd, mode=mode, timeout=timeout, cancelled=cancelled)
+    return _run_shell(
+        ("sh", "-c", command),
+        cwd=cwd,
+        env=filtered_env(mode),
+        timeout=timeout,
+        cancelled=cancelled,
+    )
 
 
 def persistent_shell(
@@ -135,21 +162,30 @@ def persistent_shell(
     shell is still a fresh process per call — nothing is left running between
     calls, and a cancelled call leaves no session behind.
     """
-    script = _persistent_command(command, cwd, state_dir)
-    return _run_shell(script, cwd=cwd, mode=mode, timeout=timeout, cancelled=cancelled)
+    state = _state_directory(state_dir)
+    # The wrapper is STATIC and the state directory is DATA: it travels in a
+    # reserved environment variable, and the wrapper reads it before it reads
+    # anything else, so a value the user exported cannot redirect it.
+    argv = ("sh", "-c", _wrapper(), "sh", command)
+    return _run_shell(
+        argv,
+        cwd=cwd,
+        env=_transport_env(mode, state),
+        timeout=timeout,
+        cancelled=cancelled,
+    )
 
 
 def _run_shell(
-    script: str,
+    argv: tuple[str, ...],
     *,
     cwd: Path,
-    mode: PermissionMode,
+    env: dict[str, str] | None,
     timeout: int = DEFAULT_BASH_TIMEOUT,
     cancelled: threading.Event | None = None,
 ) -> ShellResult:
     """One private execution helper shared by one-shot and persistent shells."""
-    env = filtered_env(mode)
-    spec = CommandSpec("sh", ("-c", script), cwd=cwd, env=env)
+    spec = CommandSpec(argv[0], argv[1:], cwd=cwd, env=env)
     policy = ProcessPolicy(
         strategy=OwnedProcessGroup(drain_grace=DRAIN_GRACE),
         timeout=_deadline(timeout),
@@ -177,34 +213,60 @@ def _run_shell(
     )
 
 
-def _persistent_command(command: str, cwd: Path, state_dir: Path) -> str:
-    """`command` with the saved cwd/env restored first and re-saved after.
+@cache
+def _wrapper() -> str:
+    """The persistent shell's wrapper: the static script of the package.
 
-    State is two files in the server's own directory, so the shell is still a
-    fresh process per call: nothing is left running between calls, and a
-    cancelled call leaves no session behind.
+    It is read from the package and never assembled: the shell program is one
+    fixed text, and everything dynamic travels as data.
     """
-    state_dir.mkdir(parents=True, exist_ok=True)
-    cwd_file = _quote(state_dir / "cwd")
-    env_file = _quote(state_dir / "env")
-    restore = (
-        f'if [ -d "$(cat {cwd_file} 2>/dev/null)" ]; then '
-        f'cd "$(cat {cwd_file})"; fi\n'
-        f"[ -f {env_file} ] && . {env_file} 2>/dev/null\n"
-    )
-    # The state files hold the exported environment, which carries the
-    # secrets the shell inherited, so they are written with a umask that
-    # leaves nobody but the owner able to read them (review R16).
-    save = (
-        "__cgu_rc=$?\n"
-        f"( umask 077; pwd > {cwd_file} 2>/dev/null )\n"
-        f"( umask 077; export -p > {env_file} 2>/dev/null )\n"
-    )
-    return f"{restore}{command}\n{save}exit $__cgu_rc\n"
+    return (files(__package__) / "persistent_shell.sh").read_text(encoding="utf-8")
 
 
-def _quote(path: Path) -> str:
-    return "'" + str(path).replace("'", "'\\''") + "'"
+def _transport_env(mode: PermissionMode, state_dir: Path) -> dict[str, str]:
+    """The child environment, with the internal transport in it.
+
+    The dangerous mode inherits the process environment, and every other mode
+    gets the filtered one. The transport variable is ADDED to whichever of
+    the two it is, and it is the only difference between them and the plain
+    child environment: it is the documented channel the wrapper reads the
+    state directory from, and the wrapper takes it out again before the
+    command runs.
+
+    The server's own environment is never changed: the child gets a COPY.
+    """
+    base = filtered_env(mode)
+    env = dict(os.environ) if base is None else base
+    env[STATE_DIR_ENV] = str(state_dir)
+    return env
+
+
+def _state_directory(state_dir: Path) -> Path:
+    """The state directory, checked before anything is written into it.
+
+    It holds the exported environment, which in the dangerous permission mode
+    carries the secrets the process inherited. So it has to exist, be a
+    directory, be OURS, and be readable by nobody else — a state directory
+    that fails any of those is refused, not repaired: the caller that owns it
+    (the server) is the one that makes it private.
+    """
+    if not state_dir.exists():
+        # A directory that is not there yet is made here, and made private:
+        # the state files it will hold carry the inherited secrets.
+        state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        info = state_dir.stat()
+    except OSError as exc:
+        raise ValueError(
+            f"bash: the shell state directory is not usable ({exc.strerror or exc})"
+        ) from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("bash: the shell state directory is not a directory")
+    if info.st_uid != os.getuid():
+        raise ValueError("bash: the shell state directory belongs to another user")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise ValueError("bash: the shell state directory is not owner-only")
+    return state_dir
 
 
 def _deadline(timeout: int) -> float | None:
