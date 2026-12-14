@@ -72,7 +72,9 @@ def _answers_with(monkeypatch: pytest.MonkeyPatch, result: shell_tool.ShellResul
     monkeypatch.setattr(shell_tool, "run_oneshot", fake_run_oneshot)
 
 
-def _call_in_a_thread(executor: ToolExecutor, failures: list[BaseException]) -> threading.Thread:
+def _call_in_a_thread(
+    executor: ToolExecutor, failures: list[BaseException], command: str = "true"
+) -> threading.Thread:
     """The call runs in a thread of its own, and its failure is the test's.
 
     A thread that raises is a thread nobody hears: the exception is lost,
@@ -82,7 +84,7 @@ def _call_in_a_thread(executor: ToolExecutor, failures: list[BaseException]) -> 
 
     def worker() -> None:
         try:
-            executor.execute("bash", {"command": "true"})
+            executor.execute("bash", {"command": command})
         except BaseException as exc:  # the failure belongs to the test thread
             failures.append(exc)
 
@@ -96,56 +98,92 @@ def test_close_waits_for_a_call_that_is_still_running(
 ) -> None:
     """A close that answers while a call is running is a close that lies.
 
-    The close is made from THIS thread, so what it answers is the answer of
-    the close and not the guess of another thread: the call is still
-    running, so the executor still owns whatever that call may start, and a
-    close that says "nothing is left" would be a promise the executor
-    cannot keep.
+    The call is still running, so the executor still owns whatever that call
+    may start, and a close that says "nothing is left" would be a promise
+    the executor cannot keep.
 
-    The call is released by a thread of its own after a controlled wait, so
-    the close is certain to be waiting when the call ends - and the ORDER of
-    the two events is what is judged: a close that answered before the call
-    ended would have answered first, and the order would say so.
+    The close runs in a thread of its own, and the test SYNCHRONISES with
+    it through the only thing a caller can observe: a close that has begun
+    takes no new calls. So the test asks for a call until the executor
+    refuses one - that refusal IS the proof that the close has begun - and
+    while the first call is still held, the close must not have answered.
+
+    Nothing here is a timer that stands in for the ORDER of the events: the
+    wait for the refusal has a DEADLINE, the release of the call happens
+    when the refusal has been seen, and the ORDER of the two answers is
+    what is judged. A close that answered before the call ended fails the
+    test - which is the whole point of it.
     """
     executor = _executor(tmp_path)
     started = threading.Event()
     release = threading.Event()
+    close_returned = threading.Event()
     order: list[str] = []
+    closed: list[bool] = []
+    failures: list[BaseException] = []
 
     def fake_run_oneshot(command: str, **kwargs: Any) -> shell_tool.ShellResult:
-        del command, kwargs
-        started.set()
-        assert release.wait(30), "the call was never released"
-        order.append("call-finished")
+        del kwargs
+        if command == "hold":
+            # The call that is held: it is inside the shell, and it stays
+            # there until the test releases it.
+            started.set()
+            assert release.wait(60), "the call was never released"
+            order.append("call-finished")
+        # Every other call - the probes - finishes at once, so the executor
+        # is not kept busy by anything but the held call.
         return shell_tool.ShellResult(stdout="done", stderr="", exit_code=0)
 
     monkeypatch.setattr(shell_tool, "run_oneshot", fake_run_oneshot)
-    failures: list[BaseException] = []
-    call = _call_in_a_thread(executor, failures)
+    call = _call_in_a_thread(executor, failures, "hold")
     assert started.wait(30), "the call never started"
 
-    def release_later() -> None:
-        # The controlled wait: the close has had its chance to start, and
-        # the call ends after it. The proof is the ORDER below, not the
-        # wait itself.
-        time.sleep(1.0)
+    def closer() -> None:
+        try:
+            closed.append(executor.close())
+        except BaseException as exc:  # the failure belongs to the test thread
+            failures.append(exc)
+        finally:
+            order.append("close-returned")
+            close_returned.set()
+
+    closing = threading.Thread(target=closer, daemon=True)
+    closing.start()
+
+    try:
+        # The close has begun when the executor refuses a call. The wait has
+        # a deadline: a close that never begins is a failure of the close,
+        # not a reason to wait for ever.
+        deadline = time.monotonic() + 30
+        refused = False
+        while time.monotonic() < deadline:
+            probe = executor.execute("bash", {"command": "probe"})
+            if probe.ok is False and "closed" in probe.content:
+                refused = True
+                break
+        assert refused, "the close never began: the executor kept taking calls"
+        # The close is waiting for the call that is still held. The wait is
+        # a NEGATIVE one and it is BOUNDED: a close that answers while the
+        # call is still running is caught here, and a close that never
+        # answers is caught by the order below. A snapshot would do for the
+        # second, but not for the first: a close that answers a moment
+        # later would slip past a snapshot and slip past the order too.
+        # The window is shorter than the close's own deadline, so a close
+        # that is waiting for the call cannot be cut short by the wait.
+        assert not close_returned.wait(1.0), "the close answered while a call was running"
+    finally:
+        # The call is released whatever the test does, so a failed
+        # assertion never leaves a thread behind.
         release.set()
 
-    releaser = threading.Thread(target=release_later, daemon=True)
-    releaser.start()
-
-    # The close runs HERE, in the thread of the test.
-    closed = executor.close()
-    order.append("close-returned")
-
     call.join(60)
-    releaser.join(60)
+    closing.join(60)
     assert not call.is_alive(), "the call did not finish"
-    assert not releaser.is_alive(), "the call was never released"
+    assert not closing.is_alive(), "the close did not finish"
     assert not failures, f"the call raised: {failures[0]!r}"
     # The close answered only after the call ended, and it answered "yes":
     # there was nothing left to own.
-    assert closed is True, "the close did not succeed"
+    assert closed == [True], closed
     assert order == ["call-finished", "close-returned"], order
 
 
